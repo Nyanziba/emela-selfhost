@@ -1,0 +1,362 @@
+# Pure-Emela dynamic Mach-O 64 executable writer (arm64 + x86_64) with
+# two-level namespace LC_DYLD_CHAINED_FIXUPS, __TEXT,__stubs, __DATA_CONST,__got,
+# optional LC_RPATH, and pure-Emela SHA-256 LC_CODE_SIGNATURE.
+
+import BytesUtil.{align_bytes, bytes_of, cstr, fixed_str, little, pad_to, round_up, u16_le, u32, u32s_be, u32s_le, zeros}
+import Digest.{digest}
+import Std.Bytes.{Bytes}
+
+pub type Dylib(path: String, symbols: List[String])
+
+type FlatImport(ordinal: Int, name: String, str_off: Int)
+
+type Layout(
+  is_arm64: Bool,
+  code_off: Int,
+  text_len: Int,
+  stubs_len: Int,
+  rodata_len: Int,
+  text_seg_size: Int,
+  data_const_off: Int,
+  data_const_size: Int,
+  got_size: Int,
+  seg_align: Int,
+)
+
+## Emits a self-signed dynamic Mach-O 64 executable (`is_arm64 = True` -> arm64 16 KiB pages,
+## 12-byte `adrp/ldr/br` stubs; `False` -> x86_64 4 KiB pages, 6-byte `jmp [rip+disp32]` stubs).
+pub fn emit_dynamic(
+  is_arm64: Bool,
+  text: Bytes,
+  rodata: Bytes,
+  entry_off: Int,
+  ident: String,
+  dylibs: List[Dylib],
+  rpaths: List[String],
+) -> Bytes {
+  seg_align = if is_arm64 { 0x4000 } else { 0x1000 }
+  stub_stride = if is_arm64 { 12 } else { 6 }
+  imports = flatten_imports(dylibs)
+  total = List.length(imports)
+  text_len = Bytes.size(text)
+  stubs_len = total * stub_stride
+  rodata_len = Bytes.size(rodata)
+  has_rodata = rodata_len > 0
+  n_text_sects = if has_rodata { 3 } else { 2 }
+  text_cmd_size = 72 + 80 * n_text_sects
+  dylib_cmds_size = List.fold(dylibs, from: 0, f: |acc, d| {
+    acc + round_up(24 + Bytes.size(Bytes.encode_utf8(d.path)) + 1, 8)
+  })
+  rpath_cmds_size = List.fold(rpaths, from: 0, f: |acc, p| {
+    acc + round_up(12 + Bytes.size(Bytes.encode_utf8(p)) + 1, 8)
+  })
+  cmds_size = 72 + text_cmd_size + 152 + 72 + 16 + 16 + 24 + 80 + 32 + 24 + 24
+    + dylib_cmds_size + rpath_cmds_size + 16
+  code_off = round_up(32 + cmds_size, 0x1000)
+  text_seg_size = round_up(code_off + text_len + stubs_len + rodata_len, seg_align)
+  got_size = total * 8
+  data_const_off = text_seg_size
+  data_const_size = round_up(Int.max(got_size, 1), seg_align)
+  linkedit_off = data_const_off + data_const_size
+  layout = Layout(
+    is_arm64:,
+    code_off:,
+    text_len:,
+    stubs_len:,
+    rodata_len:,
+    text_seg_size:,
+    data_const_off:,
+    data_const_size:,
+    got_size:,
+    seg_align:,
+  )
+  stubs = build_stubs(layout, total)
+  data_const = build_got(layout, total)
+  linkedit_and_cmds = build_linkedit_and_cmds(
+    layout,
+    imports,
+    dylibs,
+    rpaths,
+    linkedit_off,
+    entry_off,
+    ident,
+  )
+  (linkedit_pre, cmds, sig_fileoff, sig_size, code_limit, n_slots, ident_b, cd_len, sb_len, hash_off) = linkedit_and_cmds
+  header = build_header(is_arm64, 12 + List.length(dylibs) + List.length(rpaths), Bytes.size(cmds))
+  prefix = Bytes.concat(
+    [
+      pad_to(Bytes.concat([header, cmds]), code_off),
+      text,
+      stubs,
+      rodata,
+    ],
+  )
+  body = Bytes.concat([pad_to(prefix, text_seg_size), data_const, linkedit_pre])
+  sig = build_signature(body, ident_b, [code_limit, n_slots, text_seg_size, cd_len, sb_len, hash_off, sig_size])
+  Bytes.concat([pad_to(body, sig_fileoff), sig])
+}
+
+fn flatten_imports(dylibs: List[Dylib]) -> List[FlatImport] {
+  (items, _) = List.fold(List.enumerate(dylibs), from: ([], 1), f: |(acc, str_off), (idx, d)| {
+    ord = idx + 1
+    List.fold(d.symbols, from: (acc, str_off), f: |(acc, off), sym| {
+      len = Bytes.size(Bytes.encode_utf8(sym))
+      ([FlatImport(ord, sym, off), ..acc], off + 1 + len + 1)
+    })
+  })
+  List.reverse(items)
+}
+
+fn build_stubs(l: Layout, total: Int) -> Bytes {
+  Bytes.concat(List.map(List.range(0, total), |i| {
+    if l.is_arm64 {
+      stub_off = l.code_off + l.text_len + i * 12
+      slot_off = l.data_const_off + i * 8
+      delta = slot_off / 4096 - stub_off / 4096
+      immlo = Int.bit_and(delta, 3)
+      immhi = Int.bit_and(Int.shift_right_unsigned(delta, 2), 0x7FFFF)
+      adrp = Int.bit_or(Int.bit_or(u32(0x9000, 0x0010), Int.shift_left(immlo, 29)), Int.shift_left(immhi, 5))
+      page_off = Int.bit_and(slot_off, 0xFFF)
+      ldr = Int.bit_or(u32(0xF940, 0x0210), Int.shift_left(page_off / 8, 10))
+      br = u32(0xD61F, 0x0200)
+      u32s_le([adrp, ldr, br])
+    } else {
+      stub_off = l.code_off + l.text_len + i * 6
+      slot_off = l.data_const_off + i * 8
+      disp = slot_off - (stub_off + 6)
+      Bytes.concat([bytes_of([0xFF, 0x25]), bytes_of(little(disp))])
+    }
+  }))
+}
+
+fn build_got(l: Layout, total: Int) -> Bytes {
+  per_page = l.seg_align / 8
+  entries = Bytes.concat(List.map(List.range(0, total), |i| {
+    is_last = i + 1 == total || (i + 1) % per_page == 0
+    next = if is_last { 0 } else { 2 }
+    hi = Int.bit_or(Int.shift_left(0x8000, 16), Int.shift_left(next, 19))
+    u32s_le([i, hi])
+  }))
+  pad_to(entries, l.data_const_size)
+}
+
+fn build_linkedit_and_cmds(
+  l: Layout,
+  imports: List[FlatImport],
+  dylibs: List[Dylib],
+  rpaths: List[String],
+  linkedit_off: Int,
+  entry_off: Int,
+  ident: String,
+) -> (Bytes, Bytes, Int, Int, Int, Int, Bytes, Int, Int, Int) {
+  total = List.length(imports)
+  sym_pool = Bytes.concat(
+    [
+      zeros(1),
+      ..List.map(imports, |im| Bytes.concat([bytes_of([0x5F]), cstr(im.name)])),
+    ],
+  )
+  fixups = build_fixups(l, imports, sym_pool)
+  exports = zeros(8)
+  symtab_entries = Bytes.concat(List.map(imports, |im| {
+    u32s_le([im.str_off, Int.bit_or(0x01, Int.shift_left(im.ordinal, 24)), 0, 0])
+  }))
+  indirect = Bytes.concat(
+    [
+      u32s_le(List.range(0, total)),
+      u32s_le(List.range(0, total)),
+    ],
+  )
+  strtab_padded = align_bytes(sym_pool, 8)
+  fixups_size = Bytes.size(fixups)
+  exports_off = linkedit_off + fixups_size
+  symoff = exports_off + 8
+  indirect_off = symoff + Bytes.size(symtab_entries)
+  stroff = indirect_off + Bytes.size(indirect)
+  pre_raw = Bytes.concat([fixups, exports, symtab_entries, indirect, strtab_padded])
+  linkedit_pre = align_bytes(pre_raw, 16)
+  sig_rel = Bytes.size(linkedit_pre)
+  sig_fileoff = linkedit_off + sig_rel
+  code_limit = sig_fileoff
+  n_slots = (code_limit + 4095) / 4096
+  ident_b = cstr(ident)
+  hash_off = 88 + Bytes.size(ident_b)
+  cd_len = hash_off + n_slots * 32
+  sb_len = 20 + cd_len
+  sig_size = round_up(sb_len, 16)
+  linkedit_filesize = sig_rel + sig_size
+  linkedit_vmsize = round_up(linkedit_filesize, l.seg_align)
+  meta = [
+    linkedit_off,
+    fixups_size,
+    exports_off,
+    symoff,
+    indirect_off,
+    stroff,
+    Bytes.size(strtab_padded),
+    linkedit_vmsize,
+    linkedit_filesize,
+    sig_fileoff,
+    sig_size,
+    entry_off,
+  ]
+  cmds = build_cmds(l, total, dylibs, rpaths, meta)
+  (linkedit_pre, cmds, sig_fileoff, sig_size, code_limit, n_slots, ident_b, cd_len, sb_len, hash_off)
+}
+
+fn build_fixups(l: Layout, imports: List[FlatImport], sym_pool: Bytes) -> Bytes {
+  total = List.length(imports)
+  page_count = (total + (l.seg_align / 8) - 1) / (l.seg_align / 8)
+  seg_struct_size = round_up(22 + 2 * page_count, 4)
+  starts = Bytes.concat(
+    [
+      u32s_le([4, 0, 0, 24, 0, 0]),
+      u32s_le([seg_struct_size]),
+      bytes_of(u16_le(l.seg_align)),
+      bytes_of(u16_le(6)),
+      u32s_le([l.data_const_off, 0, 0]),
+      bytes_of(u16_le(page_count)),
+      zeros(2 * page_count),
+    ],
+  )
+  starts_padded = pad_to(starts, 24 + seg_struct_size)
+  imports_off = round_up(32 + Bytes.size(starts_padded), 8)
+  imports_tbl = u32s_le(List.map(imports, |im| {
+    Int.bit_or(Int.bit_and(im.ordinal, 255), Int.shift_left(im.str_off, 9))
+  }))
+  symbols_off = imports_off + Bytes.size(imports_tbl)
+  header = u32s_le([0, 32, imports_off, symbols_off, total, 1, 0, 0])
+  align_bytes(
+    Bytes.concat([header, pad_to(starts_padded, imports_off - 32), imports_tbl, sym_pool]),
+    8,
+  )
+}
+
+fn build_header(is_arm64: Bool, ncmds: Int, cmds_size: Int) -> Bytes {
+  cpu = if is_arm64 { 0x0100000C } else { 0x01000007 }
+  sub = if is_arm64 { 0 } else { 3 }
+  u32s_le([u32(0xFEED, 0xFACF), cpu, sub, 2, ncmds, cmds_size, 0x00200085, 0])
+}
+
+fn sec(name: String, seg: String, vals: List[Int]) -> Bytes {
+  Bytes.concat([fixed_str(name, 16), fixed_str(seg, 16), u32s_le(vals)])
+}
+
+fn build_cmds(l: Layout, total: Int, dylibs: List[Dylib], rpaths: List[String], m: List[Int]) -> Bytes {
+  get = |idx| List.get(m, idx) |> Option.or(0)
+  linkedit_off = get(0)
+  fixups_size = get(1)
+  exports_off = get(2)
+  symoff = get(3)
+  indirect_off = get(4)
+  stroff = get(5)
+  strsize = get(6)
+  linkedit_vmsize = get(7)
+  linkedit_filesize = get(8)
+  sig_fileoff = get(9)
+  sig_size = get(10)
+  entry_off = get(11)
+  has_rodata = l.rodata_len > 0
+  n_text_sects = if has_rodata { 3 } else { 2 }
+  stub_stride = if l.is_arm64 { 12 } else { 6 }
+  text_align = if l.is_arm64 { 2 } else { 4 }
+  stub_align = if l.is_arm64 { 2 } else { 1 }
+  ro_align = if l.is_arm64 { 2 } else { 0 }
+  stubs_off = l.code_off + l.text_len
+  ro_off = stubs_off + l.stubs_len
+  pure_instr = u32(0x8000, 0x0400)
+  stub_flags = u32(0x8000, 0x0408)
+  text_sec = sec("__text", "__TEXT", [l.code_off, 1, l.text_len, 0, l.code_off, text_align, 0, 0, pure_instr, 0, 0, 0])
+  stub_sec = sec("__stubs", "__TEXT", [stubs_off, 1, l.stubs_len, 0, stubs_off, stub_align, 0, 0, stub_flags, 0, stub_stride, 0])
+  ro_secs = if has_rodata {
+    [sec("__const", "__TEXT", [ro_off, 1, l.rodata_len, 0, ro_off, ro_align, 0, 0, 0, 0, 0, 0])]
+  } else {
+    []
+  }
+  got_sec = sec("__got", "__DATA_CONST", [l.data_const_off, 1, l.got_size, 0, l.data_const_off, 3, 0, 0, 6, total, 0, 0])
+  dylib_cmds = List.map(dylibs, |d| {
+    pb = cstr(d.path)
+    cmdsize = round_up(24 + Bytes.size(pb), 8)
+    Bytes.concat([u32s_le([0x0C, cmdsize, 24, 2, 0x00010000, 0x00010000]), pad_to(pb, cmdsize - 24)])
+  })
+  rpath_cmds = List.map(rpaths, |rp| {
+    pb = cstr(rp)
+    cmdsize = round_up(12 + Bytes.size(pb), 8)
+    Bytes.concat([u32s_le([u32(0x8000, 0x001C), cmdsize, 12]), pad_to(pb, cmdsize - 12)])
+  })
+  Bytes.concat(
+    [
+      # 1. __PAGEZERO
+      u32s_le([0x19, 72]), fixed_str("__PAGEZERO", 16), u32s_le([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+      # 2. __TEXT
+      u32s_le([0x19, 72 + 80 * n_text_sects]), fixed_str("__TEXT", 16),
+      u32s_le([0, 1, l.text_seg_size, 0, 0, 0, l.text_seg_size, 0, 5, 5, n_text_sects, 0]),
+      text_sec, stub_sec, Bytes.concat(ro_secs),
+      # 3. __DATA_CONST
+      u32s_le([0x19, 152]), fixed_str("__DATA_CONST", 16),
+      u32s_le([l.data_const_off, 1, l.data_const_size, 0, l.data_const_off, 0, l.data_const_size, 0, 3, 3, 1, 0x10]),
+      got_sec,
+      # 4. __LINKEDIT
+      u32s_le([0x19, 72]), fixed_str("__LINKEDIT", 16),
+      u32s_le([linkedit_off, 1, linkedit_vmsize, 0, linkedit_off, 0, linkedit_filesize, 0, 1, 1, 0, 0]),
+      # 5..8 Fixups, Exports, Symtab, Dysymtab
+      u32s_le([u32(0x8000, 0x0034), 16, linkedit_off, fixups_size]),
+      u32s_le([u32(0x8000, 0x0033), 16, exports_off, 8]),
+      u32s_le([0x02, 24, symoff, total, stroff, strsize]),
+      u32s_le([0x0B, 80, 0, 0, 0, 0, 0, total, 0, 0, 0, 0, 0, 0, indirect_off, total * 2, 0, 0, 0, 0]),
+      # 9..11 Dylinker, BuildVersion, Main
+      u32s_le([0x0E, 32, 12]), fixed_str("/usr/lib/dyld", 20),
+      u32s_le([0x32, 24, 1, 0x000E0000, 0x000F0000, 0]),
+      u32s_le([u32(0x8000, 0x0028), 24, l.code_off + entry_off, 0, 0, 0]),
+      ..List.append(dylib_cmds, List.append(rpath_cmds, [u32s_le([0x1D, 16, sig_fileoff, sig_size])])),
+    ],
+  )
+}
+
+fn build_signature(body: Bytes, ident_b: Bytes, m: List[Int]) -> Bytes {
+  get = |idx| List.get(m, idx) |> Option.or(0)
+  code_limit = get(0)
+  n_slots = get(1)
+  text_seg_size = get(2)
+  cd_len = get(3)
+  sb_len = get(4)
+  hash_off = get(5)
+  sig_size = get(6)
+  header = u32s_be(
+    [
+      u32(0xFADE, 0x0CC0),
+      sb_len,
+      1,
+      0,
+      20,
+      u32(0xFADE, 0x0C02),
+      cd_len,
+      0x00020400,
+      0x00020002,
+      hash_off,
+      88,
+      0,
+      n_slots,
+      code_limit,
+      0x2002000C,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      text_seg_size,
+      0,
+      1,
+    ],
+  )
+  hashes = Bytes.concat(List.map(List.range(0, n_slots), |i| {
+    start = i * 4096
+    end = Int.min(start + 4096, code_limit)
+    bytes_of(digest(body, start, end))
+  }))
+  pad_to(Bytes.concat([header, ident_b, hashes]), sig_size)
+}
