@@ -167,6 +167,8 @@ type Home(
   type_param_subst: Table[String, Ty],
   scc_fn_opens: Table[String, List[Ty]],
   rigid_opens: List[(String, Int)],
+  current_def: String,
+  unchecked_inferred: Table[String, Bool],
 )
 
 fn home_type_of(home: Home, t: TypeExpr) -> Ty fails CompileError {
@@ -201,6 +203,13 @@ pub type ConstItem(scope: Scope, constant: Constant)
 pub type FnItem(scope: Scope, func: Function)
 
 pub error ConstCompileError(module: String, at: Int, message: String)
+
+error NeedsPromote(caller: String, callee: String)
+
+enum InferredOutcome {
+  InferredDone(Globals, Table[String, CoreFn], Table[String, CoreFn])
+  PromoteEdge(String, String)
+}
 
 type CheckedConst(
   scope: Scope,
@@ -421,7 +430,7 @@ pub fn check_function(g: Globals, scope: Scope, f: Function) -> (CoreFn, Ty) fai
     Table.insert(m, "'#{p.name}", p.bounds)
   })
   env = Env(
-    Home(g, scope, names, bounds, Table.empty(), Table.empty(), []),
+    Home(g, scope, names, bounds, Table.empty(), Table.empty(), [], "", Table.empty()),
     Table.empty(),
     info.fails,
     False,
@@ -430,7 +439,9 @@ pub fn check_function(g: Globals, scope: Scope, f: Function) -> (CoreFn, Ty) fai
   )
   (ids, env, st) = define_params(env, Infer.start(), info.params, [])
   body = f.body |> Option.or(Expr(Block([]), f.at))
-  (core, st) = check(env, st, body, info.returns)
+  (core, st) = check(env, st, body, info.returns) escape {
+    NeedsPromote(..) -> fail CompileError(f.at, "internal error: unexpected promotion")
+  }
   st = default_nums(st)
   check_nums(st)
   settle(env, st)
@@ -1185,17 +1196,57 @@ pub fn check_all_inferred(
     List.map(const_items, |ConstItem(scope, c)| "#{scope.module}.#{c.name}"),
     List.map(fn_items, |FnItem(scope, f)| "#{scope.module}.#{f.name}"),
   )
-  sccs = order_sccs_with_soft_edges(nodes, hard_edges, soft_edges)
+  all_inferred = List.fold(nodes, from: Table.empty(), f: |m, n| Table.insert(m, n, True))
+  loop retry(hard_cur: hard_edges) {
+    sccs = order_sccs_with_soft_edges(nodes, hard_cur, soft_edges)
+    outcome = {
+      (g_done, fns_done, consts_done) = run_inferred_sccs(
+        sccs,
+        hard_cur,
+        const_map,
+        fn_map,
+        all_inferred,
+        g,
+        first_open,
+      )
+      InferredDone(g_done, fns_done, consts_done)
+    } escape {
+      NeedsPromote(caller:, callee:) -> PromoteEdge(caller, callee)
+    }
+    outcome match {
+      InferredDone(g_done, fns_done, consts_done) -> (g_done, fns_done, consts_done)
+      PromoteEdge(caller, callee) -> {
+        cur_nbrs = Table.get(hard_cur, caller) |> Option.or([])
+        if List.any(cur_nbrs, |x| x == callee) {
+          fail ConstCompileError("", 0, "internal error: duplicate promotion edge")
+        }
+        retry(Table.insert(hard_cur, caller, [callee, ..cur_nbrs]))
+      }
+    }
+  }
+}
+
+fn run_inferred_sccs(
+  sccs: List[List[String]],
+  hard_edges: Table[String, List[String]],
+  const_map: Table[String, ConstItem],
+  fn_map: Table[String, FnItem],
+  all_inferred: Table[String, Bool],
+  g0: Globals,
+  first_open: Int,
+) -> (Globals, Table[String, CoreFn], Table[String, CoreFn]) fails ConstCompileError | NeedsPromote {
   loop go_scc(
     rest: sccs,
-    g: g,
+    g: g0,
     fns: Table.empty(),
     consts: Table.empty(),
+    remaining: all_inferred,
     next_open: first_open,
   ) {
     rest match {
       [] -> (g, fns, consts)
       [group, ..more] -> {
+        remaining1 = List.fold(group, from: remaining, f: |m, name| Table.insert(m, name, False))
         group_consts = List.filter_map(group, |name| Table.get(const_map, name))
         group_fns = List.filter_map(group, |name| Table.get(fn_map, name))
         is_rec = List.length(group) > 1 || (group match {
@@ -1210,11 +1261,12 @@ pub fn check_all_inferred(
           group_consts,
           group_fns,
           is_rec,
+          remaining1,
           fns,
           consts,
           next_open,
         )
-        go_scc(more, g1, fns1, consts1, next1)
+        go_scc(more, g1, fns1, consts1, remaining1, next1)
       }
     }
   }
@@ -1225,10 +1277,12 @@ fn check_inferred_scc(
   group_consts: List[ConstItem],
   group_fns: List[FnItem],
   is_rec: Bool,
+  unchecked_inferred: Table[String, Bool],
   fns: Table[String, CoreFn],
   consts: Table[String, CoreFn],
   next_open: Int,
-) -> (Globals, Table[String, CoreFn], Table[String, CoreFn], Int) fails ConstCompileError {
+) -> (Globals, Table[String, CoreFn], Table[String, CoreFn], Int)
+  fails ConstCompileError | NeedsPromote {
   # Allocate fresh monomorphic Open vars for every type param and return type of unannotated
   # functions in this SCC so type parameters never leak across mutually recursive definitions.
   (g_scc, ret_opens, fn_param_opens, scc_fn_opens, orig_fn_params, st0) = List.fold(
@@ -1279,7 +1333,17 @@ fn check_inferred_scc(
           None       -> UNIT
         }
         env = Env(
-          Home(g_scc, scope, [], Table.empty(), Table.empty(), scc_fn_opens, []),
+          Home(
+            g_scc,
+            scope,
+            [],
+            Table.empty(),
+            Table.empty(),
+            scc_fn_opens,
+            [],
+            name,
+            unchecked_inferred,
+          ),
           Table.empty(),
           [],
           False,
@@ -1317,7 +1381,17 @@ fn check_inferred_scc(
         })
         catches_all = List.is_empty(info.fails)
         env0 = Env(
-          Home(g_scc, scope, pnames, bounds, p_subst, scc_fn_opens, p_pairs),
+          Home(
+            g_scc,
+            scope,
+            pnames,
+            bounds,
+            p_subst,
+            scc_fn_opens,
+            p_pairs,
+            name,
+            unchecked_inferred,
+          ),
           Table.empty(),
           info.fails,
           catches_all,
@@ -1465,7 +1539,7 @@ fn check_inferred_scc(
         tparams_ord = List.reverse(tparams)
         pnames = List.map(tparams_ord, |p| p.name)
         env = Env(
-          Home(g, cc.scope, pnames, bounds_tab, Table.empty(), Table.empty(), []),
+          Home(g, cc.scope, pnames, bounds_tab, Table.empty(), Table.empty(), [], "", Table.empty()),
           Table.empty(),
           [],
           False,
@@ -1504,7 +1578,17 @@ fn check_inferred_scc(
         }
         final_fails = Table.get(fails_map, name) |> Option.or([])
         env = Env(
-          Home(g, cf.scope, cf.type_params, cf.bounds, Table.empty(), Table.empty(), []),
+          Home(
+            g,
+            cf.scope,
+            cf.type_params,
+            cf.bounds,
+            Table.empty(),
+            Table.empty(),
+            [],
+            "",
+            Table.empty(),
+          ),
           Table.empty(),
           final_fails,
           False,
@@ -1517,9 +1601,10 @@ fn check_inferred_scc(
         }
         raw_ret = Core.resolve(types_f, cf.ret_open)
         open_in_ret = collect_open_vars(types_f, raw_ret, [])
+        is_rec_fn = is_rec || List.any(cf.scc_calls, |(callee, _, _)| callee == name)
         final_ret = if List.is_empty(open_in_ret) {
           raw_ret
-        } else if !is_rec && (raw_ret match {
+        } else if !is_rec_fn && (raw_ret match {
           Open(_) -> True
           _       -> False
         }) {
@@ -1860,7 +1945,8 @@ fn settle(env: Env, st: State) -> () fails CompileError {
 # ---- Expressions ----
 
 ## Checks that `e` has the type `want`.
-fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State) fails CompileError {
+fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State)
+  fails CompileError | NeedsPromote {
   e.node match {
     IntLit(raw, neg)             -> (IntNum(want, raw, neg), owe_num(st, IntLitKind(raw, neg), want, e.at))
     FloatLit(raw) -> Ieee754.parse_f64_bits(raw) match {
@@ -1917,7 +2003,7 @@ fn check_if(
   no: Option[Expr],
   at: Int,
   want: Ty,
-) -> (Core, State) fails CompileError {
+) -> (Core, State) fails CompileError | NeedsPromote {
   (c, st) = check(inner(env), st, condition, BOOL)
   no match {
     Some(other) -> {
@@ -1933,7 +2019,8 @@ fn check_if(
   }
 }
 
-fn check_fail(env: Env, st: State, value: Expr, at: Int) -> (Core, State) fails CompileError {
+fn check_fail(env: Env, st: State, value: Expr, at: Int) -> (Core, State)
+  fails CompileError | NeedsPromote {
   (ty, st) = fresh_type(st)
   (core, st) = check(inner(env), st, value, ty)
   name = error_name(env, st, ty) match {
@@ -1945,7 +2032,7 @@ fn check_fail(env: Env, st: State, value: Expr, at: Int) -> (Core, State) fails 
 }
 
 fn check_tuple(env: Env, st: State, es: List[Expr], at: Int, want: Ty) -> (Core, State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   (types, st) = fresh_types(st, List.length(es))
   st = unify(st, want, tuple_of(types), at)
   (cores, st) = check_each(inner(env), st, List.zip(es, types), [])
@@ -1960,7 +2047,7 @@ fn check_list(
   at: Int,
   want: Ty,
 ) -> (Core, State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   (item, st) = fresh_type(st)
   st = unify(st, want, list_of(item), at)
   (cores, st) = check_each(inner(env), st, List.map(es, |x| (x, item)), [])
@@ -1973,7 +2060,7 @@ fn check_list(
 }
 
 fn check_each(env: Env, st: State, items: List[(Expr, Ty)], acc: List[Core]) -> (List[Core], State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   items match {
     [] -> (List.reverse(acc), st)
     [(e, ty), ..rest] -> {
@@ -1985,7 +2072,7 @@ fn check_each(env: Env, st: State, items: List[(Expr, Ty)], acc: List[Core]) -> 
 
 ## The parts of a string with interpolation.
 fn check_parts(env: Env, st: State, parts: List[Expr], acc: List[Core]) -> (List[Core], State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   parts match {
     []                             -> (List.reverse(acc), st)
     [Expr(TextLit(""), _), ..rest] -> check_parts(env, st, rest, acc)
@@ -2028,7 +2115,7 @@ fn raises(env: Env, st: State, names: List[String], at: Int) -> State fails Comp
 }
 
 fn check_variable(env: Env, st: State, name: Name, at: Int, want: Ty) -> (Core, State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   local_meaning(env, name) match {
     Some(Value(id:, ty:, ..)) -> (Local(id), unify(st, want, ty, at))
     Some(LoopName(..)) -> {
@@ -2068,7 +2155,10 @@ fn local_meaning(env: Env, name: Name) -> Option[Meaning] {
 
 ## A top-level function as a value.
 fn function_value(env: Env, st: State, f: FnInfo, at: Int, want: Ty) -> (Core, State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
+  if Table.get(env.home.unchecked_inferred, f.name) |> Option.or(False) {
+    fail NeedsPromote(env.home.current_def, f.name)
+  }
   visible(env, f, at)
   if !List.is_empty(f.fails) {
     fail CompileError(at, "a function that fails as a value is outside the supported subset")
@@ -2161,7 +2251,7 @@ fn check_update(
   base: Expr,
   at: Int,
   want: Ty,
-) -> (Core, State) fails CompileError {
+) -> (Core, State) fails CompileError | NeedsPromote {
   c = find_constructor(env.home.globals, env.home.scope, name, at)
   if List.length(c.shape.all) != 1 {
     fail CompileError(at, "`..` is only for a type with one constructor")
@@ -2217,7 +2307,7 @@ fn check_placed(
   placed: List[(Int, Expr)],
   types: List[Ty],
   acc: List[(Int, Core)],
-) -> (List[(Int, Core)], State) fails CompileError {
+) -> (List[(Int, Core)], State) fails CompileError | NeedsPromote {
   placed match {
     [] -> (List.reverse(acc), st)
     [(position, e), ..rest] -> {
@@ -2238,7 +2328,7 @@ fn arguments(
   given: List[Core],
   args: List[Arg],
   at: Int,
-) -> (List[(Int, Core)], List[Core], State) fails CompileError {
+) -> (List[(Int, Core)], List[Core], State) fails CompileError | NeedsPromote {
   placed = place(labels, args, List.length(given), at)
   if List.length(placed) + List.length(given) != List.length(types) {
     fail CompileError(at, "expected #{List.length(types)} arguments")
@@ -2279,7 +2369,7 @@ fn check_call(
   args: List[Arg],
   at: Int,
   want: Ty,
-) -> (Core, State) fails CompileError {
+) -> (Core, State) fails CompileError | NeedsPromote {
   callee.node match {
     Constructor(name) -> {
       c = find_constructor(env.home.globals, env.home.scope, name, at)
@@ -2325,7 +2415,7 @@ fn check_apply(
   args: List[Arg],
   at: Int,
   want: Ty,
-) -> (Core, State) fails CompileError {
+) -> (Core, State) fails CompileError | NeedsPromote {
   if List.any(args, |a| a.label != "") {
     fail CompileError(at, "a function value takes positional arguments only")
   }
@@ -2346,7 +2436,10 @@ fn call_function(
   args: List[Arg],
   at: Int,
   want: Ty,
-) -> (Core, State) fails CompileError {
+) -> (Core, State) fails CompileError | NeedsPromote {
+  if Table.get(env.home.unchecked_inferred, f.name) |> Option.or(False) {
+    fail NeedsPromote(env.home.current_def, f.name)
+  }
   visible(env, f, at)
   st = raises(env, st, f.fails, at)
   st = if Table.contains(env.home.scc_fn_opens, f.name) {
@@ -2395,7 +2488,7 @@ fn check_method(
   args: List[Arg],
   at: Int,
   want: Ty,
-) -> (Core, State) fails CompileError {
+) -> (Core, State) fails CompileError | NeedsPromote {
   (ty, st) = fresh_type(st)
   (core, st) = check(inner(env), st, receiver, ty)
   type_name = head_of(st.types, ty) match {
@@ -2474,7 +2567,7 @@ fn capability_prefix(type_name: String) -> String {
 }
 
 fn check_field(env: Env, st: State, record: Expr, name: String, at: Int, want: Ty) -> (Core, State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   (ty, st) = fresh_type(st)
   (core, st) = check(inner(env), st, record, ty)
   head_of(st.types, ty) match {
@@ -2523,7 +2616,7 @@ fn check_binary(
   at: Int,
   want: Ty,
 ) -> (Core, State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   if op == "&&" {
     st = unify(st, want, BOOL, at)
     (x, st) = check(inner(env), st, a, BOOL)
@@ -2550,7 +2643,7 @@ fn check_binary(
 # ---- Blocks and functions ----
 
 fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: Ty) -> (Core, State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   statements match {
     []      -> (Num(0), unify(st, want, UNIT, at))
     [Do(e)] -> check(env, st, e, want)
@@ -2645,7 +2738,7 @@ fn check_lambda(
   body: Expr,
   at: Int,
   want: Ty,
-) -> (Core, State) fails CompileError {
+) -> (Core, State) fails CompileError | NeedsPromote {
   (types, st) = fresh_types(st, List.length(params))
   (returns, st) = fresh_type(st)
   st = unify(st, want, Fun(types, returns), at)
@@ -2702,7 +2795,7 @@ fn check_loop(
   body: Expr,
   want: Ty,
 ) -> (Core, State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   (types, st) = fresh_types(st, List.length(args))
   values = List.map(args, |a| a.value)
   (inits, st) = check_each(inner(env), st, List.zip(values, types), [])
@@ -2724,7 +2817,7 @@ fn check_match(
   at: Int,
   want: Ty,
 ) -> (Core, State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   (ty, st) = fresh_type(st)
   (core, st) = check(inner(env), st, scrutinee, ty)
   (cases, st) = check_arms(env, st, arms, ty, want, [])
@@ -2752,7 +2845,7 @@ fn check_arms(
   want: Ty,
   acc: List[Case],
 ) -> (List[Case], State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   arms match {
     [] -> (List.reverse(acc), st)
     [arm, ..rest] -> {
@@ -2763,7 +2856,7 @@ fn check_arms(
 }
 
 fn check_arm(env: Env, st: State, arm: Arm, ty: Ty, want: Ty) -> (Case, State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   (pat, bound, st) = check_pattern(env, st, arm.pattern, ty, arm.body.at)
   (guard, st) = arm.guard match {
     Some(g) -> {
@@ -2784,7 +2877,7 @@ fn check_escape(
   at: Int,
   want: Ty,
 ) -> (Core, State)
-  fails CompileError {
+  fails CompileError | NeedsPromote {
   outer = inner(env)
   (caught, st) = fresh(st)
   (cases, handled, catches_all, st) = escape_arms(outer, st, arms, at, want, [], [])
@@ -2824,7 +2917,7 @@ fn escape_arms(
   want: Ty,
   acc: List[Case],
   seen: List[String],
-) -> (List[Case], List[String], Bool, State) fails CompileError {
+) -> (List[Case], List[String], Bool, State) fails CompileError | NeedsPromote {
   arms match {
     [] -> {
       cases = List.reverse(acc)
