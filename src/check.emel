@@ -13,15 +13,22 @@ import Core.{
   Con,
   Core,
   CoreFn,
+  FloatVal,
   FnValue,
   Fun,
   Global,
+  Int64Is,
   IntIs,
+  IntNum,
+  IntPat,
   Join,
   Let,
   Local,
   Make,
   Num,
+  Num64,
+  NumOp,
+  NumU32,
   Open,
   Part,
   Pat,
@@ -37,14 +44,36 @@ import Core.{
   Tagged,
   TextIs,
   Ty,
+  UIntIs,
   head_of,
 }
 import Coverage
-import Infer.{State, assign, fresh, fresh_type, fresh_types, owe, replace, satisfies, unify}
+import Ieee754
+import Infer.{
+  AnyNumKind,
+  Debt,
+  IntLitKind,
+  NumDebt,
+  SignedNumKind,
+  State,
+  assign,
+  check_nums,
+  default_nums,
+  fresh,
+  fresh_type,
+  fresh_types,
+  owe,
+  owe_num,
+  replace,
+  satisfies,
+  unify,
+}
 import Lexer.{CompileError}
 import Scope.{
   BOOL,
+  ConstInfo,
   CtorInfo,
+  FLOAT,
   FnInfo,
   Globals,
   INT,
@@ -85,6 +114,7 @@ import Syntax.{
   Expr,
   Fail,
   Field,
+  FloatLit,
   Function,
   If,
   IntLit,
@@ -106,6 +136,7 @@ import Syntax.{
   TextPattern,
   Tuple,
   TuplePattern,
+  TypeExpr,
   Update,
   Variable,
   Wildcard,
@@ -150,30 +181,228 @@ fn define(env: Env, name: String, id: Int, ty: Ty) -> Env {
 
 # ---- Top level ----
 
+pub type ConstItem(scope: Scope, constant: Constant)
+
+pub error ConstCompileError(module: String, at: Int, message: String)
+
+type CheckedConst(
+  scope: Scope,
+  constant: Constant,
+  core: Core,
+  debts: List[Debt],
+  nums: List[NumDebt],
+)
+
 pub fn check_function(g: Globals, scope: Scope, f: Function) -> CoreFn fails CompileError {
   info = function_info(g, scope, f, [])
   names = List.map(f.type_params, |p| p.name)
   bounds = List.fold(f.type_params, from: Table.empty(), f: |m, p| {
     Table.insert(m, "'#{p.name}", p.bounds)
   })
-  env = Env(Home(g, scope, names, bounds), Table.empty(), info.fails, False, -1, [])
+  is_main = scope.module == "Main" && f.name == "main"
+  catches_all = is_main && List.is_empty(info.fails)
+  env = Env(Home(g, scope, names, bounds), Table.empty(), info.fails, catches_all, -1, [])
   (ids, env, st) = define_params(env, Infer.start(), info.params, [])
   body = f.body |> Option.or(Expr(Block([]), f.at))
-  (core, st) = check(env, st, body, info.returns)
+  (want, st) = if is_main && info.returns == UNIT {
+    (n, st1) = fresh(st)
+    (Open(n), st1)
+  } else {
+    (info.returns, st)
+  }
+  (core, st) = check(env, st, body, want)
+  st = default_nums(st)
+  check_nums(st)
   settle(env, st)
-  CoreFn(info.name, ids, core, !List.is_empty(info.fails), st.types)
+  resolved = resolve_nums(st.types, core)
+  can_fail = !List.is_empty(info.fails) || (is_main && core_can_fail(resolved))
+  CoreFn(info.name, names, ids, resolved, can_fail, st.types)
 }
 
-pub fn check_const(g: Globals, scope: Scope, c: Constant) -> CoreFn fails CompileError {
-  name = "#{scope.module}.#{c.name}"
-  ty = Table.get(g.consts, name) match {
-    Some(info) -> info.ty
-    None       -> UNIT
+## Typechecks and infers all consts together (supporting forward references between consts).
+pub fn check_all_consts(
+  g: Globals,
+  items: List[ConstItem],
+  first_open: Int,
+) -> (Globals, Table[String, CoreFn]) fails ConstCompileError {
+  (checked_rev, st) = loop go(rest: items, st: Infer.start_from(first_open), acc: []) {
+    rest match {
+      [] -> (acc, st)
+      [ConstItem(scope, c), ..more] -> {
+        name = "#{scope.module}.#{c.name}"
+        ty = Table.get(g.consts, name) match {
+          Some(info) -> info.ty
+          None       -> UNIT
+        }
+        env = Env(Home(g, scope, [], Table.empty()), Table.empty(), [], False, -1, [])
+        st_in = State(types: st.types, next: st.next, debts: [], nums: [])
+        (core, st_out) = check(env, st_in, c.value, ty) escape {
+          CompileError(at:, message:) -> fail ConstCompileError(scope.module, at, message)
+        }
+        item = CheckedConst(scope, c, core, st_out.debts, st_out.nums)
+        go(more, State(types: st_out.types, next: st_out.next, debts: [], nums: []), [item, ..acc])
+      }
+    }
   }
-  env = Env(Home(g, scope, [], Table.empty()), Table.empty(), [], False, -1, [])
-  (core, st) = check(env, Infer.start(), c.value, ty)
-  settle(env, st)
-  CoreFn(name, [], core, False, st.types)
+  checked = List.reverse(checked_rev)
+  # Default any unresolved numeric Open types across all consts.
+  all_nums = List.flat_map(checked, |cc| cc.nums)
+  st_def = default_nums(State(types: st.types, next: st.next, debts: [], nums: all_nums))
+  types = st_def.types
+  # Validate ranges and trait debts per const, then finalize Globals and CoreFns.
+  loop finish(rest: checked, g: g, fns: Table.empty()) {
+    rest match {
+      [] -> (g, fns)
+      [cc, ..more] -> {
+        st_one = State(types:, next: st_def.next, debts: cc.debts, nums: cc.nums)
+        env = Env(Home(g, cc.scope, [], Table.empty()), Table.empty(), [], False, -1, [])
+        () = check_nums(st_one) escape {
+          CompileError(at:, message:) -> fail ConstCompileError(cc.scope.module, at, message)
+        }
+        () = settle(env, st_one) escape {
+          CompileError(at:, message:) -> fail ConstCompileError(cc.scope.module, at, message)
+        }
+        name = "#{cc.scope.module}.#{cc.constant.name}"
+        old_info = Table.get(g.consts, name) match {
+          Some(info) -> info
+          None       -> ConstInfo(name, cc.scope.module, UNIT, None, cc.constant.is_pub)
+        }
+        final_ty = Core.resolve(types, old_info.ty)
+        lit = cc.constant.value.node match {
+          IntLit(raw, neg) -> if final_ty == INT { Ieee754.to_int32(raw, neg) } else { None }
+          _                -> None
+        }
+        new_info = ConstInfo(ty: final_ty, literal: lit, ..old_info)
+        g2 = Globals(consts: Table.insert(g.consts, name, new_info), ..g)
+        resolved = resolve_nums(types, cc.core)
+        cfn = CoreFn(name, [], [], resolved, False, types)
+        finish(more, g2, Table.insert(fns, name, cfn))
+      }
+    }
+  }
+}
+
+fn core_can_fail(e: Core) -> Bool {
+  e match {
+    Raise(_)                   -> True
+    CallFn(can_fail:, args:, ..) -> can_fail || List.any(args, core_can_fail)
+    Prim(_, args)              -> List.any(args, core_can_fail)
+    Apply(f, args)             -> core_can_fail(f) || List.any(args, core_can_fail)
+    Make(_, args)              -> List.any(args, core_can_fail)
+    Part(r, _)                 -> core_can_fail(r)
+    Let(_, a, b)               -> core_can_fail(a) || core_can_fail(b)
+    Seq(a, b)                  -> core_can_fail(a) || core_can_fail(b)
+    Branch(c, y, n)            -> core_can_fail(c) || core_can_fail(y) || core_can_fail(n)
+    Select(_, cases)           -> List.any(cases, |c| {
+      g_fail = c.guard match {
+        Some(g) -> core_can_fail(g)
+        None    -> False
+      }
+      g_fail || core_can_fail(c.body)
+    })
+    Repeat(_, inits, body)     -> List.any(inits, |(_, a)| core_can_fail(a)) || core_can_fail(body)
+    Again(_, args)             -> List.any(args, core_can_fail)
+    Compare(left:, right:, ..) -> core_can_fail(left) || core_can_fail(right)
+    ShowOf(_, _, a)            -> core_can_fail(a)
+    Join(parts)                -> List.any(parts, core_can_fail)
+    Rescue(body:, cases:, ..)  -> {
+      # Conservative: if body or any rescue arm can fail, mark can_fail (outer Rescue is harmless).
+      core_can_fail(body) || List.any(cases, |c| core_can_fail(c.body))
+    }
+    _ -> False
+  }
+}
+
+fn resolve_nums(types: Table[Int, Ty], e: Core) -> Core {
+  e match {
+    IntNum(ty, raw, neg) -> head_of(types, ty) match {
+      Con("Int64.Int64", []) -> {
+        (hi, lo) = Ieee754.to_int64(raw, neg) |> Option.or((0, 0))
+        Num64(hi, lo, False)
+      }
+      Con("UInt64.UInt64", []) -> {
+        (hi, lo) = Ieee754.to_uint64(raw, neg) |> Option.or((0, 0))
+        Num64(hi, lo, True)
+      }
+      Con("UInt.UInt", []) -> NumU32(Ieee754.to_uint32(raw, neg) |> Option.or(0))
+      Con("UInt8.UInt8", []) -> Num(Ieee754.to_uint8(raw, neg) |> Option.or(0))
+      _ -> Num(Ieee754.to_int32(raw, neg) |> Option.or(0))
+    }
+    NumOp(op, ty, args) -> {
+      rargs = List.map(args, |a| resolve_nums(types, a))
+      head_of(types, ty) match {
+        Con("Int.Int", [])       -> Prim(op, rargs)
+        Con("Int64.Int64", [])   -> Prim("Int64.#{op}", rargs)
+        Con("UInt.UInt", [])     -> Prim("UInt.#{op}", rargs)
+        Con("UInt64.UInt64", []) -> Prim("UInt64.#{op}", rargs)
+        Con("UInt8.UInt8", [])   -> Prim("UInt8.#{op}", rargs)
+        Con("Float.Float", [])   -> if op == "%" {
+          CallFn("Float.rem", [], rargs, False)
+        } else {
+          Prim("Float.#{op}", rargs)
+        }
+        _ -> Prim(op, rargs)
+      }
+    }
+    CallFn(name:, type_args:, args:, can_fail:) -> {
+      CallFn(name, type_args, List.map(args, |a| resolve_nums(types, a)), can_fail)
+    }
+    Prim(op, args) -> Prim(op, List.map(args, |a| resolve_nums(types, a)))
+    Apply(f, args) -> Apply(resolve_nums(types, f), List.map(args, |a| resolve_nums(types, a)))
+    Make(sh, args) -> Make(sh, List.map(args, |a| resolve_nums(types, a)))
+    Part(r, i)     -> Part(resolve_nums(types, r), i)
+    Let(id, a, b)  -> Let(id, resolve_nums(types, a), resolve_nums(types, b))
+    Seq(a, b)      -> Seq(resolve_nums(types, a), resolve_nums(types, b))
+    Branch(c, y, n) -> Branch(resolve_nums(types, c), resolve_nums(types, y), resolve_nums(types, n))
+    Select(id, cases) -> Select(id, List.map(cases, |c| resolve_case(types, c)))
+    Closure(own:, params:, body:) -> Closure(own, params, resolve_nums(types, body))
+    Repeat(label:, inits:, body:) -> {
+      Repeat(
+        label,
+        List.map(inits, |(i, a)| (i, resolve_nums(types, a))),
+        resolve_nums(types, body),
+      )
+    }
+    Again(label:, args:) -> Again(label, List.map(args, |a| resolve_nums(types, a)))
+    Compare(op:, ty:, left:, right:) -> {
+      Compare(op, ty, resolve_nums(types, left), resolve_nums(types, right))
+    }
+    ShowOf(mode, ty, a) -> ShowOf(mode, ty, resolve_nums(types, a))
+    Join(parts)         -> Join(List.map(parts, |a| resolve_nums(types, a)))
+    Raise(a)            -> Raise(resolve_nums(types, a))
+    Rescue(body:, caught:, cases:) -> {
+      Rescue(resolve_nums(types, body), caught, List.map(cases, |c| resolve_case(types, c)))
+    }
+    _ -> e
+  }
+}
+
+fn resolve_case(types: Table[Int, Ty], c: Case) -> Case {
+  Case(
+    resolve_pat(types, c.pattern),
+    Option.map(c.guard, |g| resolve_nums(types, g)),
+    resolve_nums(types, c.body),
+  )
+}
+
+fn resolve_pat(types: Table[Int, Ty], p: Pat) -> Pat {
+  p match {
+    IntPat(ty, raw, neg) -> head_of(types, ty) match {
+      Con("Int64.Int64", []) -> {
+        (hi, lo) = Ieee754.to_int64(raw, neg) |> Option.or((0, 0))
+        Int64Is(hi, lo, False)
+      }
+      Con("UInt64.UInt64", []) -> {
+        (hi, lo) = Ieee754.to_uint64(raw, neg) |> Option.or((0, 0))
+        Int64Is(hi, lo, True)
+      }
+      Con("UInt.UInt", []) -> UIntIs(Ieee754.to_uint32(raw, neg) |> Option.or(0))
+      Con("UInt8.UInt8", []) -> IntIs(Ieee754.to_uint8(raw, neg) |> Option.or(0))
+      _ -> IntIs(Ieee754.to_int32(raw, neg) |> Option.or(0))
+    }
+    Tagged(sh, args) -> Tagged(sh, List.map(args, |a| resolve_pat(types, a)))
+    _                -> p
+  }
 }
 
 fn define_params(
@@ -210,7 +439,11 @@ fn settle(env: Env, st: State) -> () fails CompileError {
 ## Checks that `e` has the type `want`.
 fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State) fails CompileError {
   e.node match {
-    IntLit(n)                    -> (Num(n), unify(st, want, INT, e.at))
+    IntLit(raw, neg)             -> (IntNum(want, raw, neg), owe_num(st, IntLitKind(raw, neg), want, e.at))
+    FloatLit(raw) -> Ieee754.parse_f64_bits(raw) match {
+      Some((hi, lo)) -> (FloatVal(hi, lo), unify(st, want, FLOAT, e.at))
+      None           -> fail CompileError(e.at, "malformed Float literal `#{raw}`")
+    }
     TextLit(s)                   -> (Str(s), unify(st, want, TEXT, e.at))
     Interpolate(parts) -> {
       (cores, st) = check_parts(inner(env), st, parts, [])
@@ -224,8 +457,8 @@ fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State) fails CompileE
     Field(record, name)          -> check_field(env, st, record, name, e.at, want)
     Binary(op, a, b)             -> check_binary(env, st, op, a, b, e.at, want)
     Negate(a) -> {
-      (core, st) = check(inner(env), st, a, INT)
-      (Prim("neg", [core]), unify(st, want, INT, e.at))
+      (core, st) = check(inner(env), st, a, want)
+      (NumOp("neg", want, [core]), owe_num(st, SignedNumKind, want, e.at))
     }
     Not(a) -> {
       (core, st) = check(inner(env), st, a, BOOL)
@@ -237,7 +470,7 @@ fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State) fails CompileE
     Fail(value)                  -> check_fail(env, st, value, e.at)
     Assert(value) -> {
       (core, st) = check(inner(env), st, value, BOOL)
-      failed = CallFn("Prelude.panic", [Str("assertion failed")], False)
+      failed = CallFn("Prelude.panic", [], [Str("assertion failed")], False)
       (Branch(core, Num(0), failed), unify(st, want, UNIT, e.at))
     }
     Block(statements)            -> check_block(env, st, statements, e.at, want)
@@ -337,7 +570,7 @@ fn check_parts(env: Env, st: State, parts: List[Expr], acc: List[Core]) -> (List
     [e, ..rest] -> {
       (ty, st) = fresh_type(st)
       (core, st) = check(env, st, e, ty)
-      check_parts(env, owe(st, "Show", ty, e.at), rest, [ShowOf(ty, core), ..acc])
+      check_parts(env, owe(st, "Show", ty, e.at), rest, [ShowOf(0, ty, core), ..acc])
     }
   }
 }
@@ -404,14 +637,26 @@ fn function_value(env: Env, st: State, f: FnInfo, at: Int, want: Ty) -> (Core, S
   if !List.is_empty(f.fails) {
     fail CompileError(at, "a function that fails as a value is outside the supported subset")
   }
-  (params, returns, st) = instantiate(st, f, at)
+  (type_args, params, returns, st) = instantiate(st, f, at)
   st = unify(st, want, Fun(params, returns), at)
   if f.is_intrinsic {
     (ids, st) = fresh_ids(st, List.length(params))
     (own, st) = fresh(st)
-    (Closure(own, ids, Prim(f.name, List.map(ids, Local))), st)
+    body = intrinsic_call(f.name, type_args, List.map(ids, Local))
+    (Closure(own, ids, body), st)
   } else {
-    (FnValue(f.name), st)
+    (FnValue(f.name, type_args), st)
+  }
+}
+
+fn intrinsic_call(name: String, type_args: List[Ty], args: List[Core]) -> Core {
+  (name, type_args, args) match {
+    ("Show.show", [ty], [a])       -> ShowOf(0, ty, a)
+    ("Prelude.inspect", [ty], [a]) -> ShowOf(1, ty, a)
+    ("Prelude.dbg", [ty], [a])     -> ShowOf(2, ty, a)
+    ("Ord.compare", [ty], [a, b])  -> Compare("ord", ty, a, b)
+    ("Eq.eq", [ty], [a, b])        -> Compare("==", ty, a, b)
+    _                              -> Prim(name, args)
   }
 }
 
@@ -425,14 +670,14 @@ fn visible(env: Env, f: FnInfo, at: Int) -> () fails CompileError {
   }
 }
 
-## The types of the parameters and the return type for one use of `f`.
-fn instantiate(st: State, f: FnInfo, at: Int) -> (List[Ty], Ty, State) {
+## The type arguments, parameter types, and return type for one use of `f`.
+fn instantiate(st: State, f: FnInfo, at: Int) -> (List[Ty], List[Ty], Ty, State) {
   (types, st) = fresh_types(st, List.length(f.type_params))
   st = List.fold(List.zip(f.type_params, types), from: st, f: |st, (p, ty)| {
     List.fold(p.bounds, from: st, f: |st, b| owe(st, b, ty, at))
   })
   given = assign(List.map(f.type_params, |p| p.name), types)
-  (List.map(f.params, |(_, ty)| replace(given, ty)), replace(given, f.returns), st)
+  (types, List.map(f.params, |(_, ty)| replace(given, ty)), replace(given, f.returns), st)
 }
 
 # ---- Constructors ----
@@ -654,7 +899,7 @@ fn call_function(
 ) -> (Core, State) fails CompileError {
   visible(env, f, at)
   raises(env, f.fails, at)
-  (types, returns, st) = instantiate(st, f, at)
+  (type_args, types, returns, st) = instantiate(st, f, at)
   st = (given_types, types) match {
     ([a, ..], [b, ..]) -> unify(st, b, a, at)
     _                  -> st
@@ -663,9 +908,9 @@ fn call_function(
   labels = List.map(f.params, |(label, _)| label)
   (bound, cores, st) = arguments(env, st, labels, types, given, args, at)
   call = if f.is_intrinsic {
-    Prim(f.name, cores)
+    intrinsic_call(f.name, type_args, cores)
   } else {
-    CallFn(f.name, cores, !List.is_empty(f.fails))
+    CallFn(f.name, type_args, cores, !List.is_empty(f.fails))
   }
   (let_all(bound, call), st)
 }
@@ -705,6 +950,8 @@ fn check_method(
         Table.get(functions, "Ord.compare")
       } else if name == "eq" {
         Table.get(functions, "Eq.eq")
+      } else if name == "show" {
+        Table.get(functions, "Show.show")
       } else {
         None
       }
@@ -803,9 +1050,9 @@ fn check_binary(
     (y, st) = check(env, st, b, BOOL)
     (Branch(x, Num(1), y), st)
   } else if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
-    (x, st) = check(inner(env), st, a, INT)
-    (y, st) = check(inner(env), st, b, INT)
-    (Prim(op, [x, y]), unify(st, want, INT, at))
+    (x, st) = check(inner(env), st, a, want)
+    (y, st) = check(inner(env), st, b, want)
+    (NumOp(op, want, [x, y]), owe_num(st, AnyNumKind, want, at))
   } else {
     (ty, st) = fresh_type(st)
     (x, st) = check(inner(env), st, a, ty)
@@ -895,7 +1142,7 @@ fn always_matches(pat: Pat, at: Int) -> () fails CompileError {
 fn check_lambda(
   env: Env,
   st: State,
-  params: List[Pattern],
+  params: List[(Pattern, Option[TypeExpr])],
   body: Expr,
   at: Int,
   want: Ty,
@@ -914,14 +1161,21 @@ fn check_lambda(
 fn lambda_params(
   env: Env,
   st: State,
-  params: List[(Pattern, Ty)],
+  params: List[((Pattern, Option[TypeExpr]), Ty)],
   at: Int,
   ids: List[Int],
   cases: List[(Int, Pat)],
 ) -> (List[Int], List[(Int, Pat)], Env, State) fails CompileError {
   params match {
     [] -> (List.reverse(ids), cases, env, st)
-    [(pattern, ty), ..rest] -> {
+    [((pattern, ann), ty), ..rest] -> {
+      st = ann match {
+        Some(t) -> {
+          ann_ty = type_of(env.home.globals, env.home.scope, env.home.type_params, t)
+          unify(st, ty, ann_ty, at)
+        }
+        None -> st
+      }
       (id, st) = fresh(st)
       pattern match {
         Binder(name:, ..) -> {
@@ -1100,7 +1354,11 @@ fn check_pattern(env: Env, st: State, pattern: Pattern, ty: Ty, at: Int) -> (Pat
       (id, st) = fresh(st)
       (Bound(id), define(env, name, id, ty), st)
     }
-    IntPattern(n)  -> (IntIs(n), env, unify(st, ty, INT, at))
+    IntPattern(raw, neg) -> (
+      IntPat(ty, raw, neg),
+      env,
+      owe_num(st, IntLitKind(raw, neg), ty, at),
+    )
     TextPattern(s) -> (TextIs(s), env, unify(st, ty, TEXT, at))
     ConstPattern(name:, at:) -> {
       q = qualify(env.home.scope, name) |> Option.or("")

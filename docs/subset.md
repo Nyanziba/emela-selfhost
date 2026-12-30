@@ -7,35 +7,50 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
 ## Declarations
 
 - `import A.B` and `import A.B.{item, ..}`.
-- `fn`, with type parameters and the bounds `Eq`, `Ord` and `Show`, and `fails E1 | E2`.
-  At most 8 parameters.
-- `type` (records) and `error` with named fields, and `enum`, where the fields may have no name.
-  `derive`, `pub` and `opaque`.
-- `const`. The type may be left out only for an Int or String literal.
-- `@test`. `@intrinsic` is only for `lib/`.
+- `fn`, with type parameters and the bounds `Eq`, `Ord` and `Show`, optional return type (defaults
+  to `-> ()`), `fails E1 | E2` (including on `main`), and optional `uses {}`. At most 8 parameters.
+- `type` (records) and `error` with named fields (with or without `derive Show`), and `enum`,
+  where the fields may have no name. `derive`, `pub` and `opaque`.
+- `const`, with optional type annotation (inferred from arbitrary initializer expressions). Consts
+  are lazily evaluated and memoized on first access, support forward references, detect recursive
+  cycles, and report defects with `while evaluating const NAME: ...`.
+- Attributes: `@test`, `@intrinsic` (for `lib/`), `@doc(...)`, `@deprecated(...)`, `@internal`,
+  and stacked `@external(...)` declarations (supporting `@external(js, "console.log")` and
+  `@external(c, ..., "emela_test_print")` print hooks).
 
 ## Expressions
 
-- Int (32 bits, decimal and hexadecimal), Bool, `()`, tuples, lists and `[a, ..rest]`.
-- Strings with escapes and `#{ }` interpolation, and `"""` strings without escapes or interpolation.
+- Full numeric types with type-directed literals and operators (`+ - * / %`, unary `-`,
+  comparisons): `Int` (32-bit signed), `Int64` (64-bit signed), `UInt` (32-bit unsigned),
+  `UInt64` (64-bit unsigned), `UInt8` (8-bit unsigned), and `Float` (IEEE-754 binary64).
+  Integer literals support decimal, `0x` hex, `0b` binary, `0o` octal, underscores `_`, and values
+  up to `UInt64::MAX`. Float literals support decimal, scientific notation (`1e10`, `1.5e-3`), and
+  underscores (`1_000.5`).
+- `Bool`, `()`, tuples, lists and `[a, ..rest]`, `Option`, `Result`.
+- Strings with escapes and `#{ }` interpolation (using `Show`), and `"""` strings without escapes
+  or interpolation.
+- Structural `Show` (`Show.show`, `#{...}`, `derive Show`), `inspect`, and `dbg` (writes `inspect`
+  to stderr and returns its value) across all primitive and compound types.
 - Calls with positional and named arguments (`name:` too), `value.function(..)` and `|>`.
 - `Record(field: v, ..base)` and `record.field`.
-- `+ - * / %`, comparisons, `&& || !`.
-- Blocks, bindings with patterns, local functions, `|x| body`, `if`, `match` with `where`,
-  `loop name(p: v) { .. }`, `fail`, `escape` and `assert`.
+- `&& || !`.
+- Blocks, bindings with patterns, local functions, `|x| body` and typed `|x: T| body`, `if`,
+  `match` with `where`, `loop name(p: v) { .. }`, `fail`, `escape` (including wildcard `_ -> ...`),
+  and `assert`.
 - `with` of `Process`, `SystemArgs`, `SystemStdout` and `SystemStderr`, and `args <- Args`,
   `out <- Stdout`, `err <- Stderr`.
 
 ## Patterns
 
-`_`, names, Int, String and const patterns, constructors with positional or named fields and `..`,
-tuples, and lists with a rest. A `match` has to cover every value.
+`_`, names, integer (`Int`, `Int64`, `UInt`, `UInt64`, `UInt8`), String and const patterns,
+constructors with positional or named fields and `..`, tuples, and lists with a rest. A `match` has
+to cover every value.
 
 ## Library
 
-`Bool`, `Eq`, `Int`, `List`, `Option`, `Ord`, `Prelude`, `String`, `Std.Array`, `Std.Bytes`,
-`Std.Fs`, `Std.Map` and `Std.Process`, each with a part of the functions of Emela. They are in
-`lib/`.
+`Bool`, `Eq`, `Float`, `Int`, `Int64`, `List`, `Option`, `Ord`, `Prelude`, `Result`, `Show`,
+`String`, `UInt`, `UInt64`, `UInt8`, `Std.Array`, `Std.Bytes`, `Std.Fs`, `Std.Map` and
+`Std.Process`, in `lib/`.
 
 `Std.Fs` provides direct file I/O using native macOS ARM64, Linux ARM64, and Linux x86_64 syscalls
 (and `node:fs` on `--target js`): `read_bytes`, `read_text`, `write_bytes`, `write_executable`,
@@ -46,13 +61,12 @@ On `--target wasm` (WASI preview1), `Std.Fs` operations are stubbed and return `
 
 ## Left out
 
-Float and the other number types, `trait` and `impl`, `effect`, `handler`, `layer` and `uses`,
-`suspend` and fibers, `@external`, `dbg` and `inspect`, Show for anything
-but Int, String and Bool, and functions with `fails` as values or as local functions.
+User-defined `trait` and `impl`, `effect`, `handler`, `layer` and non-empty `uses`, `suspend` and
+fibers, general FFI `@external` beyond the test print hook, and functions with `fails` as values or
+as local functions.
 
 ## Differences
 
-- `main` has no `fails` clause. Under Stage-0 it may have one.
 - A failed `assert` writes `defect: assertion failed`, without the expression and its values.
 - On native targets, recursion depth is limited by a stack of 1 GiB rather than the 8 MiB system
   stack. On `--target js` and `--target wasm`, tail calls run in constant stack space and deep

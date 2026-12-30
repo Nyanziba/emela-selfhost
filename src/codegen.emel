@@ -9,11 +9,13 @@
 import Aarch.{
   AddressOf,
   CallTo,
+  Const64At,
   EQ,
   GE,
   GT,
   Goto,
   GotoIf,
+  HI,
   HS,
   IfNotZero,
   IfZero,
@@ -24,6 +26,7 @@ import Aarch.{
   LS,
   LT,
   Leave,
+  MI,
   Mark,
   NE,
   Op,
@@ -65,14 +68,18 @@ import Core.{
   Con,
   Core,
   CoreFn,
+  FloatVal,
   FnValue,
   Global,
+  Int64Is,
   IntIs,
   Join,
   Let,
   Local,
   Make,
   Num,
+  Num64,
+  NumU32,
   Open,
   Part,
   Pat,
@@ -89,6 +96,7 @@ import Core.{
   Tagged,
   TextIs,
   Ty,
+  UIntIs,
   backedge_is_call_free,
   contains_again,
   flip_op,
@@ -98,6 +106,7 @@ import Core.{
   prim_is_call_free,
 }
 import Runtime.{CONSTS_FROM, Routine}
+import Scope
 import Scope.{cons_shape}
 import Table.{Table}
 import Target.{Target}
@@ -163,12 +172,12 @@ type Ctx(
 ## The routines of everything that `Main.main` can reach.
 pub fn generate(target: Target, program: Program, returns_code: Bool) -> List[Routine] {
   names = Table.keys(program.consts)
-  # The runtime maps 64 KiB for them, and an instruction reaches 32 KiB.
-  if List.length(names) > 4000 { panic("the program has more than 4000 consts") }
+  # The runtime maps 64 KiB for them (2 words per const: value + state), and an instruction reaches 32 KiB.
+  if List.length(names) > 2000 { panic("the program has more than 2000 consts") }
   consts = List.fold(
     List.enumerate(names),
     from: Table.empty(),
-    f: |m, (i, name)| Table.insert(m, name, i + CONSTS_FROM),
+    f: |m, (i, name)| Table.insert(m, name, i * 2 + CONSTS_FROM),
   )
   fixed = Runtime.routines(target, List.length(names), returns_code)
   done = List.fold(fixed, from: Table.empty(), f: |m, r| Table.insert(m, r.name, True))
@@ -210,10 +219,45 @@ fn compile(program: Program, consts: Table[String, Int], name: String) -> List[R
     }
     None -> Table.get(program.consts, name) match {
       Some(c) -> {
-        ctx = context(c, consts, name, False)
-        code = gen(value(ctx), Code([], 1, 0, []), c.body)
         index = Table.get(consts, name) |> Option.or(0)
-        end = put(code, [str(0, 27, index), Leave, ret()])
+        short = Scope.last_segment(name)
+        ctx = Ctx(depth: 1, ..context(c, consts, name, False))
+        # Slot 0 holds saved previous current_const pointer.
+        # Labels: 1 = cycle, 2 = init
+        prolog = [
+          ldr(1, 27, index + 1),
+          cmp_i(1, 2),
+          GotoIf(NE, 1),
+          ldr(0, 27, index),
+          Leave,
+          ret(),
+          Mark(1),
+          cmp_i(1, 1),
+          GotoIf(NE, 2),
+          TextAt(0, short),
+          JumpTo("Prelude.panic_const_cycle"),
+          Mark(2),
+          movz(1, 1, 0),
+          str(1, 27, index + 1),
+          ldr(1, 27, 2),
+          str(1, SP, 0),
+          TextAt(1, short),
+          str(1, 27, 2),
+        ]
+        code0 = put(reserve(Code([], 3, 1, []), 0), prolog)
+        code = gen(value(ctx), code0, c.body)
+        end = put(
+          code,
+          [
+            ldr(1, SP, 0),
+            str(1, 27, 2),
+            str(0, 27, index),
+            movz(1, 2, 0),
+            str(1, 27, index + 1),
+            Leave,
+            ret(),
+          ],
+        )
         [framed(name, end), ..with_lifted(end.lifted, c, consts, False, [])]
       }
       None -> panic("there is no function #{name}")
@@ -545,16 +589,19 @@ fn give_up(ctx: Ctx) -> Ins {
 fn gen(ctx: Ctx, code: Code, e: Core) -> Code {
   e match {
     Num(_)                           -> finish(ctx, code, load(ctx, e, 0))
+    NumU32(_)                        -> finish(ctx, code, load(ctx, e, 0))
+    Num64(_, _, _)                   -> finish(ctx, code, load(ctx, e, 0))
+    FloatVal(_, _)                   -> finish(ctx, code, load(ctx, e, 0))
     Str(_)                           -> finish(ctx, code, load(ctx, e, 0))
     Local(_)                         -> finish(ctx, code, load(ctx, e, 0))
     Global(name)                     -> global(ctx, code, name)
-    FnValue(name) -> {
+    FnValue(name:, ..) -> {
       assert_no_live_regs(ctx)
       header = [movz(1, CLOSURE_TAG, 0), movk(1, 1, 2), str(1, 28, 0)]
       value = [AddressOf(1, name), str(1, 28, 1), ..take(2)]
       finish(ctx, room_for_object(code), List.append(header, value))
     }
-    CallFn(name:, args:, can_fail:)  -> call(ctx, code, name, args, can_fail)
+    CallFn(name:, args:, can_fail:, ..) -> call(ctx, code, name, args, can_fail)
     Prim(name, args)                 -> primitive(ctx, code, name, args)
     Apply(f, args)                   -> apply(ctx, code, f, args)
     Make(shape, args)                -> make(ctx, code, shape.tag, args)
@@ -577,11 +624,7 @@ fn gen(ctx: Ctx, code: Code, e: Core) -> Code {
       (condition, code) = comparison(ctx, code, op, ty, left, right)
       finish(ctx, code, [cset(0, condition)])
     }
-    ShowOf(ty, shown) -> head_of(ctx.home.types, ty) match {
-      Con("String.String", _) -> gen(ctx, code, shown)
-      Con("Bool.Bool", _)     -> gen(ctx, code, CallFn("Bool.to_string", [shown], False))
-      _                       -> gen(ctx, code, CallFn("Int.to_string", [shown], False))
-    }
+    ShowOf(_, _, shown)              -> gen(ctx, code, shown)
     Join(parts) -> {
       list = List.fold(List.reverse(parts), from: Num(0), f: |acc, p| Make(cons_shape(), [p, acc]))
       gen(ctx, code, Prim("String.concat", [list]))
@@ -594,6 +637,7 @@ fn gen(ctx: Ctx, code: Code, e: Core) -> Code {
       assert_no_live_regs(ctx)
       rescue(ctx, code, body, caught, cases)
     }
+    _ -> panic("codegen: unexpected transient Core node")
   }
 }
 
@@ -601,8 +645,18 @@ fn global(ctx: Ctx, code: Code, name: String) -> Code {
   assert_no_live_regs(ctx)
   index = Table.get(ctx.home.consts, name) |> Option.or(0)
   (ready, code) = label(code)
-  # A const that is 0 is evaluated again, with the same result.
-  finish(ctx, code, [ldr(0, 27, index), IfNotZero(0, ready), CallTo(name), Mark(ready)])
+  finish(
+    ctx,
+    code,
+    [
+      ldr(1, 27, index + 1),
+      ldr(0, 27, index),
+      cmp_i(1, 2),
+      GotoIf(EQ, ready),
+      CallTo(name),
+      Mark(ready),
+    ],
+  )
 }
 
 ## Evaluates `args` directly into consecutive registers starting at `0` (or `first_reg` for
@@ -746,21 +800,27 @@ fn rescue(ctx: Ctx, code: Code, body: Core, caught: Int, cases: List[Case]) -> C
 ## Whether the value can be loaded in any register without changing another one.
 fn is_simple(e: Core) -> Bool {
   e match {
-    Num(_)      -> True
-    Str(_)      -> True
-    Local(_)    -> True
-    Make(_, []) -> True
-    _           -> False
+    Num(_)         -> True
+    NumU32(_)      -> True
+    Num64(_, _, _) -> True
+    FloatVal(_, _) -> True
+    Str(_)         -> True
+    Local(_)       -> True
+    Make(_, [])    -> True
+    _              -> False
   }
 }
 
 fn load(ctx: Ctx, e: Core, register: Int) -> List[Ins] {
   e match {
-    Num(n)          -> load_int(register, n)
-    Str(s)          -> [TextAt(register, s)]
-    Local(id)       -> load_loc(register, locate(ctx, id))
-    Make(shape, []) -> load_int(register, shape.tag)
-    _               -> panic("not a simple value")
+    Num(n)            -> load_int(register, n)
+    NumU32(n)         -> load_int(register, n)
+    Num64(hi, lo, iu) -> [Const64At(register, if iu { -4 } else { -3 }, lo, hi)]
+    FloatVal(hi, lo)  -> [Const64At(register, -2, lo, hi)]
+    Str(s)            -> [TextAt(register, s)]
+    Local(id)         -> load_loc(register, locate(ctx, id))
+    Make(shape, [])   -> load_int(register, shape.tag)
+    _                 -> panic("not a simple value")
   }
 }
 
@@ -851,9 +911,12 @@ fn closure(ctx: Ctx, code: Code, own: Int, params: List[Int], body: Core) -> Cod
 fn uses(e: Core, acc: Table[Int, Bool]) -> Table[Int, Bool] {
   e match {
     Num(_)                     -> acc
+    NumU32(_)                  -> acc
+    Num64(_, _, _)             -> acc
+    FloatVal(_, _)             -> acc
     Str(_)                     -> acc
     Global(_)                  -> acc
-    FnValue(_)                 -> acc
+    FnValue(_, _)              -> acc
     Local(id)                  -> Table.set(acc, id, True)
     CallFn(args:, ..)          -> uses_all(args, acc)
     Prim(_, args)              -> uses_all(args, acc)
@@ -868,10 +931,11 @@ fn uses(e: Core, acc: Table[Int, Bool]) -> Table[Int, Bool] {
     Repeat(inits:, body:, ..)  -> uses(body, uses_all(List.map(inits, |(_, a)| a), acc))
     Again(args:, ..)           -> uses_all(args, acc)
     Compare(left:, right:, ..) -> uses(right, uses(left, acc))
-    ShowOf(_, a)               -> uses(a, acc)
+    ShowOf(_, _, a)            -> uses(a, acc)
     Join(parts)                -> uses_all(parts, acc)
     Raise(a)                   -> uses(a, acc)
     Rescue(body:, cases:, ..)  -> uses_in_cases(cases, uses(body, acc))
+    _                          -> acc
   }
 }
 
@@ -1177,6 +1241,28 @@ fn test(
         (ctx, put(code, [cmp_w(0, 1), GotoIf(NE, otherwise)]))
       }
     }
+    UIntIs(n) -> {
+      if is_sure {
+        (ctx, code)
+      } else if n >= 0 && n < 4096 {
+        (ctx, put(code, List.append(load_loc(0, at), [cmp_wi(0, n), GotoIf(NE, otherwise)])))
+      } else {
+        code = put(code, List.append(load_loc(0, at), load_int(1, n)))
+        (ctx, put(code, [cmp_w(0, 1), GotoIf(NE, otherwise)]))
+      }
+    }
+    Int64Is(hi, lo, is_u) -> {
+      if is_sure {
+        (ctx, code)
+      } else {
+        tag = if is_u { -4 } else { -3 }
+        ins = List.append(
+          load_loc(0, at),
+          [ldr(0, 0, 1), Const64At(1, tag, lo, hi), ldr(1, 1, 1), cmp(0, 1), GotoIf(NE, otherwise)],
+        )
+        (ctx, put(code, ins))
+      }
+    }
     TextIs(s) -> {
       if is_sure {
         (ctx, code)
@@ -1232,6 +1318,7 @@ fn test(
         }
       })
     }
+    _ -> (ctx, code)
   }
 }
 
@@ -1240,8 +1327,11 @@ fn is_refutable(p: Pat) -> Bool {
     Any                   -> False
     Bound(_)              -> False
     IntIs(_)              -> True
+    UIntIs(_)             -> True
+    Int64Is(_, _, _)      -> True
     TextIs(_)             -> True
     Tagged(shape, fields) -> List.length(shape.all) > 1 || List.any(fields, is_refutable)
+    _                     -> True
   }
 }
 
@@ -1330,7 +1420,8 @@ fn primitive(ctx: Ctx, code: Code, name: String, args: List[Core]) -> Code {
               finish(ctx, gen(value(ctx), code, a), [Aarch.add_w(0, 0, rb)])
             } else {
               (ready, code) = label(code)
-              finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, b))
+              (alt, code) = label(code)
+              finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, alt, b))
             }
           }
         }
@@ -1340,7 +1431,8 @@ fn primitive(ctx: Ctx, code: Code, name: String, args: List[Core]) -> Code {
           finish(ctx, code, direct)
         } else {
           (ready, code) = label(code)
-          finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, b))
+          (alt, code) = label(code)
+          finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, alt, b))
         }
       } else if rb != -1 {
         direct = direct_pair_reg(name, 0, rb)
@@ -1348,11 +1440,13 @@ fn primitive(ctx: Ctx, code: Code, name: String, args: List[Core]) -> Code {
           finish(ctx, gen(value(ctx), code, a), direct)
         } else {
           (ready, code) = label(code)
-          finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, b))
+          (alt, code) = label(code)
+          finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, alt, b))
         }
       } else {
         (ready, code) = label(code)
-        finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, b))
+        (alt, code) = label(code)
+        finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, alt, b))
       }
     }
     [a] -> {
@@ -1367,7 +1461,8 @@ fn primitive(ctx: Ctx, code: Code, name: String, args: List[Core]) -> Code {
     _ -> {
       if List.length(args) > 8 { panic("a call in #{ctx.home.name} has more than 8 arguments") }
       code = eval_call_args(ctx, code, args, -1)
-      finish(ctx, code, on_many(name))
+      (lbl, code) = label(code)
+      finish(ctx, code, on_many(name, lbl))
     }
   }
 }
@@ -1385,8 +1480,10 @@ fn on_immediate_from(name: String, src: Int, n: Int) -> List[Ins] {
 }
 
 ## An operation on no value, or on three in x0 to x2.
-fn on_many(name: String) -> List[Ins] {
+fn on_many(name: String, lbl: Int) -> List[Ins] {
   name match {
+    "Prelude.current_const"    -> [ldr(0, 27, 2), IfNotZero(0, lbl), TextAt(0, ""), Mark(lbl)]
+    "Prelude.clear_const"      -> [str(ZERO, 27, 2), movz(0, 0, 0)]
     "Std.Process.arg_count"    -> [ldr(0, 27, 0), sub_wi(0, 0, 1)]
     "Std.Process.program_path" -> [CallTo("program_path")]
     "Std.Bytes.slice_between"  -> [CallTo("slice")]
@@ -1402,6 +1499,25 @@ fn on_one(name: String) -> List[Ins] {
     "neg"                         -> [Aarch.sub_w(0, ZERO, 0)]
     "not"                         -> [Aarch.flip(0, 0)]
     "Int.bit_not"                 -> [Aarch.mvn_w(0, 0)]
+    "Int64.neg"                   -> [ldr(0, 0, 1), Aarch.sub(0, ZERO, 0), Aarch.load_small(1, -3), CallTo("box64")]
+    "Int64.from_int"              -> [Aarch.sxtw(0, 0), Aarch.load_small(1, -3), CallTo("box64")]
+    "Int64.to_int"                -> [ldr_w(0, 0, 2)]
+    "Int64.bit_not"               -> [ldr(0, 0, 1), Aarch.mvn(0, 0), Aarch.load_small(1, -3), CallTo("box64")]
+    "UInt.to_int64"               -> [mov_w(0, 0), Aarch.load_small(1, -3), CallTo("box64")]
+    "UInt.from_int_bits"          -> []
+    "UInt.to_int_bits"            -> []
+    "UInt.bit_not"                -> [Aarch.mvn_w(0, 0)]
+    "UInt64.from_uint"            -> [mov_w(0, 0), Aarch.load_small(1, -4), CallTo("box64")]
+    "UInt64.from_int64_bits"      -> [ldr(0, 0, 1), Aarch.load_small(1, -4), CallTo("box64")]
+    "UInt64.to_int64_bits"        -> [ldr(0, 0, 1), Aarch.load_small(1, -3), CallTo("box64")]
+    "UInt64.bit_not"              -> [ldr(0, 0, 1), Aarch.mvn(0, 0), Aarch.load_small(1, -4), CallTo("box64")]
+    "UInt8.to_int"                -> []
+    "UInt8.from_int_bits"         -> [Aarch.and_wi_255(0, 0)]
+    "UInt8.bit_not"               -> [Aarch.mvn_w(0, 0), Aarch.and_wi_255(0, 0)]
+    "Float.neg"                   -> [ldr(0, 0, 1), Aarch.fmov_d_x(0, 0), Aarch.fneg_d(0, 0), Aarch.fmov_x_d(0, 0), Aarch.load_small(1, -2), CallTo("box64")]
+    "Float.from_int"              -> [Aarch.scvtf_d_w(0, 0), Aarch.fmov_x_d(0, 0), Aarch.load_small(1, -2), CallTo("box64")]
+    "Float.to_bits"               -> [ldr(0, 0, 1), Aarch.load_small(1, -4), CallTo("box64")]
+    "Float.from_bits"             -> [ldr(0, 0, 1), Aarch.load_small(1, -2), CallTo("box64")]
     "Prelude.exit"                -> [CallTo("exit")]
     "String.byte_size"            -> [ldr_w(0, 0, 1)]
     "String.concat"               -> [CallTo("concat")]
@@ -1426,8 +1542,19 @@ fn on_one(name: String) -> List[Ins] {
   }
 }
 
-## An operation on x0 and x1. `ready` is a free label, and `right` is what is in x1.
-fn on_pair(name: String, ready: Int, right: Core) -> List[Ins] {
+fn aarch_shift_zero(width: Int, l_neg_ok: Int, l_end: Int, op_ins: List[Ins]) -> List[Ins] {
+  List.flatten([
+    [cmp_wi(1, 0), GotoIf(GE, l_neg_ok), mov(0, 1), CallTo("Prelude.panic_neg_shift"), Mark(l_neg_ok)],
+    [cmp_wi(1, width), GotoIf(LO, l_end)],
+    # If >= width, set x0=0, x1=0 so op_ins (which operates on x0, x1) produces 0!
+    [movz(0, 0, 0), movz(1, 0, 0)],
+    [Mark(l_end)],
+    op_ins,
+  ])
+}
+
+## An operation on x0 and x1. `ready` and `alt` are free labels, and `right` is what is in x1.
+fn on_pair(name: String, ready: Int, alt: Int, right: Core) -> List[Ins] {
   name match {
     "+" -> [Aarch.add_w(0, 0, 1)]
     "-" -> [Aarch.sub_w(0, 0, 1)]
@@ -1447,6 +1574,157 @@ fn on_pair(name: String, ready: Int, right: Core) -> List[Ins] {
       [Aarch.sxtw(0, 0), Aarch.asrv(0, 0, 1), mov_w(0, 0)],
     )
     "Int.shift_right_unsigned" -> List.append(check_shift(ready), [Aarch.lsrv(0, 0, 1)])
+    # UInt8
+    "UInt8.+" -> [Aarch.add_w(0, 0, 1), Aarch.and_wi_255(0, 0)]
+    "UInt8.-" -> [Aarch.sub_w(0, 0, 1), Aarch.and_wi_255(0, 0)]
+    "UInt8.*" -> [Aarch.mul_w(0, 0, 1), Aarch.and_wi_255(0, 0)]
+    "UInt8./" -> List.append(check_divisor(ready, right), [Aarch.udiv_w(0, 0, 1)])
+    "UInt8.%" -> List.append(
+      check_divisor(ready, right),
+      [Aarch.udiv_w(2, 0, 1), Aarch.msub_w(0, 2, 1, 0)],
+    )
+    "UInt8.bit_and"     -> [Aarch.and_w(0, 0, 1)]
+    "UInt8.bit_or"      -> [Aarch.orr_w(0, 0, 1)]
+    "UInt8.bit_xor"     -> [Aarch.eor_w(0, 0, 1)]
+    "UInt8.shift_left"  -> aarch_shift_zero(8, ready, alt, [Aarch.lslv(0, 0, 1), Aarch.and_wi_255(0, 0)])
+    "UInt8.shift_right" -> aarch_shift_zero(8, ready, alt, [Aarch.lsrv(0, 0, 1)])
+    # UInt (32-bit unsigned)
+    "UInt.+" -> [Aarch.add_w(0, 0, 1)]
+    "UInt.-" -> [Aarch.sub_w(0, 0, 1)]
+    "UInt.*" -> [Aarch.mul_w(0, 0, 1)]
+    "UInt./" -> List.append(check_divisor(ready, right), [Aarch.udiv_w(0, 0, 1)])
+    "UInt.%" -> List.append(
+      check_divisor(ready, right),
+      [Aarch.udiv_w(2, 0, 1), Aarch.msub_w(0, 2, 1, 0)],
+    )
+    "UInt.bit_and"     -> [Aarch.and_w(0, 0, 1)]
+    "UInt.bit_or"      -> [Aarch.orr_w(0, 0, 1)]
+    "UInt.bit_xor"     -> [Aarch.eor_w(0, 0, 1)]
+    "UInt.shift_left"  -> aarch_shift_zero(32, ready, alt, [Aarch.lslv(0, 0, 1), mov_w(0, 0)])
+    "UInt.shift_right" -> aarch_shift_zero(32, ready, alt, [Aarch.lsrv(0, 0, 1)])
+    "UInt.<"           -> [cmp_w(0, 1), cset(0, LO)]
+    "UInt.<="          -> [cmp_w(0, 1), cset(0, LS)]
+    "UInt.>"           -> [cmp_w(0, 1), cset(0, HI)]
+    "UInt.>="          -> [cmp_w(0, 1), cset(0, HS)]
+    "UInt.ord" -> [
+      cmp_w(0, 1),
+      cset(2, HI),
+      cset(3, LO),
+      Aarch.sub_w(0, 2, 3),
+      add_wi(0, 0, 1),
+    ]
+    # Int64 (boxed tag -3)
+    "Int64.+" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.add(0, 0, 1), Aarch.load_small(1, -3), CallTo("box64")]
+    "Int64.-" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.sub(0, 0, 1), Aarch.load_small(1, -3), CallTo("box64")]
+    "Int64.*" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.mul(0, 0, 1), Aarch.load_small(1, -3), CallTo("box64")]
+    "Int64./" -> [
+      ldr(0, 0, 1),
+      ldr(1, 1, 1),
+      IfNotZero(1, ready),
+      CallTo("divided by zero"),
+      Mark(ready),
+      Aarch.sdiv(0, 0, 1),
+      Aarch.load_small(1, -3),
+      CallTo("box64"),
+    ]
+    "Int64.%" -> [
+      ldr(0, 0, 1),
+      ldr(1, 1, 1),
+      IfNotZero(1, ready),
+      CallTo("divided by zero"),
+      Mark(ready),
+      Aarch.sdiv(2, 0, 1),
+      Aarch.msub(0, 2, 1, 0),
+      Aarch.load_small(1, -3),
+      CallTo("box64"),
+    ]
+    "Int64.bit_and" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.and_(0, 0, 1), Aarch.load_small(1, -3), CallTo("box64")]
+    "Int64.bit_or"  -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.orr(0, 0, 1), Aarch.load_small(1, -3), CallTo("box64")]
+    "Int64.bit_xor" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.eor(0, 0, 1), Aarch.load_small(1, -3), CallTo("box64")]
+    "Int64.shift_left" -> List.flatten([
+      [ldr(0, 0, 1)],
+      aarch_shift_zero(64, ready, alt, [Aarch.lslv(0, 0, 1)]),
+      [Aarch.load_small(1, -3), CallTo("box64")],
+    ])
+    "Int64.shift_right" -> List.flatten([
+      [ldr(0, 0, 1)],
+      check_shift(ready),
+      [Aarch.asrv(0, 0, 1), Aarch.load_small(1, -3), CallTo("box64")],
+    ])
+    "Int64.shift_right_unsigned" -> List.flatten([
+      [ldr(0, 0, 1)],
+      aarch_shift_zero(64, ready, alt, [Aarch.lsrv(0, 0, 1)]),
+      [Aarch.load_small(1, -3), CallTo("box64")],
+    ])
+    # UInt64 (boxed tag -4)
+    "UInt64.+" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.add(0, 0, 1), Aarch.load_small(1, -4), CallTo("box64")]
+    "UInt64.-" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.sub(0, 0, 1), Aarch.load_small(1, -4), CallTo("box64")]
+    "UInt64.*" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.mul(0, 0, 1), Aarch.load_small(1, -4), CallTo("box64")]
+    "UInt64./" -> [
+      ldr(0, 0, 1),
+      ldr(1, 1, 1),
+      IfNotZero(1, ready),
+      CallTo("divided by zero"),
+      Mark(ready),
+      Aarch.udiv(0, 0, 1),
+      Aarch.load_small(1, -4),
+      CallTo("box64"),
+    ]
+    "UInt64.%" -> [
+      ldr(0, 0, 1),
+      ldr(1, 1, 1),
+      IfNotZero(1, ready),
+      CallTo("divided by zero"),
+      Mark(ready),
+      Aarch.udiv(2, 0, 1),
+      Aarch.msub(0, 2, 1, 0),
+      Aarch.load_small(1, -4),
+      CallTo("box64"),
+    ]
+    "UInt64.bit_and" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.and_(0, 0, 1), Aarch.load_small(1, -4), CallTo("box64")]
+    "UInt64.bit_or"  -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.orr(0, 0, 1), Aarch.load_small(1, -4), CallTo("box64")]
+    "UInt64.bit_xor" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.eor(0, 0, 1), Aarch.load_small(1, -4), CallTo("box64")]
+    "UInt64.shift_left" -> List.flatten([
+      [ldr(0, 0, 1)],
+      aarch_shift_zero(64, ready, alt, [Aarch.lslv(0, 0, 1)]),
+      [Aarch.load_small(1, -4), CallTo("box64")],
+    ])
+    "UInt64.shift_right" -> List.flatten([
+      [ldr(0, 0, 1)],
+      aarch_shift_zero(64, ready, alt, [Aarch.lsrv(0, 0, 1)]),
+      [Aarch.load_small(1, -4), CallTo("box64")],
+    ])
+    # Float (boxed tag -2)
+    "Float.+" -> [
+      ldr(0, 0, 1), ldr(1, 1, 1),
+      Aarch.fmov_d_x(0, 0), Aarch.fmov_d_x(1, 1),
+      Aarch.fadd_d(0, 0, 1), Aarch.fmov_x_d(0, 0),
+      Aarch.load_small(1, -2), CallTo("box64"),
+    ]
+    "Float.-" -> [
+      ldr(0, 0, 1), ldr(1, 1, 1),
+      Aarch.fmov_d_x(0, 0), Aarch.fmov_d_x(1, 1),
+      Aarch.fsub_d(0, 0, 1), Aarch.fmov_x_d(0, 0),
+      Aarch.load_small(1, -2), CallTo("box64"),
+    ]
+    "Float.*" -> [
+      ldr(0, 0, 1), ldr(1, 1, 1),
+      Aarch.fmov_d_x(0, 0), Aarch.fmov_d_x(1, 1),
+      Aarch.fmul_d(0, 0, 1), Aarch.fmov_x_d(0, 0),
+      Aarch.load_small(1, -2), CallTo("box64"),
+    ]
+    "Float./" -> [
+      ldr(0, 0, 1), ldr(1, 1, 1),
+      Aarch.fmov_d_x(0, 0), Aarch.fmov_d_x(1, 1),
+      Aarch.fdiv_d(0, 0, 1), Aarch.fmov_x_d(0, 0),
+      Aarch.load_small(1, -2), CallTo("box64"),
+    ]
+    "Float.==" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.fmov_d_x(0, 0), Aarch.fmov_d_x(1, 1), Aarch.fcmp_d(0, 1), cset(0, EQ)]
+    "Float.!=" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.fmov_d_x(0, 0), Aarch.fmov_d_x(1, 1), Aarch.fcmp_d(0, 1), cset(0, NE)]
+    "Float.<"  -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.fmov_d_x(0, 0), Aarch.fmov_d_x(1, 1), Aarch.fcmp_d(0, 1), cset(0, MI)]
+    "Float.<=" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.fmov_d_x(0, 0), Aarch.fmov_d_x(1, 1), Aarch.fcmp_d(0, 1), cset(0, LS)]
+    "Float.>"  -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.fmov_d_x(0, 0), Aarch.fmov_d_x(1, 1), Aarch.fcmp_d(0, 1), cset(0, GT)]
+    "Float.>=" -> [ldr(0, 0, 1), ldr(1, 1, 1), Aarch.fmov_d_x(0, 0), Aarch.fmov_d_x(1, 1), Aarch.fcmp_d(0, 1), cset(0, GE)]
     "Ord.compare" -> [CallTo("compare"), add_wi(0, 0, 1)]
     "Eq.eq" -> [CallTo("compare"), cmp_wi(0, 0), cset(0, EQ)]
     "Prelude.write" -> [CallTo("write")]

@@ -25,14 +25,18 @@ import Core.{
   Con,
   Core,
   CoreFn,
+  FloatVal,
   FnValue,
   Global,
+  Int64Is,
   IntIs,
   Join,
   Let,
   Local,
   Make,
   Num,
+  Num64,
+  NumU32,
   Part,
   Pat,
   Prim,
@@ -48,9 +52,12 @@ import Core.{
   Tagged,
   TextIs,
   Ty,
+  UIntIs,
   head_of,
   is_word_ty,
 }
+import Ieee754
+import Scope
 import SelfRec.{
   SmBranch,
   SmCall,
@@ -136,7 +143,7 @@ fn const_var(st: JsState, name: String) -> String {
 fn refs_in_core(types: Table[Int, Ty], e: Core, acc: List[String]) -> List[String] {
   e match {
     Global(name)              -> [name, ..acc]
-    FnValue(name)             -> [name, ..acc]
+    FnValue(name:, ..)        -> [name, ..acc]
     CallFn(name:, args:, ..)  -> List.fold(args, from: [name, ..acc], f: |a, x| refs_in_core(types, x, a))
     Prim(_, args)             -> List.fold(args, from: acc, f: |a, x| refs_in_core(types, x, a))
     Apply(f, args)            -> List.fold(args, from: refs_in_core(types, f, acc), f: |a, x| refs_in_core(types, x, a))
@@ -159,14 +166,7 @@ fn refs_in_core(types: Table[Int, Ty], e: Core, acc: List[String]) -> List[Strin
     }
     Again(args:, ..)           -> List.fold(args, from: acc, f: |a, x| refs_in_core(types, x, a))
     Compare(left:, right:, ..) -> refs_in_core(types, right, refs_in_core(types, left, acc))
-    ShowOf(ty, a) -> {
-      a1 = head_of(types, ty) match {
-        Con("String.String", _) -> acc
-        Con("Bool.Bool", _)     -> ["Bool.to_string", ..acc]
-        _                       -> ["Int.to_string", ..acc]
-      }
-      refs_in_core(types, a, a1)
-    }
+    ShowOf(_, _, a)            -> refs_in_core(types, a, acc)
     Join(parts)                -> List.fold(parts, from: acc, f: |a, x| refs_in_core(types, x, a))
     Raise(a)                   -> refs_in_core(types, a, acc)
     Rescue(body:, cases:, ..) -> {
@@ -184,11 +184,8 @@ fn refs_in_core(types: Table[Int, Ty], e: Core, acc: List[String]) -> List[Strin
 }
 
 fn collect_reachable(program: Program) -> (List[CoreFn], List[CoreFn]) {
-  seeds = if Option.is_some(Table.get(program.functions, "Prelude.panic")) {
-    ["Main.main", "Prelude.panic"]
-  } else {
-    ["Main.main"]
-  }
+  base_seeds = ["Main.main", "Prelude.panic", "Prelude.panic_neg_shift", "Prelude.panic_const_cycle"]
+  seeds = List.filter(base_seeds, |n| Option.is_some(Table.get(program.functions, n)))
   loop go(
     pending: seeds,
     seen: Table.empty(),
@@ -259,6 +256,14 @@ pub fn generate(program: Program, returns_code: Bool) -> String {
     Some(id) -> "$f#{id}(m)"
     None     -> "{ $write(2, m); process.exit(101); }"
   }
+  neg_shift_call = Table.get(fn_ids, "Prelude.panic_neg_shift") match {
+    Some(id) -> "$f#{id}(b)"
+    None     -> "$panic($S(\"negative shift amount: \" + b))"
+  }
+  cycle_call = Table.get(fn_ids, "Prelude.panic_const_cycle") match {
+    Some(id) -> "$f#{id}(n)"
+    None     -> "{ $evalConst=$S(\"\"); $panic($S(\"const \" + $U(n) + \" refers to itself while being evaluated\")); }"
+  }
   main_id = Table.get(fn_ids, "Main.main") |> Option.or(0)
   entry = if returns_code {
     "const $res = $run($f#{main_id}());\nprocess.exit($res.f[0]);\n"
@@ -272,7 +277,16 @@ pub fn generate(program: Program, returns_code: Bool) -> String {
 
   String.concat(
     List.flatten([
-      [RUNTIME_PREAMBLE, "\nfunction $panic(m){", panic_call, ";process.exit(101);}\n"],
+      [
+        RUNTIME_PREAMBLE,
+        "\nfunction $panic(m){",
+        panic_call,
+        ";process.exit(101);}\nfunction $panic_neg_shift(b){",
+        neg_shift_call,
+        ";process.exit(101);}\nfunction $panic_cycle(n){",
+        cycle_call,
+        ";process.exit(101);}\n",
+      ],
       str_decls,
       List.reverse(st2.out),
       [entry],
@@ -326,10 +340,15 @@ fn js_string_lit(s: String) -> String {
 
 fn emit_const(st: JsState, c: CoreFn) -> JsState {
   id = Table.get(st.const_ids, c.name) |> Option.or(0)
-  st = emit(st, "let $g#{id};\nfunction $cg#{id}(){\nif($g#{id}===undefined){\n")
+  short = Scope.last_segment(c.name)
+  (name_var, st) = intern_str(st, short)
+  st = emit(
+    st,
+    "let $g#{id},$gs#{id}=0;\nfunction $cg#{id}(){\nif($gs#{id}===2)return $g#{id};\nif($gs#{id}===1)$panic_cycle(#{name_var});\n$gs#{id}=1;\nconst $pc=$evalConst;\n$evalConst=#{name_var};\n",
+  )
   ctx = FnCtx("", [], False, False, False, c.types, Table.empty())
   st = gen_stmt(ctx, st, DAssign("$g#{id}"), c.body)
-  emit(st, "}\nreturn $g#{id};\n}\n")
+  emit(st, "$evalConst=$pc;\n$gs#{id}=2;\nreturn $g#{id};\n}\n")
 }
 
 fn emit_function(st: JsState, f: CoreFn) -> JsState {
@@ -494,13 +513,16 @@ fn emit_dest(st: JsState, dest: Dest, expr: String) -> JsState {
 
 fn is_inline_expr(e: Core) -> Bool {
   e match {
-    Num(_)      -> True
-    Str(_)      -> True
-    Local(_)    -> True
-    Global(_)   -> True
-    FnValue(_)  -> True
-    Make(_, []) -> True
-    _           -> False
+    Num(_)         -> True
+    NumU32(_)      -> True
+    Num64(_, _, _) -> True
+    FloatVal(_, _) -> True
+    Str(_)         -> True
+    Local(_)       -> True
+    Global(_)      -> True
+    FnValue(_, _)  -> True
+    Make(_, [])    -> True
+    _              -> False
   }
 }
 
@@ -509,10 +531,19 @@ fn is_inline_expr(e: Core) -> Bool {
 fn eval_expr(ctx: FnCtx, st: JsState, e: Core) -> (String, JsState) {
   e match {
     Num(n)          -> (Int.to_string(n), st)
+    NumU32(n)       -> (Ieee754.u32_to_dec(n), st)
+    Num64(hi, lo, is_u) -> {
+      dec = if is_u { Ieee754.u64_to_dec(hi, lo) } else { Ieee754.i64_to_dec(hi, lo) }
+      ("#{dec}n", st)
+    }
+    FloatVal(hi, lo) -> (
+      "$f64_bits(#{Ieee754.u32_to_dec(hi)},#{Ieee754.u32_to_dec(lo)})",
+      st,
+    )
     Str(s)          -> intern_str(st, s)
     Local(id)       -> ("v#{id}", st)
     Global(name)    -> ("#{const_var(st, name)}()", st)
-    FnValue(name)   -> (fn_var(st, name), st)
+    FnValue(name:, ..) -> (fn_var(st, name), st)
     Make(shape, []) -> (Int.to_string(shape.tag), st)
     Part(rec, idx) -> {
       (re, st) = eval_expr(ctx, st, rec)
@@ -532,11 +563,7 @@ fn eval_expr(ctx: FnCtx, st: JsState, e: Core) -> (String, JsState) {
       (pes, st) = eval_list(ctx, st, parts)
       ("$concat_arr([#{List.join(pes, ",")}])", st)
     }
-    ShowOf(ty, a) -> head_of(ctx.types, ty) match {
-      Con("String.String", _) -> eval_expr(ctx, st, a)
-      Con("Bool.Bool", _)     -> eval_expr(ctx, st, CallFn("Bool.to_string", [a], False))
-      _                       -> eval_expr(ctx, st, CallFn("Int.to_string", [a], False))
-    }
+    ShowOf(_, _, a) -> eval_expr(ctx, st, a)
     CallFn(name:, args:, ..) -> {
       (aes, st) = eval_list(ctx, st, args)
       (tmp, st) = fresh(st, "$r")
@@ -641,7 +668,7 @@ fn gen_stmt(ctx: FnCtx, st: JsState, dest: Dest, e: Core) -> JsState {
       st = gen_cases(ctx, st, dest, "v#{caught}", cases, sel_lbl, False)
       emit(st, "throw #{err_var};\n}\n}\n")
     }
-    CallFn(name:, args:, can_fail:) -> dest match {
+    CallFn(name:, args:, can_fail:, ..) -> dest match {
       DReturn -> {
         (aes, st) = eval_list(ctx, st, args)
         if ctx.has_self_loop && name == ctx.self_name && can_fail == ctx.can_fail {
@@ -764,6 +791,17 @@ fn emit_pat(
     } else {
       emit(st, "if(#{val}!==#{n})break #{fail_lbl};\n")
     }
+    UIntIs(n) -> if is_sure {
+      st
+    } else {
+      emit(st, "if(#{val}!==#{Ieee754.u32_to_dec(n)})break #{fail_lbl};\n")
+    }
+    Int64Is(hi, lo, is_u) -> if is_sure {
+      st
+    } else {
+      dec = if is_u { Ieee754.u64_to_dec(hi, lo) } else { Ieee754.i64_to_dec(hi, lo) }
+      emit(st, "if(#{val}!==#{dec}n)break #{fail_lbl};\n")
+    }
     TextIs(s) -> if is_sure {
       st
     } else {
@@ -792,6 +830,7 @@ fn emit_pat(
         }
       })
     }
+    _ -> st
   }
 }
 
@@ -845,6 +884,8 @@ fn eval_prim(ctx: FnCtx, st: JsState, name: String, args: List[Core]) -> (String
   (aes, st) = eval_list(ctx, st, args)
   expr = aes match {
     [] -> name match {
+      "Prelude.current_const"    -> "$evalConst"
+      "Prelude.clear_const"      -> "($evalConst=$S(\"\"),0)"
       "Std.Process.arg_count"    -> "(process.argv.length>2?process.argv.length-2:0)"
       "Std.Process.program_path" -> "$S(process.argv[1]||\"\")"
       "Std.Fs.is_linux"          -> "(process.platform===\"linux\"?1:0)"
@@ -854,6 +895,25 @@ fn eval_prim(ctx: FnCtx, st: JsState, name: String, args: List[Core]) -> (String
       "neg"                         -> "((-(#{a}))|0)"
       "not"                         -> "((#{a})^1)"
       "Int.bit_not"                 -> "(~(#{a}))"
+      "Int64.neg"                   -> "BigInt.asIntN(64,-(#{a}))"
+      "Int64.from_int"              -> "BigInt(#{a})"
+      "Int64.to_int"                -> "Number(BigInt.asIntN(32,#{a}))"
+      "Int64.bit_not"               -> "(~(#{a}))"
+      "UInt.to_int64"               -> "BigInt(#{a})"
+      "UInt.from_int_bits"          -> "((#{a})>>>0)"
+      "UInt.to_int_bits"            -> "((#{a})|0)"
+      "UInt.bit_not"                -> "((~(#{a}))>>>0)"
+      "UInt64.from_uint"            -> "BigInt(#{a})"
+      "UInt64.from_int64_bits"      -> "BigInt.asUintN(64,#{a})"
+      "UInt64.to_int64_bits"        -> "BigInt.asIntN(64,#{a})"
+      "UInt64.bit_not"              -> "BigInt.asUintN(64,~(#{a}))"
+      "UInt8.to_int"                -> a
+      "UInt8.from_int_bits"         -> "((#{a})&255)"
+      "UInt8.bit_not"               -> "((~(#{a}))&255)"
+      "Float.neg"                   -> "(-(#{a}))"
+      "Float.from_int"              -> a
+      "Float.to_bits"               -> "$f64_to_u64(#{a})"
+      "Float.from_bits"             -> "$f64_from_u64(#{a})"
       "Prelude.exit"                -> "process.exit(#{a})"
       "String.byte_size"            -> "(#{a}).length"
       "String.concat"               -> "$concat(#{a})"
@@ -876,24 +936,80 @@ fn eval_prim(ctx: FnCtx, st: JsState, name: String, args: List[Core]) -> (String
       _                             -> panic("js_codegen: unknown 1-arg intrinsic #{name}")
     }
     [a, b] -> name match {
-      "+"                        -> "(((#{a})+(#{b}))|0)"
-      "-"                        -> "(((#{a})-(#{b}))|0)"
-      "*"                        -> "Math.imul(#{a},#{b})"
-      "/"                        -> "$div(#{a},#{b})"
-      "%"                        -> "$rem(#{a},#{b})"
-      "Int.bit_and"              -> "((#{a})&(#{b}))"
-      "Int.bit_or"               -> "((#{a})|(#{b}))"
-      "Int.bit_xor"              -> "((#{a})^(#{b}))"
-      "Int.shift_left"           -> "$shl(#{a},#{b})"
-      "Int.shift_right"          -> "$shr(#{a},#{b})"
-      "Int.shift_right_unsigned" -> "$shru(#{a},#{b})"
-      "Ord.compare"              -> "($cmp(#{a},#{b})+1)"
-      "Eq.eq"                    -> "($cmp(#{a},#{b})===0?1:0)"
-      "Prelude.write"            -> "$write(#{a},#{b})"
-      "Std.Process.write"        -> "$write(#{a},#{b})"
-      "Std.Bytes.byte_at"        -> "(#{a})[#{b}]"
-      "Std.Array.item_at"        -> "(#{a}).f[#{b}]"
-      _                          -> panic("js_codegen: unknown 2-arg intrinsic #{name}")
+      "+"                          -> "(((#{a})+(#{b}))|0)"
+      "-"                          -> "(((#{a})-(#{b}))|0)"
+      "*"                          -> "Math.imul(#{a},#{b})"
+      "/"                          -> "$div(#{a},#{b})"
+      "%"                          -> "$rem(#{a},#{b})"
+      "Int.bit_and"                -> "((#{a})&(#{b}))"
+      "Int.bit_or"                 -> "((#{a})|(#{b}))"
+      "Int.bit_xor"                -> "((#{a})^(#{b}))"
+      "Int.shift_left"             -> "$shl(#{a},#{b})"
+      "Int.shift_right"            -> "$shr(#{a},#{b})"
+      "Int.shift_right_unsigned"   -> "$shru(#{a},#{b})"
+      "Int64.+"                    -> "BigInt.asIntN(64,(#{a})+(#{b}))"
+      "Int64.-"                    -> "BigInt.asIntN(64,(#{a})-(#{b}))"
+      "Int64.*"                    -> "BigInt.asIntN(64,(#{a})*(#{b}))"
+      "Int64./"                    -> "$i64div(#{a},#{b})"
+      "Int64.%"                    -> "$i64rem(#{a},#{b})"
+      "Int64.bit_and"              -> "((#{a})&(#{b}))"
+      "Int64.bit_or"               -> "((#{a})|(#{b}))"
+      "Int64.bit_xor"              -> "((#{a})^(#{b}))"
+      "Int64.shift_left"           -> "$i64shl(#{a},#{b})"
+      "Int64.shift_right"          -> "$i64shr(#{a},#{b})"
+      "Int64.shift_right_unsigned" -> "$i64shru(#{a},#{b})"
+      "UInt.+"                     -> "(((#{a})+(#{b}))>>>0)"
+      "UInt.-"                     -> "(((#{a})-(#{b}))>>>0)"
+      "UInt.*"                     -> "(Math.imul(#{a},#{b})>>>0)"
+      "UInt./"                     -> "$udiv(#{a},#{b})"
+      "UInt.%"                     -> "$urem(#{a},#{b})"
+      "UInt.bit_and"               -> "(((#{a})&(#{b}))>>>0)"
+      "UInt.bit_or"                -> "(((#{a})|(#{b}))>>>0)"
+      "UInt.bit_xor"               -> "(((#{a})^(#{b}))>>>0)"
+      "UInt.shift_left"            -> "$ushl(#{a},#{b})"
+      "UInt.shift_right"           -> "$ushr(#{a},#{b})"
+      "UInt.<"                     -> "((#{a})<(#{b})?1:0)"
+      "UInt.<="                    -> "((#{a})<=(#{b})?1:0)"
+      "UInt.>"                     -> "((#{a})>(#{b})?1:0)"
+      "UInt.>="                    -> "((#{a})>=(#{b})?1:0)"
+      "UInt.ord"                   -> "((#{a})<(#{b})?0:(#{a})>(#{b})?2:1)"
+      "UInt64.+"                   -> "BigInt.asUintN(64,(#{a})+(#{b}))"
+      "UInt64.-"                   -> "BigInt.asUintN(64,(#{a})-(#{b}))"
+      "UInt64.*"                   -> "BigInt.asUintN(64,(#{a})*(#{b}))"
+      "UInt64./"                   -> "$u64div(#{a},#{b})"
+      "UInt64.%"                   -> "$u64rem(#{a},#{b})"
+      "UInt64.bit_and"             -> "((#{a})&(#{b}))"
+      "UInt64.bit_or"              -> "((#{a})|(#{b}))"
+      "UInt64.bit_xor"             -> "((#{a})^(#{b}))"
+      "UInt64.shift_left"          -> "$u64shl(#{a},#{b})"
+      "UInt64.shift_right"         -> "$u64shr(#{a},#{b})"
+      "UInt8.+"                    -> "(((#{a})+(#{b}))&255)"
+      "UInt8.-"                    -> "(((#{a})-(#{b}))&255)"
+      "UInt8.*"                    -> "(((#{a})*(#{b}))&255)"
+      "UInt8./"                    -> "$udiv(#{a},#{b})"
+      "UInt8.%"                    -> "$urem(#{a},#{b})"
+      "UInt8.bit_and"              -> "((#{a})&(#{b}))"
+      "UInt8.bit_or"               -> "((#{a})|(#{b}))"
+      "UInt8.bit_xor"              -> "((#{a})^(#{b}))"
+      "UInt8.shift_left"           -> "$u8shl(#{a},#{b})"
+      "UInt8.shift_right"          -> "$u8shr(#{a},#{b})"
+      "Float.+"                    -> "((#{a})+(#{b}))"
+      "Float.-"                    -> "((#{a})-(#{b}))"
+      "Float.*"                    -> "((#{a})*(#{b}))"
+      "Float./"                    -> "((#{a})/(#{b}))"
+      "Float.=="                   -> "((#{a})===(#{b})?1:0)"
+      "Float.!="                   -> "((#{a})!==(#{b})?1:0)"
+      "Float.<"                    -> "((#{a})<(#{b})?1:0)"
+      "Float.<="                   -> "((#{a})<=(#{b})?1:0)"
+      "Float.>"                    -> "((#{a})>(#{b})?1:0)"
+      "Float.>="                   -> "((#{a})>=(#{b})?1:0)"
+      "Ord.compare"                -> "($cmp(#{a},#{b})+1)"
+      "Eq.eq"                      -> "($cmp(#{a},#{b})===0?1:0)"
+      "Prelude.write"              -> "$write(#{a},#{b})"
+      "Std.Process.write"          -> "$write(#{a},#{b})"
+      "Std.Bytes.byte_at"          -> "(#{a})[#{b}]"
+      "Std.Array.item_at"          -> "(#{a}).f[#{b}]"
+      _                            -> panic("js_codegen: unknown 2-arg intrinsic #{name}")
     }
     [a, b, c] -> name match {
       "Std.Bytes.slice_between" -> "(#{a}).subarray(#{b},#{c})"
@@ -914,6 +1030,12 @@ const $enc = new TextEncoder();
 const $dec = new TextDecoder("utf-8");
 function $S(s) { return $enc.encode(s); }
 function $U(b) { return $dec.decode(b); }
+let $evalConst = $S("");
+const $fbuf = new ArrayBuffer(8);
+const $fview = new DataView($fbuf);
+function $f64_bits(hi, lo) { $fview.setUint32(4, hi >>> 0, true); $fview.setUint32(0, lo >>> 0, true); return $fview.getFloat64(0, true); }
+function $f64_to_u64(x) { $fview.setFloat64(0, x, true); return $fview.getBigUint64(0, true); }
+function $f64_from_u64(b) { $fview.setBigUint64(0, b, true); return $fview.getFloat64(0, true); }
 class $Fail { constructor(v) { this.v = v; } }
 const $TC = {};
 let $tf = null, $t0, $t1, $t2, $t3, $t4, $t5, $t6, $t7, $td = 0;
@@ -934,23 +1056,88 @@ function $rem(a, b) {
   if (a === -2147483648 && b === -1) return 0;
   return (a % b) | 0;
 }
+function $udiv(a, b) {
+  if (b === 0) $panic($S("division by zero"));
+  return Math.trunc(a / b) >>> 0;
+}
+function $urem(a, b) {
+  if (b === 0) $panic($S("division by zero"));
+  return (a % b) >>> 0;
+}
+function $i64div(a, b) {
+  if (b === 0n) $panic($S("division by zero"));
+  if (a === -9223372036854775808n && b === -1n) return -9223372036854775808n;
+  return a / b;
+}
+function $i64rem(a, b) {
+  if (b === 0n) $panic($S("division by zero"));
+  if (a === -9223372036854775808n && b === -1n) return 0n;
+  return a % b;
+}
+function $u64div(a, b) {
+  if (b === 0n) $panic($S("division by zero"));
+  return a / b;
+}
+function $u64rem(a, b) {
+  if (b === 0n) $panic($S("division by zero"));
+  return a % b;
+}
 function $shl(a, b) {
-  if (b < 0) $panic($S("negative shift amount"));
+  if (b < 0) $panic_neg_shift(b);
   return b >= 32 ? 0 : (a << b);
 }
 function $shr(a, b) {
-  if (b < 0) $panic($S("negative shift amount"));
+  if (b < 0) $panic_neg_shift(b);
   return b >= 32 ? (a < 0 ? -1 : 0) : (a >> b);
 }
 function $shru(a, b) {
-  if (b < 0) $panic($S("negative shift amount"));
+  if (b < 0) $panic_neg_shift(b);
   return b >= 32 ? 0 : ((a >>> b) | 0);
+}
+function $u8shl(a, b) {
+  if (b < 0) $panic_neg_shift(b);
+  return b >= 8 ? 0 : ((a << b) & 255);
+}
+function $u8shr(a, b) {
+  if (b < 0) $panic_neg_shift(b);
+  return b >= 8 ? 0 : (a >>> b);
+}
+function $ushl(a, b) {
+  if (b < 0) $panic_neg_shift(b);
+  return b >= 32 ? 0 : ((a << b) >>> 0);
+}
+function $ushr(a, b) {
+  if (b < 0) $panic_neg_shift(b);
+  return b >= 32 ? 0 : (a >>> b);
+}
+function $i64shl(a, b) {
+  if (b < 0) $panic_neg_shift(b);
+  return b >= 64 ? 0n : BigInt.asIntN(64, a << BigInt(b));
+}
+function $i64shr(a, b) {
+  if (b < 0) $panic_neg_shift(b);
+  return a >> BigInt(b >= 64 ? 63 : b);
+}
+function $i64shru(a, b) {
+  if (b < 0) $panic_neg_shift(b);
+  return b >= 64 ? 0n : BigInt.asIntN(64, BigInt.asUintN(64, a) >> BigInt(b));
+}
+function $u64shl(a, b) {
+  if (b < 0) $panic_neg_shift(b);
+  return b >= 64 ? 0n : BigInt.asUintN(64, a << BigInt(b));
+}
+function $u64shr(a, b) {
+  if (b < 0) $panic_neg_shift(b);
+  return b >= 64 ? 0n : (a >> BigInt(b));
 }
 function $cmp(a, b) {
   outer: while (true) {
     if (a === b) return 0;
     const ta = typeof a, tb = typeof b;
+    if (ta === "bigint") return a < b ? -1 : a > b ? 1 : 0;
     if (ta === "number") {
+      if (Number.isNaN(a)) return Number.isNaN(b) ? 0 : 1;
+      if (tb === "number" && Number.isNaN(b)) return -1;
       const bv = tb === "number" ? b : b.t;
       return a < bv ? -1 : a > bv ? 1 : 0;
     }

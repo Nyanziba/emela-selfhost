@@ -7,17 +7,19 @@
 #   (build | test) --hex [--target NAME] { module source }
 
 import Assembler
-import Check
+import Check.{ConstCompileError, ConstItem}
 import Codegen
-import Core.{CallFn, Con, Core, CoreFn, Num, Prim, Program, Seq, Str}
+import Core.{CallFn, Con, Core, CoreFn, Join, Local, Num, Prim, Program, Seq, Str}
 import Elf
 import JsCodegen
 import Lexer.{CompileError}
 import Macho
+import Mono
 import Parser
 import Pome.{Manifest, ModuleFile, PomeError}
 import Runtime.{Routine}
-import Scope.{Globals, Scope, UNIT, is_core, is_std}
+import Scope.{Globals, Scope, TEXT, UNIT, is_core, is_std}
+import ShowLower
 import Std.Bytes.{Bytes}
 import Std.Fs
 import Std.Process
@@ -32,7 +34,7 @@ import Std.Process.{
   SystemStderr,
   SystemStdout,
 }
-import Syntax.{ConstantDecl, DataDecl, Decl, FunctionDecl, Module}
+import Syntax.{ConstantDecl, DataDecl, Decl, ExternalAttr, Function, FunctionDecl, Module}
 import Table.{Table}
 import Target.{Js, LinuxArm64, LinuxX86_64, MacOsArm64, Target, Wasm}
 import WasmCodegen
@@ -326,9 +328,11 @@ fn pair_sources(args: List[String], acc: List[Source]) -> List[Source] fails Fai
 fn build_bytes(target: Target, modules: List[Source], is_test: Bool) -> Bytes fails Failure {
   known = List.fold(modules, from: Table.empty(), f: |m, s| Table.insert(m, s.name, True))
   units = read(modules, known, [])
-  globals = declare(units)
-  checked = check_units(units, globals, Program(Table.empty(), Table.empty()))
-  program = if is_test { with_tests(checked, units) } else { checked }
+  (globals0, first_open) = declare(units)
+  (globals, const_fns) = check_consts(units, globals0, first_open)
+  checked = check_units(units, globals, Program(Table.empty(), const_fns))
+  raw_program = if is_test { with_tests(checked, units) } else { checked }
+  program = ShowLower.lower(globals, Mono.specialize(raw_program))
   returns_code = !is_test && main_returns_code(globals)
   target match {
     MacOsArm64 -> {
@@ -375,7 +379,7 @@ fn read_module(source: Source, known: Table[String, Bool]) -> Unit fails Compile
   Unit(source, module, Scope.scope_of(module, known))
 }
 
-fn declare(units: List[Unit]) -> Globals fails Failure {
+fn declare(units: List[Unit]) -> (Globals, Int) fails Failure {
   types = loop go(rest: units, g: Scope.no_globals()) {
     rest match {
       [] -> g
@@ -387,15 +391,39 @@ fn declare(units: List[Unit]) -> Globals fails Failure {
       }
     }
   }
-  loop go(rest: units, g: types, next_error: 1) {
+  loop go(rest: units, g: types, next_error: 1, next_open: 0) {
     rest match {
-      [] -> g
+      [] -> (g, next_open)
       [u, ..rest] -> {
-        (g, next_error) = Scope.declare_values(g, u.scope, u.module, next_error) escape {
+        (g, next_error, next_open) = Scope.declare_values(g, u.scope, u.module, next_error, next_open) escape {
           CompileError(at:, message:) -> fail located(u.source, at, message)
         }
-        go(rest, g, next_error)
+        go(rest, g, next_error, next_open)
       }
+    }
+  }
+}
+
+fn check_consts(
+  units: List[Unit],
+  g: Globals,
+  first_open: Int,
+) -> (Globals, Table[String, CoreFn]) fails Failure {
+  items = List.flat_map(units, |u| {
+    List.filter_map(u.module.decls, |d| {
+      d match {
+        ConstantDecl(c) -> Some(ConstItem(u.scope, c))
+        _               -> None
+      }
+    })
+  })
+  Check.check_all_consts(g, items, first_open) escape {
+    ConstCompileError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> Source(module, "")
+      }
+      fail located(src, at, message)
     }
   }
 }
@@ -412,15 +440,37 @@ fn check_units(units: List[Unit], g: Globals, program: Program) -> Program fails
   }
 }
 
+fn is_external_print(exts: List[ExternalAttr]) -> Bool {
+  List.any(exts, |e| {
+    is_js = e.target == "js" && e.args == ["console.log"]
+    is_c = e.target == "c" && List.any(e.args, |a| a == "emela_test_print")
+    is_js || is_c
+  })
+}
+
+fn check_external(g: Globals, scope: Scope, f: Function) -> CoreFn fails CompileError {
+  info = Scope.function_info(g, scope, f, [])
+  if is_external_print(f.externals) {
+    body = Prim("Std.Process.write", [Num(1), Join([Local(0), Str("\n")])])
+    CoreFn(info.name, [], [0], body, False, Table.empty())
+  } else {
+    fail CompileError(f.at, "unsupported `@external` declaration")
+  }
+}
+
 fn check_decls(decls: List[Decl], scope: Scope, g: Globals, program: Program) -> Program
   fails CompileError {
   decls match {
     [] -> program
     [decl, ..rest] -> {
       next = decl match {
-        DataDecl(_) -> program
+        DataDecl(_)     -> program
+        ConstantDecl(_) -> program
         FunctionDecl(f) -> {
-          if Option.is_none(f.body) {
+          if !List.is_empty(f.externals) {
+            checked = check_external(g, scope, f)
+            Program(functions: Table.insert(program.functions, checked.name, checked), ..program)
+          } else if Option.is_none(f.body) {
             if !is_core(scope.module) && !is_std(scope.module) {
               fail CompileError(f.at, "`@intrinsic` is only for the modules of the library")
             }
@@ -429,10 +479,6 @@ fn check_decls(decls: List[Decl], scope: Scope, g: Globals, program: Program) ->
             checked = Check.check_function(g, scope, f)
             Program(functions: Table.insert(program.functions, checked.name, checked), ..program)
           }
-        }
-        ConstantDecl(c) -> {
-          checked = Check.check_const(g, scope, c)
-          Program(consts: Table.insert(program.consts, checked.name, checked), ..program)
         }
       }
       check_decls(rest, scope, g, next)
@@ -444,8 +490,8 @@ fn main_returns_code(g: Globals) -> Bool fails Failure {
   Table.get(g.functions, "Main.main") match {
     None -> fail Failure("error: there is no function `main` in the module Main")
     Some(f) -> {
-      if !List.is_empty(f.params) || !List.is_empty(f.fails) {
-        fail Failure("error: `main` takes no parameters and does not fail in this subset")
+      if !List.is_empty(f.params) {
+        fail Failure("error: `main` takes no parameters")
       }
       # Another value than an `ExitCode` is discarded.
       f.returns == Con("Std.Process.ExitCode", [])
@@ -467,8 +513,8 @@ fn with_tests(program: Program, units: List[Unit]) -> Program {
   )
   body = List.fold(List.reverse(tests), from: Num(0), f: |after, name| {
     report = Prim("Std.Process.write", [Num(1), Str("#{name} ... ok\n")])
-    Seq(CallFn(name, [], False), Seq(report, after))
+    Seq(CallFn(name, [], [], False), Seq(report, after))
   })
-  main = CoreFn("Main.main", [], body, False, Table.empty())
+  main = CoreFn("Main.main", [], [], body, False, Table.empty())
   Program(functions: Table.insert(program.functions, "Main.main", main), ..program)
 }

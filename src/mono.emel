@@ -1,0 +1,352 @@
+# Selective monomorphization of type-sensitive polymorphic functions (functions whose type
+# parameters flow into `Compare`, `ShowOf`, or another type-sensitive function).
+
+import Core.{
+  Again,
+  Apply,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Con,
+  Core,
+  CoreFn,
+  FnValue,
+  Fun,
+  Join,
+  Let,
+  Make,
+  Open,
+  Part,
+  Prim,
+  Program,
+  Raise,
+  Repeat,
+  Rescue,
+  Select,
+  Seq,
+  ShowOf,
+  Ty,
+  resolve,
+}
+import Infer.{assign, replace}
+import Scope.{UNIT}
+import Table.{Table}
+
+type SpecJob(orig: String, type_args: List[Ty], mangled: String)
+
+type MonoState(
+  sensitive: Table[String, Bool],
+  orig_fns: Table[String, CoreFn],
+  done: Table[String, CoreFn],
+  queue: List[SpecJob],
+  queued: Table[String, Bool],
+)
+
+## Canonical string key for a concrete type.
+pub fn type_key(ty: Ty) -> String {
+  ty match {
+    Con("()", [])   -> "Unit"
+    Con("()", ts)   -> "Tup(#{List.join(List.map(ts, type_key), ",")})"
+    Con(name, [])   -> name
+    Con(name, ts)   -> "#{name}[#{List.join(List.map(ts, type_key), ",")}]"
+    Fun(ps, r)      -> "Fn(#{List.join(List.map(ps, type_key), ",")}->#{type_key(r)})"
+    Open(_)         -> "Unit"
+  }
+}
+
+fn mangle(name: String, args: List[Ty]) -> String {
+  "#{name}$#{List.join(List.map(args, type_key), "$")}"
+}
+
+fn has_type_param(ty: Ty) -> Bool {
+  ty match {
+    Con(name, ts) -> String.starts_with(name, "'") || List.any(ts, has_type_param)
+    Fun(ps, r)    -> List.any(ps, has_type_param) || has_type_param(r)
+    Open(_)       -> False
+  }
+}
+
+fn finalize_ty(types: Table[Int, Ty], subst: Table[String, Ty], ty: Ty) -> Ty {
+  r = replace(subst, resolve(types, ty))
+  default_open(r)
+}
+
+fn default_open(ty: Ty) -> Ty {
+  ty match {
+    Open(_)       -> UNIT
+    Con(name, ts) -> Con(name, List.map(ts, default_open))
+    Fun(ps, r)    -> Fun(List.map(ps, default_open), default_open(r))
+  }
+}
+
+fn expr_is_sensitive(types: Table[Int, Ty], sens: Table[String, Bool], e: Core) -> Bool {
+  e match {
+    ShowOf(_, ty, a) -> has_type_param(resolve(types, ty)) || expr_is_sensitive(types, sens, a)
+    Compare(_, ty, l, r) -> (
+      has_type_param(resolve(types, ty)) ||
+        expr_is_sensitive(types, sens, l) ||
+        expr_is_sensitive(types, sens, r)
+    )
+    CallFn(name:, type_args:, args:, ..) -> {
+      call_sens = (
+        Table.contains(sens, name) &&
+          List.any(type_args, |t| has_type_param(resolve(types, t)))
+      )
+      call_sens || List.any(args, |a| expr_is_sensitive(types, sens, a))
+    }
+    FnValue(name:, type_args:) -> {
+      Table.contains(sens, name) && List.any(type_args, |t| has_type_param(resolve(types, t)))
+    }
+    Prim(_, args)          -> List.any(args, |a| expr_is_sensitive(types, sens, a))
+    Apply(f, args)         -> expr_is_sensitive(types, sens, f) || List.any(args, |a| expr_is_sensitive(types, sens, a))
+    Make(_, args)          -> List.any(args, |a| expr_is_sensitive(types, sens, a))
+    Part(r, _)             -> expr_is_sensitive(types, sens, r)
+    Let(_, a, b)           -> expr_is_sensitive(types, sens, a) || expr_is_sensitive(types, sens, b)
+    Seq(a, b)              -> expr_is_sensitive(types, sens, a) || expr_is_sensitive(types, sens, b)
+    Branch(c, y, n)        -> (
+      expr_is_sensitive(types, sens, c) ||
+        expr_is_sensitive(types, sens, y) ||
+        expr_is_sensitive(types, sens, n)
+    )
+    Select(_, cases) -> List.any(cases, |c| {
+      g = c.guard match {
+        Some(ge) -> expr_is_sensitive(types, sens, ge)
+        None     -> False
+      }
+      g || expr_is_sensitive(types, sens, c.body)
+    })
+    Closure(body:, ..)     -> expr_is_sensitive(types, sens, body)
+    Repeat(inits:, body:, ..) -> (
+      List.any(inits, |(_, a)| expr_is_sensitive(types, sens, a)) ||
+        expr_is_sensitive(types, sens, body)
+    )
+    Again(args:, ..)       -> List.any(args, |a| expr_is_sensitive(types, sens, a))
+    Join(parts)            -> List.any(parts, |a| expr_is_sensitive(types, sens, a))
+    Raise(a)               -> expr_is_sensitive(types, sens, a)
+    Rescue(body:, cases:, ..) -> {
+      expr_is_sensitive(types, sens, body) || List.any(cases, |c| expr_is_sensitive(types, sens, c.body))
+    }
+    _ -> False
+  }
+}
+
+fn find_sensitive(fns: List[CoreFn]) -> Table[String, Bool] {
+  poly = List.filter(fns, |f| !List.is_empty(f.type_params))
+  loop go(sens: Table.empty()) {
+    (next_sens, changed) = List.fold(poly, from: (sens, False), f: |(s, ch), f| {
+      if Table.contains(s, f.name) {
+        (s, ch)
+      } else if expr_is_sensitive(f.types, s, f.body) {
+        (Table.insert(s, f.name, True), True)
+      } else {
+        (s, ch)
+      }
+    })
+    if changed { go(next_sens) } else { next_sens }
+  }
+}
+
+pub fn specialize(program: Program) -> Program {
+  all_fns = Table.values(program.functions)
+  sensitive = find_sensitive(all_fns)
+  st0 = MonoState(sensitive, program.functions, Table.empty(), [], Table.empty())
+  # Rewrite all non-sensitive functions.
+  st1 = List.fold(all_fns, from: st0, f: |st, f| {
+    if Table.contains(sensitive, f.name) {
+      st
+    } else {
+      (body, st2) = rewrite(f.types, Table.empty(), st, f.body)
+      nf = CoreFn(f.name, [], f.params, body, f.can_fail, Table.empty())
+      MonoState(done: Table.insert(st2.done, f.name, nf), ..st2)
+    }
+  })
+  # Rewrite all consts.
+  all_consts = Table.values(program.consts)
+  (consts_tab, st2) = List.fold(all_consts, from: (Table.empty(), st1), f: |(ct, st), c| {
+    (body, st_next) = rewrite(c.types, Table.empty(), st, c.body)
+    nc = CoreFn(c.name, [], c.params, body, False, Table.empty())
+    (Table.insert(ct, c.name, nc), st_next)
+  })
+  # Drain specialization queue.
+  st_final = drain_queue(st2)
+  Program(st_final.done, consts_tab)
+}
+
+fn drain_queue(st: MonoState) -> MonoState {
+  st.queue match {
+    [] -> st
+    [job, ..rest] -> {
+      st1 = MonoState(queue: rest, ..st)
+      if Table.contains(st1.done, job.mangled) {
+        drain_queue(st1)
+      } else {
+        Table.get(st1.orig_fns, job.orig) match {
+          None -> drain_queue(st1)
+          Some(f) -> {
+            subst = assign(f.type_params, job.type_args)
+            (body, st2) = rewrite(f.types, subst, st1, f.body)
+            nf = CoreFn(job.mangled, [], f.params, body, f.can_fail, Table.empty())
+            drain_queue(MonoState(done: Table.insert(st2.done, job.mangled, nf), ..st2))
+          }
+        }
+      }
+    }
+  }
+}
+
+fn enqueue_spec(st: MonoState, name: String, cargs: List[Ty]) -> (String, MonoState) {
+  mangled = mangle(name, cargs)
+  if Table.contains(st.queued, mangled) {
+    (mangled, st)
+  } else {
+    job = SpecJob(name, cargs, mangled)
+    (
+      mangled,
+      MonoState(
+        queue: [job, ..st.queue],
+        queued: Table.insert(st.queued, mangled, True),
+        ..st,
+      ),
+    )
+  }
+}
+
+fn rewrite_list(
+  types: Table[Int, Ty],
+  subst: Table[String, Ty],
+  st: MonoState,
+  es: List[Core],
+) -> (List[Core], MonoState) {
+  (rev, st_end) = List.fold(es, from: ([], st), f: |(acc, s), x| {
+    (nx, s1) = rewrite(types, subst, s, x)
+    ([nx, ..acc], s1)
+  })
+  (List.reverse(rev), st_end)
+}
+
+fn rewrite_cases(
+  types: Table[Int, Ty],
+  subst: Table[String, Ty],
+  st: MonoState,
+  cases: List[Case],
+) -> (List[Case], MonoState) {
+  (rev, st_end) = List.fold(cases, from: ([], st), f: |(acc, s), c| {
+    (ng, s1) = c.guard match {
+      Some(g) -> {
+        (g1, s0) = rewrite(types, subst, s, g)
+        (Some(g1), s0)
+      }
+      None -> (None, s)
+    }
+    (nb, s2) = rewrite(types, subst, s1, c.body)
+    ([Case(c.pattern, ng, nb), ..acc], s2)
+  })
+  (List.reverse(rev), st_end)
+}
+
+fn rewrite(
+  types: Table[Int, Ty],
+  subst: Table[String, Ty],
+  st: MonoState,
+  e: Core,
+) -> (Core, MonoState) {
+  e match {
+    CallFn(name:, type_args:, args:, can_fail:) -> {
+      (nargs, st1) = rewrite_list(types, subst, st, args)
+      if Table.contains(st1.sensitive, name) {
+        cargs = List.map(type_args, |t| finalize_ty(types, subst, t))
+        (mangled, st2) = enqueue_spec(st1, name, cargs)
+        (CallFn(mangled, [], nargs, can_fail), st2)
+      } else {
+        (CallFn(name, [], nargs, can_fail), st1)
+      }
+    }
+    FnValue(name:, type_args:) -> {
+      if Table.contains(st.sensitive, name) {
+        cargs = List.map(type_args, |t| finalize_ty(types, subst, t))
+        (mangled, st1) = enqueue_spec(st, name, cargs)
+        (FnValue(mangled, []), st1)
+      } else {
+        (FnValue(name, []), st)
+      }
+    }
+    Compare(op:, ty:, left:, right:) -> {
+      (nl, st1) = rewrite(types, subst, st, left)
+      (nr, st2) = rewrite(types, subst, st1, right)
+      (Compare(op, finalize_ty(types, subst, ty), nl, nr), st2)
+    }
+    ShowOf(mode, ty, a) -> {
+      (na, st1) = rewrite(types, subst, st, a)
+      (ShowOf(mode, finalize_ty(types, subst, ty), na), st1)
+    }
+    Prim(op, args) -> {
+      (nargs, st1) = rewrite_list(types, subst, st, args)
+      (Prim(op, nargs), st1)
+    }
+    Apply(f, args) -> {
+      (nf, st1) = rewrite(types, subst, st, f)
+      (nargs, st2) = rewrite_list(types, subst, st1, args)
+      (Apply(nf, nargs), st2)
+    }
+    Make(sh, args) -> {
+      (nargs, st1) = rewrite_list(types, subst, st, args)
+      (Make(sh, nargs), st1)
+    }
+    Part(r, i) -> {
+      (nr, st1) = rewrite(types, subst, st, r)
+      (Part(nr, i), st1)
+    }
+    Let(id, a, b) -> {
+      (na, st1) = rewrite(types, subst, st, a)
+      (nb, st2) = rewrite(types, subst, st1, b)
+      (Let(id, na, nb), st2)
+    }
+    Seq(a, b) -> {
+      (na, st1) = rewrite(types, subst, st, a)
+      (nb, st2) = rewrite(types, subst, st1, b)
+      (Seq(na, nb), st2)
+    }
+    Branch(c, y, n) -> {
+      (nc, st1) = rewrite(types, subst, st, c)
+      (ny, st2) = rewrite(types, subst, st1, y)
+      (nn, st3) = rewrite(types, subst, st2, n)
+      (Branch(nc, ny, nn), st3)
+    }
+    Select(id, cases) -> {
+      (nc, st1) = rewrite_cases(types, subst, st, cases)
+      (Select(id, nc), st1)
+    }
+    Closure(own:, params:, body:) -> {
+      (nb, st1) = rewrite(types, subst, st, body)
+      (Closure(own, params, nb), st1)
+    }
+    Repeat(label:, inits:, body:) -> {
+      (nrev, st1) = List.fold(inits, from: ([], st), f: |(acc, s), (i, a)| {
+        (na, s1) = rewrite(types, subst, s, a)
+        ([(i, na), ..acc], s1)
+      })
+      (nb, st2) = rewrite(types, subst, st1, body)
+      (Repeat(label, List.reverse(nrev), nb), st2)
+    }
+    Again(label:, args:) -> {
+      (nargs, st1) = rewrite_list(types, subst, st, args)
+      (Again(label, nargs), st1)
+    }
+    Join(parts) -> {
+      (np, st1) = rewrite_list(types, subst, st, parts)
+      (Join(np), st1)
+    }
+    Raise(a) -> {
+      (na, st1) = rewrite(types, subst, st, a)
+      (Raise(na), st1)
+    }
+    Rescue(body:, caught:, cases:) -> {
+      (nb, st1) = rewrite(types, subst, st, body)
+      (nc, st2) = rewrite_cases(types, subst, st1, cases)
+      (Rescue(nb, caught, nc), st2)
+    }
+    _ -> (e, st)
+  }
+}

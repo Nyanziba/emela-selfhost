@@ -1,0 +1,658 @@
+# Lowers `ShowOf` (Show / inspect / dbg), Float/UInt/compound `Compare`, and `Main.main`
+# uncaught error handling into pure Core IR shared across all 5 targets.
+
+import Core.{
+  Again,
+  Any,
+  Apply,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Con,
+  Core,
+  CoreFn,
+  Fun,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Part,
+  Pat,
+  Prim,
+  Program,
+  Raise,
+  Repeat,
+  Rescue,
+  Select,
+  Seq,
+  Shape,
+  ShowOf,
+  Str,
+  Tagged,
+  Ty,
+}
+import Infer.{assign, replace}
+import Mono.{type_key}
+import Scope.{CtorInfo, Globals, INT, TypeInfo, cons_shape, nil_shape}
+import Syntax.{ErrorKind}
+import Table.{Table}
+
+type LowerState(
+  globals: Globals,
+  helpers: Table[String, CoreFn],
+  started: Table[String, Bool],
+  next_id: Int,
+)
+
+fn fresh_id(st: LowerState) -> (Int, LowerState) {
+  (st.next_id, LowerState(next_id: st.next_id + 1, ..st))
+}
+
+pub fn lower(g: Globals, program: Program) -> Program {
+  st0 = LowerState(g, program.functions, Table.empty(), 100000)
+  fns = Table.values(program.functions)
+  st1 = List.fold(fns, from: st0, f: |st, f| {
+    (body, st2) = lower_expr(st, f.body)
+    nf = CoreFn(f.name, [], f.params, body, f.can_fail, Table.empty())
+    LowerState(helpers: Table.insert(st2.helpers, f.name, nf), ..st2)
+  })
+  consts = Table.values(program.consts)
+  (consts_tab, st2) = List.fold(consts, from: (Table.empty(), st1), f: |(ct, st), c| {
+    (body, st_n) = lower_expr(st, c.body)
+    nc = CoreFn(c.name, [], c.params, body, False, Table.empty())
+    (Table.insert(ct, c.name, nc), st_n)
+  })
+  # Wrap Main.main if it can fail so uncaught errors print `error: <shown>\n` and exit 1.
+  st3 = Table.get(st2.helpers, "Main.main") match {
+    Some(main_fn) where main_fn.can_fail -> wrap_main_fails(st2, main_fn)
+    _                                    -> st2
+  }
+  Program(st3.helpers, consts_tab)
+}
+
+fn wrap_main_fails(st: LowerState, main_fn: CoreFn) -> LowerState {
+  (caught, st) = fresh_id(st)
+  error_types = List.filter(Table.values(st.globals.types), |t| t.kind == ErrorKind)
+  (cases_rev, st) = List.fold(error_types, from: ([], st), f: |(acc, s), info| {
+    info.constructors match {
+      [ctor] -> {
+        has_show = List.any(info.derives, |d| d == "Show")
+        (shown, s1) = if has_show {
+          lower_show_val(s, False, Con(info.name, []), Local(caught))
+        } else {
+          (Str(Scope.last_segment(info.name)), s)
+        }
+        wilds = List.map(ctor.fields, |_| Any)
+        body = Seq(
+          Prim("Std.Process.write", [Num(2), Join([Str("error: "), shown, Str("\n")])]),
+          Prim("Prelude.exit", [Num(1)]),
+        )
+        ([Case(Tagged(ctor.shape, wilds), None, body), ..acc], s1)
+      }
+      _ -> (acc, s)
+    }
+  })
+  wrapped = Rescue(main_fn.body, caught, List.reverse(cases_rev))
+  nf = CoreFn(main_fn.name, [], main_fn.params, wrapped, False, Table.empty())
+  LowerState(helpers: Table.insert(st.helpers, main_fn.name, nf), ..st)
+}
+
+# ---- Show / Inspect / Dbg lowering ----
+
+fn lower_show_val(st: LowerState, nested: Bool, ty: Ty, val: Core) -> (Core, LowerState) {
+  ty match {
+    Con("Int.Int", [])       -> (CallFn("Int.to_string", [], [val], False), st)
+    Con("Int64.Int64", [])   -> (CallFn("Int64.to_string", [], [val], False), st)
+    Con("UInt.UInt", [])     -> (CallFn("UInt.to_string", [], [val], False), st)
+    Con("UInt64.UInt64", []) -> (CallFn("UInt64.to_string", [], [val], False), st)
+    Con("UInt8.UInt8", [])   -> (CallFn("UInt8.to_string", [], [val], False), st)
+    Con("Float.Float", [])   -> (CallFn("Float.to_string", [], [val], False), st)
+    Con("Bool.Bool", [])     -> (CallFn("Bool.to_string", [], [val], False), st)
+    Con("String.String", []) -> if nested {
+      (CallFn("String.quote", [], [val], False), st)
+    } else {
+      (val, st)
+    }
+    Con("()", []) -> (Seq(val, Str("()")), st)
+    Con("()", ts) -> {
+      (tid, st) = fresh_id(st)
+      (parts_rev, st) = List.fold(List.enumerate(ts), from: ([Str("(")], st), f: |(acc, s), (i, t)| {
+        acc1 = if i > 0 { [Str(", "), ..acc] } else { acc }
+        (part, s1) = lower_show_val(s, True, t, Part(Local(tid), i))
+        ([part, ..acc1], s1)
+      })
+      (Let(tid, val, Join(List.reverse([Str(")"), ..parts_rev]))), st)
+    }
+    Fun(_, _) -> (Seq(val, Str("<fn>")), st)
+    Con("Std.Bytes.Bytes", []) -> (
+      Join([Str("Bytes.hex(\""), CallFn("Std.Bytes.to_hex", [], [val], False), Str("\")")]),
+      st,
+    )
+    Con("Std.Array.Array", [elem]) -> {
+      as_list = CallFn("Std.Array.to_list", [], [val], False)
+      (list_str, st1) = lower_show_val(st, True, Con("List.List", [elem]), as_list)
+      (Join([Str("Array.from_list("), list_str, Str(")")]), st1)
+    }
+    Con("List.List", [elem]) -> {
+      (fname, st1) = ensure_show_list(st, elem)
+      (CallFn(fname, [], [val], False), st1)
+    }
+    Con(name, args) -> {
+      Table.get(st.globals.types, name) match {
+        Some(info) -> {
+          (fname, st1) = ensure_show_data(st, info, args)
+          (CallFn(fname, [], [val], False), st1)
+        }
+        None -> (Seq(val, Str("<value>")), st)
+      }
+    }
+    _ -> (Seq(val, Str("<value>")), st)
+  }
+}
+
+fn ensure_show_list(st: LowerState, elem: Ty) -> (String, LowerState) {
+  fname = "$show$List[#{type_key(elem)}]"
+  if Table.contains(st.started, fname) {
+    (fname, st)
+  } else {
+    st1 = LowerState(started: Table.insert(st.started, fname, True), ..st)
+    # Tail-recursive loop collecting reversed string parts, then reverse + concat.
+    # params: [0 = xs]; loop 0 (cur=1, acc=2, first=3)
+    (elem_str, st2) = lower_show_val(st1, True, elem, Local(4))
+    next_acc = Branch(
+      Local(3),
+      Make(cons_shape(), [elem_str, Local(2)]),
+      Make(cons_shape(), [elem_str, Make(cons_shape(), [Str(", "), Local(2)])]),
+    )
+    done_parts = CallFn(
+      "List.reverse",
+      [],
+      [Make(cons_shape(), [Str("]"), Local(2)])],
+      False,
+    )
+    body = Repeat(
+      0,
+      [(1, Local(0)), (2, Make(cons_shape(), [Str("["), Num(0)])), (3, Num(1))],
+      Select(
+        1,
+        [
+          Case(Tagged(nil_shape(), []), None, Prim("String.concat", [done_parts])),
+          Case(
+            Tagged(cons_shape(), [Bound(4), Bound(5)]),
+            None,
+            Again(0, [Local(5), next_acc, Num(0)]),
+          ),
+        ],
+      ),
+    )
+    cfn = CoreFn(fname, [], [0], body, False, Table.empty())
+    (fname, LowerState(helpers: Table.insert(st2.helpers, fname, cfn), ..st2))
+  }
+}
+
+fn ensure_show_data(st: LowerState, info: TypeInfo, args: List[Ty]) -> (String, LowerState) {
+  fname = "$show$#{type_key(Con(info.name, args))}"
+  if Table.contains(st.started, fname) {
+    (fname, st)
+  } else {
+    st1 = LowerState(started: Table.insert(st.started, fname, True), ..st)
+    given = assign(info.params, args)
+    (cases_rev, st2) = List.fold(info.constructors, from: ([], st1), f: |(acc, s), ctor| {
+      short = Scope.last_segment(ctor.name)
+      (pats, body, s1) = if List.is_empty(ctor.fields) {
+        ([], Str(short), s)
+      } else {
+        (pats_rev, parts_rev, s2) = List.fold(
+          List.enumerate(ctor.fields),
+          from: ([], [Str("#{short}(")], s),
+          f: |(pacc, sacc, s0), (i, (label, fty))| {
+            (fid, s_id) = fresh_id(s0)
+            sacc1 = if i > 0 { [Str(", "), ..sacc] } else { sacc }
+            sacc2 = if label != "" { [Str("#{label}: "), ..sacc1] } else { sacc1 }
+            (fstr, s_f) = lower_show_val(s_id, True, replace(given, fty), Local(fid))
+            ([Bound(fid), ..pacc], [fstr, ..sacc2], s_f)
+          },
+        )
+        (List.reverse(pats_rev), Join(List.reverse([Str(")"), ..parts_rev])), s2)
+      }
+      ([Case(Tagged(ctor.shape, pats), None, body), ..acc], s1)
+    })
+    body = Select(0, List.reverse(cases_rev))
+    cfn = CoreFn(fname, [], [0], body, False, Table.empty())
+    (fname, LowerState(helpers: Table.insert(st2.helpers, fname, cfn), ..st2))
+  }
+}
+
+# ---- Float / UInt compound equality and ordering ----
+
+fn needs_special_cmp(g: Globals, visited: Table[String, Bool], ty: Ty) -> Bool {
+  ty match {
+    Con("Float.Float", []) -> True
+    Con("UInt.UInt", [])   -> True
+    Con("()", ts)          -> List.any(ts, |t| needs_special_cmp(g, visited, t))
+    Con("Std.Array.Array", [elem]) -> needs_special_cmp(g, visited, elem)
+    Con(name, args) -> {
+      if List.any(args, |t| needs_special_cmp(g, visited, t)) {
+        True
+      } else if Table.contains(visited, name) {
+        False
+      } else {
+        visited1 = Table.insert(visited, name, True)
+        Table.get(g.types, name) match {
+          Some(info) -> List.any(info.constructors, |c| {
+            List.any(c.fields, |(_, fty)| needs_special_cmp(g, visited1, fty))
+          })
+          None -> False
+        }
+      }
+    }
+    _ -> False
+  }
+}
+
+fn lower_compare(st: LowerState, op: String, ty: Ty, l: Core, r: Core) -> (Core, LowerState) {
+  ty match {
+    Con("Float.Float", []) -> if op == "ord" {
+      (CallFn("Float.compare", [], [l, r], False), st)
+    } else {
+      (Prim("Float.#{op}", [l, r]), st)
+    }
+    Con("UInt.UInt", []) -> if op == "==" || op == "!=" {
+      (Compare(op, INT, l, r), st)
+    } else {
+      (Prim("UInt.#{op}", [l, r]), st)
+    }
+    _ -> if needs_special_cmp(st.globals, Table.empty(), ty) {
+      if op == "==" || op == "!=" {
+        (eq_fn, st1) = ensure_eq(st, ty)
+        call = CallFn(eq_fn, [], [l, r], False)
+        (if op == "==" { call } else { Prim("not", [call]) }, st1)
+      } else {
+        (cmp_fn, st1) = ensure_cmp(st, ty)
+        call = CallFn(cmp_fn, [], [l, r], False)
+        res = op match {
+          "ord" -> call
+          "<"   -> Compare("==", INT, call, Num(0))
+          "<="  -> Compare("!=", INT, call, Num(2))
+          ">"   -> Compare("==", INT, call, Num(2))
+          ">="  -> Compare("!=", INT, call, Num(0))
+          _     -> call
+        }
+        (res, st1)
+      }
+    } else if op == "ord" {
+      (Prim("Ord.compare", [l, r]), st)
+    } else {
+      (Compare(op, ty, l, r), st)
+    }
+  }
+}
+
+fn ensure_eq(st: LowerState, ty: Ty) -> (String, LowerState) {
+  fname = "$eq$#{type_key(ty)}"
+  if Table.contains(st.started, fname) {
+    (fname, st)
+  } else {
+    st1 = LowerState(started: Table.insert(st.started, fname, True), ..st)
+    (body, st2) = build_eq_body(st1, ty)
+    cfn = CoreFn(fname, [], [0, 1], body, False, Table.empty())
+    (fname, LowerState(helpers: Table.insert(st2.helpers, fname, cfn), ..st2))
+  }
+}
+
+fn build_eq_body(st: LowerState, ty: Ty) -> (Core, LowerState) {
+  ty match {
+    Con("()", ts) -> {
+      List.fold(List.enumerate(ts), from: (Num(1), st), f: |(acc, s), (i, t)| {
+        (eq_i, s1) = lower_compare(s, "==", t, Part(Local(0), i), Part(Local(1), i))
+        (Branch(acc, eq_i, Num(0)), s1)
+      })
+    }
+    Con("Std.Array.Array", [elem]) -> {
+      l0 = CallFn("Std.Array.to_list", [], [Local(0)], False)
+      l1 = CallFn("Std.Array.to_list", [], [Local(1)], False)
+      lower_compare(st, "==", Con("List.List", [elem]), l0, l1)
+    }
+    Con("List.List", [elem]) -> {
+      (eq_head, st1) = lower_compare(st, "==", elem, Local(4), Local(6))
+      body = Repeat(
+        0,
+        [(2, Local(0)), (3, Local(1))],
+        Select(
+          2,
+          [
+            Case(
+              Tagged(nil_shape(), []),
+              None,
+              Select(
+                3,
+                [
+                  Case(Tagged(nil_shape(), []), None, Num(1)),
+                  Case(Any, None, Num(0)),
+                ],
+              ),
+            ),
+            Case(
+              Tagged(cons_shape(), [Bound(4), Bound(5)]),
+              None,
+              Select(
+                3,
+                [
+                  Case(
+                    Tagged(cons_shape(), [Bound(6), Bound(7)]),
+                    None,
+                    Branch(eq_head, Again(0, [Local(5), Local(7)]), Num(0)),
+                  ),
+                  Case(Any, None, Num(0)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      )
+      (body, st1)
+    }
+    Con(name, args) -> Table.get(st.globals.types, name) match {
+      Some(info) -> {
+        given = assign(info.params, args)
+        (cases_rev, st1) = List.fold(info.constructors, from: ([], st), f: |(acc, s), ctor| {
+          (apats, bpats, pairs, s1) = ctor_field_pairs(s, ctor, given)
+          (fields_eq, s2) = List.fold(pairs, from: (Num(1), s1), f: |(eq_acc, s0), (fty, a_id, b_id)| {
+            (e1, s_n) = lower_compare(s0, "==", fty, Local(a_id), Local(b_id))
+            (Branch(eq_acc, e1, Num(0)), s_n)
+          })
+          inner = Select(
+            1,
+            [Case(Tagged(ctor.shape, bpats), None, fields_eq), Case(Any, None, Num(0))],
+          )
+          ([Case(Tagged(ctor.shape, apats), None, inner), ..acc], s2)
+        })
+        (Select(0, List.reverse(cases_rev)), st1)
+      }
+      None -> (Compare("==", ty, Local(0), Local(1)), st)
+    }
+    _ -> lower_compare(st, "==", ty, Local(0), Local(1))
+  }
+}
+
+fn ensure_cmp(st: LowerState, ty: Ty) -> (String, LowerState) {
+  fname = "$cmp$#{type_key(ty)}"
+  if Table.contains(st.started, fname) {
+    (fname, st)
+  } else {
+    st1 = LowerState(started: Table.insert(st.started, fname, True), ..st)
+    (body, st2) = build_cmp_body(st1, ty)
+    cfn = CoreFn(fname, [], [0, 1], body, False, Table.empty())
+    (fname, LowerState(helpers: Table.insert(st2.helpers, fname, cfn), ..st2))
+  }
+}
+
+fn build_cmp_body(st: LowerState, ty: Ty) -> (Core, LowerState) {
+  ty match {
+    Con("()", ts) -> {
+      List.fold(List.reverse(List.enumerate(ts)), from: (Num(1), st), f: |(rest_cmp, s), (i, t)| {
+        (ord_i, s1) = lower_compare(s, "ord", t, Part(Local(0), i), Part(Local(1), i))
+        (cid, s2) = fresh_id(s1)
+        (Let(cid, ord_i, Branch(Compare("==", INT, Local(cid), Num(1)), rest_cmp, Local(cid))), s2)
+      })
+    }
+    Con("Std.Array.Array", [elem]) -> {
+      l0 = CallFn("Std.Array.to_list", [], [Local(0)], False)
+      l1 = CallFn("Std.Array.to_list", [], [Local(1)], False)
+      lower_compare(st, "ord", Con("List.List", [elem]), l0, l1)
+    }
+    Con("List.List", [elem]) -> {
+      (ord_head, st1) = lower_compare(st, "ord", elem, Local(4), Local(6))
+      body = Repeat(
+        0,
+        [(2, Local(0)), (3, Local(1))],
+        Select(
+          2,
+          [
+            Case(
+              Tagged(nil_shape(), []),
+              None,
+              Select(
+                3,
+                [
+                  Case(Tagged(nil_shape(), []), None, Num(1)),
+                  Case(Any, None, Num(0)),
+                ],
+              ),
+            ),
+            Case(
+              Tagged(cons_shape(), [Bound(4), Bound(5)]),
+              None,
+              Select(
+                3,
+                [
+                  Case(Tagged(nil_shape(), []), None, Num(2)),
+                  Case(
+                    Tagged(cons_shape(), [Bound(6), Bound(7)]),
+                    None,
+                    Let(
+                      8,
+                      ord_head,
+                      Branch(
+                        Compare("==", INT, Local(8), Num(1)),
+                        Again(0, [Local(5), Local(7)]),
+                        Local(8),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      )
+      (body, st1)
+    }
+    Con(name, args) -> Table.get(st.globals.types, name) match {
+      Some(info) -> {
+        given = assign(info.params, args)
+        ctors = List.enumerate(info.constructors)
+        (cases_rev, st1) = List.fold(ctors, from: ([], st), f: |(acc, s), (ai, actor)| {
+          (apats, _, _, s0) = ctor_field_pairs(s, actor, given)
+          (inner_rev, s1) = List.fold(ctors, from: ([], s0), f: |(iacc, si), (bi, bctor)| {
+            if ai < bi {
+              wilds = List.map(bctor.fields, |_| Any)
+              ([Case(Tagged(bctor.shape, wilds), None, Num(0)), ..iacc], si)
+            } else if ai > bi {
+              wilds = List.map(bctor.fields, |_| Any)
+              ([Case(Tagged(bctor.shape, wilds), None, Num(2)), ..iacc], si)
+            } else {
+              (bpats, pairs, sj) = pair_with_existing(si, apats, actor, given)
+              (fields_cmp, sk) = List.fold(
+                List.reverse(pairs),
+                from: (Num(1), sj),
+                f: |(rest_c, sc), (fty, a_id, b_id)| {
+                  (ord_f, sc1) = lower_compare(sc, "ord", fty, Local(a_id), Local(b_id))
+                  (cid, sc2) = fresh_id(sc1)
+                  (
+                    Let(
+                      cid,
+                      ord_f,
+                      Branch(Compare("==", INT, Local(cid), Num(1)), rest_c, Local(cid)),
+                    ),
+                    sc2,
+                  )
+                },
+              )
+              ([Case(Tagged(bctor.shape, bpats), None, fields_cmp), ..iacc], sk)
+            }
+          })
+          ([Case(Tagged(actor.shape, apats), None, Select(1, List.reverse(inner_rev))), ..acc], s1)
+        })
+        (Select(0, List.reverse(cases_rev)), st1)
+      }
+      None -> (Prim("Ord.compare", [Local(0), Local(1)]), st)
+    }
+    _ -> lower_compare(st, "ord", ty, Local(0), Local(1))
+  }
+}
+
+fn ctor_field_pairs(
+  st: LowerState,
+  ctor: CtorInfo,
+  given: Table[String, Ty],
+) -> (List[Pat], List[Pat], List[(Ty, Int, Int)], LowerState) {
+  (ap_rev, bp_rev, pairs_rev, st_end) = List.fold(
+    ctor.fields,
+    from: ([], [], [], st),
+    f: |(ap, bp, ps, s), (_, fty)| {
+      (aid, s1) = fresh_id(s)
+      (bid, s2) = fresh_id(s1)
+      ([Bound(aid), ..ap], [Bound(bid), ..bp], [(replace(given, fty), aid, bid), ..ps], s2)
+    },
+  )
+  (List.reverse(ap_rev), List.reverse(bp_rev), List.reverse(pairs_rev), st_end)
+}
+
+fn pair_with_existing(
+  st: LowerState,
+  apats: List[Pat],
+  ctor: CtorInfo,
+  given: Table[String, Ty],
+) -> (List[Pat], List[(Ty, Int, Int)], LowerState) {
+  (bp_rev, pairs_rev, st_end) = List.fold(
+    List.zip(apats, ctor.fields),
+    from: ([], [], st),
+    f: |(bp, ps, s), (apat, (_, fty))| {
+      aid = apat match {
+        Bound(id) -> id
+        _         -> 0
+      }
+      (bid, s1) = fresh_id(s)
+      ([Bound(bid), ..bp], [(replace(given, fty), aid, bid), ..ps], s1)
+    },
+  )
+  (List.reverse(bp_rev), List.reverse(pairs_rev), st_end)
+}
+
+# ---- Recursive expression lowering ----
+
+fn lower_list(st: LowerState, es: List[Core]) -> (List[Core], LowerState) {
+  (rev, st_end) = List.fold(es, from: ([], st), f: |(acc, s), x| {
+    (nx, s1) = lower_expr(s, x)
+    ([nx, ..acc], s1)
+  })
+  (List.reverse(rev), st_end)
+}
+
+fn lower_cases(st: LowerState, cases: List[Case]) -> (List[Case], LowerState) {
+  (rev, st_end) = List.fold(cases, from: ([], st), f: |(acc, s), c| {
+    (ng, s1) = c.guard match {
+      Some(g) -> {
+        (g1, s0) = lower_expr(s, g)
+        (Some(g1), s0)
+      }
+      None -> (None, s)
+    }
+    (nb, s2) = lower_expr(s1, c.body)
+    ([Case(c.pattern, ng, nb), ..acc], s2)
+  })
+  (List.reverse(rev), st_end)
+}
+
+fn lower_expr(st: LowerState, e: Core) -> (Core, LowerState) {
+  e match {
+    ShowOf(mode, ty, a) -> {
+      (na, st1) = lower_expr(st, a)
+      if mode == 2 {
+        (vid, st2) = fresh_id(st1)
+        (shown, st3) = lower_show_val(st2, True, ty, Local(vid))
+        (
+          Let(
+            vid,
+            na,
+            Seq(Prim("Std.Process.write", [Num(2), Join([shown, Str("\n")])]), Local(vid)),
+          ),
+          st3,
+        )
+      } else {
+        lower_show_val(st1, mode == 1, ty, na)
+      }
+    }
+    Compare(op:, ty:, left:, right:) -> {
+      (nl, st1) = lower_expr(st, left)
+      (nr, st2) = lower_expr(st1, right)
+      lower_compare(st2, op, ty, nl, nr)
+    }
+    CallFn(name:, type_args:, args:, can_fail:) -> {
+      (nargs, st1) = lower_list(st, args)
+      (CallFn(name, type_args, nargs, can_fail), st1)
+    }
+    Prim(op, args) -> {
+      (nargs, st1) = lower_list(st, args)
+      (Prim(op, nargs), st1)
+    }
+    Apply(f, args) -> {
+      (nf, st1) = lower_expr(st, f)
+      (nargs, st2) = lower_list(st1, args)
+      (Apply(nf, nargs), st2)
+    }
+    Make(sh, args) -> {
+      (nargs, st1) = lower_list(st, args)
+      (Make(sh, nargs), st1)
+    }
+    Part(r, i) -> {
+      (nr, st1) = lower_expr(st, r)
+      (Part(nr, i), st1)
+    }
+    Let(id, a, b) -> {
+      (na, st1) = lower_expr(st, a)
+      (nb, st2) = lower_expr(st1, b)
+      (Let(id, na, nb), st2)
+    }
+    Seq(a, b) -> {
+      (na, st1) = lower_expr(st, a)
+      (nb, st2) = lower_expr(st1, b)
+      (Seq(na, nb), st2)
+    }
+    Branch(c, y, n) -> {
+      (nc, st1) = lower_expr(st, c)
+      (ny, st2) = lower_expr(st1, y)
+      (nn, st3) = lower_expr(st2, n)
+      (Branch(nc, ny, nn), st3)
+    }
+    Select(id, cases) -> {
+      (nc, st1) = lower_cases(st, cases)
+      (Select(id, nc), st1)
+    }
+    Closure(own:, params:, body:) -> {
+      (nb, st1) = lower_expr(st, body)
+      (Closure(own, params, nb), st1)
+    }
+    Repeat(label:, inits:, body:) -> {
+      (nrev, st1) = List.fold(inits, from: ([], st), f: |(acc, s), (i, a)| {
+        (na, s1) = lower_expr(s, a)
+        ([(i, na), ..acc], s1)
+      })
+      (nb, st2) = lower_expr(st1, body)
+      (Repeat(label, List.reverse(nrev), nb), st2)
+    }
+    Again(label:, args:) -> {
+      (nargs, st1) = lower_list(st, args)
+      (Again(label, nargs), st1)
+    }
+    Join(parts) -> {
+      (np, st1) = lower_list(st, parts)
+      (Join(np), st1)
+    }
+    Raise(a) -> {
+      (na, st1) = lower_expr(st, a)
+      (Raise(na), st1)
+    }
+    Rescue(body:, caught:, cases:) -> {
+      (nb, st1) = lower_expr(st, body)
+      (nc, st2) = lower_cases(st1, cases)
+      (Rescue(nb, caught, nc), st2)
+    }
+    _ -> (e, st)
+  }
+}
