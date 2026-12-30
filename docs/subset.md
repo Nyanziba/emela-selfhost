@@ -11,21 +11,25 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
   to `-> ()`), `fails E1 | E2` (including on `main`), and optional `uses {}`. At most 8 parameters.
 - `type` (records) and `error` with named fields (with or without `derive Show`), and `enum`,
   where the fields may have no name. `derive`, `pub` and `opaque`.
-- `const`, with optional type annotation (inferred from arbitrary initializer expressions). Consts
-  are lazily evaluated and memoized on first access, support forward references, detect recursive
-  cycles, and report defects with `while evaluating const NAME: ...`.
-- Attributes: `@test`, `@intrinsic` (for `lib/`), `@doc(...)`, `@deprecated(...)`, `@internal`,
-  and stacked `@external(...)` declarations (supporting `@external(js, "console.log")` and
-  `@external(c, ..., "emela_test_print")` print hooks).
+- `const`, with optional type annotation (inferred and generalized for unannotated consts).
+  Consts are lazily evaluated and memoized on first access, support forward references, reject
+  unconditional dependency cycles at compile time (E2113), detect conditional recursive cycles at
+  run time, and report nested defects with `while evaluating const A: while evaluating const B: ...`.
+- Attributes: `@test` (0-parameter test functions with bodies; failing tests report failure and
+  exit 1), `@intrinsic` (for `lib/`), `@doc(...)`, `@deprecated(...)`, `@internal`, and stacked
+  `@external(...)` declarations (strictly validating `@external(js, "console.log")` and
+  `@external(c, ..., "emela_test_print")` print hooks with signature `fn(String) -> ()`).
 
 ## Expressions
 
 - Full numeric types with type-directed literals and operators (`+ - * / %`, unary `-`,
   comparisons): `Int` (32-bit signed), `Int64` (64-bit signed), `UInt` (32-bit unsigned),
   `UInt64` (64-bit unsigned), `UInt8` (8-bit unsigned), and `Float` (IEEE-754 binary64).
-  Integer literals support decimal, `0x` hex, `0b` binary, `0o` octal, underscores `_`, and values
-  up to `UInt64::MAX`. Float literals support decimal, scientific notation (`1e10`, `1.5e-3`), and
-  underscores (`1_000.5`).
+  Integer literals support decimal, `0x` hex, `0b` binary, underscores `_`, and values up to
+  `UInt64::MAX` (no octal; unary `-` is an operator so `-2147483648` is rejected in expressions
+  per spec 2.4). Float literals require a decimal point (`1.0e10`, `1.5e-3`, `1_000.5`). `Float`
+  derives `Eq` and `Show` (not `Ord`; `< <= > >=` work on concrete `Float` and `Float.compare`
+  provides total ordering).
 - `Bool`, `()`, tuples, lists and `[a, ..rest]`, `Option`, `Result`.
 - Strings with escapes and `#{ }` interpolation (using `Show`), and `"""` strings without escapes
   or interpolation.

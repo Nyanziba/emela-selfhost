@@ -1,5 +1,5 @@
-# Selective monomorphization of type-sensitive polymorphic functions (functions whose type
-# parameters flow into `Compare`, `ShowOf`, or another type-sensitive function).
+# Selective monomorphization of type-sensitive polymorphic functions and consts (definitions whose
+# type parameters flow into `Compare`, `ShowOf`, or another type-sensitive function or const).
 
 import Core.{
   Again,
@@ -14,6 +14,7 @@ import Core.{
   CoreFn,
   FnValue,
   Fun,
+  Global,
   Join,
   Let,
   Make,
@@ -34,14 +35,24 @@ import Infer.{assign, replace}
 import Scope.{UNIT}
 import Table.{Table}
 
-type SpecJob(orig: String, type_args: List[Ty], mangled: String)
+pub error MonoError(message: String)
+
+const MAX_TYPE_DEPTH = 24
+const MAX_SPECS_PER_DEF = 512
+
+type SpecJob(is_const: Bool, orig: String, type_args: List[Ty], mangled: String)
 
 type MonoState(
-  sensitive: Table[String, Bool],
+  sens_fns: Table[String, Bool],
+  sens_consts: Table[String, Bool],
   orig_fns: Table[String, CoreFn],
-  done: Table[String, CoreFn],
+  orig_consts: Table[String, CoreFn],
+  done_fns: Table[String, CoreFn],
+  done_consts: Table[String, CoreFn],
   queue: List[SpecJob],
   queued: Table[String, Bool],
+  counts: Table[String, Int],
+  err: Option[String],
 )
 
 ## Canonical string key for a concrete type.
@@ -58,6 +69,15 @@ pub fn type_key(ty: Ty) -> String {
 
 fn mangle(name: String, args: List[Ty]) -> String {
   "#{name}$#{List.join(List.map(args, type_key), "$")}"
+}
+
+fn type_depth(ty: Ty) -> Int {
+  ty match {
+    Con(_, []) -> 1
+    Con(_, ts) -> 1 + List.fold(ts, from: 0, f: |m, t| Int.max(m, type_depth(t)))
+    Fun(ps, r) -> 1 + List.fold(ps, from: type_depth(r), f: |m, t| Int.max(m, type_depth(t)))
+    Open(_)    -> 1
+  }
 }
 
 fn has_type_param(ty: Ty) -> Bool {
@@ -81,114 +101,194 @@ fn default_open(ty: Ty) -> Ty {
   }
 }
 
-fn expr_is_sensitive(types: Table[Int, Ty], sens: Table[String, Bool], e: Core) -> Bool {
+fn cases_are_sensitive(
+  types: Table[Int, Ty],
+  sens_fns: Table[String, Bool],
+  sens_consts: Table[String, Bool],
+  cases: List[Case],
+) -> Bool {
+  List.any(cases, |c| {
+    g = c.guard match {
+      Some(ge) -> expr_is_sensitive(types, sens_fns, sens_consts, ge)
+      None     -> False
+    }
+    g || expr_is_sensitive(types, sens_fns, sens_consts, c.body)
+  })
+}
+
+fn expr_is_sensitive(
+  types: Table[Int, Ty],
+  sens_fns: Table[String, Bool],
+  sens_consts: Table[String, Bool],
+  e: Core,
+) -> Bool {
   e match {
-    ShowOf(_, ty, a) -> has_type_param(resolve(types, ty)) || expr_is_sensitive(types, sens, a)
+    ShowOf(_, ty, a) -> {
+      has_type_param(resolve(types, ty)) || expr_is_sensitive(types, sens_fns, sens_consts, a)
+    }
     Compare(_, ty, l, r) -> (
       has_type_param(resolve(types, ty)) ||
-        expr_is_sensitive(types, sens, l) ||
-        expr_is_sensitive(types, sens, r)
+        expr_is_sensitive(types, sens_fns, sens_consts, l) ||
+        expr_is_sensitive(types, sens_fns, sens_consts, r)
     )
     CallFn(name:, type_args:, args:, ..) -> {
       call_sens = (
-        Table.contains(sens, name) &&
+        Table.contains(sens_fns, name) &&
           List.any(type_args, |t| has_type_param(resolve(types, t)))
       )
-      call_sens || List.any(args, |a| expr_is_sensitive(types, sens, a))
+      call_sens || List.any(args, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
     }
     FnValue(name:, type_args:) -> {
-      Table.contains(sens, name) && List.any(type_args, |t| has_type_param(resolve(types, t)))
+      Table.contains(sens_fns, name) && List.any(type_args, |t| has_type_param(resolve(types, t)))
     }
-    Prim(_, args)          -> List.any(args, |a| expr_is_sensitive(types, sens, a))
-    Apply(f, args)         -> expr_is_sensitive(types, sens, f) || List.any(args, |a| expr_is_sensitive(types, sens, a))
-    Make(_, args)          -> List.any(args, |a| expr_is_sensitive(types, sens, a))
-    Part(r, _)             -> expr_is_sensitive(types, sens, r)
-    Let(_, a, b)           -> expr_is_sensitive(types, sens, a) || expr_is_sensitive(types, sens, b)
-    Seq(a, b)              -> expr_is_sensitive(types, sens, a) || expr_is_sensitive(types, sens, b)
-    Branch(c, y, n)        -> (
-      expr_is_sensitive(types, sens, c) ||
-        expr_is_sensitive(types, sens, y) ||
-        expr_is_sensitive(types, sens, n)
+    Global(name:, type_args:) -> {
+      Table.contains(sens_consts, name) && List.any(type_args, |t| has_type_param(resolve(types, t)))
+    }
+    Prim(_, args) -> List.any(args, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
+    Apply(f, args) -> (
+      expr_is_sensitive(types, sens_fns, sens_consts, f) ||
+        List.any(args, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
     )
-    Select(_, cases) -> List.any(cases, |c| {
-      g = c.guard match {
-        Some(ge) -> expr_is_sensitive(types, sens, ge)
-        None     -> False
-      }
-      g || expr_is_sensitive(types, sens, c.body)
-    })
-    Closure(body:, ..)     -> expr_is_sensitive(types, sens, body)
+    Make(_, args) -> List.any(args, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
+    Part(r, _)    -> expr_is_sensitive(types, sens_fns, sens_consts, r)
+    Let(_, a, b)  -> (
+      expr_is_sensitive(types, sens_fns, sens_consts, a) ||
+        expr_is_sensitive(types, sens_fns, sens_consts, b)
+    )
+    Seq(a, b) -> (
+      expr_is_sensitive(types, sens_fns, sens_consts, a) ||
+        expr_is_sensitive(types, sens_fns, sens_consts, b)
+    )
+    Branch(c, y, n) -> (
+      expr_is_sensitive(types, sens_fns, sens_consts, c) ||
+        expr_is_sensitive(types, sens_fns, sens_consts, y) ||
+        expr_is_sensitive(types, sens_fns, sens_consts, n)
+    )
+    Select(_, cases)   -> cases_are_sensitive(types, sens_fns, sens_consts, cases)
+    Closure(body:, ..) -> expr_is_sensitive(types, sens_fns, sens_consts, body)
     Repeat(inits:, body:, ..) -> (
-      List.any(inits, |(_, a)| expr_is_sensitive(types, sens, a)) ||
-        expr_is_sensitive(types, sens, body)
+      List.any(inits, |(_, a)| expr_is_sensitive(types, sens_fns, sens_consts, a)) ||
+        expr_is_sensitive(types, sens_fns, sens_consts, body)
     )
-    Again(args:, ..)       -> List.any(args, |a| expr_is_sensitive(types, sens, a))
-    Join(parts)            -> List.any(parts, |a| expr_is_sensitive(types, sens, a))
-    Raise(a)               -> expr_is_sensitive(types, sens, a)
-    Rescue(body:, cases:, ..) -> {
-      expr_is_sensitive(types, sens, body) || List.any(cases, |c| expr_is_sensitive(types, sens, c.body))
-    }
+    Again(args:, ..) -> List.any(args, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
+    Join(parts)      -> List.any(parts, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
+    Raise(a)         -> expr_is_sensitive(types, sens_fns, sens_consts, a)
+    Rescue(body:, cases:, ..) -> (
+      expr_is_sensitive(types, sens_fns, sens_consts, body) ||
+        cases_are_sensitive(types, sens_fns, sens_consts, cases)
+    )
     _ -> False
   }
 }
 
-fn find_sensitive(fns: List[CoreFn]) -> Table[String, Bool] {
-  poly = List.filter(fns, |f| !List.is_empty(f.type_params))
-  loop go(sens: Table.empty()) {
-    (next_sens, changed) = List.fold(poly, from: (sens, False), f: |(s, ch), f| {
+fn find_sensitive(
+  fns: List[CoreFn],
+  consts: List[CoreFn],
+) -> (Table[String, Bool], Table[String, Bool]) {
+  poly_fns = List.filter(fns, |f| !List.is_empty(f.type_params))
+  poly_consts = List.filter(consts, |c| !List.is_empty(c.type_params))
+  loop go(sf: Table.empty(), sc: Table.empty()) {
+    (sf1, ch1) = List.fold(poly_fns, from: (sf, False), f: |(s, ch), f| {
       if Table.contains(s, f.name) {
         (s, ch)
-      } else if expr_is_sensitive(f.types, s, f.body) {
+      } else if expr_is_sensitive(f.types, s, sc, f.body) {
         (Table.insert(s, f.name, True), True)
       } else {
         (s, ch)
       }
     })
-    if changed { go(next_sens) } else { next_sens }
+    (sc1, ch2) = List.fold(poly_consts, from: (sc, ch1), f: |(s, ch), c| {
+      if Table.contains(s, c.name) {
+        (s, ch)
+      } else if expr_is_sensitive(c.types, sf1, s, c.body) {
+        (Table.insert(s, c.name, True), True)
+      } else {
+        (s, ch)
+      }
+    })
+    if ch2 { go(sf1, sc1) } else { (sf1, sc1) }
   }
 }
 
-pub fn specialize(program: Program) -> Program {
+pub fn specialize(program: Program) -> Program fails MonoError {
   all_fns = Table.values(program.functions)
-  sensitive = find_sensitive(all_fns)
-  st0 = MonoState(sensitive, program.functions, Table.empty(), [], Table.empty())
+  all_consts = Table.values(program.consts)
+  (sens_fns, sens_consts) = find_sensitive(all_fns, all_consts)
+  st0 = MonoState(
+    sens_fns,
+    sens_consts,
+    program.functions,
+    program.consts,
+    Table.empty(),
+    Table.empty(),
+    [],
+    Table.empty(),
+    Table.empty(),
+    None,
+  )
   # Rewrite all non-sensitive functions.
   st1 = List.fold(all_fns, from: st0, f: |st, f| {
-    if Table.contains(sensitive, f.name) {
+    if Table.contains(sens_fns, f.name) {
       st
     } else {
       (body, st2) = rewrite(f.types, Table.empty(), st, f.body)
       nf = CoreFn(f.name, [], f.params, body, f.can_fail, Table.empty())
-      MonoState(done: Table.insert(st2.done, f.name, nf), ..st2)
+      MonoState(done_fns: Table.insert(st2.done_fns, f.name, nf), ..st2)
     }
   })
-  # Rewrite all consts.
-  all_consts = Table.values(program.consts)
-  (consts_tab, st2) = List.fold(all_consts, from: (Table.empty(), st1), f: |(ct, st), c| {
-    (body, st_next) = rewrite(c.types, Table.empty(), st, c.body)
-    nc = CoreFn(c.name, [], c.params, body, False, Table.empty())
-    (Table.insert(ct, c.name, nc), st_next)
+  # Rewrite all non-sensitive consts.
+  st2 = List.fold(all_consts, from: st1, f: |st, c| {
+    if Table.contains(sens_consts, c.name) {
+      st
+    } else {
+      (body, st_next) = rewrite(c.types, Table.empty(), st, c.body)
+      nc = CoreFn(c.name, [], c.params, body, False, Table.empty())
+      MonoState(done_consts: Table.insert(st_next.done_consts, c.name, nc), ..st_next)
+    }
   })
   # Drain specialization queue.
   st_final = drain_queue(st2)
-  Program(st_final.done, consts_tab)
+  st_final.err match {
+    Some(msg) -> fail MonoError(msg)
+    None      -> Program(st_final.done_fns, st_final.done_consts)
+  }
 }
 
 fn drain_queue(st: MonoState) -> MonoState {
-  st.queue match {
-    [] -> st
-    [job, ..rest] -> {
-      st1 = MonoState(queue: rest, ..st)
-      if Table.contains(st1.done, job.mangled) {
-        drain_queue(st1)
-      } else {
-        Table.get(st1.orig_fns, job.orig) match {
-          None -> drain_queue(st1)
-          Some(f) -> {
-            subst = assign(f.type_params, job.type_args)
-            (body, st2) = rewrite(f.types, subst, st1, f.body)
-            nf = CoreFn(job.mangled, [], f.params, body, f.can_fail, Table.empty())
-            drain_queue(MonoState(done: Table.insert(st2.done, job.mangled, nf), ..st2))
+  if Option.is_some(st.err) {
+    st
+  } else {
+    st.queue match {
+      [] -> st
+      [job, ..rest] -> {
+        st1 = MonoState(queue: rest, ..st)
+        if job.is_const {
+          if Table.contains(st1.done_consts, job.mangled) {
+            drain_queue(st1)
+          } else {
+            Table.get(st1.orig_consts, job.orig) match {
+              None -> drain_queue(st1)
+              Some(c) -> {
+                subst = assign(c.type_params, job.type_args)
+                (body, st2) = rewrite(c.types, subst, st1, c.body)
+                nc = CoreFn(job.mangled, [], c.params, body, False, Table.empty())
+                drain_queue(
+                  MonoState(done_consts: Table.insert(st2.done_consts, job.mangled, nc), ..st2),
+                )
+              }
+            }
+          }
+        } else if Table.contains(st1.done_fns, job.mangled) {
+          drain_queue(st1)
+        } else {
+          Table.get(st1.orig_fns, job.orig) match {
+            None -> drain_queue(st1)
+            Some(f) -> {
+              subst = assign(f.type_params, job.type_args)
+              (body, st2) = rewrite(f.types, subst, st1, f.body)
+              nf = CoreFn(job.mangled, [], f.params, body, f.can_fail, Table.empty())
+              drain_queue(MonoState(done_fns: Table.insert(st2.done_fns, job.mangled, nf), ..st2))
+            }
           }
         }
       }
@@ -196,20 +296,36 @@ fn drain_queue(st: MonoState) -> MonoState {
   }
 }
 
-fn enqueue_spec(st: MonoState, name: String, cargs: List[Ty]) -> (String, MonoState) {
+fn enqueue_spec(
+  st: MonoState,
+  is_const: Bool,
+  name: String,
+  cargs: List[Ty],
+) -> (String, MonoState) {
   mangled = mangle(name, cargs)
-  if Table.contains(st.queued, mangled) {
+  qkey = if is_const { "C:#{mangled}" } else { "F:#{mangled}" }
+  if Option.is_some(st.err) || Table.contains(st.queued, qkey) {
     (mangled, st)
+  } else if List.any(cargs, |t| type_depth(t) > MAX_TYPE_DEPTH) {
+    msg = "polymorphic recursion / specialization depth limit exceeded for `#{Scope.last_segment(name)}`"
+    (mangled, MonoState(err: Some(msg), ..st))
   } else {
-    job = SpecJob(name, cargs, mangled)
-    (
-      mangled,
-      MonoState(
-        queue: [job, ..st.queue],
-        queued: Table.insert(st.queued, mangled, True),
-        ..st,
-      ),
-    )
+    cnt = (Table.get(st.counts, name) |> Option.or(0)) + 1
+    if cnt > MAX_SPECS_PER_DEF {
+      msg = "monomorphization limit exceeded for `#{Scope.last_segment(name)}`"
+      (mangled, MonoState(err: Some(msg), ..st))
+    } else {
+      job = SpecJob(is_const, name, cargs, mangled)
+      (
+        mangled,
+        MonoState(
+          queue: [job, ..st.queue],
+          queued: Table.insert(st.queued, qkey, True),
+          counts: Table.insert(st.counts, name, cnt),
+          ..st,
+        ),
+      )
+    }
   }
 }
 
@@ -255,21 +371,30 @@ fn rewrite(
   e match {
     CallFn(name:, type_args:, args:, can_fail:) -> {
       (nargs, st1) = rewrite_list(types, subst, st, args)
-      if Table.contains(st1.sensitive, name) {
+      if Table.contains(st1.sens_fns, name) {
         cargs = List.map(type_args, |t| finalize_ty(types, subst, t))
-        (mangled, st2) = enqueue_spec(st1, name, cargs)
+        (mangled, st2) = enqueue_spec(st1, False, name, cargs)
         (CallFn(mangled, [], nargs, can_fail), st2)
       } else {
         (CallFn(name, [], nargs, can_fail), st1)
       }
     }
     FnValue(name:, type_args:) -> {
-      if Table.contains(st.sensitive, name) {
+      if Table.contains(st.sens_fns, name) {
         cargs = List.map(type_args, |t| finalize_ty(types, subst, t))
-        (mangled, st1) = enqueue_spec(st, name, cargs)
+        (mangled, st1) = enqueue_spec(st, False, name, cargs)
         (FnValue(mangled, []), st1)
       } else {
         (FnValue(name, []), st)
+      }
+    }
+    Global(name:, type_args:) -> {
+      if Table.contains(st.sens_consts, name) {
+        cargs = List.map(type_args, |t| finalize_ty(types, subst, t))
+        (mangled, st1) = enqueue_spec(st, True, name, cargs)
+        (Global(mangled, []), st1)
+      } else {
+        (Global(name, []), st)
       }
     }
     Compare(op:, ty:, left:, right:) -> {

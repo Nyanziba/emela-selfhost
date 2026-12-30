@@ -33,6 +33,7 @@ import Core.{
   Part,
   Pat,
   Prim,
+  Program,
   Raise,
   Repeat,
   Rescue,
@@ -84,6 +85,7 @@ import Scope.{
   cons_shape,
   find_constructor,
   function_info,
+  int_literal_of,
   is_never,
   list_of,
   module_of,
@@ -108,6 +110,9 @@ import Syntax.{
   Constant,
   Constructor,
   ConstructorPattern,
+  Data,
+  DataDecl,
+  Decl,
   Do,
   ErrorKind,
   Escape,
@@ -137,6 +142,7 @@ import Syntax.{
   Tuple,
   TuplePattern,
   TypeExpr,
+  TypeParam,
   Update,
   Variable,
   Wildcard,
@@ -193,7 +199,61 @@ type CheckedConst(
   nums: List[NumDebt],
 )
 
-pub fn check_function(g: Globals, scope: Scope, f: Function) -> CoreFn fails CompileError {
+## Validates all `derive` clauses on data declarations in a module after all types are declared.
+pub fn validate_derives(g: Globals, module_name: String, decls: List[Decl]) -> ()
+  fails CompileError {
+  loop go(ds: decls) {
+    ds match {
+      [] -> ()
+      [DataDecl(d), ..rest] -> {
+        validate_one_derive(g, module_name, d)
+        go(rest)
+      }
+      [_, ..rest] -> go(rest)
+    }
+  }
+}
+
+fn validate_one_derive(g: Globals, module_name: String, d: Data) -> () fails CompileError {
+  qname = "#{module_name}.#{d.name}"
+  loop check_tr(trs: d.derives) {
+    trs match {
+      [] -> ()
+      [tr, ..more] -> {
+        if tr != "Eq" && tr != "Ord" && tr != "Show" {
+          fail CompileError(d.at, "cannot derive unknown trait `#{tr}`")
+        }
+        if tr == "Ord" && !List.any(d.derives, |x| x == "Eq") {
+          fail CompileError(d.at, "deriving `Ord` requires `Eq`")
+        }
+        bounds = List.fold(d.type_params, from: Table.empty(), f: |m, p| {
+          Table.insert(m, "'#{p.name}", [tr])
+        })
+        Table.get(g.types, qname) match {
+          Some(info) -> {
+            all_fields = List.flat_map(info.constructors, |c| c.fields)
+            bad = List.find(all_fields, |(_, fty)| {
+              !satisfies(Table.empty(), g.types, bounds, tr, fty)
+            })
+            bad match {
+              Some((_, fty)) -> {
+                fail CompileError(
+                  d.at,
+                  "cannot derive #{tr} for #{d.name}: #{Infer.show(fty)} does not satisfy #{tr}",
+                )
+              }
+              None -> ()
+            }
+          }
+          None -> ()
+        }
+        check_tr(more)
+      }
+    }
+  }
+}
+
+pub fn check_function(g: Globals, scope: Scope, f: Function) -> (CoreFn, Ty) fails CompileError {
   info = function_info(g, scope, f, [])
   names = List.map(f.type_params, |p| p.name)
   bounds = List.fold(f.type_params, from: Table.empty(), f: |m, p| {
@@ -204,7 +264,7 @@ pub fn check_function(g: Globals, scope: Scope, f: Function) -> CoreFn fails Com
   env = Env(Home(g, scope, names, bounds), Table.empty(), info.fails, catches_all, -1, [])
   (ids, env, st) = define_params(env, Infer.start(), info.params, [])
   body = f.body |> Option.or(Expr(Block([]), f.at))
-  (want, st) = if is_main && info.returns == UNIT {
+  (want, st) = if is_main && !info.has_return_annotation {
     (n, st1) = fresh(st)
     (Open(n), st1)
   } else {
@@ -216,16 +276,439 @@ pub fn check_function(g: Globals, scope: Scope, f: Function) -> CoreFn fails Com
   settle(env, st)
   resolved = resolve_nums(st.types, core)
   can_fail = !List.is_empty(info.fails) || (is_main && core_can_fail(resolved))
-  CoreFn(info.name, names, ids, resolved, can_fail, st.types)
+  final_ret = Core.resolve(st.types, want)
+  (CoreFn(info.name, names, ids, resolved, can_fail, st.types), final_ret)
 }
 
-## Typechecks and infers all consts together (supporting forward references between consts).
+## Computes strongly connected components in reverse topological order (dependencies before
+## dependents) using Kosaraju's algorithm.
+fn compute_sccs(nodes: List[String], edges: Table[String, List[String]]) -> List[List[String]] {
+  # Pass 1: DFS on G to compute finish order (post_rev has last-finished first).
+  (_, post_rev) = List.fold(nodes, from: (Table.empty(), []), f: |(vis, post), u| {
+    dfs_post(u, edges, vis, post)
+  })
+  # Build transpose graph G^T.
+  rev_edges = List.fold(nodes, from: Table.empty(), f: |m, u| {
+    nbrs = Table.get(edges, u) |> Option.or([])
+    List.fold(nbrs, from: m, f: |m1, v| {
+      cur = Table.get(m1, v) |> Option.or([])
+      Table.insert(m1, v, [u, ..cur])
+    })
+  })
+  # Pass 2: DFS on G^T in reverse finish order. Prepending each SCC puts sinks (deps) first.
+  (_, sccs) = List.fold(post_rev, from: (Table.empty(), []), f: |(vis, acc), u| {
+    if Table.contains(vis, u) {
+      (vis, acc)
+    } else {
+      (vis1, comp) = dfs_collect(u, rev_edges, vis, [])
+      (vis1, [comp, ..acc])
+    }
+  })
+  sccs
+}
+
+fn dfs_post(
+  u: String,
+  edges: Table[String, List[String]],
+  vis: Table[String, Bool],
+  post: List[String],
+) -> (Table[String, Bool], List[String]) {
+  if Table.contains(vis, u) {
+    (vis, post)
+  } else {
+    vis1 = Table.insert(vis, u, True)
+    nbrs = Table.get(edges, u) |> Option.or([])
+    (vis2, post2) = List.fold(nbrs, from: (vis1, post), f: |(v, p), w| {
+      dfs_post(w, edges, v, p)
+    })
+    (vis2, [u, ..post2])
+  }
+}
+
+fn dfs_collect(
+  u: String,
+  edges: Table[String, List[String]],
+  vis: Table[String, Bool],
+  comp: List[String],
+) -> (Table[String, Bool], List[String]) {
+  if Table.contains(vis, u) {
+    (vis, comp)
+  } else {
+    vis1 = Table.insert(vis, u, True)
+    nbrs = Table.get(edges, u) |> Option.or([])
+    List.fold(nbrs, from: (vis1, [u, ..comp]), f: |(v, c), w| {
+      dfs_collect(w, edges, v, c)
+    })
+  }
+}
+
+## Collects consts that are unconditionally evaluated when `e` is evaluated (E2113, spec 5.6).
+fn eager_const_refs(g: Globals, scope: Scope, e: Expr, acc: List[String]) -> List[String] {
+  e.node match {
+    Variable(name) -> {
+      q = qualify(scope, name) |> Option.or("")
+      if Table.contains(g.consts, q) { [q, ..acc] } else { acc }
+    }
+    Interpolate(parts) -> List.fold(parts, from: acc, f: |a, p| eager_const_refs(g, scope, p, a))
+    Call(callee, args) -> {
+      a1 = eager_const_refs(g, scope, callee, acc)
+      List.fold(args, from: a1, f: |a, arg| eager_const_refs(g, scope, arg.value, a))
+    }
+    Update(_, args, base) -> {
+      a1 = List.fold(args, from: acc, f: |a, arg| eager_const_refs(g, scope, arg.value, a))
+      eager_const_refs(g, scope, base, a1)
+    }
+    Method(recv, _, args) -> {
+      a1 = eager_const_refs(g, scope, recv, acc)
+      List.fold(args, from: a1, f: |a, arg| eager_const_refs(g, scope, arg.value, a))
+    }
+    Field(r, _) -> eager_const_refs(g, scope, r, acc)
+    Binary(op, l, r) -> {
+      a1 = eager_const_refs(g, scope, l, acc)
+      if op == "&&" || op == "||" { a1 } else { eager_const_refs(g, scope, r, a1) }
+    }
+    Negate(x)       -> eager_const_refs(g, scope, x, acc)
+    Not(x)          -> eager_const_refs(g, scope, x, acc)
+    If(cond, _, _)  -> eager_const_refs(g, scope, cond, acc)
+    Match(s, _)     -> eager_const_refs(g, scope, s, acc)
+    Escape(body, _) -> eager_const_refs(g, scope, body, acc)
+    Fail(x)         -> eager_const_refs(g, scope, x, acc)
+    Assert(x)       -> eager_const_refs(g, scope, x, acc)
+    Block(stmts) -> List.fold(stmts, from: acc, f: |a, stmt| {
+      stmt match {
+        Bind(_, _, rhs) -> eager_const_refs(g, scope, rhs, a)
+        Do(x)           -> eager_const_refs(g, scope, x, a)
+        _               -> a
+      }
+    })
+    Loop(_, args, body) -> {
+      a1 = List.fold(args, from: acc, f: |a, arg| eager_const_refs(g, scope, arg.value, a))
+      eager_const_refs(g, scope, body, a1)
+    }
+    Tuple(es) -> List.fold(es, from: acc, f: |a, x| eager_const_refs(g, scope, x, a))
+    ListOf(es, tail) -> {
+      a1 = List.fold(es, from: acc, f: |a, x| eager_const_refs(g, scope, x, a))
+      tail match {
+        Some(t) -> eager_const_refs(g, scope, t, a1)
+        None    -> a1
+      }
+    }
+    With(_, body) -> eager_const_refs(g, scope, body, acc)
+    _             -> acc
+  }
+}
+
+## Collects all consts referenced anywhere inside `e` (for SCC ordering of const type inference).
+fn all_const_refs(g: Globals, scope: Scope, e: Expr, acc: List[String]) -> List[String] {
+  e.node match {
+    Variable(name) -> {
+      q = qualify(scope, name) |> Option.or("")
+      if Table.contains(g.consts, q) { [q, ..acc] } else { acc }
+    }
+    Interpolate(parts) -> List.fold(parts, from: acc, f: |a, p| all_const_refs(g, scope, p, a))
+    Call(callee, args) -> {
+      a1 = all_const_refs(g, scope, callee, acc)
+      List.fold(args, from: a1, f: |a, arg| all_const_refs(g, scope, arg.value, a))
+    }
+    Update(_, args, base) -> {
+      a1 = List.fold(args, from: acc, f: |a, arg| all_const_refs(g, scope, arg.value, a))
+      all_const_refs(g, scope, base, a1)
+    }
+    Method(recv, _, args) -> {
+      a1 = all_const_refs(g, scope, recv, acc)
+      List.fold(args, from: a1, f: |a, arg| all_const_refs(g, scope, arg.value, a))
+    }
+    Field(r, _)      -> all_const_refs(g, scope, r, acc)
+    Binary(_, l, r)  -> all_const_refs(g, scope, r, all_const_refs(g, scope, l, acc))
+    Negate(x)        -> all_const_refs(g, scope, x, acc)
+    Not(x)           -> all_const_refs(g, scope, x, acc)
+    If(c, y, no) -> {
+      a1 = all_const_refs(g, scope, y, all_const_refs(g, scope, c, acc))
+      no match {
+        Some(n) -> all_const_refs(g, scope, n, a1)
+        None    -> a1
+      }
+    }
+    Match(s, arms) -> {
+      a1 = all_const_refs(g, scope, s, acc)
+      List.fold(arms, from: a1, f: |a, arm| {
+        a2 = pat_const_refs(g, scope, arm.pattern, a)
+        a3 = arm.guard match {
+          Some(ge) -> all_const_refs(g, scope, ge, a2)
+          None     -> a2
+        }
+        all_const_refs(g, scope, arm.body, a3)
+      })
+    }
+    Escape(body, arms) -> {
+      a1 = all_const_refs(g, scope, body, acc)
+      List.fold(arms, from: a1, f: |a, arm| {
+        a2 = pat_const_refs(g, scope, arm.pattern, a)
+        a3 = arm.guard match {
+          Some(ge) -> all_const_refs(g, scope, ge, a2)
+          None     -> a2
+        }
+        all_const_refs(g, scope, arm.body, a3)
+      })
+    }
+    Fail(x)   -> all_const_refs(g, scope, x, acc)
+    Assert(x) -> all_const_refs(g, scope, x, acc)
+    Block(stmts) -> List.fold(stmts, from: acc, f: |a, stmt| {
+      stmt match {
+        Bind(_, _, rhs) -> all_const_refs(g, scope, rhs, a)
+        Do(x)           -> all_const_refs(g, scope, x, a)
+        LocalFn(f) -> f.body match {
+          Some(b) -> all_const_refs(g, scope, b, a)
+          None    -> a
+        }
+        _ -> a
+      }
+    })
+    Lambda(_, body) -> all_const_refs(g, scope, body, acc)
+    Loop(_, args, body) -> {
+      a1 = List.fold(args, from: acc, f: |a, arg| all_const_refs(g, scope, arg.value, a))
+      all_const_refs(g, scope, body, a1)
+    }
+    Tuple(es) -> List.fold(es, from: acc, f: |a, x| all_const_refs(g, scope, x, a))
+    ListOf(es, tail) -> {
+      a1 = List.fold(es, from: acc, f: |a, x| all_const_refs(g, scope, x, a))
+      tail match {
+        Some(t) -> all_const_refs(g, scope, t, a1)
+        None    -> a1
+      }
+    }
+    With(_, body) -> all_const_refs(g, scope, body, acc)
+    _             -> acc
+  }
+}
+
+fn pat_const_refs(g: Globals, scope: Scope, p: Pattern, acc: List[String]) -> List[String] {
+  p match {
+    ConstPattern(name:, ..) -> {
+      q = qualify(scope, name) |> Option.or("")
+      if Table.contains(g.consts, q) { [q, ..acc] } else { acc }
+    }
+    ConstructorPattern(args:, ..) -> {
+      List.fold(args, from: acc, f: |a, (_, ap)| pat_const_refs(g, scope, ap, a))
+    }
+    TuplePattern(ps) -> List.fold(ps, from: acc, f: |a, ap| pat_const_refs(g, scope, ap, a))
+    ListPattern(ps, rest) -> {
+      a1 = List.fold(ps, from: acc, f: |a, ap| pat_const_refs(g, scope, ap, a))
+      rest match {
+        Some(r) -> pat_const_refs(g, scope, r, a1)
+        None    -> a1
+      }
+    }
+    _ -> acc
+  }
+}
+
+## Detects unconditional dependency cycles among consts at compile time (E2113).
+fn check_eager_const_cycles(
+  g: Globals,
+  items: List[ConstItem],
+  item_map: Table[String, ConstItem],
+) -> () fails ConstCompileError {
+  eager_edges = List.fold(items, from: Table.empty(), f: |m, ConstItem(scope, c)| {
+    q = "#{scope.module}.#{c.name}"
+    Table.insert(m, q, List.reverse(eager_const_refs(g, scope, c.value, [])))
+  })
+  names = List.map(items, |ConstItem(scope, c)| "#{scope.module}.#{c.name}")
+  _ = loop go(rest: names, state: Table.empty()) {
+    rest match {
+      [] -> state
+      [u, ..more] -> {
+        s = Table.get(state, u) |> Option.or(0)
+        if s == 0 {
+          st1 = dfs_eager_cycle(u, eager_edges, item_map, state, [])
+          go(more, st1)
+        } else {
+          go(more, state)
+        }
+      }
+    }
+  }
+  ()
+}
+
+fn dfs_eager_cycle(
+  u: String,
+  edges: Table[String, List[String]],
+  item_map: Table[String, ConstItem],
+  state: Table[String, Int],
+  path: List[String],
+) -> Table[String, Int] fails ConstCompileError {
+  st1 = Table.insert(state, u, 1)
+  path1 = [u, ..path]
+  nbrs = Table.get(edges, u) |> Option.or([])
+  st2 = loop visit(rest: nbrs, st: st1) {
+    rest match {
+      [] -> st
+      [v, ..more] -> {
+        vs = Table.get(st, v) |> Option.or(0)
+        if vs == 1 {
+          cyc = extract_cycle(v, path1, [v])
+          cyc_str = List.join(List.map(cyc, |n| "`#{Scope.last_segment(n)}`"), " -> ")
+          Table.get(item_map, v) match {
+            Some(ConstItem(scope, c)) -> {
+              fail ConstCompileError(scope.module, c.at, "constants refer to each other: #{cyc_str}")
+            }
+            None -> fail ConstCompileError("", 0, "constants refer to each other: #{cyc_str}")
+          }
+        } else if vs == 0 {
+          st_next = dfs_eager_cycle(v, edges, item_map, st, path1)
+          visit(more, st_next)
+        } else {
+          visit(more, st)
+        }
+      }
+    }
+  }
+  Table.insert(st2, u, 2)
+}
+
+fn extract_cycle(target: String, path: List[String], acc: List[String]) -> List[String] {
+  path match {
+    []          -> acc
+    [x, ..rest] -> if x == target { [x, ..acc] } else { extract_cycle(target, rest, [x, ..acc]) }
+  }
+}
+
+## Collects unique `Open(id)` variables in `ty` in order of first appearance.
+fn collect_open_vars(types: Table[Int, Ty], ty: Ty, acc: List[Int]) -> List[Int] {
+  head_of(types, ty) match {
+    Open(n) -> if List.any(acc, |x| x == n) { acc } else { [n, ..acc] }
+    Con(_, ts) -> List.fold(ts, from: acc, f: |a, t| collect_open_vars(types, t, a))
+    Fun(ps, r) -> {
+      a1 = List.fold(ps, from: acc, f: |a, t| collect_open_vars(types, t, a))
+      collect_open_vars(types, r, a1)
+    }
+  }
+}
+
+## Extracts trait bounds required on `Open(n)` variables for `ty` to satisfy `trait_name`.
+fn extract_open_bounds(
+  types: Table[Int, Ty],
+  infos: Table[String, TypeInfo],
+  trait_name: String,
+  ty: Ty,
+  acc: List[(Int, String)],
+) -> List[(Int, String)] {
+  need = if trait_name == "OrdOrFloat" { "Ord" } else { trait_name }
+  head_of(types, ty) match {
+    Open(n) -> [(n, need), ..acc]
+    Con("()", ts) -> List.fold(ts, from: acc, f: |a, t| {
+      extract_open_bounds(types, infos, need, t, a)
+    })
+    Con("Std.Map.Map", ts) -> if need == "Eq" || need == "Show" {
+      List.fold(ts, from: acc, f: |a, t| extract_open_bounds(types, infos, need, t, a))
+    } else {
+      acc
+    }
+    Con(name, ts) -> Table.get(infos, name) match {
+      Some(info) where List.any(info.derives, |t| t == need || (need == "Eq" && t == "Ord")) -> {
+        List.fold(ts, from: acc, f: |a, t| extract_open_bounds(types, infos, need, t, a))
+      }
+      _ -> acc
+    }
+    Fun(_, _) -> acc
+  }
+}
+
+fn patch_scc_globals(scc_opens: Table[String, List[Int]], e: Core) -> Core {
+  e match {
+    Global(name, []) -> Table.get(scc_opens, name) match {
+      Some(ids) -> Global(name, List.map(ids, Open))
+      None      -> e
+    }
+    CallFn(name:, type_args:, args:, can_fail:) -> {
+      CallFn(name, type_args, List.map(args, |a| patch_scc_globals(scc_opens, a)), can_fail)
+    }
+    Prim(op, args) -> Prim(op, List.map(args, |a| patch_scc_globals(scc_opens, a)))
+    Apply(f, args) -> {
+      Apply(patch_scc_globals(scc_opens, f), List.map(args, |a| patch_scc_globals(scc_opens, a)))
+    }
+    Make(sh, args) -> Make(sh, List.map(args, |a| patch_scc_globals(scc_opens, a)))
+    Part(r, i)     -> Part(patch_scc_globals(scc_opens, r), i)
+    Let(id, a, b)  -> Let(id, patch_scc_globals(scc_opens, a), patch_scc_globals(scc_opens, b))
+    Seq(a, b)      -> Seq(patch_scc_globals(scc_opens, a), patch_scc_globals(scc_opens, b))
+    Branch(c, y, n) -> {
+      Branch(
+        patch_scc_globals(scc_opens, c),
+        patch_scc_globals(scc_opens, y),
+        patch_scc_globals(scc_opens, n),
+      )
+    }
+    Select(id, cases) -> Select(id, List.map(cases, |c| patch_scc_case(scc_opens, c)))
+    Closure(own:, params:, body:) -> Closure(own, params, patch_scc_globals(scc_opens, body))
+    Repeat(label:, inits:, body:) -> {
+      Repeat(
+        label,
+        List.map(inits, |(i, a)| (i, patch_scc_globals(scc_opens, a))),
+        patch_scc_globals(scc_opens, body),
+      )
+    }
+    Again(label:, args:) -> Again(label, List.map(args, |a| patch_scc_globals(scc_opens, a)))
+    Compare(op:, ty:, left:, right:) -> {
+      Compare(op, ty, patch_scc_globals(scc_opens, left), patch_scc_globals(scc_opens, right))
+    }
+    ShowOf(mode, ty, a) -> ShowOf(mode, ty, patch_scc_globals(scc_opens, a))
+    Join(parts)         -> Join(List.map(parts, |a| patch_scc_globals(scc_opens, a)))
+    Raise(a)            -> Raise(patch_scc_globals(scc_opens, a))
+    Rescue(body:, caught:, cases:) -> {
+      Rescue(
+        patch_scc_globals(scc_opens, body),
+        caught,
+        List.map(cases, |c| patch_scc_case(scc_opens, c)),
+      )
+    }
+    _ -> e
+  }
+}
+
+fn patch_scc_case(scc_opens: Table[String, List[Int]], c: Case) -> Case {
+  Case(
+    c.pattern,
+    Option.map(c.guard, |g| patch_scc_globals(scc_opens, g)),
+    patch_scc_globals(scc_opens, c.body),
+  )
+}
+
+## Typechecks, detects compile-time cycles, infers, and generalizes all consts in SCC order.
 pub fn check_all_consts(
   g: Globals,
   items: List[ConstItem],
   first_open: Int,
 ) -> (Globals, Table[String, CoreFn]) fails ConstCompileError {
-  (checked_rev, st) = loop go(rest: items, st: Infer.start_from(first_open), acc: []) {
+  item_map = List.fold(items, from: Table.empty(), f: |m, it| {
+    Table.insert(m, "#{it.scope.module}.#{it.constant.name}", it)
+  })
+  check_eager_const_cycles(g, items, item_map)
+  all_edges = List.fold(items, from: Table.empty(), f: |m, ConstItem(scope, c)| {
+    q = "#{scope.module}.#{c.name}"
+    Table.insert(m, q, all_const_refs(g, scope, c.value, []))
+  })
+  nodes = List.map(items, |ConstItem(scope, c)| "#{scope.module}.#{c.name}")
+  sccs = compute_sccs(nodes, all_edges)
+  loop go_scc(rest: sccs, g: g, fns: Table.empty(), next_open: first_open) {
+    rest match {
+      [] -> (g, fns)
+      [group, ..more] -> {
+        group_items = List.filter_map(group, |name| Table.get(item_map, name))
+        (g1, fns1, next1) = check_const_scc(g, group_items, fns, next_open)
+        go_scc(more, g1, fns1, next1)
+      }
+    }
+  }
+}
+
+fn check_const_scc(
+  g: Globals,
+  group_items: List[ConstItem],
+  fns: Table[String, CoreFn],
+  next_open: Int,
+) -> (Globals, Table[String, CoreFn], Int) fails ConstCompileError {
+  (checked_rev, st) = loop go(rest: group_items, st: Infer.start_from(next_open), acc: []) {
     rest match {
       [] -> (acc, st)
       [ConstItem(scope, c), ..more] -> {
@@ -245,40 +728,206 @@ pub fn check_all_consts(
     }
   }
   checked = List.reverse(checked_rev)
-  # Default any unresolved numeric Open types across all consts.
   all_nums = List.flat_map(checked, |cc| cc.nums)
   st_def = default_nums(State(types: st.types, next: st.next, debts: [], nums: all_nums))
   types = st_def.types
-  # Validate ranges and trait debts per const, then finalize Globals and CoreFns.
-  loop finish(rest: checked, g: g, fns: Table.empty()) {
+  all_debts = List.flat_map(checked, |cc| cc.debts)
+  # Precompute free Open vars per unannotated const in this SCC.
+  scc_opens = List.fold(checked, from: Table.empty(), f: |m, cc| {
+    name = "#{cc.scope.module}.#{cc.constant.name}"
+    if Option.is_none(cc.constant.ty) {
+      old_ty = Table.get(g.consts, name) |> Option.map(|i| i.ty) |> Option.or(UNIT)
+      opens = List.reverse(collect_open_vars(types, old_ty, []))
+      if List.is_empty(opens) { m } else { Table.insert(m, name, opens) }
+    } else {
+      m
+    }
+  })
+  # Validate ranges, generalize unannotated consts, and settle trait debts.
+  loop finish(rest: checked, g: g, fns: fns) {
     rest match {
-      [] -> (g, fns)
+      [] -> (g, fns, st_def.next)
       [cc, ..more] -> {
-        st_one = State(types:, next: st_def.next, debts: cc.debts, nums: cc.nums)
-        env = Env(Home(g, cc.scope, [], Table.empty()), Table.empty(), [], False, -1, [])
-        () = check_nums(st_one) escape {
-          CompileError(at:, message:) -> fail ConstCompileError(cc.scope.module, at, message)
-        }
-        () = settle(env, st_one) escape {
-          CompileError(at:, message:) -> fail ConstCompileError(cc.scope.module, at, message)
-        }
         name = "#{cc.scope.module}.#{cc.constant.name}"
         old_info = Table.get(g.consts, name) match {
           Some(info) -> info
-          None       -> ConstInfo(name, cc.scope.module, UNIT, None, cc.constant.is_pub)
+          None       -> ConstInfo(name, cc.scope.module, [], UNIT, None, cc.constant.is_pub)
         }
-        final_ty = Core.resolve(types, old_info.ty)
-        lit = cc.constant.value.node match {
-          IntLit(raw, neg) -> if final_ty == INT { Ieee754.to_int32(raw, neg) } else { None }
-          _                -> None
+        st_nums = State(types:, next: st_def.next, debts: cc.debts, nums: cc.nums)
+        () = check_nums(st_nums) escape {
+          CompileError(at:, message:) -> fail ConstCompileError(cc.scope.module, at, message)
         }
-        new_info = ConstInfo(ty: final_ty, literal: lit, ..old_info)
+        open_vars = Table.get(scc_opens, name) |> Option.or([])
+        (types_gen, tparams, bounds_tab) = if List.is_empty(open_vars) {
+          (types, [], Table.empty())
+        } else {
+          raw_bounds = List.fold(all_debts, from: [], f: |acc, d| {
+            extract_open_bounds(types, g.types, d.trait_name, d.ty, acc)
+          })
+          List.fold(
+            List.enumerate(open_vars),
+            from: (types, [], Table.empty()),
+            f: |(ts_acc, tp_rev, btab), (idx, oid)| {
+              pname = "T#{idx}"
+              pbounds = List.fold(raw_bounds, from: [], f: |bs, (id, tr)| {
+                if id == oid && !List.any(bs, |x| x == tr) { [tr, ..bs] } else { bs }
+              })
+              (
+                Table.set(ts_acc, oid, Con("'#{pname}", [])),
+                [TypeParam(pname, List.reverse(pbounds)), ..tp_rev],
+                Table.insert(btab, "'#{pname}", List.reverse(pbounds)),
+              )
+            },
+          )
+        }
+        tparams_ord = List.reverse(tparams)
+        pnames = List.map(tparams_ord, |p| p.name)
+        env = Env(Home(g, cc.scope, pnames, bounds_tab), Table.empty(), [], False, -1, [])
+        st_settle = State(types: types_gen, next: st_def.next, debts: cc.debts, nums: [])
+        () = settle(env, st_settle) escape {
+          CompileError(at:, message:) -> fail ConstCompileError(cc.scope.module, at, message)
+        }
+        final_ty = Core.resolve(types_gen, old_info.ty)
+        lit = if final_ty == INT { int_literal_of(cc.constant.value) } else { None }
+        new_info = ConstInfo(type_params: tparams_ord, ty: final_ty, literal: lit, ..old_info)
         g2 = Globals(consts: Table.insert(g.consts, name, new_info), ..g)
-        resolved = resolve_nums(types, cc.core)
-        cfn = CoreFn(name, [], [], resolved, False, types)
+        patched = if Table.is_empty(scc_opens) { cc.core } else { patch_scc_globals(scc_opens, cc.core) }
+        resolved = resolve_nums(types_gen, patched)
+        cfn = CoreFn(name, pnames, [], resolved, False, types_gen)
         finish(more, g2, Table.insert(fns, name, cfn))
       }
     }
+  }
+}
+
+## Rejects polymorphic recursion (spec 9.3): within any mutual-recursion SCC of functions,
+## recursive calls to a generic function must not pass growing or non-uniform type arguments.
+pub fn check_poly_rec(
+  program: Program,
+  fn_locs: Table[String, (String, Int)],
+) -> () fails ConstCompileError {
+  all_fns = Table.values(program.functions)
+  names = List.map(all_fns, |f| f.name)
+  edges = List.fold(all_fns, from: Table.empty(), f: |m, f| {
+    calls = collect_fn_calls(f.body, [])
+    callees = List.map(calls, |(c, _)| c)
+    Table.insert(m, f.name, callees)
+  })
+  sccs = compute_sccs(names, edges)
+  loop go_sccs(rest: sccs) {
+    rest match {
+      [] -> ()
+      [group, ..more] -> {
+        in_group = List.fold(group, from: Table.empty(), f: |m, n| Table.insert(m, n, True))
+        check_scc_poly_rec(program, fn_locs, group, in_group)
+        go_sccs(more)
+      }
+    }
+  }
+}
+
+fn check_scc_poly_rec(
+  program: Program,
+  fn_locs: Table[String, (String, Int)],
+  group: List[String],
+  in_group: Table[String, Bool],
+) -> () fails ConstCompileError {
+  loop go_fns(rest: group) {
+    rest match {
+      [] -> ()
+      [fname, ..more] -> {
+        Table.get(program.functions, fname) match {
+          Some(f) -> {
+            calls = collect_fn_calls(f.body, [])
+            loop go_calls(cs: calls) {
+              cs match {
+                [] -> ()
+                [(callee, targs), ..crest] -> {
+                  if Table.contains(in_group, callee) {
+                    Table.get(program.functions, callee) match {
+                      Some(g) where !List.is_empty(g.type_params) -> {
+                        resolved = List.map(targs, |t| Core.resolve(f.types, t))
+                        bad = if callee == fname {
+                          expected = List.map(f.type_params, |p| Con("'#{p}", []))
+                          resolved != expected
+                        } else {
+                          List.any(resolved, |t| {
+                            t match {
+                              Con(nm, []) where String.starts_with(nm, "'") -> False
+                              _                                             -> True
+                            }
+                          })
+                        }
+                        if bad {
+                          (mod_name, at) = Table.get(fn_locs, fname) |> Option.or(("", 0))
+                          fail ConstCompileError(
+                            mod_name,
+                            at,
+                            "polymorphic recursion is not supported in `#{Scope.last_segment(fname)}`",
+                          )
+                        }
+                      }
+                      _ -> ()
+                    }
+                  }
+                  go_calls(crest)
+                }
+              }
+            }
+          }
+          None -> ()
+        }
+        go_fns(more)
+      }
+    }
+  }
+}
+
+fn collect_fn_calls(e: Core, acc: List[(String, List[Ty])]) -> List[(String, List[Ty])] {
+  e match {
+    CallFn(name:, type_args:, args:, ..) -> {
+      a1 = [(name, type_args), ..acc]
+      List.fold(args, from: a1, f: |a, x| collect_fn_calls(x, a))
+    }
+    FnValue(name:, type_args:) -> [(name, type_args), ..acc]
+    Prim(_, args)              -> List.fold(args, from: acc, f: |a, x| collect_fn_calls(x, a))
+    Apply(f, args) -> {
+      a1 = collect_fn_calls(f, acc)
+      List.fold(args, from: a1, f: |a, x| collect_fn_calls(x, a))
+    }
+    Make(_, args)   -> List.fold(args, from: acc, f: |a, x| collect_fn_calls(x, a))
+    Part(r, _)      -> collect_fn_calls(r, acc)
+    Let(_, a, b)    -> collect_fn_calls(b, collect_fn_calls(a, acc))
+    Seq(a, b)       -> collect_fn_calls(b, collect_fn_calls(a, acc))
+    Branch(c, y, n) -> collect_fn_calls(n, collect_fn_calls(y, collect_fn_calls(c, acc)))
+    Select(_, cases) -> List.fold(cases, from: acc, f: |a, c| {
+      a1 = c.guard match {
+        Some(g) -> collect_fn_calls(g, a)
+        None    -> a
+      }
+      collect_fn_calls(c.body, a1)
+    })
+    Closure(body:, ..) -> collect_fn_calls(body, acc)
+    Repeat(inits:, body:, ..) -> {
+      a1 = List.fold(inits, from: acc, f: |a, (_, x)| collect_fn_calls(x, a))
+      collect_fn_calls(body, a1)
+    }
+    Again(args:, ..)           -> List.fold(args, from: acc, f: |a, x| collect_fn_calls(x, a))
+    Compare(left:, right:, ..) -> collect_fn_calls(right, collect_fn_calls(left, acc))
+    ShowOf(_, _, a)            -> collect_fn_calls(a, acc)
+    Join(parts)                -> List.fold(parts, from: acc, f: |a, x| collect_fn_calls(x, a))
+    Raise(a)                   -> collect_fn_calls(a, acc)
+    Rescue(body:, cases:, ..) -> {
+      a1 = collect_fn_calls(body, acc)
+      List.fold(cases, from: a1, f: |a, c| {
+        a2 = c.guard match {
+          Some(g) -> collect_fn_calls(g, a)
+          None    -> a
+        }
+        collect_fn_calls(c.body, a2)
+      })
+    }
+    _ -> acc
   }
 }
 
@@ -306,8 +955,14 @@ fn core_can_fail(e: Core) -> Bool {
     ShowOf(_, _, a)            -> core_can_fail(a)
     Join(parts)                -> List.any(parts, core_can_fail)
     Rescue(body:, cases:, ..)  -> {
-      # Conservative: if body or any rescue arm can fail, mark can_fail (outer Rescue is harmless).
-      core_can_fail(body) || List.any(cases, |c| core_can_fail(c.body))
+      # Conservative: if body or any rescue guard/arm can fail, mark can_fail (outer Rescue is harmless).
+      core_can_fail(body) || List.any(cases, |c| {
+        g_fail = c.guard match {
+          Some(g) -> core_can_fail(g)
+          None    -> False
+        }
+        g_fail || core_can_fail(c.body)
+      })
     }
     _ -> False
   }
@@ -327,6 +982,15 @@ fn resolve_nums(types: Table[Int, Ty], e: Core) -> Core {
       Con("UInt.UInt", []) -> NumU32(Ieee754.to_uint32(raw, neg) |> Option.or(0))
       Con("UInt8.UInt8", []) -> Num(Ieee754.to_uint8(raw, neg) |> Option.or(0))
       _ -> Num(Ieee754.to_int32(raw, neg) |> Option.or(0))
+    }
+    NumOp("neg", ty, [IntNum(_, raw, False)]) -> head_of(types, ty) match {
+      Con("Int.Int", []) -> Num(0 - (Ieee754.to_int32(raw, False) |> Option.or(0)))
+      Con("Int64.Int64", []) -> {
+        (hi, lo) = Ieee754.to_int64(raw, False) |> Option.or((0, 0))
+        (nhi, nlo) = Ieee754.neg64(hi, lo)
+        Num64(nhi, nlo, False)
+      }
+      _ -> Prim("neg", [resolve_nums(types, IntNum(ty, raw, False))])
     }
     NumOp(op, ty, args) -> {
       rargs = List.map(args, |a| resolve_nums(types, a))
@@ -428,7 +1092,8 @@ fn settle(env: Env, st: State) -> () fails CompileError {
   unpaid match {
     Some(d) -> {
       ty = Infer.show(Core.resolve(st.types, d.ty))
-      fail CompileError(d.at, "#{ty} does not satisfy #{d.trait_name}")
+      shown_trait = if d.trait_name == "OrdOrFloat" { "Ord" } else { d.trait_name }
+      fail CompileError(d.at, "#{ty} does not satisfy #{shown_trait}")
     }
     None -> ()
   }
@@ -613,11 +1278,19 @@ fn check_variable(env: Env, st: State, name: Name, at: Int, want: Ty) -> (Core, 
           if !c.is_pub && c.module != env.home.scope.module {
             fail CompileError(at, "`#{written(name)}` is private")
           }
-          core = c.literal match {
-            Some(n) -> Num(n)
-            None    -> Global(q)
+          c.literal match {
+            Some(n) -> (Num(n), unify(st, want, c.ty, at))
+            None -> if List.is_empty(c.type_params) {
+              (Global(q, []), unify(st, want, c.ty, at))
+            } else {
+              (targs, st) = fresh_types(st, List.length(c.type_params))
+              st = List.fold(List.zip(c.type_params, targs), from: st, f: |st, (p, ty)| {
+                List.fold(p.bounds, from: st, f: |st, b| owe(st, b, ty, at))
+              })
+              given = assign(List.map(c.type_params, |p| p.name), targs)
+              (Global(q, targs), unify(st, want, replace(given, c.ty), at))
+            }
           }
-          (core, unify(st, want, c.ty, at))
         }
         (None, Some(f)) -> function_value(env, st, f, at, want)
         (None, None)    -> fail CompileError(at, "there is no `#{written(name)}`")
@@ -1057,7 +1730,7 @@ fn check_binary(
     (ty, st) = fresh_type(st)
     (x, st) = check(inner(env), st, a, ty)
     (y, st) = check(inner(env), st, b, ty)
-    trait_name = if op == "==" || op == "!=" { "Eq" } else { "Ord" }
+    trait_name = if op == "==" || op == "!=" { "Eq" } else { "OrdOrFloat" }
     (Compare(op, ty, x, y), unify(owe(st, trait_name, ty, at), want, BOOL, at))
   }
 }
@@ -1104,12 +1777,17 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
         fail CompileError(f.at, "a local function that fails is outside the supported subset")
       }
       (own, st) = fresh(st)
-      ty = Fun(List.map(info.params, |(_, t)| t), info.returns)
+      (ret_ty, st) = if info.has_return_annotation {
+        (info.returns, st)
+      } else {
+        fresh_type(st)
+      }
+      ty = Fun(List.map(info.params, |(_, t)| t), ret_ty)
       labels = List.map(info.params, |(label, _)| label)
       env = Env(locals: Table.insert(env.locals, f.name, Value(own, ty, labels)), ..env)
       (ids, body_env, st) = define_params(closed(env), st, info.params, [])
       body = f.body |> Option.or(Expr(Block([]), f.at))
-      (core, st) = check(body_env, st, body, info.returns)
+      (core, st) = check(body_env, st, body, ret_ty)
       (after, st) = check_block(env, st, rest, at, want)
       (Let(own, Closure(own, ids, core), after), st)
     }
