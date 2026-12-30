@@ -32,7 +32,7 @@ import Core.{
   Ty,
 }
 import Elf
-import Infer.{IoGraph}
+import Infer.{FailGraph, IoGraph}
 import JsCodegen
 import Lexer.{CompileError}
 import Macho
@@ -41,7 +41,20 @@ import Mono.{MonoError}
 import Parser
 import Pome.{Manifest, ModuleFile, PomeError}
 import Runtime.{Routine}
-import Scope.{FnInfo, Globals, PureSink, Scope, TEXT, TypeInfo, UNIT, is_core, is_std}
+import Scope.{
+  DeclCounters,
+  FnInfo,
+  Globals,
+  PureSink,
+  Scope,
+  TEXT,
+  TraitCycleError,
+  TypeInfo,
+  UNIT,
+  impl_key,
+  is_core,
+  is_std,
+}
 import ShowLower
 import ShowLower.{ShowError}
 import Std.Bytes.{Bytes}
@@ -58,7 +71,18 @@ import Std.Process.{
   SystemStderr,
   SystemStdout,
 }
-import Syntax.{ConstantDecl, DataDecl, Decl, ErrorKind, ExternalAttr, Function, FunctionDecl, Module}
+import Syntax.{
+  ConstantDecl,
+  DataDecl,
+  Decl,
+  ErrorKind,
+  ExternalAttr,
+  Function,
+  FunctionDecl,
+  ImplDecl,
+  Module,
+  TraitDecl,
+}
 import Table.{Table}
 import Target.{Js, LinuxArm64, LinuxX86_64, MacOsArm64, Target, Wasm}
 import WasmCodegen
@@ -352,19 +376,30 @@ fn pair_sources(args: List[String], acc: List[Source]) -> List[Source] fails Fai
 fn build_bytes(target: Target, modules: List[Source], is_test: Bool) -> Bytes fails Failure {
   known = List.fold(modules, from: Table.empty(), f: |m, s| Table.insert(m, s.name, True))
   units = read(modules, known, [])
-  (globals0, first_open, first_io, pure_sinks) = declare(units)
+  (globals0, cnt) = declare(units)
   validate_all_derives(units, globals0)
-  io_graph0 = Infer.empty_io_graph(first_io, pure_sinks)
-  (globals1, inferred_fns, const_fns, io_graph1) = check_inferred(units, globals0, first_open, io_graph0)
-  (checked, globals, io_graph2) = check_units(
+  io_graph0 = Infer.empty_io_graph(cnt.next_io, cnt.pure_sinks)
+  fail_graph0 = Infer.empty_fail_graph(cnt.next_fail, cnt.fail_sinks, cnt.fail_seeds)
+  (globals1, inferred_fns, const_fns, io_graph1, fail_graph1) = check_inferred(
+    units,
+    globals0,
+    cnt.next_open,
+    io_graph0,
+    fail_graph0,
+  )
+  trait_scopes = List.fold(units, from: Table.empty(), f: |m, u| Table.insert(m, u.module.name, u.scope))
+  (checked0, globals, io_graph2, fail_graph2) = check_units(
     target,
     units,
+    trait_scopes,
     globals1,
     Program(inferred_fns, const_fns),
     io_graph1,
+    fail_graph1,
   )
-  check_poly_recursion(units, checked)
+  check_poly_recursion(units, checked0)
   check_consts_pure(units, io_graph2)
+  checked = check_and_resolve_fails(units, fail_graph2, checked0)
   entry_name = if is_test { "$test_runner.main" } else { "Main.main" }
   raw_program = if is_test { with_tests(globals, checked, units) } else { checked }
   mono_program = Mono.specialize(globals, raw_program) escape {
@@ -402,6 +437,15 @@ fn validate_all_derives(units: List[Unit], g: Globals) -> () fails Failure {
         }
         go(more)
       }
+    }
+  }
+  () = Check.validate_impl_supertraits(g) escape {
+    ConstCompileError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> Source(module, "")
+      }
+      fail located(src, at, message)
     }
   }
   data_locs = List.fold(units, from: Table.empty(), f: |m, u| {
@@ -456,6 +500,23 @@ fn check_consts_pure(units: List[Unit], io_graph: IoGraph) -> () fails Failure {
   }
 }
 
+fn check_and_resolve_fails(
+  units: List[Unit],
+  fail_graph: FailGraph,
+  program: Program,
+) -> Program fails Failure {
+  fail_active = Check.solve_fails(fail_graph) escape {
+    ConstCompileError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> Source(module, "")
+      }
+      fail located(src, at, message)
+    }
+  }
+  Check.resolve_fails(fail_active, fail_graph, program)
+}
+
 ## The message for a mistake, with its line and column.
 fn located(source: Source, at: Int, message: String) -> Failure {
   before = Bytes.slice(Bytes.encode_utf8(source.text), 0, at)
@@ -483,34 +544,62 @@ fn read_module(source: Source, known: Table[String, Bool]) -> Unit fails Compile
   Unit(source, module, Scope.scope_of(module, known))
 }
 
-fn declare(units: List[Unit]) -> (Globals, Int, Int, List[PureSink]) fails Failure {
-  types = loop go(rest: units, g: Scope.no_globals()) {
+fn declare(units: List[Unit]) -> (Globals, DeclCounters) fails Failure {
+  # Pass 1: all data types across all modules.
+  types = loop go_t(rest: units, g: Scope.no_globals()) {
     rest match {
       [] -> g
       [u, ..rest] -> {
         g = Scope.declare_types(g, u.module) escape {
           CompileError(at:, message:) -> fail located(u.source, at, message)
         }
-        go(rest, g)
+        go_t(rest, g)
       }
     }
   }
-  loop go(rest: units, g: types, next_error: 1, next_open: 0, next_io: 2, pure_sinks: []) {
+  # Pass 2: all trait heads across all modules.
+  traits0 = loop go_th(rest: units, g: types) {
     rest match {
-      [] -> (g, next_open, next_io, pure_sinks)
+      [] -> g
       [u, ..rest] -> {
-        (g, next_error, next_open, next_io, pure_sinks) = Scope.declare_values(
-          g,
-          u.scope,
-          u.module,
-          next_error,
-          next_open,
-          next_io,
-          pure_sinks,
-        ) escape {
+        g = Scope.declare_trait_heads(g, u.module) escape {
           CompileError(at:, message:) -> fail located(u.source, at, message)
         }
-        go(rest, g, next_error, next_open, next_io, pure_sinks)
+        go_th(rest, g)
+      }
+    }
+  }
+  # Pass 3: trait supertraits, method signatures, supertrait cycle check & transitive closure.
+  cnt_init = DeclCounters(1, 0, 2, [], 1, [], [])
+  (traits1, cnt_after_tr) = loop go_tb(rest: units, g: traits0, cnt: cnt_init) {
+    rest match {
+      [] -> (g, cnt)
+      [u, ..rest] -> {
+        (g1, cnt1) = Scope.declare_trait_bodies(g, u.scope, u.module, cnt) escape {
+          CompileError(at:, message:) -> fail located(u.source, at, message)
+        }
+        go_tb(rest, g1, cnt1)
+      }
+    }
+  }
+  traits2 = Scope.finalize_traits(traits1) escape {
+    TraitCycleError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> Source(module, "")
+      }
+      fail located(src, at, message)
+    }
+  }
+  # Pass 4: constructors, functions, consts, and impls across all modules.
+  loop go_v(rest: units, g: traits2, cnt: cnt_after_tr) {
+    rest match {
+      [] -> (g, cnt)
+      [u, ..rest] -> {
+        (g1, cnt1) = Scope.declare_values(g, u.scope, u.module, cnt) escape {
+          CompileError(at:, message:) -> fail located(u.source, at, message)
+        }
+        go_v(rest, g1, cnt1)
       }
     }
   }
@@ -521,7 +610,8 @@ fn check_inferred(
   g: Globals,
   first_open: Int,
   io_graph: IoGraph,
-) -> (Globals, Table[String, CoreFn], Table[String, CoreFn], IoGraph) fails Failure {
+  fail_graph: FailGraph,
+) -> (Globals, Table[String, CoreFn], Table[String, CoreFn], IoGraph, FailGraph) fails Failure {
   const_items = List.flat_map(units, |u| {
     List.filter_map(u.module.decls, |d| {
       d match {
@@ -561,7 +651,7 @@ fn check_inferred(
       }
     }
   }
-  Check.check_all_inferred(g, const_items, fn_items, first_open, io_graph) escape {
+  Check.check_all_inferred(g, const_items, fn_items, first_open, io_graph, fail_graph) escape {
     ConstCompileError(module:, at:, message:) -> {
       src = List.find(units, |u| u.source.name == module) match {
         Some(u) -> u.source
@@ -575,17 +665,28 @@ fn check_inferred(
 fn check_units(
   target: Target,
   units: List[Unit],
+  trait_scopes: Table[String, Scope],
   g: Globals,
   program: Program,
   io_graph: IoGraph,
-) -> (Program, Globals, IoGraph) fails Failure {
+  fail_graph: FailGraph,
+) -> (Program, Globals, IoGraph, FailGraph) fails Failure {
   units match {
-    [] -> (program, g, io_graph)
+    [] -> (program, g, io_graph, fail_graph)
     [u, ..rest] -> {
-      (program1, g1, io_graph1) = check_decls(target, u.module.decls, u.scope, g, program, io_graph) escape {
+      (program1, g1, io_graph1, fail_graph1) = check_decls(
+        target,
+        u.module.decls,
+        u.scope,
+        trait_scopes,
+        g,
+        program,
+        io_graph,
+        fail_graph,
+      ) escape {
         CompileError(at:, message:) -> fail located(u.source, at, message)
       }
-      check_units(target, rest, g1, program1, io_graph1)
+      check_units(target, rest, trait_scopes, g1, program1, io_graph1, fail_graph1)
     }
   }
 }
@@ -673,25 +774,38 @@ fn check_decls(
   target: Target,
   decls: List[Decl],
   scope: Scope,
+  trait_scopes: Table[String, Scope],
   g: Globals,
   program: Program,
   io_graph: IoGraph,
-) -> (Program, Globals, IoGraph) fails CompileError {
+  fail_graph: FailGraph,
+) -> (Program, Globals, IoGraph, FailGraph) fails CompileError {
   decls match {
-    [] -> (program, g, io_graph)
+    [] -> (program, g, io_graph, fail_graph)
     [decl, ..rest] -> {
-      (next_prog, next_g, next_io) = decl match {
-        DataDecl(_)     -> (program, g, io_graph)
-        ConstantDecl(_) -> (program, g, io_graph)
+      (next_prog, next_g, next_io, next_fail) = decl match {
+        DataDecl(_)     -> (program, g, io_graph, fail_graph)
+        ConstantDecl(_) -> (program, g, io_graph, fail_graph)
+        TraitDecl(tr) -> {
+          (io1, fl1) = Check.check_trait_defaults(g, scope, tr, io_graph, fail_graph)
+          (program, g, io1, fl1)
+        }
+        ImplDecl(imp) -> {
+          (impl_fns, io1, fl1) = Check.check_impl(g, scope, trait_scopes, imp, io_graph, fail_graph)
+          fns1 = List.fold(impl_fns, from: program.functions, f: |m, cf| Table.insert(m, cf.name, cf))
+          (Program(functions: fns1, ..program), g, io1, fl1)
+        }
         FunctionDecl(f) -> {
           qname = "#{scope.module}.#{f.name}"
           if !List.is_empty(f.externals) {
             checked = check_external(target, g, scope, f)
-            io1 = Check.register_external_io(io_graph, checked.name)
+            io1 = Check.register_external_io(io_graph, checked.name, f.is_pure)
+            fl1 = Check.register_external_fail(fail_graph, checked.name)
             (
               Program(functions: Table.insert(program.functions, checked.name, checked), ..program),
               g,
               io1,
+              fl1,
             )
           } else if Option.is_none(f.body) {
             if f.is_test {
@@ -700,9 +814,9 @@ fn check_decls(
             if !is_core(scope.module) && !is_std(scope.module) {
               fail CompileError(f.at, "`@intrinsic` is only for the modules of the library")
             }
-            (program, g, io_graph)
+            (program, g, io_graph, fail_graph)
           } else if Table.contains(program.functions, qname) {
-            (program, g, io_graph)
+            (program, g, io_graph, fail_graph)
           } else {
             if f.is_test {
               if !List.is_empty(f.params) {
@@ -712,16 +826,17 @@ fn check_decls(
                 fail CompileError(f.at, "a `@test` function cannot have type parameters")
               }
             }
-            (checked, _, io1) = Check.check_function(g, scope, f, io_graph)
+            (checked, _, io1, fl1) = Check.check_function(g, scope, f, io_graph, fail_graph)
             (
               Program(functions: Table.insert(program.functions, checked.name, checked), ..program),
               g,
               io1,
+              fl1,
             )
           }
         }
       }
-      check_decls(target, rest, scope, next_g, next_prog, next_io)
+      check_decls(target, rest, scope, trait_scopes, next_g, next_prog, next_io, next_fail)
     }
   }
 }
@@ -752,13 +867,14 @@ fn with_tests(g: Globals, program: Program, units: List[Unit]) -> Program {
     }),
   )
   error_types = List.filter(Table.values(g.types), |t| t.kind == ErrorKind)
-  (body, _) = build_test_body(program, error_types, tests, 0, 1)
+  (body, _) = build_test_body(g, program, error_types, tests, 0, 1)
   main_body = Let(0, Num(0), body)
   runner = CoreFn("$test_runner.main", [], [], main_body, False, Table.empty())
   Program(functions: Table.insert(program.functions, "$test_runner.main", runner), ..program)
 }
 
 fn build_test_body(
+  g: Globals,
   program: Program,
   error_types: List[TypeInfo],
   tests: List[String],
@@ -775,6 +891,7 @@ fn build_test_body(
       res_id = next_id + 2
       next_failed = next_id + 3
       (after, next_after) = build_test_body(
+        g,
         program,
         error_types,
         rest,
@@ -788,6 +905,7 @@ fn build_test_body(
           info.constructors match {
             [ctor] -> {
               has_show = List.any(info.derives, |d| d == "Show")
+                || Table.contains(g.impls, impl_key(info.name, "Show.Show"))
               shown = if has_show {
                 ShowOf(0, Con(info.name, []), Local(caught_id))
               } else {

@@ -417,7 +417,7 @@ fn refs_in_core(types: Table[Int, Ty], e: Core, acc: List[String]) -> List[Strin
     FnValue(name:, ..)        -> [name, ..acc]
     CallFn(name:, args:, ..)  -> List.fold(args, from: [name, ..acc], f: |a, x| refs_in_core(types, x, a))
     Prim(_, args)             -> List.fold(args, from: acc, f: |a, x| refs_in_core(types, x, a))
-    Apply(f, args)            -> List.fold(args, from: refs_in_core(types, f, acc), f: |a, x| refs_in_core(types, x, a))
+    Apply(f, args, _)         -> List.fold(args, from: refs_in_core(types, f, acc), f: |a, x| refs_in_core(types, x, a))
     Make(_, args)             -> List.fold(args, from: acc, f: |a, x| refs_in_core(types, x, a))
     Part(r, _)                -> refs_in_core(types, r, acc)
     Let(_, a, b)              -> refs_in_core(types, b, refs_in_core(types, a, acc))
@@ -494,7 +494,7 @@ fn uses_in_core(e: Core, acc: Table[Int, Bool]) -> Table[Int, Bool] {
     Local(id)                  -> Table.set(acc, id, True)
     CallFn(args:, ..)          -> List.fold(args, from: acc, f: |a, x| uses_in_core(x, a))
     Prim(_, args)              -> List.fold(args, from: acc, f: |a, x| uses_in_core(x, a))
-    Apply(f, args)             -> List.fold(args, from: uses_in_core(f, acc), f: |a, x| uses_in_core(x, a))
+    Apply(f, args, _)          -> List.fold(args, from: uses_in_core(f, acc), f: |a, x| uses_in_core(x, a))
     Make(_, args)              -> List.fold(args, from: acc, f: |a, x| uses_in_core(x, a))
     Part(r, _)                 -> uses_in_core(r, acc)
     Let(_, a, b)               -> uses_in_core(b, uses_in_core(a, acc))
@@ -1010,7 +1010,7 @@ fn compile_lifted_job(m: ModState, job: LiftedJob) -> ModState {
     (loc, st) = local_of(st, cid)
     wemit(st, List.flatten([local_get(0), [0xA7], i64_load(16 + i * 8), local_set(loc)]))
   })
-  ctx = WCtx(job.types, False, True, 0, -1, Table.empty())
+  ctx = WCtx(job.types, True, True, 0, -1, Table.empty())
   st2 = gen(ctx, st1, job.body)
   extra_i64 = st2.next_i64 - (pcount + 2)
   body = encode_body([(2, TY_I32), (extra_i64, TY_I64)], st2.out)
@@ -1329,26 +1329,89 @@ fn gen(ctx: WCtx, st: FnState, e: Core) -> FnState {
         emit_call_check(ctx, st, call_fn(fidx))
       }
     }
-    Apply(f, args) -> {
+    Apply(f, args, can_fail) -> {
       (floc, st) = alloc_i64(st)
       st = wemit(gen(nt, st, f), local_tee(floc))
       st = List.fold(args, from: st, f: |s, a| gen(nt, s, a))
       # Load table index from field 0 (offset 8) of closure object
       st = wemit(st, List.flatten([local_get(floc), [0xA7], i64_load(8), [0xA7]]))
       sig = SIG_EMELA_BASE + 1 + List.length(args)
-      if ctx.is_tail && ctx.catcher_depth < 0 && !ctx.can_fail {
+      if ctx.is_tail && ctx.catcher_depth < 0 && (ctx.can_fail || !can_fail) {
         wemit(st, ret_call_ind(sig))
       } else {
         emit_call_check(ctx, st, call_ind(sig))
       }
     }
+    Make(shape, [h, t]) -> {
+      # Iteratively flatten right-nested 2-arg Make chains (e.g. long list literals)
+      # so compiling large list literals uses O(1) JS/Wasm call stack depth.
+      (frames, tail_loc, st) = loop cons_eval(cur_sh: shape, cur_h: h, cur_t: t, fs: [], s: st) {
+        (hloc, s1) = alloc_i64(s)
+        s2 = wemit(gen(nt, s1, cur_h), local_set(hloc))
+        cur_t match {
+          Make(next_sh, [next_h, next_t]) -> cons_eval(next_sh, next_h, next_t, [(cur_sh, hloc), ..fs], s2)
+          _ -> {
+            (tloc, s3) = alloc_i64(s2)
+            s4 = wemit(gen(nt, s3, cur_t), local_set(tloc))
+            ([(cur_sh, hloc), ..fs], tloc, s4)
+          }
+        }
+      }
+      ptr = st.tmp32_0
+      (res_loc, st) = loop cons_build(fs: frames, tloc: tail_loc, s: st) {
+        fs match {
+          [] -> (tloc, s)
+          [(fsh, hloc), ..more] -> {
+            s1 = wemit(
+              s,
+              List.flatten([
+                i32_const(24),
+                call_fn(FN_ALLOC),
+                local_tee(ptr),
+                i32_const(fsh.tag),
+                i32_store(0),
+                local_get(ptr),
+                i32_const(2),
+                i32_store(4),
+                local_get(ptr),
+                local_get(hloc),
+                i64_store(8),
+                local_get(ptr),
+                local_get(tloc),
+                i64_store(16),
+                local_get(ptr),
+                tag_ptr(),
+              ]),
+            )
+            more match {
+              [] -> (-1, s1)
+              _ -> {
+                (nloc, s2) = alloc_i64(s1)
+                s3 = wemit(s2, local_set(nloc))
+                cons_build(more, nloc, s3)
+              }
+            }
+          }
+        }
+      }
+      if res_loc >= 0 {
+        wemit(st, local_get(res_loc))
+      } else {
+        st
+      }
+    }
     Make(shape, args) -> {
       # Evaluate all args into temporary i64 locals (safe across $alloc!)
-      (locs_rev, st) = List.fold(args, from: ([], st), f: |(ls, s), a| {
-        (loc, s1) = alloc_i64(s)
-        s2 = wemit(gen(nt, s1, a), local_set(loc))
-        ([loc, ..ls], s2)
-      })
+      (locs_rev, st) = loop arg_eval(rest: args, ls: [], s: st) {
+        rest match {
+          [] -> (ls, s)
+          [a, ..more] -> {
+            (loc, s1) = alloc_i64(s)
+            s2 = wemit(gen(nt, s1, a), local_set(loc))
+            arg_eval(more, [loc, ..ls], s2)
+          }
+        }
+      }
       n = List.length(args)
       ptr = st.tmp32_0
       st = wemit(
@@ -1400,7 +1463,7 @@ fn gen(ctx: WCtx, st: FnState, e: Core) -> FnState {
       st = gen_cases(inner, st, sloc, cases, end_depth, True)
       wemit(st, [0x00, 0x0B])
     }
-    Closure(own:, params:, body:) -> gen_closure(st, ctx.types, own, params, body)
+    Closure(own:, params:, body:, ..) -> gen_closure(st, ctx.types, own, params, body)
     Repeat(label: lid, inits:, body:) -> {
       # Evaluate inits into their parameter locals
       (plocs_rev, st) = List.fold(inits, from: ([], st), f: |(ls, s), (pid, init_e)| {

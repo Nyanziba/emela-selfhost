@@ -36,9 +36,9 @@ import Core.{
   Tagged,
   Ty,
 }
-import Infer.{assign, replace}
-import Mono.{type_key}
-import Scope.{CtorInfo, Globals, INT, TypeInfo, cons_shape, nil_shape}
+import Infer.{assign, replace, satisfies_concrete}
+import Mono.{mangle, type_key}
+import Scope.{CtorInfo, Globals, INT, TypeInfo, cons_shape, impl_key, nil_shape}
 import Syntax.{ErrorKind}
 import Table.{Table}
 
@@ -58,10 +58,30 @@ type LowerState(
 
 fn ty_depth(ty: Ty) -> Int {
   ty match {
-    Con(_, []) -> 1
-    Con(_, ts) -> 1 + List.fold(ts, from: 0, f: |m, t| Int.max(m, ty_depth(t)))
-    Fun(ps, r, _) -> 1 + List.fold(ps, from: ty_depth(r), f: |m, t| Int.max(m, ty_depth(t)))
-    _          -> 1
+    Con(_, [])       -> 1
+    Con(_, ts)       -> 1 + List.fold(ts, from: 0, f: |m, t| Int.max(m, ty_depth(t)))
+    Fun(ps, r, _, _) -> 1 + List.fold(ps, from: ty_depth(r), f: |m, t| Int.max(m, ty_depth(t)))
+    _                -> 1
+  }
+}
+
+fn custom_impl_fn(
+  st: LowerState,
+  trait_name: String,
+  method_name: String,
+  ty: Ty,
+) -> Option[String] {
+  ty match {
+    Con(name, args) -> Table.get(st.globals.impls, impl_key(name, trait_name)) match {
+      Some(imp) where satisfies_concrete(st.globals, trait_name, ty) -> {
+        Table.get(imp.methods, method_name) |> Option.map(|base| {
+          mangled = if List.is_empty(args) { base } else { mangle(base, args) }
+          if !List.is_empty(args) && Table.contains(st.helpers, mangled) { mangled } else { base }
+        })
+      }
+      _ -> None
+    }
+    _ -> None
   }
 }
 
@@ -113,6 +133,7 @@ fn wrap_main_fails(st: LowerState, main_fn: CoreFn) -> LowerState {
     info.constructors match {
       [ctor] -> {
         has_show = List.any(info.derives, |d| d == "Show")
+          || Table.contains(st.globals.impls, impl_key(info.name, "Show.Show"))
         (shown, s1) = if has_show {
           lower_show_val(s, False, Con(info.name, []), Local(caught))
         } else {
@@ -159,7 +180,7 @@ fn lower_show_val(st: LowerState, nested: Bool, ty: Ty, val: Core) -> (Core, Low
       })
       (Let(tid, val, Join(List.reverse([Str(")"), ..parts_rev]))), st)
     }
-    Fun(_, _, _) -> (Seq(val, Str("<fn>")), st)
+    Fun(_, _, _, _) -> (Seq(val, Str("<fn>")), st)
     Con("Std.Bytes.Bytes", []) -> (
       Join([Str("Bytes.hex(\""), CallFn("Std.Bytes.to_hex", [], [val], False), Str("\")")]),
       st,
@@ -185,12 +206,15 @@ fn lower_show_val(st: LowerState, nested: Bool, ty: Ty, val: Core) -> (Core, Low
           record_err(st, "internal error: unresolved type parameter #{name} reached Show lowering"),
         )
       } else {
-        Table.get(st.globals.types, name) match {
-          Some(info) -> {
-            (fname, st1) = ensure_show_data(st, info, args)
-            (CallFn(fname, [], [val], False), st1)
+        custom_impl_fn(st, "Show.Show", "show", ty) match {
+          Some(fname) -> (CallFn(fname, [], [val], False), st)
+          None -> Table.get(st.globals.types, name) match {
+            Some(info) -> {
+              (fname, st1) = ensure_show_data(st, info, args)
+              (CallFn(fname, [], [val], False), st1)
+            }
+            None -> (Seq(val, Str("<value>")), st)
           }
-          None -> (Seq(val, Str("<value>")), st)
         }
       }
     }
@@ -286,15 +310,22 @@ fn ensure_show_data(st: LowerState, info: TypeInfo, args: List[Ty]) -> (String, 
 
 # ---- Float / UInt compound equality and ordering ----
 
-fn needs_special_cmp(g: Globals, visited: Table[String, Bool], ty: Ty) -> Bool {
+fn needs_special_cmp(
+  g: Globals,
+  trait_name: String,
+  visited: Table[String, Bool],
+  ty: Ty,
+) -> Bool {
   ty match {
     Con("Float.Float", []) -> True
     Con("UInt.UInt", [])   -> True
     Con("Std.Map.Map", _)  -> True
-    Con("()", ts)          -> List.any(ts, |t| needs_special_cmp(g, visited, t))
-    Con("Std.Array.Array", [elem]) -> needs_special_cmp(g, visited, elem)
+    Con("()", ts)          -> List.any(ts, |t| needs_special_cmp(g, trait_name, visited, t))
+    Con("Std.Array.Array", [elem]) -> needs_special_cmp(g, trait_name, visited, elem)
     Con(name, args) -> {
-      if List.any(args, |t| needs_special_cmp(g, visited, t)) {
+      if Table.contains(g.impls, impl_key(name, trait_name)) {
+        True
+      } else if List.any(args, |t| needs_special_cmp(g, trait_name, visited, t)) {
         True
       } else if Table.contains(visited, name) {
         False
@@ -302,7 +333,7 @@ fn needs_special_cmp(g: Globals, visited: Table[String, Bool], ty: Ty) -> Bool {
         visited1 = Table.insert(visited, name, True)
         Table.get(g.types, name) match {
           Some(info) -> List.any(info.constructors, |c| {
-            List.any(c.fields, |(_, fty)| needs_special_cmp(g, visited1, fty))
+            List.any(c.fields, |(_, fty)| needs_special_cmp(g, trait_name, visited1, fty))
           })
           None -> False
         }
@@ -328,28 +359,51 @@ fn lower_compare(st: LowerState, op: String, ty: Ty, l: Core, r: Core) -> (Core,
     } else {
       (Prim("UInt.#{op}", [l, r]), st)
     }
-    _ -> if needs_special_cmp(st.globals, Table.empty(), ty) {
-      if op == "==" || op == "!=" {
-        (eq_fn, st1) = ensure_eq(st, ty)
-        call = CallFn(eq_fn, [], [l, r], False)
-        (if op == "==" { call } else { Prim("not", [call]) }, st1)
-      } else {
-        (cmp_fn, st1) = ensure_cmp(st, ty)
-        call = CallFn(cmp_fn, [], [l, r], False)
-        res = op match {
-          "ord" -> call
-          "<"   -> Compare("==", INT, call, Num(0))
-          "<="  -> Compare("!=", INT, call, Num(2))
-          ">"   -> Compare("==", INT, call, Num(2))
-          ">="  -> Compare("!=", INT, call, Num(0))
-          _     -> call
+    _ -> {
+      is_eq = op == "==" || op == "!="
+      tr = if is_eq { "Eq.Eq" } else { "Ord.Ord" }
+      mname = if is_eq { "eq" } else { "compare" }
+      custom_impl_fn(st, tr, mname, ty) match {
+        Some(fname) -> {
+          call = CallFn(fname, [], [l, r], False)
+          res = if is_eq {
+            if op == "==" { call } else { Prim("not", [call]) }
+          } else {
+            op match {
+              "ord" -> call
+              "<"   -> Compare("==", INT, call, Num(0))
+              "<="  -> Compare("!=", INT, call, Num(2))
+              ">"   -> Compare("==", INT, call, Num(2))
+              ">="  -> Compare("!=", INT, call, Num(0))
+              _     -> call
+            }
+          }
+          (res, st)
         }
-        (res, st1)
+        None -> if needs_special_cmp(st.globals, tr, Table.empty(), ty) {
+          if is_eq {
+            (eq_fn, st1) = ensure_eq(st, ty)
+            call = CallFn(eq_fn, [], [l, r], False)
+            (if op == "==" { call } else { Prim("not", [call]) }, st1)
+          } else {
+            (cmp_fn, st1) = ensure_cmp(st, ty)
+            call = CallFn(cmp_fn, [], [l, r], False)
+            res = op match {
+              "ord" -> call
+              "<"   -> Compare("==", INT, call, Num(0))
+              "<="  -> Compare("!=", INT, call, Num(2))
+              ">"   -> Compare("==", INT, call, Num(2))
+              ">="  -> Compare("!=", INT, call, Num(0))
+              _     -> call
+            }
+            (res, st1)
+          }
+        } else if op == "ord" {
+          (Prim("Ord.compare", [l, r]), st)
+        } else {
+          (Compare(op, ty, l, r), st)
+        }
       }
-    } else if op == "ord" {
-      (Prim("Ord.compare", [l, r]), st)
-    } else {
-      (Compare(op, ty, l, r), st)
     }
   }
 }
@@ -670,10 +724,10 @@ fn lower_expr(st: LowerState, e: Core) -> (Core, LowerState) {
       (nargs, st1) = lower_list(st, args)
       (Prim(op, nargs), st1)
     }
-    Apply(f, args) -> {
+    Apply(f, args, cf) -> {
       (nf, st1) = lower_expr(st, f)
       (nargs, st2) = lower_list(st1, args)
-      (Apply(nf, nargs), st2)
+      (Apply(nf, nargs, cf), st2)
     }
     Make(sh, args) -> {
       (nargs, st1) = lower_list(st, args)
@@ -703,9 +757,9 @@ fn lower_expr(st: LowerState, e: Core) -> (Core, LowerState) {
       (nc, st1) = lower_cases(st, cases)
       (Select(id, nc), st1)
     }
-    Closure(own:, params:, body:) -> {
+    Closure(own:, params:, body:, can_fail:) -> {
       (nb, st1) = lower_expr(st, body)
-      (Closure(own, params, nb), st1)
+      (Closure(own, params, nb, can_fail), st1)
     }
     Repeat(label:, inits:, body:) -> {
       (nrev, st1) = List.fold(inits, from: ([], st), f: |(acc, s), (i, a)| {

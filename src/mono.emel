@@ -1,11 +1,13 @@
 # Selective monomorphization of type-sensitive polymorphic functions and consts (definitions whose
-# type parameters flow into `Compare`, `ShowOf`, or another type-sensitive function or const).
+# type parameters flow into `Compare`, `ShowOf`, `CallTrait`, or another type-sensitive function or
+# const), plus lowering of all `CallTrait` nodes to direct `CallFn` calls.
 
 import Core.{
   Again,
   Apply,
   Branch,
   CallFn,
+  CallTrait,
   Case,
   Closure,
   Compare,
@@ -32,8 +34,8 @@ import Core.{
   Ty,
   resolve,
 }
-import Infer.{assign, replace}
-import Scope.{Globals, UNIT}
+import Infer.{assign, replace, satisfies_concrete}
+import Scope.{Globals, UNIT, impl_key}
 import Table.{Table}
 
 pub error MonoError(message: String)
@@ -44,6 +46,7 @@ const MAX_SPECS_PER_DEF = 512
 type SpecJob(is_const: Bool, orig: String, type_args: List[Ty], mangled: String)
 
 type MonoState(
+  globals: Globals,
   sens_fns: Table[String, Bool],
   sens_consts: Table[String, Bool],
   orig_fns: Table[String, CoreFn],
@@ -59,33 +62,33 @@ type MonoState(
 ## Canonical string key for a concrete type.
 pub fn type_key(ty: Ty) -> String {
   ty match {
-    Con("()", []) -> "Unit"
-    Con("()", ts) -> "Tup(#{List.join(List.map(ts, type_key), ",")})"
-    Con(name, []) -> name
-    Con(name, ts) -> "#{name}[#{List.join(List.map(ts, type_key), ",")}]"
-    Fun(ps, r, _) -> "Fn(#{List.join(List.map(ps, type_key), ",")}->#{type_key(r)})"
-    Open(_)       -> "Unit"
+    Con("()", [])    -> "Unit"
+    Con("()", ts)    -> "Tup(#{List.join(List.map(ts, type_key), ",")})"
+    Con(name, [])    -> name
+    Con(name, ts)    -> "#{name}[#{List.join(List.map(ts, type_key), ",")}]"
+    Fun(ps, r, _, _) -> "Fn(#{List.join(List.map(ps, type_key), ",")}->#{type_key(r)})"
+    Open(_)          -> "Unit"
   }
 }
 
-fn mangle(name: String, args: List[Ty]) -> String {
+pub fn mangle(name: String, args: List[Ty]) -> String {
   "#{name}$#{List.join(List.map(args, type_key), "$")}"
 }
 
 fn type_depth(ty: Ty) -> Int {
   ty match {
-    Con(_, []) -> 1
-    Con(_, ts) -> 1 + List.fold(ts, from: 0, f: |m, t| Int.max(m, type_depth(t)))
-    Fun(ps, r, _) -> 1 + List.fold(ps, from: type_depth(r), f: |m, t| Int.max(m, type_depth(t)))
-    Open(_)    -> 1
+    Con(_, [])       -> 1
+    Con(_, ts)       -> 1 + List.fold(ts, from: 0, f: |m, t| Int.max(m, type_depth(t)))
+    Fun(ps, r, _, _) -> 1 + List.fold(ps, from: type_depth(r), f: |m, t| Int.max(m, type_depth(t)))
+    Open(_)          -> 1
   }
 }
 
 fn has_type_param(ty: Ty) -> Bool {
   ty match {
-    Con(name, ts) -> String.starts_with(name, "'") || List.any(ts, has_type_param)
-    Fun(ps, r, _) -> List.any(ps, has_type_param) || has_type_param(r)
-    Open(_)       -> False
+    Con(name, ts)    -> String.starts_with(name, "'") || List.any(ts, has_type_param)
+    Fun(ps, r, _, _) -> List.any(ps, has_type_param) || has_type_param(r)
+    Open(_)          -> False
   }
 }
 
@@ -96,9 +99,9 @@ fn finalize_ty(types: Table[Int, Ty], subst: Table[String, Ty], ty: Ty) -> Ty {
 
 fn default_open(ty: Ty) -> Ty {
   ty match {
-    Open(_)       -> UNIT
-    Con(name, ts) -> Con(name, List.map(ts, default_open))
-    Fun(ps, r, io) -> Fun(List.map(ps, default_open), default_open(r), io)
+    Open(_)           -> UNIT
+    Con(name, ts)     -> Con(name, List.map(ts, default_open))
+    Fun(ps, r, io, f) -> Fun(List.map(ps, default_open), default_open(r), io, f)
   }
 }
 
@@ -132,6 +135,11 @@ fn expr_is_sensitive(
         expr_is_sensitive(types, sens_fns, sens_consts, l) ||
         expr_is_sensitive(types, sens_fns, sens_consts, r)
     )
+    CallTrait(self_ty:, type_args:, args:, ..) -> (
+      has_type_param(resolve(types, self_ty)) ||
+        List.any(type_args, |t| has_type_param(resolve(types, t))) ||
+        List.any(args, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
+    )
     CallFn(name:, type_args:, args:, ..) -> {
       call_sens = (
         Table.contains(sens_fns, name) &&
@@ -146,7 +154,7 @@ fn expr_is_sensitive(
       Table.contains(sens_consts, name) && List.any(type_args, |t| has_type_param(resolve(types, t)))
     }
     Prim(_, args) -> List.any(args, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
-    Apply(f, args) -> (
+    Apply(f, args, _) -> (
       expr_is_sensitive(types, sens_fns, sens_consts, f) ||
         List.any(args, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
     )
@@ -215,11 +223,12 @@ fn find_sensitive(
   }
 }
 
-pub fn specialize(_globals: Globals, program: Program) -> Program fails MonoError {
+pub fn specialize(globals: Globals, program: Program) -> Program fails MonoError {
   all_fns = Table.values(program.functions)
   all_consts = Table.values(program.consts)
   (sens_fns, sens_consts) = find_sensitive(all_fns, all_consts)
   st0 = MonoState(
+    globals,
     sens_fns,
     sens_consts,
     program.functions,
@@ -256,6 +265,70 @@ pub fn specialize(_globals: Globals, program: Program) -> Program fails MonoErro
   st_final.err match {
     Some(msg) -> fail MonoError(msg)
     None      -> Program(st_final.done_fns, st_final.done_consts)
+  }
+}
+
+# ---- Custom Eq/Ord/Show Impl Discovery ----
+
+## Walks a concrete type `ty` and enqueues specializations of any reachable generic custom
+## `Eq`/`Ord`/`Show` impls so `ShowLower` can call them directly.
+fn enqueue_custom_impls_for_ty(
+  st: MonoState,
+  trait_name: String,
+  visited: Table[String, Bool],
+  ty: Ty,
+) -> MonoState {
+  if Option.is_some(st.err) {
+    st
+  } else {
+    key = type_key(ty)
+    if Table.contains(visited, key) || type_depth(ty) > MAX_TYPE_DEPTH {
+      st
+    } else {
+      visited1 = Table.insert(visited, key, True)
+      ty match {
+        Con("()", ts) -> List.fold(ts, from: st, f: |s, t| {
+          enqueue_custom_impls_for_ty(s, trait_name, visited1, t)
+        })
+        Con(name, args) -> {
+          Table.get(st.globals.impls, impl_key(name, trait_name)) match {
+            Some(imp) where satisfies_concrete(st.globals, trait_name, ty) -> {
+              mname = if trait_name == "Eq.Eq" {
+                "eq"
+              } else if trait_name == "Ord.Ord" {
+                "compare"
+              } else {
+                "show"
+              }
+              Table.get(imp.methods, mname) match {
+                Some(fname) where Table.contains(st.sens_fns, fname) -> {
+                  (_, st1) = enqueue_spec(st, False, fname, args)
+                  st1
+                }
+                _ -> st
+              }
+            }
+            _ -> {
+              st1 = List.fold(args, from: st, f: |s, t| {
+                enqueue_custom_impls_for_ty(s, trait_name, visited1, t)
+              })
+              Table.get(st1.globals.types, name) match {
+                Some(info) -> {
+                  given = assign(info.params, args)
+                  List.fold(info.constructors, from: st1, f: |s, ctor| {
+                    List.fold(ctor.fields, from: s, f: |s0, (_, fty)| {
+                      enqueue_custom_impls_for_ty(s0, trait_name, visited1, replace(given, fty))
+                    })
+                  })
+                }
+                None -> st1
+              }
+            }
+          }
+        }
+        _ -> st
+      }
+    }
   }
 }
 
@@ -342,11 +415,15 @@ fn rewrite_list(
   st: MonoState,
   es: List[Core],
 ) -> (List[Core], MonoState) {
-  (rev, st_end) = List.fold(es, from: ([], st), f: |(acc, s), x| {
-    (nx, s1) = rewrite(types, subst, s, x)
-    ([nx, ..acc], s1)
-  })
-  (List.reverse(rev), st_end)
+  loop go(rest: es, acc: [], s: st) {
+    rest match {
+      [] -> (List.reverse(acc), s)
+      [x, ..more] -> {
+        (nx, s1) = rewrite(types, subst, s, x)
+        go(more, [nx, ..acc], s1)
+      }
+    }
+  }
 }
 
 fn rewrite_cases(
@@ -355,18 +432,22 @@ fn rewrite_cases(
   st: MonoState,
   cases: List[Case],
 ) -> (List[Case], MonoState) {
-  (rev, st_end) = List.fold(cases, from: ([], st), f: |(acc, s), c| {
-    (ng, s1) = c.guard match {
-      Some(g) -> {
-        (g1, s0) = rewrite(types, subst, s, g)
-        (Some(g1), s0)
+  loop go(rest: cases, acc: [], s: st) {
+    rest match {
+      [] -> (List.reverse(acc), s)
+      [c, ..more] -> {
+        (ng, s1) = c.guard match {
+          Some(g) -> {
+            (g1, s0) = rewrite(types, subst, s, g)
+            (Some(g1), s0)
+          }
+          None -> (None, s)
+        }
+        (nb, s2) = rewrite(types, subst, s1, c.body)
+        go(more, [Case(c.pattern, ng, nb), ..acc], s2)
       }
-      None -> (None, s)
     }
-    (nb, s2) = rewrite(types, subst, s1, c.body)
-    ([Case(c.pattern, ng, nb), ..acc], s2)
-  })
-  (List.reverse(rev), st_end)
+  }
 }
 
 fn rewrite(
@@ -384,6 +465,71 @@ fn rewrite(
         (CallFn(mangled, [], nargs, can_fail), st2)
       } else {
         (CallFn(name, [], nargs, can_fail), st1)
+      }
+    }
+    CallTrait(trait_name:, method_name:, self_ty:, type_args:, args:, can_fail:) -> {
+      (nargs, st1) = rewrite_list(types, subst, st, args)
+      cself = finalize_ty(types, subst, self_ty)
+      cmargs = List.map(type_args, |t| finalize_ty(types, subst, t))
+      if trait_name == "Eq.Eq" && method_name == "eq" {
+        st2 = enqueue_custom_impls_for_ty(st1, "Eq.Eq", Table.empty(), cself)
+        nargs match {
+          [l, r] -> (Compare("==", cself, l, r), st2)
+          _      -> (e, MonoState(err: Some("internal error: bad Eq.eq arity"), ..st2))
+        }
+      } else if trait_name == "Ord.Ord" && method_name == "compare" {
+        st2 = enqueue_custom_impls_for_ty(st1, "Ord.Ord", Table.empty(), cself)
+        nargs match {
+          [l, r] -> (Compare("ord", cself, l, r), st2)
+          _      -> (e, MonoState(err: Some("internal error: bad Ord.compare arity"), ..st2))
+        }
+      } else if trait_name == "Show.Show" && method_name == "show" {
+        st2 = enqueue_custom_impls_for_ty(st1, "Show.Show", Table.empty(), cself)
+        nargs match {
+          [a] -> (ShowOf(0, cself, a), st2)
+          _   -> (e, MonoState(err: Some("internal error: bad Show.show arity"), ..st2))
+        }
+      } else {
+        cself match {
+          Con(tname, stargs) -> {
+            Table.get(st1.globals.impls, impl_key(tname, trait_name)) match {
+              Some(imp) -> Table.get(imp.methods, method_name) match {
+                Some(fname) -> {
+                  all_targs = List.append(stargs, cmargs)
+                  if Table.contains(st1.sens_fns, fname) {
+                    (mangled, st2) = enqueue_spec(st1, False, fname, all_targs)
+                    (CallFn(mangled, [], nargs, can_fail), st2)
+                  } else {
+                    (CallFn(fname, [], nargs, can_fail), st1)
+                  }
+                }
+                None -> (
+                  e,
+                  MonoState(
+                    err: Some("internal error: missing impl method `#{method_name}`"),
+                    ..st1
+                  ),
+                )
+              }
+              None -> (
+                e,
+                MonoState(
+                  err: Some(
+                    "internal error: no impl of `#{trait_name}` for `#{tname}` during monomorphization",
+                  ),
+                  ..st1
+                ),
+              )
+            }
+          }
+          _ -> (
+            e,
+            MonoState(
+              err: Some("internal error: non-concrete Self in CallTrait during monomorphization"),
+              ..st1
+            ),
+          )
+        }
       }
     }
     FnValue(name:, type_args:) -> {
@@ -407,20 +553,43 @@ fn rewrite(
     Compare(op:, ty:, left:, right:) -> {
       (nl, st1) = rewrite(types, subst, st, left)
       (nr, st2) = rewrite(types, subst, st1, right)
-      (Compare(op, finalize_ty(types, subst, ty), nl, nr), st2)
+      cty = finalize_ty(types, subst, ty)
+      tr = if op == "==" || op == "!=" { "Eq.Eq" } else { "Ord.Ord" }
+      st3 = enqueue_custom_impls_for_ty(st2, tr, Table.empty(), cty)
+      (Compare(op, cty, nl, nr), st3)
     }
     ShowOf(mode, ty, a) -> {
       (na, st1) = rewrite(types, subst, st, a)
-      (ShowOf(mode, finalize_ty(types, subst, ty), na), st1)
+      cty = finalize_ty(types, subst, ty)
+      st2 = enqueue_custom_impls_for_ty(st1, "Show.Show", Table.empty(), cty)
+      (ShowOf(mode, cty, na), st2)
     }
     Prim(op, args) -> {
       (nargs, st1) = rewrite_list(types, subst, st, args)
       (Prim(op, nargs), st1)
     }
-    Apply(f, args) -> {
+    Apply(f, args, cf) -> {
       (nf, st1) = rewrite(types, subst, st, f)
       (nargs, st2) = rewrite_list(types, subst, st1, args)
-      (Apply(nf, nargs), st2)
+      (Apply(nf, nargs, cf), st2)
+    }
+    Make(sh, [h, t]) -> {
+      loop cons_go(cur_sh: sh, cur_h: h, cur_t: t, frames: [], s: st) {
+        (nh, s1) = rewrite(types, subst, s, cur_h)
+        cur_t match {
+          Make(next_sh, [next_h, next_t]) -> cons_go(next_sh, next_h, next_t, [(cur_sh, nh), ..frames], s1)
+          _ -> {
+            (nt, s2) = rewrite(types, subst, s1, cur_t)
+            res = loop rebuild(fs: [(cur_sh, nh), ..frames], tail: nt) {
+              fs match {
+                []             -> tail
+                [(fsh, fh), ..more] -> rebuild(more, Make(fsh, [fh, tail]))
+              }
+            }
+            (res, s2)
+          }
+        }
+      }
     }
     Make(sh, args) -> {
       (nargs, st1) = rewrite_list(types, subst, st, args)
@@ -431,14 +600,40 @@ fn rewrite(
       (Part(nr, i), st1)
     }
     Let(id, a, b) -> {
-      (na, st1) = rewrite(types, subst, st, a)
-      (nb, st2) = rewrite(types, subst, st1, b)
-      (Let(id, na, nb), st2)
+      loop let_go(cur_id: id, cur_a: a, cur_b: b, frames: [], s: st) {
+        (na, s1) = rewrite(types, subst, s, cur_a)
+        cur_b match {
+          Let(nid, next_a, next_b) -> let_go(nid, next_a, next_b, [(cur_id, na), ..frames], s1)
+          _ -> {
+            (nb, s2) = rewrite(types, subst, s1, cur_b)
+            res = loop rebuild(fs: [(cur_id, na), ..frames], body: nb) {
+              fs match {
+                []              -> body
+                [(fid, fa), ..more] -> rebuild(more, Let(fid, fa, body))
+              }
+            }
+            (res, s2)
+          }
+        }
+      }
     }
     Seq(a, b) -> {
-      (na, st1) = rewrite(types, subst, st, a)
-      (nb, st2) = rewrite(types, subst, st1, b)
-      (Seq(na, nb), st2)
+      loop seq_go(cur_a: a, cur_b: b, frames: [], s: st) {
+        (na, s1) = rewrite(types, subst, s, cur_a)
+        cur_b match {
+          Seq(next_a, next_b) -> seq_go(next_a, next_b, [na, ..frames], s1)
+          _ -> {
+            (nb, s2) = rewrite(types, subst, s1, cur_b)
+            res = loop rebuild(fs: [na, ..frames], body: nb) {
+              fs match {
+                []          -> body
+                [fa, ..more] -> rebuild(more, Seq(fa, body))
+              }
+            }
+            (res, s2)
+          }
+        }
+      }
     }
     Branch(c, y, n) -> {
       (nc, st1) = rewrite(types, subst, st, c)
@@ -450,9 +645,9 @@ fn rewrite(
       (nc, st1) = rewrite_cases(types, subst, st, cases)
       (Select(id, nc), st1)
     }
-    Closure(own:, params:, body:) -> {
+    Closure(own:, params:, body:, can_fail:) -> {
       (nb, st1) = rewrite(types, subst, st, body)
-      (Closure(own, params, nb), st1)
+      (Closure(own, params, nb, can_fail), st1)
     }
     Repeat(label:, inits:, body:) -> {
       (nrev, st1) = List.fold(inits, from: ([], st), f: |(acc, s), (i, a)| {
