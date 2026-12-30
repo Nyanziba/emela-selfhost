@@ -72,6 +72,9 @@ import Infer.{
   add_fail_sink,
   add_fail_tag,
   add_io_flow,
+  add_local_fail_def,
+  add_local_io_def,
+  add_pure_sink,
   assign,
   check_nums,
   default_nums,
@@ -204,6 +207,17 @@ import Table.{Table}
 enum Meaning {
   ## `labels` are the parameter names of a local function, and empty for any other value.
   Value(id: Int, ty: Ty, labels: List[String])
+  ## A local function with polymorphic hidden Io & Fail effect parameters (Spec §9.2).
+  LocalFnVal(
+    id: Int,
+    labels: List[String],
+    params: List[Ty],
+    returns: Ty,
+    io_param_count: Int,
+    fail_param_count: Int,
+    def_name: String,
+    fails: List[String],
+  )
   ## The name of a loop expression.
   LoopName(id: Int, labels: List[String], types: List[Ty], result: Ty)
 }
@@ -483,14 +497,19 @@ fn validate_one_derive(g: Globals, module_name: String, d: Data) -> () fails Com
         if tr != "Eq" && tr != "Ord" && tr != "Show" {
           fail CompileError(d.at, "cannot derive unknown trait `#{tr}`")
         }
-        has_eq = List.any(d.derives, |x| x == "Eq") || Table.contains(g.impls, impl_key(qname, "Eq.Eq"))
-        if tr == "Ord" && !has_eq {
-          fail CompileError(d.at, "deriving `Ord` requires `Eq`")
-        }
         norm_tr = normalize_trait(tr)
         bounds = List.fold(d.type_params, from: Table.empty(), f: |m, p| {
           Table.insert(m, "'#{p.name}", [norm_tr])
         })
+        if tr == "Ord" {
+          self_ty = Con(qname, List.map(d.type_params, |p| Con("'#{p.name}", [])))
+          if !satisfies(Table.empty(), g, bounds, "Eq.Eq", self_ty) {
+            fail CompileError(
+              d.at,
+              "deriving `Ord` for `#{d.name}` requires `Eq` under `Ord` type parameter bounds",
+            )
+          }
+        }
         Table.get(g.types, qname) match {
           Some(info) -> {
             all_fields = List.flat_map(info.constructors, |c| c.fields)
@@ -599,13 +618,22 @@ pub fn check_function(
   (formal_fails, st0) = fresh_fails(st0, info.fail_param_count)
   (body_fail, st0) = fresh_fail(st0)
   st0 = wire_fail_links_def(st0, formal_fails, info.fail_links, scope.module, f.at)
-  # Seed declared fails tags on body_fail so callers always see declared fails even if body is pure.
+  # Seed declared fails tags and declared named fail vars on body_fail so callers always see them.
   st0 = List.fold(info.fails, from: st0, f: |s, tg| add_fail_tag(s, body_fail, tg, scope.module, f.at))
   named_fails = List.filter_map(info.named_fail_params, |(nm, idx)| {
     List.get(formal_fails, idx) |> Option.map(|fid| (nm, fid))
   })
   rigid_fails = List.filter_map(info.rigid_fail_indices, |idx| List.get(formal_fails, idx))
   decl_fail_vars = List.filter_map(info.declared_fail_vars, |idx| List.get(formal_fails, idx))
+  st0 = List.fold(decl_fail_vars, from: st0, f: |s, dv| add_fail_flow(s, dv, body_fail))
+  st0 = if f.has_uses && List.is_empty(f.uses) {
+    add_pure_sink(
+      st0,
+      PureSink(body_io, scope.module, f.at, "function `#{f.name}` declared `uses {}` cannot use effect `Io`"),
+    )
+  } else {
+    st0
+  }
   st0 = if info.has_return_annotation || !List.is_empty(info.fails) {
     add_fail_sink(
       st0,
@@ -657,8 +685,9 @@ pub fn check_function(
   can_fail = !List.is_empty(info.fails)
   final_ret = Core.resolve(st.types, inst_returns)
   rigid_ios = List.filter_map(info.rigid_io_indices, |idx| List.get(formal_ios, idx))
+  defs0 = List.fold(st.local_io_defs, from: io_graph.defs, f: |m, d| Table.insert(m, d.name, d))
   defs1 = Table.insert(
-    io_graph.defs,
+    defs0,
     info.name,
     IoDef(info.name, scope.module, f.at, formal_ios, rigid_ios, body_io),
   )
@@ -675,8 +704,9 @@ pub fn check_function(
       ..io_graph
     )
   }
+  fdefs0 = List.fold(st.local_fail_defs, from: fail_graph.defs, f: |m, d| Table.insert(m, d.name, d))
   fdefs1 = Table.insert(
-    fail_graph.defs,
+    fdefs0,
     info.name,
     FailDef(info.name, scope.module, f.at, formal_fails, rigid_fails, named_fails, body_fail),
   )
@@ -691,23 +721,25 @@ pub fn check_function(
   (CoreFn(info.name, names, ids, resolved, can_fail, st.types), final_ret, io_graph1, fail_graph1)
 }
 
-## Typechecks default method bodies on a `trait` declaration (with `Self` as a rigid type param
-## bounded by the trait itself).
+## Typechecks default method bodies on a `trait` declaration ONCE in the trait's scope (with
+## `Self: CurrentTrait`), returning typed `CoreFn`s ready for substitution into `impl`s without
+## re-running concrete dot-method resolution (Spec §10.2 / §10.4).
 pub fn check_trait_defaults(
   g: Globals,
   scope: Scope,
   tr_decl: TraitDeclData,
+  default_fns: Table[String, (CoreFn, Int, Int)],
   io_graph: IoGraph,
   fail_graph: FailGraph,
-) -> (IoGraph, FailGraph) fails CompileError {
+) -> (Table[String, (CoreFn, Int, Int)], IoGraph, FailGraph) fails CompileError {
   qname = "#{scope.module}.#{tr_decl.name}"
   Table.get(g.traits, qname) match {
-    None -> (io_graph, fail_graph)
-    Some(tr) -> loop go(ms: tr.methods, iog: io_graph, fg: fail_graph) {
+    None -> (default_fns, io_graph, fail_graph)
+    Some(tr) -> loop go(ms: tr.methods, dfs: default_fns, iog: io_graph, fg: fail_graph) {
       ms match {
-        [] -> (iog, fg)
+        [] -> (dfs, iog, fg)
         [tm, ..more] -> tm.default_body match {
-          None -> go(more, iog, fg)
+          None -> go(more, dfs, iog, fg)
           Some(body) -> {
             tp_names = List.map(tm.type_params, |p| p.name)
             bounds0 = Table.insert(Table.empty(), "'Self", [tr.name])
@@ -716,7 +748,14 @@ pub fn check_trait_defaults(
             })
             st0 = start_with_effects(0, iog.next_io, fg.next_fail)
             (body_io, st0) = fresh_io(st0)
+            st0 = add_pure_sink(
+              st0,
+              PureSink(body_io, scope.module, tm.at, "trait method `#{tm.name}` cannot use effect `Io`"),
+            )
             (body_fail, st0) = fresh_fail(st0)
+            st0 = List.fold(tm.fails, from: st0, f: |s, tg| {
+              add_fail_tag(s, body_fail, tg, scope.module, tm.at)
+            })
             st0 = add_fail_sink(
               st0,
               FailSinkSpec(
@@ -750,17 +789,24 @@ pub fn check_trait_defaults(
               body_io,
               body_fail,
             )
-            (_, env1, st1) = define_params(env, st0, tm.params, [])
-            (_, st2) = check(env1, st1, body, tm.returns) escape {
+            (ids, env1, st1) = define_params(env, st0, tm.params, [])
+            (core, st2) = check(env1, st1, body, tm.returns) escape {
               NeedsPromote(..) -> fail CompileError(tm.at, "internal error: unexpected promotion")
             }
             st2 = default_nums(st2)
             check_nums(st2)
             settle(env1, st2)
+            resolved = resolve_nums(st2.types, core)
+            can_fail = !List.is_empty(tm.fails)
+            def_key = "#{tr.name}::#{tm.name}"
+            cfn = CoreFn(def_key, tp_names, ids, resolved, can_fail, st2.types)
+            io_defs1 = List.fold(st2.local_io_defs, from: iog.defs, f: |m, d| Table.insert(m, d.name, d))
+            fl_defs1 = List.fold(st2.local_fail_defs, from: fg.defs, f: |m, d| Table.insert(m, d.name, d))
             iog1 = IoGraph(
               next_io: st2.next_io,
               edges: List.append(st2.io_edges, iog.edges),
               insts: List.append(st2.io_insts, iog.insts),
+              defs: io_defs1,
               pure_sinks: List.append(st2.pure_sinks, iog.pure_sinks),
               ..iog
             )
@@ -769,10 +815,10 @@ pub fn check_trait_defaults(
               edges: List.append(st2.fail_edges, fg.edges),
               seeds: List.append(st2.fail_seeds, fg.seeds),
               insts: List.append(st2.fail_insts, fg.insts),
+              defs: fl_defs1,
               sinks: List.append(st2.fail_sinks, fg.sinks),
-              ..fg
             )
-            go(more, iog1, fg1)
+            go(more, Table.insert(dfs, def_key, (cfn, body_io, body_fail)), iog1, fg1)
           }
         }
       }
@@ -780,12 +826,104 @@ pub fn check_trait_defaults(
   }
 }
 
+fn subst_core_types(types: Table[Int, Ty], subst: Table[String, Ty], e: Core) -> Core {
+  sub = |t| replace(subst, Core.resolve(types, t))
+  e match {
+    Global(name:, type_args:) -> Global(name, List.map(type_args, sub))
+    FnValue(name:, type_args:) -> FnValue(name, List.map(type_args, sub))
+    CallFn(name:, type_args:, args:, can_fail:) -> {
+      CallFn(
+        name,
+        List.map(type_args, sub),
+        List.map(args, |a| subst_core_types(types, subst, a)),
+        can_fail,
+      )
+    }
+    CallTrait(trait_name:, method_name:, self_ty:, type_args:, args:, can_fail:) -> {
+      CallTrait(
+        trait_name,
+        method_name,
+        sub(self_ty),
+        List.map(type_args, sub),
+        List.map(args, |a| subst_core_types(types, subst, a)),
+        can_fail,
+      )
+    }
+    Prim(op, args) -> Prim(op, List.map(args, |a| subst_core_types(types, subst, a)))
+    Apply(f, args, cf) -> {
+      Apply(
+        subst_core_types(types, subst, f),
+        List.map(args, |a| subst_core_types(types, subst, a)),
+        cf,
+      )
+    }
+    Make(sh, args) -> Make(sh, List.map(args, |a| subst_core_types(types, subst, a)))
+    Part(r, i)     -> Part(subst_core_types(types, subst, r), i)
+    Let(id, a, b)  -> Let(id, subst_core_types(types, subst, a), subst_core_types(types, subst, b))
+    Seq(a, b)      -> Seq(subst_core_types(types, subst, a), subst_core_types(types, subst, b))
+    Branch(c, y, n) -> {
+      Branch(
+        subst_core_types(types, subst, c),
+        subst_core_types(types, subst, y),
+        subst_core_types(types, subst, n),
+      )
+    }
+    Select(id, cases) -> Select(id, List.map(cases, |c| subst_core_case(types, subst, c)))
+    Closure(own:, params:, body:, can_fail:) -> {
+      Closure(own, params, subst_core_types(types, subst, body), can_fail)
+    }
+    Repeat(label:, inits:, body:) -> {
+      Repeat(
+        label,
+        List.map(inits, |(i, a)| (i, subst_core_types(types, subst, a))),
+        subst_core_types(types, subst, body),
+      )
+    }
+    Again(label:, args:) -> Again(label, List.map(args, |a| subst_core_types(types, subst, a)))
+    Compare(op:, ty:, left:, right:) -> {
+      Compare(
+        op,
+        sub(ty),
+        subst_core_types(types, subst, left),
+        subst_core_types(types, subst, right),
+      )
+    }
+    ShowOf(mode, ty, a) -> ShowOf(mode, sub(ty), subst_core_types(types, subst, a))
+    Join(parts)         -> Join(List.map(parts, |a| subst_core_types(types, subst, a)))
+    Raise(a)            -> Raise(subst_core_types(types, subst, a))
+    Rescue(body:, caught:, cases:) -> {
+      Rescue(
+        subst_core_types(types, subst, body),
+        caught,
+        List.map(cases, |c| subst_core_case(types, subst, c)),
+      )
+    }
+    RescueDefect(body:, caught:, on_defect:) -> {
+      RescueDefect(
+        subst_core_types(types, subst, body),
+        caught,
+        subst_core_types(types, subst, on_defect),
+      )
+    }
+    FailSite(fid, inner) -> FailSite(fid, subst_core_types(types, subst, inner))
+    _                    -> e
+  }
+}
+
+fn subst_core_case(types: Table[Int, Ty], subst: Table[String, Ty], c: Case) -> Case {
+  Case(
+    c.pattern,
+    Option.map(c.guard, |g| subst_core_types(types, subst, g)),
+    subst_core_types(types, subst, c.body),
+  )
+}
+
 ## Typechecks an `impl Type[Params]: Trait` block, generating concrete `CoreFn`s for every
-## implemented method and every omitted default method.
+## implemented method and instantiating pre-checked default methods.
 pub fn check_impl(
   g: Globals,
   impl_scope: Scope,
-  trait_scopes: Table[String, Scope],
+  default_fns: Table[String, (CoreFn, Int, Int)],
   imp_decl: ImplDeclData,
   io_graph: IoGraph,
   fail_graph: FailGraph,
@@ -829,19 +967,24 @@ pub fn check_impl(
     )
   }
   self_ty = Con(ty.name, List.map(imp.type_params, |p| Con("'#{p.name}", [])))
-  self_subst = Table.insert(Table.empty(), "'Self", self_ty)
   loop gen_methods(ms: tr.methods, fns_acc: [], iog: io_graph, fg: fail_graph) {
     ms match {
       [] -> (List.reverse(fns_acc), iog, fg)
       [tm, ..more] -> {
         fname = impl_fn_name(ty.name, tr.name, tm.name)
-        all_tps = List.append(imp.type_params, tm.type_params)
+        # Rename method-own type params to `m$<name>` so they never collide with impl type params!
+        renamed_method_tps = List.map(tm.type_params, |p| ResolvedTypeParam("m$#{p.name}", p.bounds))
+        all_tps = List.append(imp.type_params, renamed_method_tps)
         all_tp_names = List.map(all_tps, |p| p.name)
         bounds = List.fold(all_tps, from: Table.empty(), f: |m, p| {
           Table.insert(m, "'#{p.name}", p.bounds)
         })
-        inst_params = List.map(tm.params, |(l, t)| (l, replace(self_subst, t)))
-        inst_ret = replace(self_subst, tm.returns)
+        sig_subst0 = Table.insert(Table.empty(), "'Self", self_ty)
+        sig_subst = List.fold(tm.type_params, from: sig_subst0, f: |m, p| {
+          Table.insert(m, "'#{p.name}", Con("'m$#{p.name}", []))
+        })
+        inst_params = List.map(tm.params, |(l, t)| (l, replace(sig_subst, t)))
+        inst_ret = replace(sig_subst, tm.returns)
         List.find(imp_decl.methods, |m| m.name == tm.name) match {
           Some(im) -> {
             me = ImplMethodEnv(
@@ -857,31 +1000,32 @@ pub fn check_impl(
             (cfn, iog1, fg1) = check_impl_method(me, imp, tm, im, iog, fg)
             gen_methods(more, [cfn, ..fns_acc], iog1, fg1)
           }
-          None -> tm.default_body match {
-            Some(def_body) -> {
-              tscope = Table.get(trait_scopes, tm.trait_module) |> Option.or(impl_scope)
-              me = ImplMethodEnv(
-                g,
-                tscope,
-                fname,
-                self_ty,
-                all_tp_names,
-                bounds,
-                inst_params,
-                inst_ret,
-              )
-              (cfn, iog1, fg1) = check_impl_default(
-                me,
-                impl_scope.module,
-                imp_decl.at,
-                tm,
-                def_body,
-                iog,
-                fg,
-              )
-              gen_methods(more, [cfn, ..fns_acc], iog1, fg1)
+          None -> {
+            def_key = "#{tr.name}::#{tm.name}"
+            Table.get(default_fns, def_key) match {
+              Some((def_fn, def_io, def_fail)) -> {
+                inst_body = subst_core_types(def_fn.types, sig_subst, def_fn.body)
+                cfn = CoreFn(fname, all_tp_names, def_fn.params, inst_body, def_fn.can_fail, Table.empty())
+                iog1 = IoGraph(
+                  defs: Table.insert(
+                    iog.defs,
+                    fname,
+                    IoDef(fname, impl_scope.module, imp_decl.at, [], [], def_io),
+                  ),
+                  ..iog
+                )
+                fg1 = FailGraph(
+                  defs: Table.insert(
+                    fg.defs,
+                    fname,
+                    FailDef(fname, impl_scope.module, imp_decl.at, [], [], [], def_fail),
+                  ),
+                  ..fg
+                )
+                gen_methods(more, [cfn, ..fns_acc], iog1, fg1)
+              }
+              None -> gen_methods(more, fns_acc, iog, fg)
             }
-            None -> gen_methods(more, fns_acc, iog, fg)
           }
         }
       }
@@ -900,72 +1044,6 @@ type ImplMethodEnv(
   inst_ret: Ty,
 )
 
-fn check_impl_default(
-  me: ImplMethodEnv,
-  impl_mod: String,
-  at: Int,
-  tm: TraitMethodInfo,
-  body: Expr,
-  iog: IoGraph,
-  fg: FailGraph,
-) -> (CoreFn, IoGraph, FailGraph) fails CompileError {
-  st0 = start_with_effects(0, iog.next_io, fg.next_fail)
-  (body_io, st0) = fresh_io(st0)
-  (body_fail, st0) = fresh_fail(st0)
-  st0 = List.fold(tm.fails, from: st0, f: |s, tg| add_fail_tag(s, body_fail, tg, impl_mod, at))
-  st0 = add_fail_sink(
-    st0,
-    FailSinkSpec(body_fail, tm.fails, [], True, impl_mod, at, "unhandled error in `#{tm.name}`"),
-  )
-  env = Env(
-    Home(
-      me.g,
-      me.scope,
-      me.all_tp_names,
-      me.bounds,
-      Table.empty(),
-      Table.empty(),
-      Table.empty(),
-      [],
-      "",
-      Table.empty(),
-      Some(me.self_ty),
-      [],
-    ),
-    Table.empty(),
-    -1,
-    [],
-    body_io,
-    body_fail,
-  )
-  (ids, env1, st1) = define_params(env, st0, me.inst_params, [])
-  (core, st2) = check(env1, st1, body, me.inst_ret) escape {
-    NeedsPromote(..) -> fail CompileError(at, "internal error: unexpected promotion")
-  }
-  st2 = default_nums(st2)
-  check_nums(st2)
-  settle(env1, st2)
-  resolved = resolve_nums(st2.types, core)
-  can_fail = !List.is_empty(tm.fails)
-  iog1 = IoGraph(
-    next_io: st2.next_io,
-    edges: List.append(st2.io_edges, iog.edges),
-    insts: List.append(st2.io_insts, iog.insts),
-    defs: Table.insert(iog.defs, me.fname, IoDef(me.fname, impl_mod, at, [], [], body_io)),
-    pure_sinks: List.append(st2.pure_sinks, iog.pure_sinks),
-    ..iog
-  )
-  fg1 = FailGraph(
-    next_fail: st2.next_fail,
-    edges: List.append(st2.fail_edges, fg.edges),
-    seeds: List.append(st2.fail_seeds, fg.seeds),
-    insts: List.append(st2.fail_insts, fg.insts),
-    defs: Table.insert(fg.defs, me.fname, FailDef(me.fname, impl_mod, at, [], [], [], body_fail)),
-    sinks: List.append(st2.fail_sinks, fg.sinks),
-  )
-  (CoreFn(me.fname, me.all_tp_names, ids, resolved, can_fail, st2.types), iog1, fg1)
-}
-
 fn check_impl_method(
   me: ImplMethodEnv,
   imp: ImplInfo,
@@ -977,6 +1055,10 @@ fn check_impl_method(
   scope = me.scope
   st0 = start_with_effects(0, iog.next_io, fg.next_fail)
   (body_io, st0) = fresh_io(st0)
+  st0 = add_pure_sink(
+    st0,
+    PureSink(body_io, scope.module, im.at, "trait method `#{im.name}` cannot use effect `Io`"),
+  )
   (body_fail, st0) = fresh_fail(st0)
   st0 = List.fold(tm.fails, from: st0, f: |s, tg| add_fail_tag(s, body_fail, tg, scope.module, im.at))
   st0 = add_fail_sink(
@@ -1029,6 +1111,7 @@ fn check_impl_method(
       } else {
         ([], base_env, st0)
       }
+      init_seen = if takes_self { ["self"] } else { [] }
       (p_ids, cases, env2, st2) = impl_pat_params_bind(
         env1,
         st1,
@@ -1036,7 +1119,7 @@ fn check_impl_method(
         im.at,
         [],
         [],
-        [],
+        init_seen,
       )
       (body_core, st3) = check(env2, st2, body, me.inst_ret) escape {
         NeedsPromote(..) -> fail CompileError(im.at, "internal error: unexpected promotion")
@@ -1066,11 +1149,13 @@ fn check_impl_method(
   settle(env_final, st_final)
   resolved = resolve_nums(st_final.types, core)
   can_fail = !List.is_empty(tm.fails)
+  io_defs0 = List.fold(st_final.local_io_defs, from: iog.defs, f: |m, d| Table.insert(m, d.name, d))
+  fl_defs0 = List.fold(st_final.local_fail_defs, from: fg.defs, f: |m, d| Table.insert(m, d.name, d))
   iog1 = IoGraph(
     next_io: st_final.next_io,
     edges: List.append(st_final.io_edges, iog.edges),
     insts: List.append(st_final.io_insts, iog.insts),
-    defs: Table.insert(iog.defs, me.fname, IoDef(me.fname, scope.module, im.at, [], [], body_io)),
+    defs: Table.insert(io_defs0, me.fname, IoDef(me.fname, scope.module, im.at, [], [], body_io)),
     pure_sinks: List.append(st_final.pure_sinks, iog.pure_sinks),
     ..iog
   )
@@ -1079,7 +1164,7 @@ fn check_impl_method(
     edges: List.append(st_final.fail_edges, fg.edges),
     seeds: List.append(st_final.fail_seeds, fg.seeds),
     insts: List.append(st_final.fail_insts, fg.insts),
-    defs: Table.insert(fg.defs, me.fname, FailDef(me.fname, scope.module, im.at, [], [], [], body_fail)),
+    defs: Table.insert(fl_defs0, me.fname, FailDef(me.fname, scope.module, im.at, [], [], [], body_fail)),
     sinks: List.append(st_final.fail_sinks, fg.sinks),
   )
   (CoreFn(me.fname, me.all_tp_names, ids, resolved, can_fail, st_final.types), iog1, fg1)
@@ -1114,10 +1199,16 @@ fn impl_pat_params_bind(
     [] -> (List.reverse(ids), cases, env, st)
     [((pattern, ann), ty), ..rest] -> {
       p_names = pat_binders(pattern, [])
-      dup = List.find(p_names, |n| List.any(seen_binders, |s| s == n))
-      dup match {
-        Some(n) -> fail CompileError(at, "duplicate parameter binding `#{n}`")
-        None    -> ()
+      seen1 = loop check_dups(ns: p_names, seen: seen_binders) {
+        ns match {
+          [] -> seen
+          [n, ..more] -> {
+            if List.any(seen, |s| s == n) {
+              fail CompileError(at, "duplicate parameter binding `#{n}`")
+            }
+            check_dups(more, [n, ..seen])
+          }
+        }
       }
       st = ann match {
         Some(t) -> {
@@ -1127,7 +1218,6 @@ fn impl_pat_params_bind(
         None -> st
       }
       (id, st) = fresh(st)
-      seen1 = List.append(p_names, seen_binders)
       pattern match {
         Binder(name:, ..) -> {
           impl_pat_params_bind(define(env, name, id, ty), st, rest, at, [id, ..ids], cases, seen1)
@@ -1265,11 +1355,25 @@ fn check_delegation(
           None -> fail CompileError(target.at, "the effect has no operation `#{fname}`")
         }
       } else {
-        # Check if `fname` is a record field of `recv`'s type (function value, case 3)
-        # vs a method (module fn / visible trait method, case 1).
-        field_opt = field_of_type(base_env, recv_ty, st.types, fname)
-        field_opt match {
-          Some((idx, field_ty)) -> {
+        # Collect BOTH record fields and method candidates so field vs trait/module ambiguity is
+        # detected identically to normal dot calls (Spec §10.2 / §9.4).
+        field_cands = field_of_type(base_env, recv_ty, st.types, fname) match {
+          Some((idx, fty)) -> [FieldCand(idx, fty)]
+          None             -> []
+        }
+        other_cands = method_candidates(base_env, st.types, recv_ty, type_name, fname)
+        cands = List.append(field_cands, other_cands)
+        (rem_cores, rem_tys) = if tm.takes_self {
+          (List.drop(all_param_cores, 1), List.drop(all_param_tys, 1))
+        } else {
+          (all_param_cores, all_param_tys)
+        }
+        cands match {
+          [] -> fail CompileError(
+            target.at,
+            "#{Infer.show(Core.resolve(st.types, recv_ty))} has no `#{fname}`",
+          )
+          [FieldCand(idx, field_ty)] -> {
             # Function value: bare `self` in `target` is E2108!
             if expr_contains_self(target) {
               fail CompileError(
@@ -1285,44 +1389,29 @@ fn check_delegation(
             st = unify(st, Fun(all_param_tys, inst_ret, e_io, e_fl), w_field, target.at)
             (FailSite(e_fl, Apply(Part(recv_core, idx), all_param_cores, False)), st)
           }
-          None -> {
-            # Method reference: pass all params EXCEPT `self`.
-            (rem_cores, rem_tys) = if tm.takes_self {
-              (List.drop(all_param_cores, 1), List.drop(all_param_tys, 1))
-            } else {
-              (all_param_cores, all_param_tys)
-            }
-            cands = method_candidates(base_env, st.types, recv_ty, type_name, fname)
-            cands match {
-              [] -> fail CompileError(
-                target.at,
-                "#{Infer.show(Core.resolve(st.types, recv_ty))} has no `#{fname}`",
-              )
-              [FnCand(f)] -> call_function_cores(
-                base_env,
-                st,
-                f,
-                [recv_core, ..rem_cores],
-                [recv_ty, ..rem_tys],
-                at,
-                inst_ret,
-              )
-              [TraitCand(tr, m)] -> call_trait_cores(
-                base_env,
-                st,
-                tr,
-                m,
-                [recv_core, ..rem_cores],
-                [recv_ty, ..rem_tys],
-                at,
-                inst_ret,
-              )
-              _ -> fail CompileError(
-                target.at,
-                "ambiguous method reference `#{fname}` on #{Infer.show(Core.resolve(st.types, recv_ty))}",
-              )
-            }
-          }
+          [FnCand(f)] -> call_function_cores(
+            base_env,
+            st,
+            f,
+            [recv_core, ..rem_cores],
+            [recv_ty, ..rem_tys],
+            at,
+            inst_ret,
+          )
+          [TraitCand(tr, m)] -> call_trait_cores(
+            base_env,
+            st,
+            tr,
+            m,
+            [recv_core, ..rem_cores],
+            [recv_ty, ..rem_tys],
+            at,
+            inst_ret,
+          )
+          _ -> fail CompileError(
+            target.at,
+            "ambiguous method reference `#{fname}` on #{Infer.show(Core.resolve(st.types, recv_ty))}",
+          )
         }
       }
     }
@@ -2181,10 +2270,19 @@ fn check_inferred_scc(
           (p_fails, s_c) = fresh_fails(s_b, old.fail_param_count)
           (b_fail, s_d) = fresh_fail(s_c)
           s_e = wire_fail_links_def(s_d, p_fails, old.fail_links, scope.module, f.at)
-          s_f = List.fold(old.fails, from: s_e, f: |sx, tg| add_fail_tag(sx, b_fail, tg, scope.module, f.at))
+          s_f0 = List.fold(old.fails, from: s_e, f: |sx, tg| add_fail_tag(sx, b_fail, tg, scope.module, f.at))
+          d_fls = List.filter_map(old.declared_fail_vars, |idx| List.get(p_fails, idx))
+          s_f = List.fold(d_fls, from: s_f0, f: |sx, dv| add_fail_flow(sx, dv, b_fail))
+          s_f = if f.has_uses && List.is_empty(f.uses) {
+            add_pure_sink(
+              s_f,
+              PureSink(b_io, scope.module, f.at, "function `#{f.name}` declared `uses {}` cannot use effect `Io`"),
+            )
+          } else {
+            s_f
+          }
           s_g = if !List.is_empty(old.fails) || !List.is_empty(old.declared_fail_vars) {
             r_fls = List.filter_map(old.rigid_fail_indices, |idx| List.get(p_fails, idx))
-            d_fls = List.filter_map(old.declared_fail_vars, |idx| List.get(p_fails, idx))
             add_fail_sink(
               s_f,
               FailSinkSpec(
@@ -2297,11 +2395,13 @@ fn check_inferred_scc(
           io_edges: st.io_edges,
           io_insts: st.io_insts,
           pure_sinks: st.pure_sinks,
+          local_io_defs: st.local_io_defs,
           next_fail: st.next_fail,
           fail_edges: st.fail_edges,
           fail_seeds: st.fail_seeds,
           fail_insts: st.fail_insts,
           fail_sinks: st.fail_sinks,
+          local_fail_defs: st.local_fail_defs,
           ambiguous_selfs: [],
         )
         (core, st_out) = check(env, st_in, c.value, ty) escape {
@@ -2331,11 +2431,13 @@ fn check_inferred_scc(
             io_edges: st_out.io_edges,
             io_insts: st_out.io_insts,
             pure_sinks: st_out.pure_sinks,
+            local_io_defs: st_out.local_io_defs,
             next_fail: st_out.next_fail,
             fail_edges: st_out.fail_edges,
             fail_seeds: st_out.fail_seeds,
             fail_insts: st_out.fail_insts,
             fail_sinks: st_out.fail_sinks,
+            local_fail_defs: st_out.local_fail_defs,
             ambiguous_selfs: [],
           ),
           [item, ..acc],
@@ -2397,11 +2499,13 @@ fn check_inferred_scc(
           io_edges: st.io_edges,
           io_insts: st.io_insts,
           pure_sinks: st.pure_sinks,
+          local_io_defs: st.local_io_defs,
           next_fail: st.next_fail,
           fail_edges: st.fail_edges,
           fail_seeds: st.fail_seeds,
           fail_insts: st.fail_insts,
           fail_sinks: st.fail_sinks,
+          local_fail_defs: st.local_fail_defs,
           ambiguous_selfs: [],
         )
         (ids, env1, st_p) = define_params(env0, st_in, mono_params, [])
@@ -2444,11 +2548,13 @@ fn check_inferred_scc(
             io_edges: st_out.io_edges,
             io_insts: st_out.io_insts,
             pure_sinks: st_out.pure_sinks,
+            local_io_defs: st_out.local_io_defs,
             next_fail: st_out.next_fail,
             fail_edges: st_out.fail_edges,
             fail_seeds: st_out.fail_seeds,
             fail_insts: st_out.fail_insts,
             fail_sinks: st_out.fail_sinks,
+            local_fail_defs: st_out.local_fail_defs,
             ambiguous_selfs: [],
           ),
           [item, ..acc],
@@ -2475,11 +2581,13 @@ fn check_inferred_scc(
       io_edges: st2.io_edges,
       io_insts: st2.io_insts,
       pure_sinks: st2.pure_sinks,
+      local_io_defs: st2.local_io_defs,
       next_fail: st2.next_fail,
       fail_edges: st2.fail_edges,
       fail_seeds: st2.fail_seeds,
       fail_insts: st2.fail_insts,
       fail_sinks: st2.fail_sinks,
+      local_fail_defs: st2.local_fail_defs,
       ambiguous_selfs: [],
     ),
   )
@@ -2499,10 +2607,13 @@ fn check_inferred_scc(
       m
     }
   })
+  io_defs_base = List.fold(st2.local_io_defs, from: io_graph.defs, f: |m, d| Table.insert(m, d.name, d))
+  fl_defs_base = List.fold(st2.local_fail_defs, from: fail_graph.defs, f: |m, d| Table.insert(m, d.name, d))
   io_base = IoGraph(
     next_io: st2.next_io,
     edges: List.append(st2.io_edges, io_graph.edges),
     insts: List.append(st2.io_insts, io_graph.insts),
+    defs: io_defs_base,
     pure_sinks: List.append(st2.pure_sinks, io_graph.pure_sinks),
     ..io_graph
   )
@@ -2511,8 +2622,8 @@ fn check_inferred_scc(
     edges: List.append(st2.fail_edges, fail_graph.edges),
     seeds: List.append(st2.fail_seeds, fail_graph.seeds),
     insts: List.append(st2.fail_insts, fail_graph.insts),
+    defs: fl_defs_base,
     sinks: List.append(st2.fail_sinks, fail_graph.sinks),
-    ..fail_graph
   )
   # Finish all consts in this SCC.
   (g_after_c, consts_out, io_after_c, fail_after_c) = loop finish_c(
@@ -2542,11 +2653,13 @@ fn check_inferred_scc(
           io_edges: [],
           io_insts: [],
           pure_sinks: [],
+          local_io_defs: [],
           next_fail: fg.next_fail,
           fail_edges: [],
           fail_seeds: [],
           fail_insts: [],
           fail_sinks: [],
+          local_fail_defs: [],
           ambiguous_selfs: cc.ambiguous_selfs,
         )
         () = check_nums(st_nums) escape {
@@ -2610,11 +2723,13 @@ fn check_inferred_scc(
           io_edges: [],
           io_insts: [],
           pure_sinks: [],
+          local_io_defs: [],
           next_fail: fg.next_fail,
           fail_edges: [],
           fail_seeds: [],
           fail_insts: [],
           fail_sinks: [],
+          local_fail_defs: [],
           ambiguous_selfs: cc.ambiguous_selfs,
         )
         () = settle(env, st_settle) escape {
@@ -2679,11 +2794,13 @@ fn check_inferred_scc(
           io_edges: [],
           io_insts: [],
           pure_sinks: [],
+          local_io_defs: [],
           next_fail: fg.next_fail,
           fail_edges: [],
           fail_seeds: [],
           fail_insts: [],
           fail_sinks: [],
+          local_fail_defs: [],
           ambiguous_selfs: cf.ambiguous_selfs,
         )
         () = check_nums(st_nums) escape {
@@ -2722,11 +2839,13 @@ fn check_inferred_scc(
           io_edges: [],
           io_insts: [],
           pure_sinks: [],
+          local_io_defs: [],
           next_fail: fg.next_fail,
           fail_edges: [],
           fail_seeds: [],
           fail_insts: [],
           fail_sinks: [],
+          local_fail_defs: [],
           ambiguous_selfs: cf.ambiguous_selfs,
         )
         () = settle(env, st_settle) escape {
@@ -3233,8 +3352,20 @@ fn add_fail_elems(
   }
 }
 
-fn strip_var_prefix(s: String) -> Option[Int] {
+fn strip_rigid_var_prefix(s: String) -> Option[Int] {
   if String.starts_with(s, "#r:") || String.starts_with(s, "#n:") {
+    parts = String.split(s, ":")
+    parts match {
+      [_, num_str] -> Ieee754.to_int32(num_str, False)
+      _            -> None
+    }
+  } else {
+    None
+  }
+}
+
+fn strip_any_var_prefix(s: String) -> Option[Int] {
+  if String.starts_with(s, "#r:") || String.starts_with(s, "#n:") || String.starts_with(s, "#p:") {
     parts = String.split(s, ":")
     parts match {
       [_, num_str] -> Ieee754.to_int32(num_str, False)
@@ -3255,14 +3386,18 @@ fn propagate_fail_node(
 ) -> (Table[Int, List[String]], Bool) {
   felems = Table.at(vals, formal_node) |> Option.or([])
   List.fold(felems, from: (vals, ch), f: |(v_acc, c_acc), elem| {
-    strip_var_prefix(elem) match {
+    strip_any_var_prefix(elem) match {
       Some(p_node) -> {
         List.find_index(formal_params, |x| x == p_node) match {
           Some(i) -> {
             act_i = List.get(actual_params, i) |> Option.or(0)
-            src = Table.at(v_acc, act_i) |> Option.or([])
-            (v1, c1) = add_fail_elems(v_acc, actual_node, src)
-            (v1, c_acc || c1)
+            if act_i == actual_node {
+              (v_acc, c_acc)
+            } else {
+              src = Table.at(v_acc, act_i) |> Option.or([])
+              (v1, c1) = add_fail_elems(v_acc, actual_node, src)
+              (v1, c_acc || c1)
+            }
           }
           None -> (v_acc, c_acc)
         }
@@ -3281,7 +3416,8 @@ fn propagate_fail_node(
 pub fn solve_fails(fail_graph: FailGraph) -> Table[Int, Bool] fails ConstCompileError {
   all_defs = Table.values(fail_graph.defs)
   sinks_ordered = List.reverse(fail_graph.sinks)
-  # Seed concrete error tags and rigid/named variable markers.
+  # Seed concrete error tags and rigid/named/non-rigid formal variable markers so EVERY reachable
+  # (u -> v) dependency among signature fail vars (including returned HOF callbacks!) is captured.
   vals0 = List.fold(fail_graph.seeds, from: Table.empty(), f: |vs, FailSeed(fid, tag, _, _)| {
     (vs1, _) = add_fail_elems(vs, fid, [tag])
     vs1
@@ -3291,9 +3427,21 @@ pub fn solve_fails(fail_graph: FailGraph) -> Table[Int, Bool] fails ConstCompile
       (v1, _) = add_fail_elems(v, r, ["#r:#{r}"])
       v1
     })
-    List.fold(def.named_param_fails, from: vs_r, f: |v, (_, nid)| {
+    vs_n = List.fold(def.named_param_fails, from: vs_r, f: |v, (_, nid)| {
       (v1, _) = add_fail_elems(v, nid, ["#n:#{nid}"])
       v1
+    })
+    rigid_or_named = List.append(
+      def.rigid_param_fails,
+      List.map(def.named_param_fails, |(_, nid)| nid),
+    )
+    List.fold(def.param_fails, from: vs_n, f: |v, pf| {
+      if List.any(rigid_or_named, |x| x == pf) {
+        v
+      } else {
+        (v1, _) = add_fail_elems(v, pf, ["#p:#{pf}"])
+        v1
+      }
     })
   })
   # Fixpoint propagation over edges and polymorphic instantiations.
@@ -3351,7 +3499,9 @@ pub fn solve_fails(fail_graph: FailGraph) -> Table[Int, Bool] fails ConstCompile
                 List.enumerate(def.param_fails),
                 from: (va, ca),
                 f: |(vb, cb), (i, p_formal)| {
-                  has_p = List.any(sk_elems, |el| el == "#r:#{p_formal}" || el == "#n:#{p_formal}")
+                  has_p = List.any(sk_elems, |el| {
+                    el == "#r:#{p_formal}" || el == "#n:#{p_formal}" || el == "#p:#{p_formal}"
+                  })
                   if has_p {
                     act_i = List.get(inst.param_fails, i) |> Option.or(0)
                     src = Table.at(vb, act_i) |> Option.or([])
@@ -3379,19 +3529,21 @@ pub fn solve_fails(fail_graph: FailGraph) -> Table[Int, Bool] fails ConstCompile
           els match {
             [] -> ()
             [el, ..erest] -> {
-              strip_var_prefix(el) match {
-                Some(vid) -> {
-                  if !List.any(allowed_vars, |v| v == vid) {
-                    fail ConstCompileError(module, at, message)
+              if !String.starts_with(el, "#p:") {
+                strip_rigid_var_prefix(el) match {
+                  Some(vid) -> {
+                    if !List.any(allowed_vars, |v| v == vid) {
+                      fail ConstCompileError(module, at, message)
+                    }
                   }
-                }
-                None -> {
-                  if !List.any(allowed_tags, |t| t == el) {
-                    fail ConstCompileError(
-                      module,
-                      at,
-                      "the error `#{Scope.last_segment(el)}` is not handled",
-                    )
+                  None -> {
+                    if !List.any(allowed_tags, |t| t == el) {
+                      fail ConstCompileError(
+                        module,
+                        at,
+                        "the error `#{Scope.last_segment(el)}` is not handled",
+                      )
+                    }
                   }
                 }
               }
@@ -3421,7 +3573,7 @@ pub fn solve_fails(fail_graph: FailGraph) -> Table[Int, Bool] fails ConstCompile
                 els match {
                   [] -> ()
                   [el, ..erest] -> {
-                    if el == "#r:#{r}" || el == "#n:#{r}" {
+                    if el == "#r:#{r}" || el == "#n:#{r}" || String.starts_with(el, "#p:") {
                       check_rel(erest)
                     } else if String.starts_with(el, "#") {
                       fail ConstCompileError(
@@ -3455,39 +3607,49 @@ pub fn solve_fails(fail_graph: FailGraph) -> Table[Int, Bool] fails ConstCompile
 }
 
 ## Strips transient `FailSite` wrappers and updates `can_fail` on `CallFn`, `CallTrait`, `Apply`,
-## `Closure`, and `CoreFn` using the solved `fail_active` table.
+## `Closure`, and `CoreFn` using the solved `fail_active` table. `CallFn.can_fail` always reflects
+## the callee function's actual ABI (`callee.can_fail`) so tail calls preserve ABI match even when
+## a call site passes pure callbacks.
 pub fn resolve_fails(
   fail_active: Table[Int, Bool],
   fail_graph: FailGraph,
   program: Program,
 ) -> Program {
-  fns1 = List.fold(Table.values(program.functions), from: Table.empty(), f: |m, f| {
-    rbody = strip_fail_sites(fail_active, f.body)
+  fn_can_fail = List.fold(Table.values(program.functions), from: Table.empty(), f: |m, f| {
     def_fails = Table.get(fail_graph.defs, f.name) match {
       Some(def) -> Option.is_some(Table.at(fail_active, def.body_fail))
       None      -> False
     }
-    cf = f.can_fail || def_fails
+    Table.insert(m, f.name, f.can_fail || def_fails)
+  })
+  fns1 = List.fold(Table.values(program.functions), from: Table.empty(), f: |m, f| {
+    rbody = strip_fail_sites(fail_active, fn_can_fail, f.body)
+    cf = Table.get(fn_can_fail, f.name) |> Option.or(f.can_fail)
     Table.insert(m, f.name, CoreFn(body: rbody, can_fail: cf, ..f))
   })
   consts1 = List.fold(Table.values(program.consts), from: Table.empty(), f: |m, c| {
-    rbody = strip_fail_sites(fail_active, c.body)
+    rbody = strip_fail_sites(fail_active, fn_can_fail, c.body)
     Table.insert(m, c.name, CoreFn(body: rbody, ..c))
   })
   Program(fns1, consts1)
 }
 
-fn strip_fail_sites(fail_active: Table[Int, Bool], e: Core) -> Core {
+fn strip_fail_sites(
+  fail_active: Table[Int, Bool],
+  fn_can_fail: Table[String, Bool],
+  e: Core,
+) -> Core {
   e match {
     FailSite(fid, inner) -> {
       active = Option.is_some(Table.at(fail_active, fid))
       inner match {
         CallFn(name:, type_args:, args:, can_fail:) -> {
+          callee_cf = Table.get(fn_can_fail, name) |> Option.or(can_fail || active)
           CallFn(
             name,
             type_args,
-            List.map(args, |a| strip_fail_sites(fail_active, a)),
-            can_fail || active,
+            List.map(args, |a| strip_fail_sites(fail_active, fn_can_fail, a)),
+            callee_cf,
           )
         }
         CallTrait(trait_name:, method_name:, self_ty:, type_args:, args:, can_fail:) -> {
@@ -3496,25 +3658,31 @@ fn strip_fail_sites(fail_active: Table[Int, Bool], e: Core) -> Core {
             method_name,
             self_ty,
             type_args,
-            List.map(args, |a| strip_fail_sites(fail_active, a)),
+            List.map(args, |a| strip_fail_sites(fail_active, fn_can_fail, a)),
             can_fail || active,
           )
         }
         Apply(f, args, can_fail) -> {
           Apply(
-            strip_fail_sites(fail_active, f),
-            List.map(args, |a| strip_fail_sites(fail_active, a)),
+            strip_fail_sites(fail_active, fn_can_fail, f),
+            List.map(args, |a| strip_fail_sites(fail_active, fn_can_fail, a)),
             can_fail || active,
           )
         }
         Closure(own:, params:, body:, can_fail:) -> {
-          Closure(own, params, strip_fail_sites(fail_active, body), can_fail || active)
+          Closure(own, params, strip_fail_sites(fail_active, fn_can_fail, body), can_fail || active)
         }
-        _ -> strip_fail_sites(fail_active, inner)
+        _ -> strip_fail_sites(fail_active, fn_can_fail, inner)
       }
     }
     CallFn(name:, type_args:, args:, can_fail:) -> {
-      CallFn(name, type_args, List.map(args, |a| strip_fail_sites(fail_active, a)), can_fail)
+      callee_cf = Table.get(fn_can_fail, name) |> Option.or(can_fail)
+      CallFn(
+        name,
+        type_args,
+        List.map(args, |a| strip_fail_sites(fail_active, fn_can_fail, a)),
+        callee_cf,
+      )
     }
     CallTrait(trait_name:, method_name:, self_ty:, type_args:, args:, can_fail:) -> {
       CallTrait(
@@ -3522,70 +3690,92 @@ fn strip_fail_sites(fail_active: Table[Int, Bool], e: Core) -> Core {
         method_name,
         self_ty,
         type_args,
-        List.map(args, |a| strip_fail_sites(fail_active, a)),
+        List.map(args, |a| strip_fail_sites(fail_active, fn_can_fail, a)),
         can_fail,
       )
     }
-    Prim(op, args) -> Prim(op, List.map(args, |a| strip_fail_sites(fail_active, a)))
+    Prim(op, args) -> Prim(op, List.map(args, |a| strip_fail_sites(fail_active, fn_can_fail, a)))
     Apply(f, args, cf) -> {
       Apply(
-        strip_fail_sites(fail_active, f),
-        List.map(args, |a| strip_fail_sites(fail_active, a)),
+        strip_fail_sites(fail_active, fn_can_fail, f),
+        List.map(args, |a| strip_fail_sites(fail_active, fn_can_fail, a)),
         cf,
       )
     }
-    Make(sh, args) -> Make(sh, List.map(args, |a| strip_fail_sites(fail_active, a)))
-    Part(r, i)     -> Part(strip_fail_sites(fail_active, r), i)
-    Let(id, a, b)  -> Let(id, strip_fail_sites(fail_active, a), strip_fail_sites(fail_active, b))
-    Seq(a, b)      -> Seq(strip_fail_sites(fail_active, a), strip_fail_sites(fail_active, b))
-    Branch(c, y, n) -> {
-      Branch(
-        strip_fail_sites(fail_active, c),
-        strip_fail_sites(fail_active, y),
-        strip_fail_sites(fail_active, n),
+    Make(sh, args) -> Make(sh, List.map(args, |a| strip_fail_sites(fail_active, fn_can_fail, a)))
+    Part(r, i)     -> Part(strip_fail_sites(fail_active, fn_can_fail, r), i)
+    Let(id, a, b) -> {
+      Let(
+        id,
+        strip_fail_sites(fail_active, fn_can_fail, a),
+        strip_fail_sites(fail_active, fn_can_fail, b),
       )
     }
-    Select(id, cases) -> Select(id, List.map(cases, |c| strip_fail_case(fail_active, c)))
+    Seq(a, b) -> {
+      Seq(
+        strip_fail_sites(fail_active, fn_can_fail, a),
+        strip_fail_sites(fail_active, fn_can_fail, b),
+      )
+    }
+    Branch(c, y, n) -> {
+      Branch(
+        strip_fail_sites(fail_active, fn_can_fail, c),
+        strip_fail_sites(fail_active, fn_can_fail, y),
+        strip_fail_sites(fail_active, fn_can_fail, n),
+      )
+    }
+    Select(id, cases) -> Select(id, List.map(cases, |c| strip_fail_case(fail_active, fn_can_fail, c)))
     Closure(own:, params:, body:, can_fail:) -> {
-      Closure(own, params, strip_fail_sites(fail_active, body), can_fail)
+      Closure(own, params, strip_fail_sites(fail_active, fn_can_fail, body), can_fail)
     }
     Repeat(label:, inits:, body:) -> {
       Repeat(
         label,
-        List.map(inits, |(i, a)| (i, strip_fail_sites(fail_active, a))),
-        strip_fail_sites(fail_active, body),
+        List.map(inits, |(i, a)| (i, strip_fail_sites(fail_active, fn_can_fail, a))),
+        strip_fail_sites(fail_active, fn_can_fail, body),
       )
     }
-    Again(label:, args:) -> Again(label, List.map(args, |a| strip_fail_sites(fail_active, a)))
-    Compare(op:, ty:, left:, right:) -> {
-      Compare(op, ty, strip_fail_sites(fail_active, left), strip_fail_sites(fail_active, right))
+    Again(label:, args:) -> {
+      Again(label, List.map(args, |a| strip_fail_sites(fail_active, fn_can_fail, a)))
     }
-    ShowOf(mode, ty, a) -> ShowOf(mode, ty, strip_fail_sites(fail_active, a))
-    Join(parts)         -> Join(List.map(parts, |a| strip_fail_sites(fail_active, a)))
-    Raise(a)            -> Raise(strip_fail_sites(fail_active, a))
+    Compare(op:, ty:, left:, right:) -> {
+      Compare(
+        op,
+        ty,
+        strip_fail_sites(fail_active, fn_can_fail, left),
+        strip_fail_sites(fail_active, fn_can_fail, right),
+      )
+    }
+    ShowOf(mode, ty, a) -> ShowOf(mode, ty, strip_fail_sites(fail_active, fn_can_fail, a))
+    Join(parts)         -> Join(List.map(parts, |a| strip_fail_sites(fail_active, fn_can_fail, a)))
+    Raise(a)            -> Raise(strip_fail_sites(fail_active, fn_can_fail, a))
     Rescue(body:, caught:, cases:) -> {
       Rescue(
-        strip_fail_sites(fail_active, body),
+        strip_fail_sites(fail_active, fn_can_fail, body),
         caught,
-        List.map(cases, |c| strip_fail_case(fail_active, c)),
+        List.map(cases, |c| strip_fail_case(fail_active, fn_can_fail, c)),
       )
     }
     RescueDefect(body:, caught:, on_defect:) -> {
       RescueDefect(
-        strip_fail_sites(fail_active, body),
+        strip_fail_sites(fail_active, fn_can_fail, body),
         caught,
-        strip_fail_sites(fail_active, on_defect),
+        strip_fail_sites(fail_active, fn_can_fail, on_defect),
       )
     }
     _ -> e
   }
 }
 
-fn strip_fail_case(fail_active: Table[Int, Bool], c: Case) -> Case {
+fn strip_fail_case(
+  fail_active: Table[Int, Bool],
+  fn_can_fail: Table[String, Bool],
+  c: Case,
+) -> Case {
   Case(
     c.pattern,
-    Option.map(c.guard, |g| strip_fail_sites(fail_active, g)),
-    strip_fail_sites(fail_active, c.body),
+    Option.map(c.guard, |g| strip_fail_sites(fail_active, fn_can_fail, g)),
+    strip_fail_sites(fail_active, fn_can_fail, c.body),
   )
 }
 
@@ -3968,6 +4158,17 @@ fn check_variable(env: Env, st: State, name: Name, at: Int, want: Ty) -> (Core, 
       (w_ty, st) = widen_effects(st, ty, True)
       (Local(id), unify(st, want, w_ty, at))
     }
+    Some(LocalFnVal(id:, params:, returns:, io_param_count:, fail_param_count:, def_name:, ..)) -> {
+      (p_ios, st) = fresh_ios(st, io_param_count)
+      (body_io, st) = fresh_io(st)
+      (p_fails, st) = fresh_fails(st, fail_param_count)
+      (body_fail, st) = fresh_fail(st)
+      st = record_io_inst(st, def_name, p_ios, body_io)
+      st = record_fail_inst(st, def_name, p_fails, body_fail)
+      inst_params = List.map(params, |t| subst_effects(p_ios, p_fails, t))
+      inst_ret = subst_effects(p_ios, p_fails, returns)
+      (Local(id), unify(st, want, Fun(inst_params, inst_ret, body_io, body_fail), at))
+    }
     Some(LoopName(..)) -> {
       fail CompileError(at, "the name of a loop can only be called")
     }
@@ -4323,6 +4524,26 @@ fn check_call(
       (let_all(bound, Make(c.shape, cores)), st)
     }
     Variable(name) -> local_meaning(env, name) match {
+      Some(LocalFnVal(id:, labels:, params:, returns:, io_param_count:, fail_param_count:, def_name:, fails:)) -> {
+        (p_ios, st) = fresh_ios(st, io_param_count)
+        (body_io, st) = fresh_io(st)
+        (p_fails, st) = fresh_fails(st, fail_param_count)
+        (body_fail, st) = fresh_fail(st)
+        st = record_io_inst(st, def_name, p_ios, body_io)
+        st = record_fail_inst(st, def_name, p_fails, body_fail)
+        st = add_io_flow(st, body_io, env.current_io)
+        st = add_fail_flow(st, body_fail, env.current_fail)
+        inst_params = List.map(params, |t| subst_effects(p_ios, p_fails, t))
+        inst_ret = subst_effects(p_ios, p_fails, returns)
+        (bound, cores, st) = arguments(env, st, labels, inst_params, [], args, at)
+        st = if is_never(head_of(st.types, inst_ret)) {
+          st
+        } else {
+          (w_ret, st1) = widen_effects(st, inst_ret, True)
+          unify(st1, want, w_ret, at)
+        }
+        (let_all(bound, FailSite(body_fail, Apply(Local(id), cores, !List.is_empty(fails)))), st)
+      }
       Some(Value(id:, ty:, labels: [label, ..labels])) -> {
         (types, st) = fresh_types(st, List.length(labels) + 1)
         (ret_ty, st) = fresh_type(st)
@@ -4588,7 +4809,7 @@ fn method_candidates(
         Some(q) -> q == tr.name
         None    -> False
       }
-      if !visible_by_name || tr.is_auto {
+      if !visible_by_name || tr.is_auto || (!tr.is_pub && tr.module != env.home.scope.module) {
         None
       } else {
         List.find(tr.methods, |tm| tm.name == name && tm.takes_self) match {
@@ -4845,30 +5066,48 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
         ..st
       )
       subst = env.home.type_param_subst
-      params_live = if Table.is_empty(subst) {
+      params_raw = if Table.is_empty(subst) {
         info.params
       } else {
         List.map(info.params, |(l, t)| (l, replace(subst, t)))
       }
       (own, st) = fresh(st)
-      (ret_ty, st) = if info.has_return_annotation {
+      (ret_raw, st) = if info.has_return_annotation {
         r0 = if Table.is_empty(subst) { info.returns } else { replace(subst, info.returns) }
         (r0, st)
       } else {
         fresh_type(st)
       }
+      (formal_ios, st) = fresh_ios(st, info.io_param_count)
       (e_local, st) = fresh_io(st)
+      (formal_fails, st) = fresh_fails(st, info.fail_param_count)
       (f_local, st) = fresh_fail(st)
+      rigid_ios = List.filter_map(info.rigid_io_indices, |idx| List.get(formal_ios, idx))
+      rigid_fails = List.filter_map(info.rigid_fail_indices, |idx| List.get(formal_fails, idx))
+      st = if f.has_uses && List.is_empty(f.uses) {
+        add_pure_sink(
+          st,
+          PureSink(
+            e_local,
+            env.home.scope.module,
+            f.at,
+            "function `#{f.name}` declared `uses {}` cannot use effect `Io`",
+          ),
+        )
+      } else {
+        st
+      }
       st = List.fold(info.fails, from: st, f: |s, tg| {
         add_fail_tag(s, f_local, tg, env.home.scope.module, f.at)
       })
+      st = List.fold(info.declared_fail_vars, from: st, f: |s, dv| add_fail_flow(s, dv, f_local))
       st = if info.has_return_annotation || !List.is_empty(info.fails) || !List.is_empty(info.declared_fail_vars) {
         add_fail_sink(
           st,
           FailSinkSpec(
             f_local,
             info.fails,
-            info.declared_fail_vars,
+            List.append(rigid_fails, info.declared_fail_vars),
             True,
             env.home.scope.module,
             f.at,
@@ -4878,17 +5117,44 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
       } else {
         st
       }
-      ty = Fun(List.map(params_live, |(_, t)| t), ret_ty, e_local, f_local)
-      labels = List.map(params_live, |(label, _)| label)
-      env = Env(locals: Table.insert(env.locals, f.name, Value(own, ty, labels)), ..env)
+      def_name = "$local_fn##{f_local}"
+      st = add_local_io_def(
+        st,
+        IoDef(def_name, env.home.scope.module, f.at, formal_ios, rigid_ios, e_local),
+      )
+      st = add_local_fail_def(
+        st,
+        FailDef(def_name, env.home.scope.module, f.at, formal_fails, rigid_fails, [], f_local),
+      )
+      labels = List.map(params_raw, |(label, _)| label)
+      raw_param_tys = List.map(params_raw, |(_, t)| t)
+      env = Env(
+        locals: Table.insert(
+          env.locals,
+          f.name,
+          LocalFnVal(
+            own,
+            labels,
+            raw_param_tys,
+            ret_raw,
+            info.io_param_count,
+            info.fail_param_count,
+            def_name,
+            info.fails,
+          ),
+        ),
+        ..env
+      )
+      inst_params = List.map(params_raw, |(l, t)| (l, subst_effects(formal_ios, formal_fails, t)))
+      inst_ret = subst_effects(formal_ios, formal_fails, ret_raw)
       (ids, body_env, st) = define_params(
         Env(current_io: e_local, current_fail: f_local, tail_of: -1, ..env),
         st,
-        params_live,
+        inst_params,
         [],
       )
       body = f.body |> Option.or(Expr(Block([]), f.at))
-      (core, st) = check(body_env, st, body, ret_ty)
+      (core, st) = check(body_env, st, body, inst_ret)
       (after, st) = check_block(env, st, rest, at, want)
       (Let(own, FailSite(f_local, Closure(own, ids, core, !List.is_empty(info.fails))), after), st)
     }

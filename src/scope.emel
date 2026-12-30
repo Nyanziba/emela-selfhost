@@ -383,6 +383,55 @@ fn import_names(imports: List[Import], known: Table[String, Bool], scope: Scope)
   }
 }
 
+## Validates that every explicitly imported item `import Mod.{Item}` from another module is public
+## (E2104), preventing private traits, types, constructors, functions, or constants from entering
+## another module's scope.
+pub fn validate_imports(g: Globals, module: Module) -> () fails CompileError {
+  loop go_imps(rest: module.imports) {
+    rest match {
+      [] -> ()
+      [imp, ..more] -> {
+        if imp.module != module.name {
+          () = loop go_items(items: imp.items) {
+            items match {
+              [] -> ()
+              [item, ..irest] -> {
+                q = "#{imp.module}.#{item}"
+                pub_type = Table.get(g.types, q) |> Option.map(|t| t.is_pub) |> Option.or(False)
+                pub_trait = Table.get(g.traits, q) |> Option.map(|t| t.is_pub) |> Option.or(False)
+                pub_fn = Table.get(g.functions, q) |> Option.map(|f| f.is_pub) |> Option.or(False)
+                pub_const = Table.get(g.consts, q) |> Option.map(|c| c.is_pub) |> Option.or(False)
+                pub_ctor = Table.get(g.constructors, q) match {
+                  Some(c) -> Table.get(g.types, c.type_name) match {
+                    Some(t) -> t.is_pub && !t.is_opaque
+                    None    -> False
+                  }
+                  None -> False
+                }
+                if !(pub_type || pub_trait || pub_fn || pub_const || pub_ctor) {
+                  if Table.contains(g.traits, q) {
+                    fail CompileError(imp.at, "the trait `#{item}` in `#{imp.module}` is private")
+                  } else if Table.contains(g.types, q) {
+                    fail CompileError(imp.at, "the type `#{item}` in `#{imp.module}` is private")
+                  } else if Table.contains(g.functions, q) {
+                    fail CompileError(imp.at, "the function `#{item}` in `#{imp.module}` is private")
+                  } else if Table.contains(g.consts, q) {
+                    fail CompileError(imp.at, "the constant `#{item}` in `#{imp.module}` is private")
+                  } else if Table.contains(g.constructors, q) {
+                    fail CompileError(imp.at, "the constructor `#{item}` in `#{imp.module}` is private")
+                  }
+                }
+                go_items(irest)
+              }
+            }
+          }
+        }
+        go_imps(more)
+      }
+    }
+  }
+}
+
 pub fn last_segment(path: String) -> String {
   List.last(String.split(path, ".")) |> Option.or(path)
 }
@@ -1533,8 +1582,9 @@ fn function_info_with_effects(
   (info, cnt1)
 }
 
-## Signature of a local function: explicit `uses {}` / `fails ...` arrows get sinks, omitted arrows
-## get fresh open variables.
+## Signature of a local function: collects rigid hidden Io/Fail vars on parameter types (Spec
+## §9.2) and inferred vars on return types, while preserving explicit `uses {}` / `fails ...`
+## sinks and references to enclosing function named fail parameters.
 pub fn local_function_info(
   g: Globals,
   scope: Scope,
@@ -1549,17 +1599,30 @@ pub fn local_function_info(
   if !List.is_empty(f.type_params) {
     fail CompileError(f.at, "local functions cannot have type parameters")
   }
-  (params, acc1) = param_types_local(g, scope, outer, self_ty, f.params, f.at, acc, [])
-  (returns, has_ret, acc2) = f.returns match {
+  sig0 = LocalFnSigAcc(
+    1,
+    [],
+    acc.next_io,
+    acc.pure_sinks,
+    1,
+    [],
+    acc.next_fail,
+    acc.fail_sinks,
+    acc.fail_seeds,
+    acc.named_fails,
+  )
+  ctx = LocalSigCtx(g, scope, outer, self_ty, f.at)
+  (params, sig1) = param_types_local_sig(ctx, f.params, sig0, [])
+  (returns, has_ret, sig2) = f.returns match {
     Some(r) -> {
-      (rt, a_r) = type_of_local(g, scope, outer, self_ty, r, f.at, acc1)
-      (rt, True, a_r)
+      (rt, s_r) = type_of_local_sig(ctx, r, False, sig1)
+      (rt, True, s_r)
     }
-    None -> (UNIT, False, acc1)
+    None -> (UNIT, False, sig1)
   }
   (fails_tags, fails_vars) = classify_fail_names(g, scope, outer, f.fails, f.at, [], [])
   decl_vars = List.filter_map(fails_vars, |vn| {
-    List.find(acc2.named_fails, |(n, _)| n == vn) |> Option.map(|(_, vid)| vid)
+    List.find(sig2.outer_named_fails, |(n, _)| n == vn) |> Option.map(|(_, vid)| vid)
   })
   info = FnInfo(
     "#{scope.module}.#{f.name}",
@@ -1567,10 +1630,10 @@ pub fn local_function_info(
     [],
     params,
     returns,
-    0,
-    [],
-    0,
-    [],
+    sig2.next_q_io - 1,
+    List.reverse(sig2.rigid_io_rev),
+    sig2.next_q_fail - 1,
+    List.reverse(sig2.rigid_fail_rev),
     [],
     decl_vars,
     [],
@@ -1581,7 +1644,175 @@ pub fn local_function_info(
     f.is_pub,
     f.is_pure,
   )
-  (info, acc2)
+  acc_out = LocalTypeAcc(
+    sig2.next_io,
+    sig2.pure_sinks,
+    sig2.next_fail,
+    sig2.fail_sinks,
+    sig2.fail_seeds,
+    sig2.outer_named_fails,
+  )
+  (info, acc_out)
+}
+
+type LocalSigCtx(
+  g: Globals,
+  scope: Scope,
+  params: List[String],
+  self_ty: Option[Ty],
+  at: Int,
+)
+
+type LocalFnSigAcc(
+  next_q_io: Int,
+  rigid_io_rev: List[Int],
+  next_io: Int,
+  pure_sinks: List[PureSink],
+  next_q_fail: Int,
+  rigid_fail_rev: List[Int],
+  next_fail: Int,
+  fail_sinks: List[FailSinkSpec],
+  fail_seeds: List[FailSeed],
+  outer_named_fails: List[(String, Int)],
+)
+
+fn type_of_local_sig(
+  ctx: LocalSigCtx,
+  e: TypeExpr,
+  is_rigid: Bool,
+  acc: LocalFnSigAcc,
+) -> (Ty, LocalFnSigAcc) fails CompileError {
+  e match {
+    TupleOf(es) -> {
+      (ts, acc1) = types_of_local_sig(ctx, es, is_rigid, acc, [])
+      (tuple_of(ts), acc1)
+    }
+    Arrow(ps, r, explicit_pure, fails_clause) -> {
+      (io_id, acc1) = if explicit_pure {
+        id = acc.next_io
+        sink = PureSink(id, ctx.scope.module, ctx.at, "functions with `uses {}` cannot use effect `Io`")
+        (id, LocalFnSigAcc(next_io: id + 1, pure_sinks: [sink, ..acc.pure_sinks], ..acc))
+      } else {
+        q = acc.next_q_io
+        rigid1 = if is_rigid { [q - 1, ..acc.rigid_io_rev] } else { acc.rigid_io_rev }
+        (0 - q, LocalFnSigAcc(next_q_io: q + 1, rigid_io_rev: rigid1, ..acc))
+      }
+      (fl_id, acc2) = fails_clause match {
+        None -> {
+          qf = acc1.next_q_fail
+          rf1 = if is_rigid { [qf - 1, ..acc1.rigid_fail_rev] } else { acc1.rigid_fail_rev }
+          (0 - qf, LocalFnSigAcc(next_q_fail: qf + 1, rigid_fail_rev: rf1, ..acc1))
+        }
+        Some([]) -> {
+          fid = acc1.next_fail
+          fsink = FailSinkSpec(
+            fid,
+            [],
+            [],
+            False,
+            ctx.scope.module,
+            ctx.at,
+            "functions with `fails {}` cannot fail",
+          )
+          (fid, LocalFnSigAcc(next_fail: fid + 1, fail_sinks: [fsink, ..acc1.fail_sinks], ..acc1))
+        }
+        Some(fnames) -> {
+          (tags, vars) = classify_fail_names(ctx.g, ctx.scope, ctx.params, fnames, ctx.at, [], [])
+          (tags, vars) match {
+            ([], [vname]) -> List.find(acc1.outer_named_fails, |(n, _)| n == vname) match {
+              Some((_, vid)) -> (vid, acc1)
+              None -> {
+                qf = acc1.next_q_fail
+                rf1 = if is_rigid { [qf - 1, ..acc1.rigid_fail_rev] } else { acc1.rigid_fail_rev }
+                (0 - qf, LocalFnSigAcc(next_q_fail: qf + 1, rigid_fail_rev: rf1, ..acc1))
+              }
+            }
+            _ -> {
+              fid = acc1.next_fail
+              v_ids = List.filter_map(vars, |vn| {
+                List.find(acc1.outer_named_fails, |(n, _)| n == vn) |> Option.map(|(_, vid)| vid)
+              })
+              fsink = FailSinkSpec(
+                fid,
+                tags,
+                v_ids,
+                False,
+                ctx.scope.module,
+                ctx.at,
+                "function raises an error outside its `fails` clause",
+              )
+              seeds1 = List.fold(tags, from: acc1.fail_seeds, f: |sd, tg| {
+                [FailSeed(fid, tg, ctx.scope.module, ctx.at), ..sd]
+              })
+              (
+                fid,
+                LocalFnSigAcc(
+                  next_fail: fid + 1,
+                  fail_sinks: [fsink, ..acc1.fail_sinks],
+                  fail_seeds: seeds1,
+                  ..acc1
+                ),
+              )
+            }
+          }
+        }
+      }
+      (from, acc3) = types_of_local_sig(ctx, ps, is_rigid, acc2, [])
+      (ret, acc4) = type_of_local_sig(ctx, r, is_rigid, acc3)
+      (Fun(from, ret, io_id, fl_id), acc4)
+    }
+    Named(name:, args:, at: name_at) -> {
+      if name.module == "" && name.name == "Self" {
+        ctx.self_ty match {
+          Some(st) -> (st, acc)
+          None     -> fail CompileError(name_at, "`Self` can only be used inside a `trait` or `impl`")
+        }
+      } else if name.module == "" && List.any(ctx.params, |p| p == name.name) {
+        (Con("'#{name.name}", []), acc)
+      } else {
+        t = find_type(ctx.g, ctx.scope, name, name_at)
+        if List.length(args) != List.length(t.params) {
+          fail CompileError(
+            name_at,
+            "`#{written(name)}` takes #{List.length(t.params)} type arguments",
+          )
+        }
+        (ts, acc1) = types_of_local_sig(ctx, args, is_rigid, acc, [])
+        (Con(t.name, ts), acc1)
+      }
+    }
+  }
+}
+
+fn types_of_local_sig(
+  ctx: LocalSigCtx,
+  es: List[TypeExpr],
+  is_rigid: Bool,
+  acc: LocalFnSigAcc,
+  out: List[Ty],
+) -> (List[Ty], LocalFnSigAcc) fails CompileError {
+  es match {
+    [] -> (List.reverse(out), acc)
+    [e, ..rest] -> {
+      (t, acc1) = type_of_local_sig(ctx, e, is_rigid, acc)
+      types_of_local_sig(ctx, rest, is_rigid, acc1, [t, ..out])
+    }
+  }
+}
+
+fn param_types_local_sig(
+  ctx: LocalSigCtx,
+  params: List[Param],
+  acc: LocalFnSigAcc,
+  out: List[(String, Ty)],
+) -> (List[(String, Ty)], LocalFnSigAcc) fails CompileError {
+  params match {
+    [] -> (List.reverse(out), acc)
+    [p, ..rest] -> {
+      (ty, acc1) = type_of_local_sig(ctx, p.ty, True, acc)
+      param_types_local_sig(ctx, rest, acc1, [(p.name, ty), ..out])
+    }
+  }
 }
 
 ## Extracts a constant `Int` literal value if `e` is an integer literal (or unary `-` of one).
