@@ -37,7 +37,7 @@ tuples, and lists with a rest. A `match` has to cover every value.
 `Std.Fs`, `Std.Map` and `Std.Process`, each with a part of the functions of Emela. They are in
 `lib/`.
 
-`Std.Fs` provides direct file I/O using native macOS ARM64 and Linux ARM64 syscalls:
+`Std.Fs` provides direct file I/O using native macOS ARM64, Linux ARM64, and Linux x86_64 syscalls:
 `read_bytes`, `read_text`, `write_bytes`, `write_executable`, `write_text`, `exists`, `is_dir`,
 `mkdir`, `mkdir_all`, `list_dir`, `remove`, and `is_linux`.
 
