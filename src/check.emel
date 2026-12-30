@@ -91,6 +91,7 @@ import Scope.{
   FnInfo,
   Globals,
   INT,
+  PureSink,
   Scope,
   TEXT,
   TypeInfo,
@@ -488,7 +489,7 @@ pub fn check_function(
       edges: List.append(st.io_edges, io_graph.edges),
       insts: List.append(st.io_insts, io_graph.insts),
       defs: defs1,
-      const_bodies: io_graph.const_bodies,
+      ..io_graph
     )
   }
   (CoreFn(info.name, names, ids, resolved, can_fail, st.types), final_ret, io_graph1)
@@ -1376,34 +1377,17 @@ fn check_inferred_scc(
       )
     },
   )
-  # Allocate body Io vars (and instantiate annotated Fun Io vars monomorphically) for consts in SCC.
-  (g_scc, const_body_ios, st0) = List.fold(
+  # Allocate body Io vars for consts in this SCC.
+  (const_body_ios, st0) = List.fold(
     group_consts,
-    from: (g_scc0, Table.empty(), st_init0),
-    f: |(g_acc, cbio_acc, s_acc), ConstItem(scope, c)| {
+    from: (Table.empty(), st_init0),
+    f: |(cbio_acc, s_acc), ConstItem(scope, c)| {
       name = "#{scope.module}.#{c.name}"
       (c_body_io, s1) = fresh_io(s_acc)
-      (g1, s2) = Table.get(g_acc.consts, name) match {
-        Some(old) where old.io_param_count > 0 -> {
-          (p_ios, s_a) = fresh_ios(s1, old.io_param_count)
-          mono_ty = subst_io(p_ios, old.ty)
-          (
-            Globals(
-              consts: Table.insert(
-                g_acc.consts,
-                name,
-                ConstInfo(ty: mono_ty, io_param_count: 0, ..old),
-              ),
-              ..g_acc
-            ),
-            s_a,
-          )
-        }
-        _ -> (g_acc, s1)
-      }
-      (g1, Table.insert(cbio_acc, name, c_body_io), s2)
+      (Table.insert(cbio_acc, name, c_body_io), s1)
     },
   )
+  g_scc = g_scc0
   # Check all consts in this SCC.
   (checked_consts_rev, st1) = loop go_c(rest: group_consts, st: st0, acc: []) {
     rest match {
@@ -1649,8 +1633,7 @@ fn check_inferred_scc(
     next_io: st2.next_io,
     edges: List.append(st2.io_edges, io_graph.edges),
     insts: List.append(st2.io_insts, io_graph.insts),
-    defs: io_graph.defs,
-    const_bodies: io_graph.const_bodies,
+    ..io_graph
   )
   # Finish all consts in this SCC.
   (g_after_c, consts_out, io_after_c) = loop finish_c(
@@ -1743,7 +1726,11 @@ fn check_inferred_scc(
           CompileError(at:, message:) -> fail ConstCompileError(cc.scope.module, at, message)
         }
         final_ty = Core.resolve(types_gen, old_info.ty)
-        (quant_ty, param_ios) = quantify_live_io_from([], final_ty)
+        (quant_ty, param_ios) = if Option.is_some(cc.constant.ty) {
+          (final_ty, [])
+        } else {
+          quantify_live_io_from([], final_ty)
+        }
         lit = if quant_ty == INT { int_literal_of(cc.constant.value) } else { None }
         new_info = ConstInfo(
           type_params: tparams_ord,
@@ -1988,9 +1975,8 @@ pub fn register_external_io(io_graph: IoGraph, name: String) -> IoGraph {
   IoGraph(
     next_io: body_io + 1,
     edges: [(1, body_io), ..io_graph.edges],
-    insts: io_graph.insts,
     defs: Table.insert(io_graph.defs, name, IoDef(name, [], body_io)),
-    const_bodies: io_graph.const_bodies,
+    ..io_graph
   )
 }
 
@@ -2063,11 +2049,18 @@ fn apply_summary_edge(
   insts: List[IoInst],
   src_idx: Int,
   dst_idx: Int,
+  dst_fixed: Int,
   k: Int,
 ) -> Table[Int, List[Int]] {
   List.fold(insts, from: adj, f: |a, IoInst(_, actual_params, actual_body)| {
     src_node = if src_idx < 0 { 1 } else { List.get(actual_params, src_idx) |> Option.or(0) }
-    dst_node = if dst_idx == k { actual_body } else { List.get(actual_params, dst_idx) |> Option.or(0) }
+    dst_node = if dst_idx > k {
+      dst_fixed
+    } else if dst_idx == k {
+      actual_body
+    } else {
+      List.get(actual_params, dst_idx) |> Option.or(0)
+    }
     if src_node != 0 && dst_node != 0 { add_adj_edge(a, src_node, dst_node) } else { a }
   })
 }
@@ -2076,6 +2069,7 @@ fn propagate_from_reach(
   reach: Table[Int, Bool],
   src_idx: Int,
   k: Int,
+  stride: Int,
   targets: List[(Int, Int)],
   insts: List[IoInst],
   state: (Table[Int, List[Int]], Table[Int, Bool], Bool),
@@ -2084,11 +2078,11 @@ fn propagate_from_reach(
     if src_idx == dst_idx {
       (a, s, ch)
     } else if Option.is_some(Table.at(reach, dst_node)) {
-      key = (src_idx + 1) * (k + 1) + dst_idx
+      key = (src_idx + 1) * stride + dst_idx
       if Option.is_some(Table.at(s, key)) {
         (a, s, ch)
       } else {
-        a1 = apply_summary_edge(a, insts, src_idx, dst_idx, k)
+        a1 = apply_summary_edge(a, insts, src_idx, dst_idx, dst_node, k)
         (a1, Table.set(s, key, True), True)
       }
     } else {
@@ -2098,7 +2092,8 @@ fn propagate_from_reach(
 }
 
 ## Solves the program-wide type-level Io effect-variable flow graph and rejects any `const`
-## initializer whose eager execution context receives effect `Io` (spec 5.6 / E4301).
+## initializer whose eager execution context receives effect `Io` (spec 5.6 / E4301) as well as
+## any declaration-site pure sink (ADT fields and typed `const` annotations, spec 9.2).
 pub fn solve_const_io(io_graph: IoGraph) -> () fails ConstCompileError {
   adj0 = List.fold(io_graph.edges, from: Table.empty(), f: |a, (u, v)| add_adj_edge(a, u, v))
   (insts_by_callee, active_rev) = List.fold(
@@ -2115,6 +2110,8 @@ pub fn solve_const_io(io_graph: IoGraph) -> () fails ConstCompileError {
     },
   )
   active_callees = List.reverse(active_rev)
+  sinks_ordered = List.reverse(io_graph.pure_sinks)
+  sink_count = List.length(sinks_ordered)
   from_one_final = loop fix(adj: adj0, known: Table.empty()) {
     from_one = dfs_io_reach(1, adj)
     # Pass A: propagate concrete HasIo (1) to callee formal params and body_io.
@@ -2126,6 +2123,7 @@ pub fn solve_const_io(io_graph: IoGraph) -> () fails ConstCompileError {
           None -> (a_acc, k_acc, ch)
           Some(def) -> {
             k = List.length(def.param_ios)
+            stride = k + 1 + sink_count
             insts = Table.get(insts_by_callee, cname) |> Option.or([])
             seen = Table.get(k_acc, cname) |> Option.or(Table.empty())
             targets = List.append(List.enumerate(def.param_ios), [(k, def.body_io)])
@@ -2133,6 +2131,7 @@ pub fn solve_const_io(io_graph: IoGraph) -> () fails ConstCompileError {
               from_one,
               -1,
               k,
+              stride,
               targets,
               insts,
               (a_acc, seen, False),
@@ -2142,7 +2141,8 @@ pub fn solve_const_io(io_graph: IoGraph) -> () fails ConstCompileError {
         }
       },
     )
-    # Pass B: for higher-order definitions (k > 0), propagate formal param -> param / body_io.
+    # Pass B: for higher-order definitions (k > 0), propagate formal param -> param / body_io /
+    # persistent pure_sink nodes (so indirect ADT packing and typed-const HOFs propagate Io).
     (adj2, known2, ch2) = List.fold(
       active_callees,
       from: (adj1, known1, ch1),
@@ -2152,15 +2152,21 @@ pub fn solve_const_io(io_graph: IoGraph) -> () fails ConstCompileError {
           Some(def) where List.is_empty(def.param_ios) -> (a_acc, k_acc, ch)
           Some(def) -> {
             k = List.length(def.param_ios)
+            stride = k + 1 + sink_count
             insts = Table.get(insts_by_callee, cname) |> Option.or([])
             seen = Table.get(k_acc, cname) |> Option.or(Table.empty())
-            targets = List.append(List.enumerate(def.param_ios), [(k, def.body_io)])
+            base_targets = List.append(List.enumerate(def.param_ios), [(k, def.body_io)])
+            sink_targets = List.map(
+              List.enumerate(sinks_ordered),
+              |(si, sk)| (k + 1 + si, sk.io_id),
+            )
+            targets = List.append(base_targets, sink_targets)
             (a2, s2, ch_loc) = List.fold(
               List.enumerate(def.param_ios),
               from: (a_acc, seen, False),
               f: |(a_i, s_i, ch_i), (i, p_node)| {
                 reach_p = dfs_io_reach(p_node, a_i)
-                propagate_from_reach(reach_p, i, k, targets, insts, (a_i, s_i, ch_i))
+                propagate_from_reach(reach_p, i, k, stride, targets, insts, (a_i, s_i, ch_i))
               },
             )
             if ch_loc { (a2, Table.insert(k_acc, cname, s2), True) } else { (a2, k_acc, ch) }
@@ -2170,7 +2176,7 @@ pub fn solve_const_io(io_graph: IoGraph) -> () fails ConstCompileError {
     )
     if ch2 { fix(adj2, known2) } else { from_one }
   }
-  loop check_consts(rest: List.reverse(io_graph.const_bodies)) {
+  () = loop check_consts(rest: List.reverse(io_graph.const_bodies)) {
     rest match {
       [] -> ()
       [(_, mod_name, at, body_io), ..more] -> {
@@ -2178,6 +2184,17 @@ pub fn solve_const_io(io_graph: IoGraph) -> () fails ConstCompileError {
           fail ConstCompileError(mod_name, at, "constant values cannot use effect `Io`")
         }
         check_consts(more)
+      }
+    }
+  }
+  loop check_sinks(rest: sinks_ordered) {
+    rest match {
+      [] -> ()
+      [PureSink(io_id:, module:, at:, message:), ..more] -> {
+        if Option.is_some(Table.at(from_one_final, io_id)) {
+          fail ConstCompileError(module, at, message)
+        }
+        check_sinks(more)
       }
     }
   }
@@ -2876,11 +2893,14 @@ fn check_call(
     Variable(name) -> local_meaning(env, name) match {
       Some(Value(id:, ty:, labels: [label, ..labels])) -> {
         (types, st) = fresh_types(st, List.length(labels) + 1)
+        (ret_ty, st) = fresh_type(st)
         (w_ty, st) = widen_io(st, ty, True)
         (e_call, st) = fresh_io(st)
         st = add_io_flow(st, e_call, env.current_io)
-        st = unify(st, Fun(types, want, e_call), w_ty, at)
+        st = unify(st, Fun(types, ret_ty, e_call), w_ty, at)
         (bound, cores, st) = arguments(env, st, [label, ..labels], types, [], args, at)
+        (w_ret, st) = widen_io(st, ret_ty, True)
+        st = if is_never(head_of(st.types, ret_ty)) { st } else { unify(st, want, w_ret, at) }
         (let_all(bound, Apply(Local(id), cores)), st)
       }
       Some(Value(..)) -> check_apply(env, st, callee, args, at, want)
@@ -2917,11 +2937,14 @@ fn check_apply(
     fail CompileError(at, "a function value takes positional arguments only")
   }
   (types, st) = fresh_types(st, List.length(args))
+  (ret_ty, st) = fresh_type(st)
   (e_call, st) = fresh_io(st)
   st = add_io_flow(st, e_call, env.current_io)
-  (f, st) = check(inner(env), st, callee, Fun(types, want, e_call))
+  (f, st) = check(inner(env), st, callee, Fun(types, ret_ty, e_call))
   values = List.map(args, |a| a.value)
   (cores, st) = check_each(inner(env), st, List.zip(values, types), [])
+  (w_ret, st) = widen_io(st, ret_ty, True)
+  st = if is_never(head_of(st.types, ret_ty)) { st } else { unify(st, want, w_ret, at) }
   (Apply(f, cores), st)
 }
 
@@ -2953,9 +2976,14 @@ fn call_function(
     ([a, ..], [b, ..]) -> unify(st, b, a, at)
     _                  -> st
   }
-  st = if is_never(returns) { st } else { unify(st, want, returns, at) }
   labels = List.map(f.params, |(label, _)| label)
   (bound, cores, st) = arguments(env, st, labels, types, given, args, at)
+  st = if is_never(returns) {
+    st
+  } else {
+    (w_ret, st1) = widen_io(st, returns, True)
+    unify(st1, want, w_ret, at)
+  }
   call = if f.is_intrinsic {
     intrinsic_call(f.name, type_args, cores)
   } else {
@@ -3080,7 +3108,8 @@ fn check_field(env: Env, st: State, record: Expr, name: String, at: Int, want: T
         }
         (_, field) = List.get(c.fields, index) |> Option.or(("", UNIT))
         given = assign(c.type_params, args)
-        (Part(core, index), unify(st, want, replace(given, field), at))
+        (w_field, st) = widen_io(st, replace(given, field), True)
+        (Part(core, index), unify(st, want, w_field, at))
       }
       None -> fail CompileError(at, "#{Infer.show(ty_of(type_name))} has no fields here")
     }
