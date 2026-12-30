@@ -1,54 +1,72 @@
 # emela-selfhost
 
 An Emela compiler written in Emela. It compiles a subset of the language (`docs/subset.md`), in
-which it is written itself, to an executable file:
+which it is written itself, directly from `Pome.toml` projects or `.emel` files to standalone
+native executables:
 
 | Target | File |
 | --- | --- |
-| `macos-arm64` (the default, on every system) | Mach-O with an ad-hoc signature |
-| `linux-arm64` | static ELF64, for kernels with pages of 4, 16 or 64 KiB |
+| `macos-arm64` (default on macOS) | Mach-O with an ad-hoc signature |
+| `linux-arm64` (default on Linux) | static ELF64, for kernels with pages of 4, 16 or 64 KiB |
 
-It writes the machine code, the file and the signature itself: no C compiler, assembler, linker,
-LLVM or `codesign` takes part. The bytes depend only on the sources and the target, and not on the
-system where the compiler runs.
+It reads source files, resolves `Pome.toml` manifests and local `[dependencies]`, emits AArch64
+machine code, writes the Mach-O/ELF64 executable directly via native OS syscalls, and signs Mach-O
+binaries itself: no C compiler, assembler, linker, LLVM, `codesign`, `xxd`, or Rust toolchain is
+required. The output bytes depend only on the sources and target, not on the host OS.
 
-    bin/bootstrap                 # the stages on macOS and Linux, and the check that they agree
+## Usage
+
+    ./build/stage2 build                                             # build current Pome.toml project
+    ./build/stage2 build . -o build/stage3                           # self-host to explicit output
+    ./build/stage2 build . --target linux-arm64 -o build/stage2-linux-arm64
+    ./build/stage2 build tests/programs/hello.emel -o hello && ./hello
+    ./build/stage2 test . -o build/selftest && ./build/selftest
+
+Options:
+- `build [INPUT]` / `test [INPUT]`: `INPUT` defaults to `.` (accepts a project directory, a
+  `Pome.toml` path, or a single `.emel` file).
+- `--target NAME`: `macos-arm64` or `linux-arm64` (overrides `[build].target` in `Pome.toml` and
+  defaults to the host OS).
+- `-o FILE` / `--out-dir DIR`: output executable path (default for projects:
+  `<project>/target/emela/<target>/main`; for single files: `main`).
+- `--lib DIR`: explicit standard library directory (otherwise auto-discovered from `<project>/lib`,
+  `<exe_dir>/../lib`, `<exe_dir>/lib`, or `./lib`).
+- `--hex`: legacy hex-on-stdout mode for Stage-0 / `bin/emelac` compatibility.
+
+## Bootstrap & Verification
+
+    bin/bootstrap --selfhost build/stage2    # pure self-hosted bootstrap on macOS and Linux (Docker)
     bin/conformance --linux build/stage2-linux-arm64 build/stage2
-                                  # the output of the test programs against Stage-0
-    bin/emelac build/stage2 build tests/programs/hello.emel hello
-    bin/emelac --target linux-arm64 build/stage2 build tests/programs/hello.emel hello-linux
-    bin/emelac build/stage2 test . selftest && ./selftest
-
-The checks on Linux run in Docker (`bin/linux`). `bin/bootstrap --macos-only`, and
-`bin/conformance` without `--linux`, leave them out.
-
-## Bootstrap
+                                             # conformance suite on macOS and Linux
 
 | File in `build/` | Made by | On |
 | --- | --- | --- |
-| `stage1` | Stage-0 (`emela build --target asm`, in Rust) | macOS |
-| `stage2` | `stage1` | macOS |
+| `stage2` | seed compiler | macOS |
 | `stage3` | `stage2` | macOS |
 | `stage2-linux-arm64` | `stage2` | macOS |
 | `stage3-linux-arm64` | `stage2-linux-arm64` | Linux |
 | `stage3-macos-from-linux` | `stage2-linux-arm64` | Linux |
 
-`stage2`, `stage3` and `stage3-macos-from-linux` are the same bytes, and so are
-`stage2-linux-arm64` and `stage3-linux-arm64`. The file of Stage-1 differs, since another compiler
-generated its code.
+`stage2`, `stage3` and `stage3-macos-from-linux` are bit-identical (and pass
+`codesign --verify --strict`), and `stage2-linux-arm64` and `stage3-linux-arm64` are bit-identical.
 
-## Input and output
+The checks on Linux run in Docker (`bin/linux`). `bin/bootstrap --macos-only`, and
+`bin/conformance` without `--linux`, leave them out.
 
-`--target asm` of Stage-0 has no file system. The compiler takes the names and the sources of the
-modules as arguments, and writes the executable in hexadecimal to standard output. `bin/emelac`
-reads the files and turns the text into bytes with `xxd`. The sources together have to fit in the
-1 MiB that macOS allows for arguments, and on Linux every module in 128 KiB.
+## Direct File I/O & `Pome.toml`
 
-A write that fails ends the output without an error, as in the programs of Stage-0.
+The runtime implements native macOS ARM64 and Linux ARM64 file system syscalls (`open`/`openat`,
+`read`, `write`, `close`, `unlink`/`unlinkat`, `mkdir`/`mkdirat`, `access`/`faccessat`,
+`getdirentries64`/`getdents64`) exposed through `Std.Fs` (`lib/std/fs.emel`), removing the old
+`bin/emelac` / `xxd` / 1 MiB argv limitation.
+
+`Pome` (`src/pome.emel`) parses `Pome.toml` manifests (`[pome]`, `[build]`, and local path
+`[dependencies]`), recursively discovers `src/**/*.emel` and `lib/**/*.emel`, and maps relative
+file paths to Emela module names.
 
 ## Source
 
 `Lexer`, `Parser` (to `Syntax`), `Scope` (names), `Check`, `Infer` and `Coverage` (to `Core`),
-`Codegen` (to `Aarch`), `Runtime` (allocation, garbage collection and system calls, through
-`AsmText`), `Assembler`, and `Macho` with `Digest` (the file and its signature) or `Elf`. What
-differs between the systems is in `Runtime`, `Macho` and `Elf`; `Target` names them.
+`Codegen` (to `Aarch`), `Runtime` (allocation, garbage collection and direct OS syscalls, through
+`AsmText`), `Assembler`, `Macho` with `Digest` (the Mach-O file and ad-hoc signature), `Elf`,
+`Pome` (`Pome.toml` manifest & module tree loader), and `Target`.

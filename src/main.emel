@@ -1,7 +1,10 @@
-# The compiler. Its arguments are `build` or `test`, `--target` with the name of a target if it is
-# not macos-arm64, and then the name and the source of every
-# module, those of `lib/` included. It writes the executable file to standard output in
-# hexadecimal: the bytes of a file cannot be written as text.
+# The self-hosted Emela compiler.
+#
+# Direct file/project mode (default):
+#   (build | test) [INPUT] [--target NAME] [-o FILE | --out-dir DIR] [--lib DIR]
+#
+# Legacy hex mode (for Stage-0 / Stage-1 compatibility):
+#   (build | test) --hex [--target NAME] { module source }
 
 import Assembler
 import Check
@@ -11,9 +14,12 @@ import Elf
 import Lexer.{CompileError}
 import Macho
 import Parser
+import Pome.{Manifest, ModuleFile, PomeError}
 import Runtime.{Routine}
 import Scope.{Globals, Scope, UNIT, is_core, is_std}
 import Std.Bytes.{Bytes}
+import Std.Fs
+import Std.Process
 import Std.Process.{
   Args,
   EXIT_FAILURE,
@@ -37,53 +43,246 @@ type Source(name: String, text: String)
 ## A module that has been read, with the names it can use.
 type Unit(source: Source, module: Module, scope: Scope)
 
+enum Outcome {
+  Wrote
+  PrintHex(String)
+  Failed(String)
+}
+
+type Cli(
+  is_test: Bool,
+  hex_mode: Bool,
+  target: Option[String],
+  output: Option[String],
+  out_dir: Option[String],
+  lib_dir: Option[String],
+  positional: List[String],
+)
+
 fn main() -> ExitCode {
   with SystemArgs, SystemStdout, SystemStderr {
     args <- Args
     stdout <- Stdout
     stderr <- Stderr
-    result = compile(args.list()) escape {
-      Failure(message:) -> {
+    outcome = run(args.list()) escape {
+      Failure(message:) -> Failed(message)
+    }
+    outcome match {
+      Wrote -> EXIT_SUCCESS
+      PrintHex(hex) -> {
+        stdout.print(hex)
+        EXIT_SUCCESS
+      }
+      Failed(message) -> {
         stderr.print_line(message)
-        ""
+        EXIT_FAILURE
       }
     }
-    if result == "" {
-      EXIT_FAILURE
-    } else {
-      stdout.print(result)
-      EXIT_SUCCESS
+  }
+}
+
+fn run(args: List[String]) -> Outcome fails Failure {
+  (is_test, rest) = args match {
+    ["build", ..more] -> (False, more)
+    ["test", ..more]  -> (True, more)
+    _ -> fail Failure(
+      "usage: (build | test) [INPUT] [--target NAME] [-o FILE | --out-dir DIR] [--lib DIR]",
+    )
+  }
+  cli = parse_cli(rest, Cli(is_test, False, None, None, None, None, []))
+  use_hex = cli.hex_mode || is_legacy_hex(cli)
+  if use_hex {
+    target = cli.target match {
+      Some(name) -> parse_target(name)
+      None       -> MacOsArm64
+    }
+    file = build_bytes(target, pair_sources(cli.positional, []), cli.is_test)
+    PrintHex(Bytes.to_hex(file))
+  } else {
+    run_direct(cli)
+    Wrote
+  }
+}
+
+fn parse_cli(args: List[String], cli: Cli) -> Cli fails Failure {
+  args match {
+    [] -> Cli(positional: List.reverse(cli.positional), ..cli)
+    ["--hex", ..more] -> parse_cli(more, Cli(hex_mode: True, ..cli))
+    ["--target", name, ..more] -> parse_cli(more, Cli(target: Some(name), ..cli))
+    ["--target"] -> fail Failure("error: --target requires a target name")
+    ["-o", path, ..more] -> parse_cli(more, Cli(output: Some(path), ..cli))
+    ["-o"] -> fail Failure("error: -o requires an output file path")
+    ["--out-dir", dir, ..more] -> parse_cli(more, Cli(out_dir: Some(dir), ..cli))
+    ["--out-dir"] -> fail Failure("error: --out-dir requires a directory path")
+    ["--lib", dir, ..more] -> parse_cli(more, Cli(lib_dir: Some(dir), ..cli))
+    ["--lib"] -> fail Failure("error: --lib requires a directory path")
+    [arg, ..more] -> {
+      if cli.hex_mode {
+        # In explicit --hex mode, everything from the first positional onward is module/source pairs.
+        Cli(positional: List.append(List.reverse(cli.positional), args), ..cli)
+      } else if !List.is_empty(cli.positional) && looks_like_legacy_module(cli) {
+        Cli(positional: List.append(List.reverse(cli.positional), args), ..cli)
+      } else if String.starts_with(arg, "-") {
+        fail Failure("error: unknown option `#{arg}`")
+      } else {
+        parse_cli(more, Cli(positional: [arg, ..cli.positional], ..cli))
+      }
     }
   }
 }
 
-fn compile(args: List[String]) -> String fails Failure {
-  args match {
-    ["build", ..rest] -> build_for(rest, False)
-    ["test", ..rest]  -> build_for(rest, True)
-    _                 -> fail Failure("usage: (build | test) [--target NAME] { module source }")
-  }
+fn has_direct_flag(cli: Cli) -> Bool {
+  Option.is_some(cli.output) || Option.is_some(cli.out_dir) || Option.is_some(cli.lib_dir)
 }
 
-fn build_for(args: List[String], is_test: Bool) -> String fails Failure {
-  args match {
-    ["--target", name, ..rest] -> Target.from_name(name) match {
-      Some(target) -> build(target, sources(rest, []), is_test)
-      None -> fail Failure("error: there is no target #{name}, only macos-arm64 and linux-arm64")
+fn looks_like_legacy_module(cli: Cli) -> Bool {
+  if has_direct_flag(cli) {
+    False
+  } else {
+    List.last(cli.positional) match {
+      Some(first) -> !is_path_input(first)
+      None        -> False
     }
-    _ -> build(MacOsArm64, sources(args, []), is_test)
   }
 }
 
-fn sources(args: List[String], acc: List[Source]) -> List[Source] fails Failure {
+fn is_path_input(s: String) -> Bool {
+  is_pome = s == "Pome.toml" || String.ends_with(s, "/Pome.toml")
+  is_pome || String.ends_with(s, ".emel") || Fs.is_dir(s)
+}
+
+fn is_legacy_hex(cli: Cli) -> Bool {
+  if has_direct_flag(cli) {
+    False
+  } else {
+    cli.positional match {
+      [first, _, ..] -> !is_path_input(first)
+      _              -> False
+    }
+  }
+}
+
+fn parse_target(name: String) -> Target fails Failure {
+  Target.from_name(name) match {
+    Some(target) -> target
+    None -> fail Failure("error: there is no target #{name}, only macos-arm64 and linux-arm64")
+  }
+}
+
+fn host_target() -> Target {
+  if Fs.is_linux() { LinuxArm64 } else { MacOsArm64 }
+}
+
+fn run_direct(cli: Cli) -> () fails Failure {
+  input = cli.positional match {
+    []  -> "."
+    [p] -> p
+    _   -> fail Failure("error: expected at most one input path")
+  }
+  is_pome_file = input == "Pome.toml" || String.ends_with(input, "/Pome.toml")
+  (project_dir, manifest, user_files) = if is_pome_file {
+    if !Fs.exists(input) {
+      fail Failure("error: manifest `#{input}` does not exist")
+    }
+    dir = Pome.parent_dir(input)
+    (m, files) = Pome.load_project(dir) escape {
+      PomeError(message:) -> fail Failure("error: #{message}")
+    }
+    (Some(dir), m, files)
+  } else if Fs.is_dir(input) {
+    (m, files) = Pome.load_project(input) escape {
+      PomeError(message:) -> fail Failure("error: #{message}")
+    }
+    (Some(input), m, files)
+  } else if String.ends_with(input, ".emel") {
+    if !Fs.exists(input) {
+      fail Failure("error: file `#{input}` does not exist")
+    }
+    (None, None, [ModuleFile("Main", input)])
+  } else {
+    fail Failure("error: `#{input}` is not a directory or .emel file")
+  }
+
+  target = resolve_target(cli.target, manifest)
+  lib_dir = Pome.find_lib_dir(cli.lib_dir, project_dir, Process.program_path()) match {
+    Some(d) -> d
+    None    -> fail Failure("error: could not find lib/ directory (use --lib DIR)")
+  }
+  lib_files = Pome.collect_tree(lib_dir) escape {
+    PomeError(message:) -> fail Failure("error: #{message}")
+  }
+  all_files = List.append(lib_files, user_files)
+  modules = read_module_files(all_files, [])
+  file = build_bytes(target, modules, cli.is_test)
+
+  out_path = resolve_output(cli.output, cli.out_dir, project_dir, target)
+  out_parent = Pome.parent_dir(out_path)
+  if !Fs.mkdir_all(out_parent) {
+    fail Failure("error: could not create output directory `#{out_parent}`")
+  }
+  if !Fs.write_executable(out_path, file) {
+    fail Failure("error: could not write executable `#{out_path}`")
+  }
+  ()
+}
+
+fn resolve_target(cli_target: Option[String], manifest: Option[Manifest]) -> Target fails Failure {
+  cli_target match {
+    Some(name) -> parse_target(name)
+    None -> manifest match {
+      Some(m) -> m.target match {
+        Some("macos-arm64") -> MacOsArm64
+        Some("linux-arm64") -> LinuxArm64
+        Some("asm")         -> host_target()
+        Some("native")      -> host_target()
+        Some(other)         -> fail Failure("error: unsupported target `#{other}` in Pome.toml")
+        None                -> host_target()
+      }
+      None -> host_target()
+    }
+  }
+}
+
+fn resolve_output(
+  output: Option[String],
+  out_dir: Option[String],
+  project_dir: Option[String],
+  target: Target,
+) -> String {
+  output match {
+    Some(p) -> p
+    None -> out_dir match {
+      Some(d) -> Pome.join_path(d, "main")
+      None -> project_dir match {
+        Some(dir) -> Pome.join_path(dir, "target/emela/#{Target.to_name(target)}/main")
+        None      -> "main"
+      }
+    }
+  }
+}
+
+fn read_module_files(files: List[ModuleFile], acc: List[Source]) -> List[Source] fails Failure {
+  files match {
+    [] -> List.reverse(acc)
+    [f, ..rest] -> {
+      text = Fs.read_text(f.path) match {
+        Some(t) -> t
+        None    -> fail Failure("error: could not read `#{f.path}`")
+      }
+      read_module_files(rest, [Source(f.name, text), ..acc])
+    }
+  }
+}
+
+fn pair_sources(args: List[String], acc: List[Source]) -> List[Source] fails Failure {
   args match {
     []                   -> List.reverse(acc)
-    [name, text, ..rest] -> sources(rest, [Source(name, text), ..acc])
+    [name, text, ..rest] -> pair_sources(rest, [Source(name, text), ..acc])
     [name]               -> fail Failure("the module #{name} has no source")
   }
 }
 
-fn build(target: Target, modules: List[Source], is_test: Bool) -> String fails Failure {
+fn build_bytes(target: Target, modules: List[Source], is_test: Bool) -> Bytes fails Failure {
   known = List.fold(modules, from: Table.empty(), f: |m, s| Table.insert(m, s.name, True))
   units = read(modules, known, [])
   globals = declare(units)
@@ -91,11 +290,10 @@ fn build(target: Target, modules: List[Source], is_test: Bool) -> String fails F
   program = if is_test { with_tests(checked, units) } else { checked }
   returns_code = !is_test && main_returns_code(globals)
   image = Assembler.assemble(Codegen.generate(target, program, returns_code))
-  file = target match {
+  target match {
     MacOsArm64 -> Macho.executable(image, 0, "main")
     LinuxArm64 -> Elf.executable(image, 0)
   }
-  Bytes.to_hex(file)
 }
 
 ## The message for a mistake, with its line and column.
