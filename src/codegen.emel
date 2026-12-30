@@ -23,6 +23,7 @@ import Aarch.{
   LO,
   LS,
   LT,
+  Leave,
   Mark,
   NE,
   Op,
@@ -88,7 +89,13 @@ import Core.{
   Tagged,
   TextIs,
   Ty,
+  backedge_is_call_free,
+  contains_again,
+  flip_op,
   head_of,
+  is_call_free,
+  is_word_ty,
+  prim_is_call_free,
 }
 import Runtime.{CONSTS_FROM, Routine}
 import Scope.{cons_shape}
@@ -101,6 +108,27 @@ const CLOSURE_TAG = 0xFFFE
 ## The label of the exit of a function with an error in x1.
 const FAIL_EXIT = 0
 
+## Scratch register reserved for breaking parallel-move cycles and caching object pointers.
+const CYCLE_REG = 15
+
+## Registers available for call-free functions and loops (disjoint from x0..x2, x15..x18, x23..x31).
+fn loop_regs() -> List[Int] {
+  [9, 10, 11, 12, 13, 14, 19, 20, 21, 22, 3, 4, 5, 6, 7, 8]
+}
+
+## Where a local variable lives.
+enum Loc {
+  InSlot(Int)
+  InReg(Int)
+}
+  derive Eq
+
+## Source of a parallel move in `Again`.
+enum MoveSrc {
+  FromLoc(Loc)
+  FromConst(Core)
+}
+
 ## What the code of one function has so far. `out` has the last instruction first.
 type Code(out: List[Ins], labels: Int, slots: Int, lifted: List[Lifted])
 
@@ -108,8 +136,8 @@ type Code(out: List[Ins], labels: Int, slots: Int, lifted: List[Lifted])
 ## the function around it, in the order of its object.
 type Lifted(name: String, own: Int, params: List[Int], captures: List[Int], body: Core)
 
-## The start of a loop, and the slots of its parameters.
-type LoopStart(label: Int, slots: List[Int])
+## The start of a loop, and the locations of its parameters.
+type LoopStart(label: Int, places: List[Loc])
 
 ## What is the same for the whole of a function.
 type Home(name: String, consts: Table[String, Int], types: Table[Int, Ty], can_fail: Bool)
@@ -117,6 +145,10 @@ type Home(name: String, consts: Table[String, Int], types: Table[Int, Ty], can_f
 type Ctx(
   home: Home,
   slot_of: Table[Int, Int],
+  reg_of: Table[Int, Int],
+  free_regs: List[Int],
+  ## Active register-allocated loop ID whose non-backedge exits must spill regs, or -1.
+  reg_loop: Int,
   ## The first free slot.
   depth: Int,
   ## Whether the value is the result of the function.
@@ -181,7 +213,7 @@ fn compile(program: Program, consts: Table[String, Int], name: String) -> List[R
         ctx = context(c, consts, name, False)
         code = gen(value(ctx), Code([], 1, 0, []), c.body)
         index = Table.get(consts, name) |> Option.or(0)
-        end = put(code, [str(0, 27, index), ..List.append(leave(), [ret()])])
+        end = put(code, [str(0, 27, index), Leave, ret()])
         [framed(name, end), ..with_lifted(end.lifted, c, consts, False, [])]
       }
       None -> panic("there is no function #{name}")
@@ -190,7 +222,17 @@ fn compile(program: Program, consts: Table[String, Int], name: String) -> List[R
 }
 
 fn context(f: CoreFn, consts: Table[String, Int], name: String, can_fail: Bool) -> Ctx {
-  Ctx(Home(name, consts, f.types, can_fail), Table.empty(), 0, True, FAIL_EXIT, Table.empty())
+  Ctx(
+    Home(name, consts, f.types, can_fail),
+    Table.empty(),
+    Table.empty(),
+    [],
+    -1,
+    0,
+    True,
+    FAIL_EXIT,
+    Table.empty(),
+  )
 }
 
 fn with_lifted(
@@ -204,7 +246,7 @@ fn with_lifted(
     [] -> List.reverse(acc)
     [l, ..rest] -> {
       ctx = context(f, consts, l.name, can_fail)
-      (ctx, code) = receive(ctx, Code([], 1, 0, []), l)
+      (ctx, code) = receive(ctx, Code([], 1, 0, []), l, can_fail)
       code = gen(ctx, code, l.body)
       code = if can_fail { put(code, [Mark(FAIL_EXIT), ..exit()]) } else { code }
       with_lifted(List.append(code.lifted, rest), f, consts, False, [framed(l.name, code), ..acc])
@@ -212,41 +254,171 @@ fn with_lifted(
   }
 }
 
-## Puts the parameters and what was captured in slots.
-fn receive(ctx: Ctx, start: Code, l: Lifted) -> (Ctx, Code) {
+## Puts the parameters and what was captured in registers (for call-free leaf functions) or slots.
+fn receive(ctx: Ctx, start: Code, l: Lifted, can_fail: Bool) -> (Ctx, Code) {
   if List.length(l.params) > 8 { panic("#{l.name} has more than 8 parameters") }
-  (ctx, code) = List.fold(List.enumerate(l.params), from: (ctx, start), f: |acc, (i, id)| {
-    (ctx, code) = acc
-    (at_slot(ctx, id, ctx.depth), put(reserve(code, ctx.depth), [str(i, SP, ctx.depth)]))
-  })
-  if l.own == -1 {
-    (ctx, code)
+  if l.own == -1 && !can_fail && is_call_free(ctx.home.types, l.body) {
+    # First 10 registers of `loop_regs()` are disjoint from incoming x0..x7.
+    List.fold(
+      List.enumerate(l.params),
+      from: (Ctx(free_regs: loop_regs(), ..ctx), start),
+      f: |acc, (i, id)| {
+        (ctx, code) = acc
+        ctx.free_regs match {
+          [r, ..rest] -> (
+            Ctx(reg_of: Table.set(ctx.reg_of, id, r), free_regs: rest, ..ctx),
+            put(code, [mov(r, i)]),
+          )
+          [] -> (at_slot(ctx, id, ctx.depth), put(reserve(code, ctx.depth), [str(i, SP, ctx.depth)]))
+        }
+      },
+    )
   } else {
-    code = put(reserve(code, ctx.depth), [str(9, SP, ctx.depth)])
-    own = at_slot(ctx, l.own, ctx.depth)
-    List.fold(List.enumerate(l.captures), from: (own, code), f: |acc, (i, id)| {
+    (ctx, code) = List.fold(List.enumerate(l.params), from: (ctx, start), f: |acc, (i, id)| {
       (ctx, code) = acc
-      load = [ldr(0, 9, i + 2), str(0, SP, ctx.depth)]
-      (at_slot(ctx, id, ctx.depth), put(reserve(code, ctx.depth), load))
+      (at_slot(ctx, id, ctx.depth), put(reserve(code, ctx.depth), [str(i, SP, ctx.depth)]))
     })
+    if l.own == -1 {
+      (ctx, code)
+    } else {
+      code = put(reserve(code, ctx.depth), [str(9, SP, ctx.depth)])
+      own = at_slot(ctx, l.own, ctx.depth)
+      List.fold(List.enumerate(l.captures), from: (own, code), f: |acc, (i, id)| {
+        (ctx, code) = acc
+        load = [ldr(0, 9, i + 2), str(0, SP, ctx.depth)]
+        (at_slot(ctx, id, ctx.depth), put(reserve(code, ctx.depth), load))
+      })
+    }
   }
+}
+
+fn has_calls(ins_list: List[Ins]) -> Bool {
+  List.any(ins_list, |i| {
+    i match {
+      CallTo(_) -> True
+      JumpTo(_) -> True
+      Op(w) -> {
+        masked = Int.bit_and(w, Aarch.word(0xFFFF, 0xFC1F))
+        masked == Aarch.word(0xD63F, 0) || masked == Aarch.word(0xD61F, 0)
+      }
+      _ -> False
+    }
+  })
 }
 
 fn framed(name: String, code: Code) -> Routine {
   if code.slots > 4000 { panic("#{name} needs too many slots") }
-  size = (code.slots + 1) / 2 * 16
-  room = if size == 0 {
-    []
-  } else if size < 4096 {
-    [sub_i(SP, SP, size)]
-  } else {
-    List.append(load_int(10, size), [Aarch.sub_sp(10)])
+  is_leaf = code.slots == 0 && !has_calls(code.out)
+  leave_ins = if is_leaf { [] } else { leave() }
+  lowered = loop go(rest: code.out, acc: []) {
+    rest match {
+      []              -> acc
+      [Leave, ..more] -> go(more, List.append(leave_ins, acc))
+      [ins, ..more]   -> go(more, [ins, ..acc])
+    }
   }
-  Routine(name, List.flatten([Aarch.enter(), room, List.reverse(code.out)]))
+  body = peephole(lowered)
+  if is_leaf {
+    Routine(name, body)
+  } else {
+    size = (code.slots + 1) / 2 * 16
+    room = if size == 0 {
+      []
+    } else if size < 4096 {
+      [sub_i(SP, SP, size)]
+    } else {
+      List.append(load_int(10, size), [Aarch.sub_sp(10)])
+    }
+    Routine(name, List.append(Aarch.enter(), List.append(room, body)))
+  }
 }
 
 fn exit() -> List[Ins] {
-  List.append(leave(), [ret()])
+  [Leave, ret()]
+}
+
+# ---- Peephole pass ----
+
+fn is_sp_store(w: Int) -> Bool {
+  Int.bit_and(w, Aarch.word(0xFFC0, 0x03E0)) == Aarch.word(0xF900, 0x03E0)
+}
+
+fn is_sp_load(w: Int) -> Bool {
+  Int.bit_and(w, Aarch.word(0xFFC0, 0x03E0)) == Aarch.word(0xF940, 0x03E0)
+}
+
+fn sp_slot(w: Int) -> Int {
+  Int.bit_and(Int.shift_right_unsigned(w, 10), 0xFFF)
+}
+
+fn is_self_mov(w: Int) -> Bool {
+  # `orr xd, xzr, xm` (mov xd, xm): 0xAA0003E0 | (m << 16) | d
+  if Int.bit_and(w, Aarch.word(0xFFE0, 0xFFE0)) == Aarch.word(0xAA00, 0x03E0) {
+    d = Int.bit_and(w, 31)
+    m = Int.bit_and(Int.shift_right_unsigned(w, 16), 31)
+    d == m && d != 31
+  } else {
+    False
+  }
+}
+
+## Single-pass linear peephole pass: eliminates self-movs, redundant Goto->Mark, and forwards
+## straight-line stack-slot loads from a 1-entry `[sp, #slot] -> reg` cache (`ck = -1` if empty).
+fn peephole(ins: List[Ins]) -> List[Ins] {
+  loop go(rest: ins, ck: -1, cr: -1, acc: []) {
+    rest match {
+      [] -> List.reverse(acc)
+      [Goto(a), Mark(b), ..more] where a == b -> go([Mark(b), ..more], -1, -1, acc)
+      [Op(w), ..more] -> {
+        if is_self_mov(w) {
+          go(more, ck, cr, acc)
+        } else if is_sp_store(w) {
+          r = Int.bit_and(w, 31)
+          k = sp_slot(w)
+          if r != 31 {
+            go(more, k, r, [Op(w), ..acc])
+          } else if ck == k {
+            go(more, -1, -1, [Op(w), ..acc])
+          } else {
+            go(more, ck, cr, [Op(w), ..acc])
+          }
+        } else if is_sp_load(w) {
+          r = Int.bit_and(w, 31)
+          k = sp_slot(w)
+          if ck == k && r != 31 {
+            if r == cr {
+              go(more, ck, cr, acc)
+            } else {
+              go(more, k, cr, [mov(r, cr), ..acc])
+            }
+          } else if ck != -1 && cr != r {
+            go(more, ck, cr, [Op(w), ..acc])
+          } else if r != 31 {
+            go(more, k, r, [Op(w), ..acc])
+          } else {
+            go(more, -1, -1, [Op(w), ..acc])
+          }
+        } else {
+          go(more, -1, -1, [Op(w), ..acc])
+        }
+      }
+      [AddressOf(dst, name), ..more] -> {
+        if ck != -1 && cr != dst {
+          go(more, ck, cr, [AddressOf(dst, name), ..acc])
+        } else {
+          go(more, -1, -1, [AddressOf(dst, name), ..acc])
+        }
+      }
+      [TextAt(dst, text), ..more] -> {
+        if ck != -1 && cr != dst {
+          go(more, ck, cr, [TextAt(dst, text), ..acc])
+        } else {
+          go(more, -1, -1, [TextAt(dst, text), ..acc])
+        }
+      }
+      [other, ..more] -> go(more, -1, -1, [other, ..acc])
+    }
+  }
 }
 
 # ---- Code and context ----
@@ -297,6 +469,59 @@ fn slot(ctx: Ctx, id: Int) -> Int {
   }
 }
 
+fn locate(ctx: Ctx, id: Int) -> Loc {
+  Table.at(ctx.reg_of, id) match {
+    Some(r) -> InReg(r)
+    None    -> InSlot(slot(ctx, id))
+  }
+}
+
+fn load_loc(reg: Int, loc: Loc) -> List[Ins] {
+  loc match {
+    InReg(r)  -> if r == reg { [] } else { [mov(reg, r)] }
+    InSlot(s) -> [ldr(reg, SP, s)]
+  }
+}
+
+fn reg_of_expr(ctx: Ctx, e: Core) -> Int {
+  e match {
+    Local(id) -> Table.at(ctx.reg_of, id) |> Option.or(-1)
+    _         -> -1
+  }
+}
+
+## Spills all register-resident locals to stack slots so calls/allocations are 100% GC-safe.
+fn spill_regs(ctx: Ctx, code: Code) -> (Ctx, Code) {
+  if Table.is_empty(ctx.reg_of) {
+    (Ctx(free_regs: [], reg_loop: -1, ..ctx), code)
+  } else {
+    ids = Table.keys(ctx.reg_of)
+    (ctx, code) = List.fold(ids, from: (ctx, code), f: |acc, id| {
+      (ctx, code) = acc
+      r = Table.at(ctx.reg_of, id) |> Option.or(0)
+      s = ctx.depth
+      code = put(reserve(code, s), [str(r, SP, s)])
+      (at_slot(ctx, id, s), code)
+    })
+    (Ctx(reg_of: Table.empty(), free_regs: [], reg_loop: -1, ..ctx), code)
+  }
+}
+
+fn assert_no_live_regs(ctx: Ctx) -> () {
+  if !Table.is_empty(ctx.reg_of) {
+    panic("internal error: live register crossed call/alloc in #{ctx.home.name}")
+  }
+}
+
+## Spills register-resident locals before entering an exit arm that may call or allocate.
+fn prepare_arm(ctx: Ctx, code: Code, arm: Core) -> (Ctx, Code) {
+  if ctx.reg_loop != -1 && !contains_again(ctx.reg_loop, arm) && !is_call_free(ctx.home.types, arm) {
+    spill_regs(ctx, code)
+  } else {
+    (ctx, code)
+  }
+}
+
 ## What follows a value in x0.
 fn done(ctx: Ctx, code: Code) -> Code {
   if ctx.is_tail {
@@ -324,6 +549,7 @@ fn gen(ctx: Ctx, code: Code, e: Core) -> Code {
     Local(_)                         -> finish(ctx, code, load(ctx, e, 0))
     Global(name)                     -> global(ctx, code, name)
     FnValue(name) -> {
+      assert_no_live_regs(ctx)
       header = [movz(1, CLOSURE_TAG, 0), movk(1, 1, 2), str(1, 28, 0)]
       value = [AddressOf(1, name), str(1, 28, 1), ..take(2)]
       finish(ctx, room_for_object(code), List.append(header, value))
@@ -333,7 +559,12 @@ fn gen(ctx: Ctx, code: Code, e: Core) -> Code {
     Apply(f, args)                   -> apply(ctx, code, f, args)
     Make(shape, args)                -> make(ctx, code, shape.tag, args)
     Part(record, index) -> {
-      finish(ctx, gen(value(ctx), code, record), [ldr(0, 0, index + 1)])
+      rr = reg_of_expr(ctx, record)
+      if rr != -1 {
+        finish(ctx, code, [ldr(0, rr, index + 1)])
+      } else {
+        finish(ctx, gen(value(ctx), code, record), [ldr(0, 0, index + 1)])
+      }
     }
     Let(id, bound, body)             -> bind(ctx, code, id, bound, body)
     Seq(first, after)                -> gen(ctx, gen(value(ctx), code, first), after)
@@ -356,24 +587,83 @@ fn gen(ctx: Ctx, code: Code, e: Core) -> Code {
       gen(ctx, code, Prim("String.concat", [list]))
     }
     Raise(error_value) -> {
+      assert_no_live_regs(ctx)
       put(gen(value(ctx), code, error_value), [mov(1, 0), give_up(ctx)])
     }
-    Rescue(body:, caught:, cases:)   -> rescue(ctx, code, body, caught, cases)
+    Rescue(body:, caught:, cases:) -> {
+      assert_no_live_regs(ctx)
+      rescue(ctx, code, body, caught, cases)
+    }
   }
 }
 
 fn global(ctx: Ctx, code: Code, name: String) -> Code {
+  assert_no_live_regs(ctx)
   index = Table.get(ctx.home.consts, name) |> Option.or(0)
   (ready, code) = label(code)
   # A const that is 0 is evaluated again, with the same result.
   finish(ctx, code, [ldr(0, 27, index), IfNotZero(0, ready), CallTo(name), Mark(ready)])
 }
 
+## Evaluates `args` directly into consecutive registers starting at `0` (or `first_reg` for
+## the first arg when `first_reg >= 0`, then `0, 1, ...`), without spilling the last complex arg.
+fn eval_call_args(ctx: Ctx, code: Code, args: List[Core], first_reg: Int) -> Code {
+  last_complex = loop find_last(rest: args, i: 0, best: -1) {
+    rest match {
+      []         -> best
+      [a, ..more] -> find_last(more, i + 1, if is_simple(a) { best } else { i })
+    }
+  }
+  reg_at = |i| if first_reg >= 0 { if i == 0 { first_reg } else { i - 1 } } else { i }
+  if last_complex < 0 {
+    loop load_simple(rest: args, i: 0, code: code) {
+      rest match {
+        []          -> code
+        [a, ..more] -> load_simple(more, i + 1, put(code, load(ctx, a, reg_at(i))))
+      }
+    }
+  } else {
+    (places, inner, code) = loop eval_loop(
+      rest: args,
+      i: 0,
+      places: [],
+      inner: value(ctx),
+      code: code,
+    ) {
+      rest match {
+        [] -> (List.reverse(places), inner, code)
+        [a, ..more] -> {
+          if i == last_complex {
+            code = gen(value(inner), code, a)
+            tr = reg_at(i)
+            code = if tr == 0 { code } else { put(code, [mov(tr, 0)]) }
+            eval_loop(more, i + 1, [None, ..places], inner, code)
+          } else if is_simple(a) {
+            eval_loop(more, i + 1, [Some(a), ..places], inner, code)
+          } else {
+            code = store(inner, code, a)
+            id = -2 - inner.depth
+            eval_loop(more, i + 1, [Some(Local(id)), ..places], at_slot(inner, id, inner.depth), code)
+          }
+        }
+      }
+    }
+    loop load_rest(rest: places, i: 0, code: code) {
+      rest match {
+        []              -> code
+        [None, ..more]  -> load_rest(more, i + 1, code)
+        [Some(e), ..more] -> load_rest(more, i + 1, put(code, load(inner, e, reg_at(i))))
+      }
+    }
+  }
+}
+
 fn call(ctx: Ctx, code: Code, name: String, args: List[Core], can_fail: Bool) -> Code {
-  (places, inner, code) = operands(ctx, code, args)
-  code = put(code, load_all(inner, places))
+  assert_no_live_regs(ctx)
+  if List.length(args) > 8 { panic("a call in #{ctx.home.name} has more than 8 arguments") }
+  code = eval_call_args(ctx, code, args, -1)
   if ctx.is_tail && ctx.home.can_fail == can_fail {
-    put(code, List.append(leave(), [JumpTo(name)]))
+    put(code, [Leave, JumpTo(name)])
   } else {
     check = if can_fail { [IfNotZero(1, ctx.catcher)] } else { [] }
     finish(ctx, code, [CallTo(name), ..check])
@@ -381,14 +671,12 @@ fn call(ctx: Ctx, code: Code, name: String, args: List[Core], can_fail: Bool) ->
 }
 
 fn apply(ctx: Ctx, code: Code, f: Core, args: List[Core]) -> Code {
-  (places, inner, code) = operands(ctx, code, [f, ..args])
-  loads = places match {
-    [p, ..ps] -> List.append(load_all(inner, ps), load(inner, p, 9))
-    []        -> panic("a call without a function")
-  }
-  code = put(code, List.append(loads, [ldr(10, 9, 1)]))
+  assert_no_live_regs(ctx)
+  if List.length(args) > 8 { panic("a call in #{ctx.home.name} has more than 8 arguments") }
+  code = eval_call_args(ctx, code, [f, ..args], 9)
+  code = put(code, [ldr(10, 9, 1)])
   if ctx.is_tail && !ctx.home.can_fail {
-    put(code, List.append(leave(), [Aarch.br(10)]))
+    put(code, [Leave, Aarch.br(10)])
   } else {
     finish(ctx, code, [Aarch.blr(10)])
   }
@@ -398,6 +686,7 @@ fn make(ctx: Ctx, code: Code, tag: Int, args: List[Core]) -> Code {
   if List.is_empty(args) {
     finish(ctx, code, load_int(0, tag))
   } else {
+    assert_no_live_regs(ctx)
     (places, inner, code) = operands(ctx, code, args)
     finish(ctx, object(inner, code, tag, places), take(List.length(args) + 1))
   }
@@ -406,8 +695,17 @@ fn make(ctx: Ctx, code: Code, tag: Int, args: List[Core]) -> Code {
 fn bind(ctx: Ctx, code: Code, id: Int, bound: Core, body: Core) -> Code {
   bound match {
     # A local does not change while it is in scope: a loop sets its parameters at its end.
-    Local(other) -> gen(at_slot(ctx, id, slot(ctx, other)), code, body)
-    _            -> gen(at_slot(ctx, id, ctx.depth), store(ctx, code, bound), body)
+    Local(other) -> locate(ctx, other) match {
+      InReg(r)  -> gen(Ctx(reg_of: Table.set(ctx.reg_of, id, r), ..ctx), code, body)
+      InSlot(s) -> gen(at_slot(ctx, id, s), code, body)
+    }
+    _ -> ctx.free_regs match {
+      [r, next, ..rest] -> {
+        code = put(gen(value(ctx), code, bound), [mov(r, 0)])
+        gen(Ctx(reg_of: Table.set(ctx.reg_of, id, r), free_regs: [next, ..rest], ..ctx), code, body)
+      }
+      _ -> gen(at_slot(ctx, id, ctx.depth), store(ctx, code, bound), body)
+    }
   }
 }
 
@@ -419,14 +717,17 @@ fn store(ctx: Ctx, code: Code, e: Core) -> Code {
 fn branch(ctx: Ctx, code: Code, condition: Core, yes: Core, no: Core) -> Code {
   (otherwise, code) = label(code)
   (end, code) = label(code)
-  code = gen(ctx, jump_unless(ctx, code, condition, otherwise), yes)
+  code = jump_unless(ctx, code, condition, otherwise)
+  (yes_ctx, code) = prepare_arm(ctx, code, yes)
+  code = gen(yes_ctx, code, yes)
   code = put(code, if ctx.is_tail { [Mark(otherwise)] } else { [Goto(end), Mark(otherwise)] })
-  put(gen(ctx, code, no), [Mark(end)])
+  (no_ctx, code) = prepare_arm(ctx, code, no)
+  put(gen(no_ctx, code, no), [Mark(end)])
 }
 
 fn select(ctx: Ctx, code: Code, id: Int, cases: List[Case]) -> Code {
   (end, code) = label(code)
-  put(gen_cases(ctx, code, slot(ctx, id), cases, end, True), [Mark(end)])
+  put(gen_cases(ctx, code, locate(ctx, id), cases, end, True), [Mark(end)])
 }
 
 fn rescue(ctx: Ctx, code: Code, body: Core, caught: Int, cases: List[Case]) -> Code {
@@ -436,7 +737,7 @@ fn rescue(ctx: Ctx, code: Code, body: Core, caught: Int, cases: List[Case]) -> C
   code = put(code, if ctx.is_tail { [] } else { [Goto(end)] })
   code = put(reserve(code, ctx.depth), [Mark(catcher), str(1, SP, ctx.depth)])
   inside = at_slot(ctx, caught, ctx.depth)
-  code = gen_cases(inside, code, ctx.depth, cases, end, False)
+  code = gen_cases(inside, code, InSlot(ctx.depth), cases, end, False)
   put(code, [ldr(1, SP, ctx.depth), give_up(ctx), Mark(end)])
 }
 
@@ -445,19 +746,21 @@ fn rescue(ctx: Ctx, code: Code, body: Core, caught: Int, cases: List[Case]) -> C
 ## Whether the value can be loaded in any register without changing another one.
 fn is_simple(e: Core) -> Bool {
   e match {
-    Num(_)   -> True
-    Str(_)   -> True
-    Local(_) -> True
-    _        -> False
+    Num(_)      -> True
+    Str(_)      -> True
+    Local(_)    -> True
+    Make(_, []) -> True
+    _           -> False
   }
 }
 
 fn load(ctx: Ctx, e: Core, register: Int) -> List[Ins] {
   e match {
-    Num(n)    -> load_int(register, n)
-    Str(s)    -> [TextAt(register, s)]
-    Local(id) -> [ldr(register, SP, slot(ctx, id))]
-    _         -> panic("not a simple value")
+    Num(n)          -> load_int(register, n)
+    Str(s)          -> [TextAt(register, s)]
+    Local(id)       -> load_loc(register, locate(ctx, id))
+    Make(shape, []) -> load_int(register, shape.tag)
+    _               -> panic("not a simple value")
   }
 }
 
@@ -488,10 +791,22 @@ fn load_all(ctx: Ctx, places: List[Core]) -> List[Ins] {
 fn pair(ctx: Ctx, code: Code, a: Core, b: Core) -> Code {
   if is_simple(b) {
     put(gen(value(ctx), code, a), load(ctx, b, 1))
+  } else if is_simple(a) {
+    code = put(gen(value(ctx), code, b), [mov(1, 0)])
+    put(code, load(ctx, a, 0))
   } else {
-    (places, inner, code) = operands(ctx, code, [a])
-    code = put(gen(value(inner), code, b), [mov(1, 0)])
-    put(code, List.flat_map(places, |p| load(inner, p, 0)))
+    ctx.free_regs match {
+      [tmp, ..rest] -> {
+        code = put(gen(value(ctx), code, a), [mov(tmp, 0)])
+        code = gen(Ctx(free_regs: rest, ..value(ctx)), code, b)
+        put(code, [mov(1, 0), mov(0, tmp)])
+      }
+      [] -> {
+        (places, inner, code) = operands(ctx, code, [a])
+        code = put(gen(value(inner), code, b), [mov(1, 0)])
+        put(code, List.flat_map(places, |p| load(inner, p, 0)))
+      }
+    }
   }
 }
 
@@ -508,8 +823,9 @@ fn object(ctx: Ctx, code: Code, tag: Int, places: List[Core]) -> Code {
   header = [movz(1, tag, 0), movk(1, List.length(places), 2), str(1, 28, 0)]
   fields = List.flat_map(List.enumerate(places), |(i, p)| {
     p match {
-      Num(0) -> [str(ZERO, 28, i + 1)]
-      _      -> List.append(load(ctx, p, 1), [str(1, 28, i + 1)])
+      Num(0)                              -> [str(ZERO, 28, i + 1)]
+      Make(shape, []) where shape.tag == 0 -> [str(ZERO, 28, i + 1)]
+      _                                   -> List.append(load(ctx, p, 1), [str(1, 28, i + 1)])
     }
   })
   put(room_for_object(code), List.append(header, fields))
@@ -521,6 +837,7 @@ fn take(words: Int) -> List[Ins] {
 }
 
 fn closure(ctx: Ctx, code: Code, own: Int, params: List[Int], body: Core) -> Code {
+  assert_no_live_regs(ctx)
   used = Table.keys(uses(body, Table.empty()))
   captures = List.filter(used, |id| Table.at(ctx.slot_of, id) |> Option.is_some)
   (n, code) = label(code)
@@ -575,16 +892,100 @@ fn uses_in_cases(cases: List[Case], acc: Table[Int, Bool]) -> Table[Int, Bool] {
 # ---- Loops ----
 
 fn start_loop(ctx: Ctx, code: Code, id: Int, inits: List[(Int, Core)], body: Core) -> Code {
-  (inside, code) = List.fold(inits, from: (ctx, code), f: |acc, (param, init)| {
-    (inside, code) = acc
-    # The parameters are not visible here, but the slots of those before are taken.
-    code = store(deeper(ctx, inside.depth - ctx.depth), code, init)
-    (at_slot(inside, param, inside.depth), code)
-  })
-  (again, code) = label(code)
-  slots = List.map(inits, |(param, _)| slot(inside, param))
-  loops = Table.set(ctx.loops, id, LoopStart(again, slots))
-  gen(Ctx(loops:, ..inside), put(code, [Mark(again)]), body)
+  can_reg = contains_again(id, body) && backedge_is_call_free(ctx.home.types, id, body)
+  if can_reg {
+    # Evaluate all initializers first (any non-simple ones go to temp stack slots safely across GC).
+    (init_places, eval_ctx, code) = operands(ctx, code, List.map(inits, |(_, e)| e))
+    pool = if Table.is_empty(ctx.reg_of) { loop_regs() } else { ctx.free_regs }
+    # Leave up to 4 registers free for `Let`s, `pair` temps, and complex `Again` arguments.
+    max_param_regs = Int.max(0, List.length(pool) - 4)
+    param_budget = if List.length(inits) <= max_param_regs {
+      List.length(inits)
+    } else {
+      max_param_regs
+    }
+    base_ctx = Ctx(depth: eval_ctx.depth, ..ctx)
+    (inside, places_rev, code) = List.fold(
+      List.zip(inits, init_places),
+      from: (Ctx(free_regs: pool, ..base_ctx), [], code),
+      f: |acc, ((param, _), init_p)| {
+        (inside, places_rev, code) = acc
+        used_regs = List.length(pool) - List.length(inside.free_regs)
+        if used_regs < param_budget {
+          inside.free_regs match {
+            [r, ..rest] -> {
+              code = put(code, load(eval_ctx, init_p, r))
+              next = Ctx(reg_of: Table.set(inside.reg_of, param, r), free_regs: rest, ..inside)
+              (next, [InReg(r), ..places_rev], code)
+            }
+            [] -> {
+              s = inside.depth
+              code = put(reserve(code, s), List.append(load(eval_ctx, init_p, 0), [str(0, SP, s)]))
+              (at_slot(inside, param, s), [InSlot(s), ..places_rev], code)
+            }
+          }
+        } else {
+          s = inside.depth
+          code = put(reserve(code, s), List.append(load(eval_ctx, init_p, 0), [str(0, SP, s)]))
+          (at_slot(inside, param, s), [InSlot(s), ..places_rev], code)
+        }
+      },
+    )
+    (again, code) = label(code)
+    places = List.reverse(places_rev)
+    loops = Table.set(ctx.loops, id, LoopStart(again, places))
+    loop_flag = if is_call_free(ctx.home.types, body) { ctx.reg_loop } else { id }
+    gen(Ctx(loops:, reg_loop: loop_flag, ..inside), put(code, [Mark(again)]), body)
+  } else {
+    (inside, code) = List.fold(inits, from: (ctx, code), f: |acc, (param, init)| {
+      (inside, code) = acc
+      # The parameters are not visible here, but the slots of those before are taken.
+      code = store(deeper(ctx, inside.depth - ctx.depth), code, init)
+      (at_slot(inside, param, inside.depth), code)
+    })
+    (again, code) = label(code)
+    places = List.map(inits, |(param, _)| InSlot(slot(inside, param)))
+    loops = Table.set(ctx.loops, id, LoopStart(again, places))
+    gen(Ctx(loops:, ..inside), put(code, [Mark(again)]), body)
+  }
+}
+
+fn emit_loc_move(dest: Loc, src: Loc) -> List[Ins] {
+  (dest, src) match {
+    (InReg(d), InReg(s))   -> if d == s { [] } else { [mov(d, s)] }
+    (InReg(d), InSlot(s))  -> [ldr(d, SP, s)]
+    (InSlot(d), InReg(s))  -> [str(s, SP, d)]
+    (InSlot(d), InSlot(s)) -> if d == s { [] } else { [ldr(0, SP, s), str(0, SP, d)] }
+  }
+}
+
+fn emit_parallel_moves(moves: List[(Loc, Loc)], acc_rev: List[Ins]) -> List[Ins] {
+  moves match {
+    [] -> List.reverse(acc_rev)
+    _ -> {
+      ready = List.find(moves, |(dest, _)| !List.any(moves, |(_, src)| src == dest))
+      ready match {
+        Some((dest, src)) -> {
+          rest = List.filter(moves, |(d, _)| d != dest)
+          next_rev = List.fold(emit_loc_move(dest, src), from: acc_rev, f: |a, i| [i, ..a])
+          emit_parallel_moves(rest, next_rev)
+        }
+        None -> moves match {
+          [(dest0, _), ..] -> {
+            save = dest0 match {
+              InReg(r)  -> mov(CYCLE_REG, r)
+              InSlot(s) -> ldr(CYCLE_REG, SP, s)
+            }
+            rewritten = List.map(moves, |(d, s)| {
+              if s == dest0 { (d, InReg(CYCLE_REG)) } else { (d, s) }
+            })
+            emit_parallel_moves(rewritten, [save, ..acc_rev])
+          }
+          [] -> List.reverse(acc_rev)
+        }
+      }
+    }
+  }
 }
 
 ## Sets the parameters of a loop and goes back to its start.
@@ -593,35 +994,59 @@ fn repeat(ctx: Ctx, code: Code, id: Int, args: List[Core]) -> Code {
     Some(t) -> t
     None    -> panic("a loop of #{ctx.home.name} is not known")
   }
-  # A parameter that is an argument for another one is read before it is set.
   (moves, inner, code) = List.fold(
-    List.zip(target.slots, args),
+    List.zip(target.places, args),
     from: ([], value(ctx), code),
-    f: |acc, (to, a)| {
+    f: |acc, (dest, a)| {
       (moves, inner, code) = acc
       stays = a match {
-        Local(local) -> slot(inner, local) == to
+        Local(local) -> locate(inner, local) == dest
         _            -> False
-      }
-      is_parameter = a match {
-        Local(local) -> List.any(target.slots, |s| s == slot(inner, local))
-        _            -> !is_simple(a)
       }
       if stays {
         acc
-      } else if is_parameter {
-        code = store(inner, code, a)
-        id = -2 - inner.depth
-        ([(to, Local(id)), ..moves], at_slot(inner, id, inner.depth), code)
+      } else if is_simple(a) {
+        src = a match {
+          Local(local) -> FromLoc(locate(inner, local))
+          _            -> FromConst(a)
+        }
+        ([(dest, src), ..moves], inner, code)
       } else {
-        ([(to, a), ..moves], inner, code)
+        code = gen(value(inner), code, a)
+        inner.free_regs match {
+          [r, ..rest] -> {
+            code = put(code, [mov(r, 0)])
+            ([(dest, FromLoc(InReg(r))), ..moves], Ctx(free_regs: rest, ..inner), code)
+          }
+          [] -> {
+            s = inner.depth
+            code = put(reserve(code, s), [str(0, SP, s)])
+            ([(dest, FromLoc(InSlot(s))), ..moves], deeper(inner, 1), code)
+          }
+        }
       }
     },
   )
-  sets = List.flat_map(List.reverse(moves), |(to, a)| {
-    List.append(load(inner, a, 0), [str(0, SP, to)])
+  loc_moves = List.filter_map(List.reverse(moves), |(d, src)| {
+    src match {
+      FromLoc(s) -> if d == s { None } else { Some((d, s)) }
+      _          -> None
+    }
   })
-  put(put(code, sets), [Goto(target.label)])
+  const_moves = List.filter_map(List.reverse(moves), |(d, src)| {
+    src match {
+      FromConst(c) -> Some((d, c))
+      _            -> None
+    }
+  })
+  code = put(code, emit_parallel_moves(loc_moves, []))
+  const_ins = List.flat_map(const_moves, |(d, c)| {
+    d match {
+      InReg(r)  -> load(inner, c, r)
+      InSlot(s) -> List.append(load(inner, c, 0), [str(0, SP, s)])
+    }
+  })
+  put(put(code, const_ins), [Goto(target.label)])
 }
 
 # ---- Conditions ----
@@ -639,21 +1064,36 @@ fn condition_of(op: String) -> Int {
 
 ## Compares two values. The result is the condition that holds if the comparison does.
 fn comparison(ctx: Ctx, code: Code, op: String, ty: Ty, a: Core, b: Core) -> (Int, Code) {
-  is_word = head_of(ctx.home.types, ty) match {
-    Con("Int.Int", _)   -> True
-    Con("Bool.Bool", _) -> True
-    Open(_)             -> True
-    _                   -> False
-  }
-  code = if is_word {
-    b match {
-      Num(n) where n >= 0 && n < 4096 -> put(gen(value(ctx), code, a), [cmp_wi(0, n)])
-      _                               -> put(pair(ctx, code, a, b), [cmp_w(0, 1)])
+  if is_word_ty(ctx.home.types, ty) {
+    ra = reg_of_expr(ctx, a)
+    rb = reg_of_expr(ctx, b)
+    (a, b) match {
+      (_, Num(n)) where n >= 0 && n < 4096 -> {
+        if ra != -1 {
+          (condition_of(op), put(code, [cmp_wi(ra, n)]))
+        } else {
+          (condition_of(op), put(gen(value(ctx), code, a), [cmp_wi(0, n)]))
+        }
+      }
+      (Num(n), _) where n >= 0 && n < 4096 -> {
+        if rb != -1 {
+          (condition_of(flip_op(op)), put(code, [cmp_wi(rb, n)]))
+        } else {
+          (condition_of(flip_op(op)), put(gen(value(ctx), code, b), [cmp_wi(0, n)]))
+        }
+      }
+      _ -> if ra != -1 && rb != -1 {
+        (condition_of(op), put(code, [cmp_w(ra, rb)]))
+      } else if rb != -1 {
+        (condition_of(op), put(gen(value(ctx), code, a), [cmp_w(0, rb)]))
+      } else {
+        (condition_of(op), put(pair(ctx, code, a, b), [cmp_w(0, 1)]))
+      }
     }
   } else {
-    put(pair(ctx, code, a, b), [CallTo("compare"), cmp_wi(0, 0)])
+    assert_no_live_regs(ctx)
+    (condition_of(op), put(pair(ctx, code, a, b), [CallTo("compare"), cmp_wi(0, 0)]))
   }
-  (condition_of(op), code)
 }
 
 ## Goes to `to` if `e` is False, and on if it is True.
@@ -676,7 +1116,14 @@ fn jump_unless(ctx: Ctx, code: Code, e: Core, to: Int) -> Code {
       (holds, code) = label(code)
       put(jump_unless(ctx, code, a, holds), [Goto(to), Mark(holds)])
     }
-    _                    -> put(gen(value(ctx), code, e), [IfZero(0, to)])
+    _ -> {
+      re = reg_of_expr(ctx, e)
+      if re != -1 {
+        put(code, [IfZero(re, to)])
+      } else {
+        put(gen(value(ctx), code, e), [IfZero(0, to)])
+      }
+    }
   }
 }
 
@@ -684,7 +1131,7 @@ fn jump_unless(ctx: Ctx, code: Code, e: Core, to: Int) -> Code {
 
 ## The cases in order. When `is_total`, the last case matches whatever gets to it, because the
 ## cases cover every value.
-fn gen_cases(ctx: Ctx, code: Code, at: Int, cases: List[Case], end: Int, is_total: Bool) -> Code {
+fn gen_cases(ctx: Ctx, code: Code, at: Loc, cases: List[Case], end: Int, is_total: Bool) -> Code {
   cases match {
     [] -> code
     [c, ..rest] -> {
@@ -695,34 +1142,38 @@ fn gen_cases(ctx: Ctx, code: Code, at: Int, cases: List[Case], end: Int, is_tota
         Some(g) -> jump_unless(inside, code, g, next)
         None    -> code
       }
-      code = gen(inside, code, c.body)
+      (body_ctx, code) = prepare_arm(inside, code, c.body)
+      code = gen(body_ctx, code, c.body)
       code = put(code, if ctx.is_tail || is_sure { [] } else { [Goto(end)] })
       gen_cases(ctx, put(code, [Mark(next)]), at, rest, end, is_total)
     }
   }
 }
 
-## Goes to `otherwise` unless the value in the slot `at` matches. The tests are left out when it
+## Goes to `otherwise` unless the value in `at` matches. The tests are left out when it
 ## `is_sure`. For an error, of which only the pattern tells the type, `is_error` is True.
 fn test(
   ctx: Ctx,
   code: Code,
   pattern: Pat,
-  at: Int,
+  at: Loc,
   otherwise: Int,
   is_sure: Bool,
   is_error: Bool,
 ) -> (Ctx, Code) {
   pattern match {
-    Any       -> (ctx, code)
-    Bound(id) -> (Ctx(slot_of: Table.set(ctx.slot_of, id, at), ..ctx), code)
+    Any -> (ctx, code)
+    Bound(id) -> at match {
+      InReg(r)  -> (Ctx(reg_of: Table.set(ctx.reg_of, id, r), ..ctx), code)
+      InSlot(s) -> (Ctx(slot_of: Table.set(ctx.slot_of, id, s), ..ctx), code)
+    }
     IntIs(n) -> {
       if is_sure {
         (ctx, code)
       } else if n >= 0 && n < 4096 {
-        (ctx, put(code, [ldr(0, SP, at), cmp_wi(0, n), GotoIf(NE, otherwise)]))
+        (ctx, put(code, List.append(load_loc(0, at), [cmp_wi(0, n), GotoIf(NE, otherwise)])))
       } else {
-        code = put(code, List.append([ldr(0, SP, at)], load_int(1, n)))
+        code = put(code, List.append(load_loc(0, at), load_int(1, n)))
         (ctx, put(code, [cmp_w(0, 1), GotoIf(NE, otherwise)]))
       }
     }
@@ -730,7 +1181,8 @@ fn test(
       if is_sure {
         (ctx, code)
       } else {
-        load = [ldr(0, SP, at), TextAt(1, s), CallTo("compare")]
+        assert_no_live_regs(ctx)
+        load = List.append(load_loc(0, at), [TextAt(1, s), CallTo("compare")])
         (ctx, put(put(code, load), [IfNotZero(0, otherwise)]))
       }
     }
@@ -739,15 +1191,43 @@ fn test(
       # The fields that can fail to match come first.
       numbered = List.enumerate(fields)
       (tested, plain) = List.partition(numbered, |(_, p)| is_refutable(p))
-      List.fold(List.append(tested, plain), from: (ctx, code), f: |acc, (i, p)| {
+      ordered = List.append(tested, plain)
+      non_any = List.filter(ordered, |(_, p)| p match {
+        Any -> False
+        _   -> True
+      })
+      # When extracting multiple plain Bound fields from a stack slot, cache object pointer in CYCLE_REG.
+      all_bound = List.all(non_any, |(_, p)| p match {
+        Bound(_) -> True
+        _        -> False
+      })
+      (base_loc, code) = if all_bound && List.length(non_any) >= 2 {
+        at match {
+          InSlot(s) -> (InReg(CYCLE_REG), put(code, [ldr(CYCLE_REG, SP, s)]))
+          InReg(_)  -> (at, code)
+        }
+      } else {
+        (at, code)
+      }
+      List.fold(non_any, from: (ctx, code), f: |acc, (i, p)| {
         (ctx, code) = acc
-        p match {
-          Any -> acc
-          _ -> {
+        ctx.free_regs match {
+          [r, ..rest] -> {
+            get = base_loc match {
+              InReg(br) -> [ldr(r, br, i + 1)]
+              InSlot(s) -> [ldr(0, SP, s), ldr(r, 0, i + 1)]
+            }
+            code = put(code, get)
+            test(Ctx(free_regs: rest, ..ctx), code, p, InReg(r), otherwise, is_sure, False)
+          }
+          [] -> {
             field = ctx.depth
-            get = [ldr(0, SP, at), ldr(0, 0, i + 1), str(0, SP, field)]
+            get = base_loc match {
+              InReg(br) -> [ldr(0, br, i + 1), str(0, SP, field)]
+              InSlot(s) -> [ldr(0, SP, s), ldr(0, 0, i + 1), str(0, SP, field)]
+            }
             code = put(reserve(code, field), get)
-            test(deeper(ctx, 1), code, p, field, otherwise, is_sure, False)
+            test(deeper(ctx, 1), code, p, InSlot(field), otherwise, is_sure, False)
           }
         }
       })
@@ -765,17 +1245,17 @@ fn is_refutable(p: Pat) -> Bool {
   }
 }
 
-fn test_tag(shape: Shape, at: Int, otherwise: Int, is_error: Bool) -> List[Ins] {
+fn test_tag(shape: Shape, at: Loc, otherwise: Int, is_error: Bool) -> List[Ins] {
   objects = List.length(List.filter(shape.all, |(_, arity)| arity > 0))
   has_words = is_error || objects < List.length(shape.all)
   if List.length(shape.all) == 1 && !is_error {
     []
   } else if shape.arity == 0 {
-    [ldr(0, SP, at), cmp_i(0, shape.tag), GotoIf(NE, otherwise)]
+    List.append(load_loc(0, at), [cmp_i(0, shape.tag), GotoIf(NE, otherwise)])
   } else {
     List.flatten(
       [
-        [ldr(0, SP, at)],
+        load_loc(0, at),
         # A tag is far below 65536, and the address of an object far above.
         if has_words { [cmp_pages(0, 16), GotoIf(LO, otherwise)] } else { [] },
         if is_error || objects > 1 {
@@ -790,36 +1270,116 @@ fn test_tag(shape: Shape, at: Int, otherwise: Int, is_error: Bool) -> List[Ins] 
 
 # ---- Operators and intrinsics ----
 
+fn direct_pair_reg(name: String, rn: Int, rm: Int) -> List[Ins] {
+  name match {
+    "+"                 -> [Aarch.add_w(0, rn, rm)]
+    "-"                 -> [Aarch.sub_w(0, rn, rm)]
+    "*"                 -> [Aarch.mul_w(0, rn, rm)]
+    "Int.bit_and"       -> [Aarch.and_w(0, rn, rm)]
+    "Int.bit_or"        -> [Aarch.orr_w(0, rn, rm)]
+    "Int.bit_xor"       -> [Aarch.eor_w(0, rn, rm)]
+    "Std.Bytes.byte_at" -> Aarch.ldr_byte(0, rn, rm)
+    _                   -> []
+  }
+}
+
+fn direct_one_reg(name: String, rn: Int) -> List[Ins] {
+  name match {
+    "neg"              -> [Aarch.sub_w(0, ZERO, rn)]
+    "not"              -> [Aarch.flip(0, rn)]
+    "Int.bit_not"      -> [Aarch.mvn_w(0, rn)]
+    "String.byte_size" -> [ldr_w(0, rn, 1)]
+    "Std.Bytes.size"   -> [ldr_w(0, rn, 1)]
+    "Std.Array.size"   -> [ldr_w(0, rn, 1)]
+    _                  -> []
+  }
+}
+
 fn primitive(ctx: Ctx, code: Code, name: String, args: List[Core]) -> Code {
+  if !prim_is_call_free(name, args) { assert_no_live_regs(ctx) }
   args match {
     [a, b] -> {
+      ra = reg_of_expr(ctx, a)
+      rb = reg_of_expr(ctx, b)
       quick = b match {
-        Num(n) where n >= 0 && n < 4096 -> on_immediate(name, n)
-        _                               -> []
+        Num(n) where n >= 0 && n < 4096 -> {
+          src = if ra != -1 { ra } else { 0 }
+          on_immediate_from(name, src, n)
+        }
+        _ -> []
       }
-      if List.is_empty(quick) {
+      if !List.is_empty(quick) {
+        if ra != -1 {
+          finish(ctx, code, quick)
+        } else {
+          finish(ctx, gen(value(ctx), code, a), quick)
+        }
+      } else if name == "+" {
+        a match {
+          Num(n) where n >= 0 && n < 4096 -> {
+            if rb != -1 {
+              finish(ctx, code, [add_wi(0, rb, n)])
+            } else {
+              finish(ctx, gen(value(ctx), code, b), [add_wi(0, 0, n)])
+            }
+          }
+          _ -> {
+            if ra != -1 && rb != -1 {
+              finish(ctx, code, [Aarch.add_w(0, ra, rb)])
+            } else if rb != -1 {
+              finish(ctx, gen(value(ctx), code, a), [Aarch.add_w(0, 0, rb)])
+            } else {
+              (ready, code) = label(code)
+              finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, b))
+            }
+          }
+        }
+      } else if ra != -1 && rb != -1 {
+        direct = direct_pair_reg(name, ra, rb)
+        if !List.is_empty(direct) {
+          finish(ctx, code, direct)
+        } else {
+          (ready, code) = label(code)
+          finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, b))
+        }
+      } else if rb != -1 {
+        direct = direct_pair_reg(name, 0, rb)
+        if !List.is_empty(direct) {
+          finish(ctx, gen(value(ctx), code, a), direct)
+        } else {
+          (ready, code) = label(code)
+          finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, b))
+        }
+      } else {
         (ready, code) = label(code)
         finish(ctx, pair(ctx, code, a, b), on_pair(name, ready, b))
-      } else {
-        finish(ctx, gen(value(ctx), code, a), quick)
       }
     }
-    [a] -> finish(ctx, gen(value(ctx), code, a), on_one(name))
+    [a] -> {
+      ra = reg_of_expr(ctx, a)
+      direct = if ra != -1 { direct_one_reg(name, ra) } else { [] }
+      if !List.is_empty(direct) {
+        finish(ctx, code, direct)
+      } else {
+        finish(ctx, gen(value(ctx), code, a), on_one(name))
+      }
+    }
     _ -> {
-      (places, inner, code) = operands(ctx, code, args)
-      finish(ctx, put(code, load_all(inner, places)), on_many(name))
+      if List.length(args) > 8 { panic("a call in #{ctx.home.name} has more than 8 arguments") }
+      code = eval_call_args(ctx, code, args, -1)
+      finish(ctx, code, on_many(name))
     }
   }
 }
 
-## An operation on x0 and a number that fits in the instruction. Empty if there is none.
-fn on_immediate(name: String, n: Int) -> List[Ins] {
+## An operation on `src` and a number that fits in the instruction. Empty if there is none.
+fn on_immediate_from(name: String, src: Int, n: Int) -> List[Ins] {
   name match {
-    "+"                                     -> [add_wi(0, 0, n)]
-    "-"                                     -> [sub_wi(0, 0, n)]
-    "Int.shift_left" where n < 32           -> [Aarch.lsl_wi(0, 0, n)]
-    "Int.shift_right" where n < 32          -> [Aarch.asr_wi(0, 0, n)]
-    "Int.shift_right_unsigned" where n < 32 -> [Aarch.lsr_wi(0, 0, n)]
+    "+"                                     -> [add_wi(0, src, n)]
+    "-"                                     -> [sub_wi(0, src, n)]
+    "Int.shift_left" where n < 32           -> [Aarch.lsl_wi(0, src, n)]
+    "Int.shift_right" where n < 32          -> [Aarch.asr_wi(0, src, n)]
+    "Int.shift_right_unsigned" where n < 32 -> [Aarch.lsr_wi(0, src, n)]
     _                                       -> []
   }
 }
@@ -848,6 +1408,8 @@ fn on_one(name: String) -> List[Ins] {
     "Std.Bytes.size"              -> [ldr_w(0, 0, 1)]
     "Std.Bytes.concat"            -> [CallTo("concat")]
     "Std.Bytes.of_bytes"          -> [CallTo("bytes")]
+    "Std.Bytes.of_u32_le_rev"     -> [CallTo("words_le_rev")]
+    "Std.Bytes.of_byte_chunks"    -> [CallTo("byte_chunks")]
     # A String and a Bytes are the same object.
     "Std.Bytes.encode_utf8"       -> []
     "Std.Bytes.decode_valid_utf8" -> []
