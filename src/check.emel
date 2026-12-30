@@ -55,21 +55,32 @@ import Infer.{
   AnyNumKind,
   Debt,
   IntLitKind,
+  IoDef,
+  IoGraph,
+  IoInst,
   NumDebt,
   SignedNumKind,
   State,
+  add_io_flow,
   assign,
   check_nums,
   default_nums,
   fresh,
+  fresh_io,
+  fresh_ios,
   fresh_type,
   fresh_types,
+  freshen_fun_io,
+  mark_io,
   owe,
   owe_num,
   record_call_def,
+  record_io_inst,
   replace,
   satisfies,
+  subst_io,
   unify,
+  widen_io,
 }
 import Lexer.{CompileError}
 import Scope.{
@@ -167,14 +178,16 @@ type Home(
   bounds: Table[String, List[String]],
   type_param_subst: Table[String, Ty],
   scc_fn_opens: Table[String, List[Ty]],
+  scc_fn_ios: Table[String, (List[Int], Int)],
   rigid_opens: List[(String, Int)],
   current_def: String,
   unchecked_inferred: Table[String, Bool],
 )
 
-fn home_type_of(home: Home, t: TypeExpr) -> Ty fails CompileError {
+fn home_type_of(home: Home, st: State, t: TypeExpr) -> (Ty, State) fails CompileError {
   ty = type_of(home.globals, home.scope, home.type_params, t)
-  if Table.is_empty(home.type_param_subst) { ty } else { replace(home.type_param_subst, ty) }
+  ty1 = if Table.is_empty(home.type_param_subst) { ty } else { replace(home.type_param_subst, ty) }
+  freshen_fun_io(st, ty1)
 }
 
 type Env(
@@ -187,6 +200,8 @@ type Env(
   tail_of: Int,
   ## The effects that the `with` around the expression handle.
   provided: List[String],
+  ## The Io effect variable representing the current eager execution context.
+  current_io: Int,
 )
 
 fn inner(env: Env) -> Env {
@@ -208,13 +223,14 @@ pub error ConstCompileError(module: String, at: Int, message: String)
 error NeedsPromote(caller: String, callee: String)
 
 enum InferredOutcome {
-  InferredDone(Globals, Table[String, CoreFn], Table[String, CoreFn])
+  InferredDone(Globals, Table[String, CoreFn], Table[String, CoreFn], IoGraph)
   PromoteEdge(String, String)
 }
 
 type CheckedConst(
   scope: Scope,
   constant: Constant,
+  body_io: Int,
   core: Core,
   debts: List[Debt],
   nums: List[NumDebt],
@@ -228,6 +244,8 @@ type CheckedFn(
   param_opens: List[(String, Int)],
   bounds: Table[String, List[String]],
   param_ids: List[Int],
+  formal_ios: List[Int],
+  body_io: Int,
   core: Core,
   ret_open: Ty,
   fails: List[String],
@@ -270,7 +288,7 @@ fn collect_ty_refs(ty: Ty, acc: List[String]) -> List[String] {
       a1 = if String.starts_with(name, "'") || name == "()" { acc } else { [name, ..acc] }
       List.fold(args, from: a1, f: |a, t| collect_ty_refs(t, a))
     }
-    Fun(ps, r) -> {
+    Fun(ps, r, _) -> {
       a1 = List.fold(ps, from: acc, f: |a, t| collect_ty_refs(t, a))
       collect_ty_refs(r, a1)
     }
@@ -328,7 +346,7 @@ fn check_ty_regular(
       }
       self_ok && List.all(uargs, |a| check_ty_regular(tname, tparams, in_group, a))
     }
-    Fun(ps, r) -> {
+    Fun(ps, r, _) -> {
       List.all(ps, |p| check_ty_regular(tname, tparams, in_group, p))
         && check_ty_regular(tname, tparams, in_group, r)
     }
@@ -425,23 +443,34 @@ fn validate_one_derive(g: Globals, module_name: String, d: Data) -> () fails Com
   }
 }
 
-pub fn check_function(g: Globals, scope: Scope, f: Function) -> (CoreFn, Ty) fails CompileError {
+pub fn check_function(
+  g: Globals,
+  scope: Scope,
+  f: Function,
+  io_graph: IoGraph,
+) -> (CoreFn, Ty, IoGraph) fails CompileError {
   info = function_info(g, scope, f, [])
   names = List.map(f.type_params, |p| p.name)
   bounds = List.fold(f.type_params, from: Table.empty(), f: |m, p| {
     Table.insert(m, "'#{p.name}", p.bounds)
   })
+  st0 = Infer.start_with_io(0, io_graph.next_io)
+  (formal_ios, st0) = fresh_ios(st0, info.io_param_count)
+  (body_io, st0) = fresh_io(st0)
+  inst_params = List.map(info.params, |(l, t)| (l, subst_io(formal_ios, t)))
+  inst_returns = subst_io(formal_ios, info.returns)
   env = Env(
-    Home(g, scope, names, bounds, Table.empty(), Table.empty(), [], "", Table.empty()),
+    Home(g, scope, names, bounds, Table.empty(), Table.empty(), Table.empty(), [], "", Table.empty()),
     Table.empty(),
     info.fails,
     False,
     -1,
     [],
+    body_io,
   )
-  (ids, env, st) = define_params(env, Infer.start(), info.params, [])
+  (ids, env, st) = define_params(env, st0, inst_params, [])
   body = f.body |> Option.or(Expr(Block([]), f.at))
-  (core, st) = check(env, st, body, info.returns) escape {
+  (core, st) = check(env, st, body, inst_returns) escape {
     NeedsPromote(..) -> fail CompileError(f.at, "internal error: unexpected promotion")
   }
   st = default_nums(st)
@@ -449,8 +478,20 @@ pub fn check_function(g: Globals, scope: Scope, f: Function) -> (CoreFn, Ty) fai
   settle(env, st)
   resolved = resolve_nums(st.types, core)
   can_fail = !List.is_empty(info.fails)
-  final_ret = Core.resolve(st.types, info.returns)
-  (CoreFn(info.name, names, ids, resolved, can_fail, st.types), final_ret)
+  final_ret = Core.resolve(st.types, inst_returns)
+  defs1 = Table.insert(io_graph.defs, info.name, IoDef(info.name, formal_ios, body_io))
+  io_graph1 = if is_pure_defect_fn(info.name) {
+    IoGraph(next_io: st.next_io, defs: defs1, ..io_graph)
+  } else {
+    IoGraph(
+      next_io: st.next_io,
+      edges: List.append(st.io_edges, io_graph.edges),
+      insts: List.append(st.io_insts, io_graph.insts),
+      defs: defs1,
+      const_bodies: io_graph.const_bodies,
+    )
+  }
+  (CoreFn(info.name, names, ids, resolved, can_fail, st.types), final_ret, io_graph1)
 }
 
 ## Computes strongly connected components in reverse topological order (dependencies before
@@ -872,7 +913,7 @@ fn collect_open_vars(types: Table[Int, Ty], ty: Ty, acc: List[Int]) -> List[Int]
   head_of(types, ty) match {
     Open(n) -> if List.any(acc, |x| x == n) { acc } else { [n, ..acc] }
     Con(_, ts) -> List.fold(ts, from: acc, f: |a, t| collect_open_vars(types, t, a))
-    Fun(ps, r) -> {
+    Fun(ps, r, _) -> {
       a1 = List.fold(ps, from: acc, f: |a, t| collect_open_vars(types, t, a))
       collect_open_vars(types, r, a1)
     }
@@ -904,7 +945,7 @@ fn extract_open_bounds(
       }
       _ -> acc
     }
-    Fun(_, _) -> acc
+    Fun(_, _, _) -> acc
   }
 }
 
@@ -1162,7 +1203,8 @@ pub fn check_all_inferred(
   const_items: List[ConstItem],
   fn_items: List[FnItem],
   first_open: Int,
-) -> (Globals, Table[String, CoreFn], Table[String, CoreFn]) fails ConstCompileError {
+  io_graph: IoGraph,
+) -> (Globals, Table[String, CoreFn], Table[String, CoreFn], IoGraph) fails ConstCompileError {
   const_map = List.fold(const_items, from: Table.empty(), f: |m, it| {
     Table.insert(m, "#{it.scope.module}.#{it.constant.name}", it)
   })
@@ -1202,21 +1244,20 @@ pub fn check_all_inferred(
   loop retry(hard_cur: hard_edges) {
     sccs = order_sccs_with_soft_edges(nodes, hard_cur, soft_edges)
     outcome = {
-      (g_done, fns_done, consts_done) = run_inferred_sccs(
+      (g_done, fns_done, consts_done, io_done) = run_inferred_sccs(
         sccs,
         hard_cur,
         const_map,
         fn_map,
         all_inferred,
-        g,
-        first_open,
+        SccAcc(g, Table.empty(), Table.empty(), first_open, io_graph),
       )
-      InferredDone(g_done, fns_done, consts_done)
+      InferredDone(g_done, fns_done, consts_done, io_done)
     } escape {
       NeedsPromote(caller:, callee:) -> PromoteEdge(caller, callee)
     }
     outcome match {
-      InferredDone(g_done, fns_done, consts_done) -> (g_done, fns_done, consts_done)
+      InferredDone(g_done, fns_done, consts_done, io_done) -> (g_done, fns_done, consts_done, io_done)
       PromoteEdge(caller, callee) -> {
         cur_nbrs = Table.get(hard_cur, caller) |> Option.or([])
         if List.any(cur_nbrs, |x| x == callee) {
@@ -1228,25 +1269,26 @@ pub fn check_all_inferred(
   }
 }
 
+type SccAcc(
+  g: Globals,
+  fns: Table[String, CoreFn],
+  consts: Table[String, CoreFn],
+  next_open: Int,
+  io_graph: IoGraph,
+)
+
 fn run_inferred_sccs(
   sccs: List[List[String]],
   hard_edges: Table[String, List[String]],
   const_map: Table[String, ConstItem],
   fn_map: Table[String, FnItem],
   all_inferred: Table[String, Bool],
-  g0: Globals,
-  first_open: Int,
-) -> (Globals, Table[String, CoreFn], Table[String, CoreFn]) fails ConstCompileError | NeedsPromote {
-  loop go_scc(
-    rest: sccs,
-    g: g0,
-    fns: Table.empty(),
-    consts: Table.empty(),
-    remaining: all_inferred,
-    next_open: first_open,
-  ) {
+  acc0: SccAcc,
+) -> (Globals, Table[String, CoreFn], Table[String, CoreFn], IoGraph)
+  fails ConstCompileError | NeedsPromote {
+  loop go_scc(rest: sccs, remaining: all_inferred, acc: acc0) {
     rest match {
-      [] -> (g, fns, consts)
+      [] -> (acc.g, acc.fns, acc.consts, acc.io_graph)
       [group, ..more] -> {
         remaining1 = List.fold(group, from: remaining, f: |m, name| Table.insert(m, name, False))
         group_consts = List.filter_map(group, |name| Table.get(const_map, name))
@@ -1258,48 +1300,51 @@ fn run_inferred_sccs(
           }
           _ -> False
         })
-        (g1, fns1, consts1, next1) = check_inferred_scc(
-          g,
-          group_consts,
-          group_fns,
-          is_rec,
-          remaining1,
-          fns,
-          consts,
-          next_open,
-        )
-        go_scc(more, g1, fns1, consts1, remaining1, next1)
+        acc1 = check_inferred_scc(group_consts, group_fns, is_rec, remaining1, acc)
+        go_scc(more, remaining1, acc1)
       }
     }
   }
 }
 
 fn check_inferred_scc(
-  g: Globals,
   group_consts: List[ConstItem],
   group_fns: List[FnItem],
   is_rec: Bool,
   unchecked_inferred: Table[String, Bool],
-  fns: Table[String, CoreFn],
-  consts: Table[String, CoreFn],
-  next_open: Int,
-) -> (Globals, Table[String, CoreFn], Table[String, CoreFn], Int)
+  acc: SccAcc,
+) -> SccAcc
   fails ConstCompileError | NeedsPromote {
-  # Allocate fresh monomorphic Open vars for every type param and return type of unannotated
-  # functions in this SCC so type parameters never leak across mutually recursive definitions.
-  (g_scc, ret_opens, fn_param_opens, scc_fn_opens, orig_fn_params, st0) = List.fold(
+  g = acc.g
+  fns = acc.fns
+  consts = acc.consts
+  next_open = acc.next_open
+  io_graph = acc.io_graph
+  # Allocate fresh monomorphic Open vars and formal Io effect vars for every unannotated
+  # function in this SCC so type parameters never leak across mutually recursive definitions.
+  (g_scc0, ret_opens, fn_param_opens, scc_fn_opens, scc_fn_ios, orig_fn_params, st_init0) = List.fold(
     group_fns,
-    from: (g, Table.empty(), Table.empty(), Table.empty(), Table.empty(), Infer.start_from(next_open)),
-    f: |(g_acc, r_acc, po_acc, sfo_acc, op_acc, s_acc), FnItem(scope, f)| {
+    from: (
+      g,
+      Table.empty(),
+      Table.empty(),
+      Table.empty(),
+      Table.empty(),
+      Table.empty(),
+      Infer.start_with_io(next_open, io_graph.next_io),
+    ),
+    f: |(g_acc, r_acc, po_acc, sfo_acc, sfio_acc, op_acc, s_acc), FnItem(scope, f)| {
       name = "#{scope.module}.#{f.name}"
       (p_ids, s1) = fresh_ids(s_acc, List.length(f.type_params))
       p_pairs = List.zip(List.map(f.type_params, |p| p.name), p_ids)
       p_tys = List.map(p_ids, Open)
       p_subst = assign(List.map(f.type_params, |p| p.name), p_tys)
       (ret_ty, s2) = fresh_type(s1)
-      (g1, op1) = Table.get(g_acc.functions, name) match {
+      (g1, op1, formal_ios, fn_body_io, s3) = Table.get(g_acc.functions, name) match {
         Some(old) -> {
-          mono_params = List.map(old.params, |(l, t)| (l, replace(p_subst, t)))
+          (p_ios, s_a) = fresh_ios(s2, old.io_param_count)
+          (b_io, s_b) = fresh_io(s_a)
+          mono_params = List.map(old.params, |(l, t)| (l, subst_io(p_ios, replace(p_subst, t))))
           (
             Globals(
               functions: Table.insert(
@@ -1310,18 +1355,53 @@ fn check_inferred_scc(
               ..g_acc
             ),
             Table.insert(op_acc, name, old.params),
+            p_ios,
+            b_io,
+            s_b,
           )
         }
-        None -> (g_acc, op_acc)
+        None -> {
+          (b_io, s_b) = fresh_io(s2)
+          (g_acc, op_acc, [], b_io, s_b)
+        }
       }
       (
         g1,
         Table.insert(r_acc, name, ret_ty),
         Table.insert(po_acc, name, p_pairs),
         Table.insert(sfo_acc, name, p_tys),
+        Table.insert(sfio_acc, name, (formal_ios, fn_body_io)),
         op1,
-        s2,
+        s3,
       )
+    },
+  )
+  # Allocate body Io vars (and instantiate annotated Fun Io vars monomorphically) for consts in SCC.
+  (g_scc, const_body_ios, st0) = List.fold(
+    group_consts,
+    from: (g_scc0, Table.empty(), st_init0),
+    f: |(g_acc, cbio_acc, s_acc), ConstItem(scope, c)| {
+      name = "#{scope.module}.#{c.name}"
+      (c_body_io, s1) = fresh_io(s_acc)
+      (g1, s2) = Table.get(g_acc.consts, name) match {
+        Some(old) where old.io_param_count > 0 -> {
+          (p_ios, s_a) = fresh_ios(s1, old.io_param_count)
+          mono_ty = subst_io(p_ios, old.ty)
+          (
+            Globals(
+              consts: Table.insert(
+                g_acc.consts,
+                name,
+                ConstInfo(ty: mono_ty, io_param_count: 0, ..old),
+              ),
+              ..g_acc
+            ),
+            s_a,
+          )
+        }
+        _ -> (g_acc, s1)
+      }
+      (g1, Table.insert(cbio_acc, name, c_body_io), s2)
     },
   )
   # Check all consts in this SCC.
@@ -1334,6 +1414,7 @@ fn check_inferred_scc(
           Some(info) -> info.ty
           None       -> UNIT
         }
+        c_body_io = Table.get(const_body_ios, name) |> Option.or(0)
         env = Env(
           Home(
             g_scc,
@@ -1342,6 +1423,7 @@ fn check_inferred_scc(
             Table.empty(),
             Table.empty(),
             scc_fn_opens,
+            scc_fn_ios,
             [],
             name,
             unchecked_inferred,
@@ -1351,6 +1433,7 @@ fn check_inferred_scc(
           False,
           -1,
           [],
+          c_body_io,
         )
         st_in = State(
           types: st.types,
@@ -1360,11 +1443,14 @@ fn check_inferred_scc(
           raised: [],
           scc_calls: [],
           called_defs: [],
+          next_io: st.next_io,
+          io_edges: st.io_edges,
+          io_insts: st.io_insts,
         )
         (core, st_out) = check(env, st_in, c.value, ty) escape {
           CompileError(at:, message:) -> fail ConstCompileError(scope.module, at, message)
         }
-        item = CheckedConst(scope, c, core, st_out.debts, st_out.nums, st_out.scc_calls)
+        item = CheckedConst(scope, c, c_body_io, core, st_out.debts, st_out.nums, st_out.scc_calls)
         go_c(
           more,
           State(
@@ -1375,6 +1461,9 @@ fn check_inferred_scc(
             raised: [],
             scc_calls: [],
             called_defs: [],
+            next_io: st_out.next_io,
+            io_edges: st_out.io_edges,
+            io_insts: st_out.io_insts,
           ),
           [item, ..acc],
         )
@@ -1393,7 +1482,8 @@ fn check_inferred_scc(
         pnames = List.map(f.type_params, |p| p.name)
         p_pairs = Table.get(fn_param_opens, name) |> Option.or([])
         p_subst = assign(pnames, List.map(p_pairs, |(_, oid)| Open(oid)))
-        mono_params = List.map(info.params, |(l, t)| (l, replace(p_subst, t)))
+        (formal_ios, fn_body_io) = Table.get(scc_fn_ios, name) |> Option.or(([], 0))
+        mono_params = List.map(info.params, |(l, t)| (l, subst_io(formal_ios, replace(p_subst, t))))
         bounds = List.fold(f.type_params, from: Table.empty(), f: |m, p| {
           Table.insert(m, "'#{p.name}", p.bounds)
         })
@@ -1406,6 +1496,7 @@ fn check_inferred_scc(
             bounds,
             p_subst,
             scc_fn_opens,
+            scc_fn_ios,
             p_pairs,
             name,
             unchecked_inferred,
@@ -1415,6 +1506,7 @@ fn check_inferred_scc(
           catches_all,
           -1,
           [],
+          fn_body_io,
         )
         st_in = State(
           types: st.types,
@@ -1424,6 +1516,9 @@ fn check_inferred_scc(
           raised: [],
           scc_calls: [],
           called_defs: [],
+          next_io: st.next_io,
+          io_edges: st.io_edges,
+          io_insts: st.io_insts,
         )
         (ids, env1, st_p) = define_params(env0, st_in, mono_params, [])
         body = f.body |> Option.or(Expr(Block([]), f.at))
@@ -1438,6 +1533,8 @@ fn check_inferred_scc(
           p_pairs,
           bounds,
           ids,
+          formal_ios,
+          fn_body_io,
           core,
           want,
           info.fails,
@@ -1457,6 +1554,9 @@ fn check_inferred_scc(
             raised: [],
             scc_calls: [],
             called_defs: [],
+            next_io: st_out.next_io,
+            io_edges: st_out.io_edges,
+            io_insts: st_out.io_insts,
           ),
           [item, ..acc],
         )
@@ -1478,6 +1578,9 @@ fn check_inferred_scc(
       raised: [],
       scc_calls: [],
       called_defs: [],
+      next_io: st2.next_io,
+      io_edges: st2.io_edges,
+      io_insts: st2.io_insts,
     ),
   )
   types = st_def.types
@@ -1542,15 +1645,27 @@ fn check_inferred_scc(
       m
     }
   })
+  io_base = IoGraph(
+    next_io: st2.next_io,
+    edges: List.append(st2.io_edges, io_graph.edges),
+    insts: List.append(st2.io_insts, io_graph.insts),
+    defs: io_graph.defs,
+    const_bodies: io_graph.const_bodies,
+  )
   # Finish all consts in this SCC.
-  (g_after_c, consts_out) = loop finish_c(rest: checked_consts, g: g_scc, ct: consts) {
+  (g_after_c, consts_out, io_after_c) = loop finish_c(
+    rest: checked_consts,
+    g: g_scc,
+    ct: consts,
+    iog: io_base,
+  ) {
     rest match {
-      [] -> (g, ct)
+      [] -> (g, ct, iog)
       [cc, ..more] -> {
         name = "#{cc.scope.module}.#{cc.constant.name}"
         old_info = Table.get(g.consts, name) match {
           Some(info) -> info
-          None       -> ConstInfo(name, cc.scope.module, [], UNIT, None, cc.constant.is_pub)
+          None       -> ConstInfo(name, cc.scope.module, [], UNIT, 0, None, cc.constant.is_pub)
         }
         st_nums = State(
           types:,
@@ -1560,6 +1675,9 @@ fn check_inferred_scc(
           raised: [],
           scc_calls: [],
           called_defs: [],
+          next_io: iog.next_io,
+          io_edges: [],
+          io_insts: [],
         )
         () = check_nums(st_nums) escape {
           CompileError(at:, message:) -> fail ConstCompileError(cc.scope.module, at, message)
@@ -1590,12 +1708,24 @@ fn check_inferred_scc(
         tparams_ord = List.reverse(tparams)
         pnames = List.map(tparams_ord, |p| p.name)
         env = Env(
-          Home(g, cc.scope, pnames, bounds_tab, Table.empty(), Table.empty(), [], "", Table.empty()),
+          Home(
+            g,
+            cc.scope,
+            pnames,
+            bounds_tab,
+            Table.empty(),
+            Table.empty(),
+            Table.empty(),
+            [],
+            "",
+            Table.empty(),
+          ),
           Table.empty(),
           [],
           False,
           -1,
           [],
+          cc.body_io,
         )
         st_settle = State(
           types: types_gen,
@@ -1605,13 +1735,23 @@ fn check_inferred_scc(
           raised: [],
           scc_calls: [],
           called_defs: [],
+          next_io: iog.next_io,
+          io_edges: [],
+          io_insts: [],
         )
         () = settle(env, st_settle) escape {
           CompileError(at:, message:) -> fail ConstCompileError(cc.scope.module, at, message)
         }
         final_ty = Core.resolve(types_gen, old_info.ty)
-        lit = if final_ty == INT { int_literal_of(cc.constant.value) } else { None }
-        new_info = ConstInfo(type_params: tparams_ord, ty: final_ty, literal: lit, ..old_info)
+        (quant_ty, param_ios) = quantify_live_io_from([], final_ty)
+        lit = if quant_ty == INT { int_literal_of(cc.constant.value) } else { None }
+        new_info = ConstInfo(
+          type_params: tparams_ord,
+          ty: quant_ty,
+          io_param_count: List.length(param_ios),
+          literal: lit,
+          ..old_info
+        )
         g2 = Globals(consts: Table.insert(g.consts, name, new_info), ..g)
         patched = if Table.is_empty(scc_opens) && Table.is_empty(scc_can_fail) {
           cc.core
@@ -1620,14 +1760,19 @@ fn check_inferred_scc(
         }
         resolved = resolve_nums(types_gen, patched)
         cfn = CoreFn(name, pnames, [], resolved, False, types_gen)
-        finish_c(more, g2, Table.insert(ct, name, cfn))
+        iog1 = IoGraph(
+          defs: Table.insert(iog.defs, name, IoDef(name, param_ios, cc.body_io)),
+          const_bodies: [(name, cc.scope.module, cc.constant.at, cc.body_io), ..iog.const_bodies],
+          ..iog
+        )
+        finish_c(more, g2, Table.insert(ct, name, cfn), iog1)
       }
     }
   }
   # Finish all unannotated functions in this SCC.
-  loop finish_f(rest: checked_fns, g: g_after_c, ft: fns) {
+  loop finish_f(rest: checked_fns, g: g_after_c, ft: fns, iog: io_after_c) {
     rest match {
-      [] -> (g, ft, consts_out, st_def.next)
+      [] -> SccAcc(g, ft, consts_out, st_def.next, iog)
       [cf, ..more] -> {
         name = "#{cf.scope.module}.#{cf.func.name}"
         types_f = check_rigid_params(cf.scope.module, cf.func.at, types, cf.param_opens)
@@ -1639,6 +1784,9 @@ fn check_inferred_scc(
           raised: [],
           scc_calls: [],
           called_defs: [],
+          next_io: iog.next_io,
+          io_edges: [],
+          io_insts: [],
         )
         () = check_nums(st_nums) escape {
           CompileError(at:, message:) -> fail ConstCompileError(cf.scope.module, at, message)
@@ -1652,6 +1800,7 @@ fn check_inferred_scc(
             cf.bounds,
             Table.empty(),
             Table.empty(),
+            Table.empty(),
             [],
             "",
             Table.empty(),
@@ -1661,6 +1810,7 @@ fn check_inferred_scc(
           False,
           -1,
           [],
+          cf.body_io,
         )
         st_settle = State(
           types: types_f,
@@ -1670,6 +1820,9 @@ fn check_inferred_scc(
           raised: [],
           scc_calls: [],
           called_defs: [],
+          next_io: iog.next_io,
+          io_edges: [],
+          io_insts: [],
         )
         () = settle(env, st_settle) escape {
           CompileError(at:, message:) -> fail ConstCompileError(cf.scope.module, at, message)
@@ -1691,6 +1844,7 @@ fn check_inferred_scc(
             "cannot infer return type of `#{cf.func.name}`; add a return type annotation",
           )
         }
+        (quant_ret, total_param_ios) = quantify_live_io_from(cf.formal_ios, final_ret)
         g2 = Table.get(g.functions, name) match {
           Some(old) -> {
             orig_p = Table.get(orig_fn_params, name) |> Option.or(old.params)
@@ -1698,7 +1852,13 @@ fn check_inferred_scc(
               functions: Table.insert(
                 g.functions,
                 name,
-                FnInfo(params: orig_p, returns: final_ret, fails: final_fails, ..old),
+                FnInfo(
+                  params: orig_p,
+                  returns: quant_ret,
+                  io_param_count: List.length(total_param_ios),
+                  fails: final_fails,
+                  ..old
+                ),
               ),
               ..g
             )
@@ -1713,7 +1873,11 @@ fn check_inferred_scc(
         resolved = resolve_nums(types_f, patched)
         can_fail = !List.is_empty(final_fails)
         cfn = CoreFn(name, cf.type_params, cf.param_ids, resolved, can_fail, types_f)
-        finish_f(more, g2, Table.insert(ft, name, cfn))
+        iog1 = IoGraph(
+          defs: Table.insert(iog.defs, name, IoDef(name, total_param_ios, cf.body_io)),
+          ..iog
+        )
+        finish_f(more, g2, Table.insert(ft, name, cfn), iog1)
       }
     }
   }
@@ -1793,32 +1957,7 @@ fn check_scc_poly_rec(
   }
 }
 
-# ---- Const Initializer Purity (spec 5.6 / E4301) ----
-
-enum PurityVal {
-  PPure
-  PRetImpureFn
-  PImpureFn
-}
-  derive Eq
-
-type PurityEnv(
-  impure_fns: Table[String, Bool],
-  eager_params: Table[String, List[Int]],
-  ret_impure_fns: Table[String, PurityVal],
-  impure_consts: Table[String, Bool],
-  ret_impure_consts: Table[String, PurityVal],
-)
-
-fn join_pval(a: PurityVal, b: PurityVal) -> PurityVal {
-  (a, b) match {
-    (PImpureFn, _)    -> PImpureFn
-    (_, PImpureFn)    -> PImpureFn
-    (PRetImpureFn, _) -> PRetImpureFn
-    (_, PRetImpureFn) -> PRetImpureFn
-    _                 -> PPure
-  }
-}
+# ---- Type-Level Io Effect-Variable Flow Solver (spec 5.6 / E4301) ----
 
 fn is_pure_defect_fn(name: String) -> Bool {
   (
@@ -1830,9 +1969,10 @@ fn is_pure_defect_fn(name: String) -> Bool {
   )
 }
 
-fn is_io_prim(name: String) -> Bool {
+fn is_io_intrinsic(name: String) -> Bool {
   (
-    name == "Prelude.write" ||
+    name == "Prelude.dbg" ||
+      name == "Prelude.write" ||
       name == "Prelude.exit" ||
       name == "Std.Process.write" ||
       name == "Std.Process.arg_count" ||
@@ -1842,402 +1982,199 @@ fn is_io_prim(name: String) -> Bool {
   )
 }
 
-## True if `e` contains an eager `with ... { ... }` outside any lambda or local function body.
-pub fn expr_has_eager_with(e: Expr) -> Bool {
-  e.node match {
-    With(_, _)         -> True
-    Lambda(_, _)       -> False
-    Interpolate(parts) -> List.any(parts, expr_has_eager_with)
-    Call(callee, args) -> {
-      expr_has_eager_with(callee) || List.any(args, |a| expr_has_eager_with(a.value))
-    }
-    Update(_, args, base) -> {
-      expr_has_eager_with(base) || List.any(args, |a| expr_has_eager_with(a.value))
-    }
-    Method(recv, _, args) -> {
-      expr_has_eager_with(recv) || List.any(args, |a| expr_has_eager_with(a.value))
-    }
-    Field(rec, _)   -> expr_has_eager_with(rec)
-    Binary(_, a, b) -> expr_has_eager_with(a) || expr_has_eager_with(b)
-    Negate(a)       -> expr_has_eager_with(a)
-    Not(a)          -> expr_has_eager_with(a)
-    If(c, y, n) -> (
-      expr_has_eager_with(c) ||
-        expr_has_eager_with(y) ||
-        (n match {
-          Some(ne) -> expr_has_eager_with(ne)
-          None     -> False
-        })
-    )
-    Match(scrut, arms) -> expr_has_eager_with(scrut) || arms_have_eager_with(arms)
-    Escape(body, arms) -> expr_has_eager_with(body) || arms_have_eager_with(arms)
-    Fail(a)            -> expr_has_eager_with(a)
-    Assert(a)          -> expr_has_eager_with(a)
-    Block(stmts)       -> List.any(stmts, stmt_has_eager_with)
-    Loop(_, args, body) -> {
-      List.any(args, |a| expr_has_eager_with(a.value)) || expr_has_eager_with(body)
-    }
-    Tuple(es) -> List.any(es, expr_has_eager_with)
-    ListOf(es, tail) -> (
-      List.any(es, expr_has_eager_with) ||
-        (tail match {
-          Some(t) -> expr_has_eager_with(t)
-          None    -> False
-        })
-    )
-    _ -> False
-  }
-}
-
-fn arms_have_eager_with(arms: List[Arm]) -> Bool {
-  List.any(arms, |a| {
-    (a.guard match {
-      Some(g) -> expr_has_eager_with(g)
-      None    -> False
-    }) || expr_has_eager_with(a.body)
-  })
-}
-
-fn stmt_has_eager_with(s: Statement) -> Bool {
-  s match {
-    Bind(_, _, value) -> expr_has_eager_with(value)
-    Do(e)             -> expr_has_eager_with(e)
-    LocalFn(_)        -> False
-    Alias(..)         -> False
-  }
-}
-
-fn pat_bound_ids_purity(p: Pat, acc: List[Int]) -> List[Int] {
-  p match {
-    Bound(id)     -> [id, ..acc]
-    Tagged(_, ps) -> List.fold(ps, from: acc, f: |a, sub| pat_bound_ids_purity(sub, a))
-    _             -> acc
-  }
-}
-
-fn eval_purity_list(
-  pe: PurityEnv,
-  locals: Table[Int, PurityVal],
-  es: List[Core],
-) -> (Bool, PurityVal) {
-  List.fold(es, from: (False, PPure), f: |(io, pv), a| {
-    (aio, apv) = eval_purity(pe, locals, a)
-    (io || aio, join_pval(pv, apv))
-  })
-}
-
-fn collect_again_impure(
-  pe: PurityEnv,
-  locals: Table[Int, PurityVal],
-  target_label: Int,
-  param_ids: List[Int],
-  e: Core,
-  acc: Table[Int, PurityVal],
-) -> Table[Int, PurityVal] {
-  e match {
-    Again(lbl, args) where lbl == target_label -> {
-      List.fold(List.zip(param_ids, args), from: acc, f: |m, (pid, a)| {
-        (_, aval) = eval_purity(pe, locals, a)
-        prev = Table.at(m, pid) |> Option.or(PPure)
-        next = join_pval(prev, aval)
-        if next == prev { m } else { Table.set(m, pid, next) }
-      })
-    }
-    Let(id, bound, body) -> {
-      (_, bval) = eval_purity(pe, locals, bound)
-      l1 = if bval == PPure { locals } else { Table.set(locals, id, bval) }
-      a1 = collect_again_impure(pe, locals, target_label, param_ids, bound, acc)
-      collect_again_impure(pe, l1, target_label, param_ids, body, a1)
-    }
-    Seq(a, b) -> {
-      a1 = collect_again_impure(pe, locals, target_label, param_ids, a, acc)
-      collect_again_impure(pe, locals, target_label, param_ids, b, a1)
-    }
-    Branch(c, y, n) -> {
-      a1 = collect_again_impure(pe, locals, target_label, param_ids, c, acc)
-      a2 = collect_again_impure(pe, locals, target_label, param_ids, y, a1)
-      collect_again_impure(pe, locals, target_label, param_ids, n, a2)
-    }
-    Select(scrut, cases) -> {
-      sval = Table.at(locals, scrut) |> Option.or(PPure)
-      List.fold(cases, from: acc, f: |a, c| {
-        clocals = if sval == PPure {
-          locals
-        } else {
-          List.fold(pat_bound_ids_purity(c.pattern, []), from: locals, f: |m, id| {
-            Table.set(m, id, sval)
-          })
-        }
-        a1 = c.guard match {
-          Some(g) -> collect_again_impure(pe, clocals, target_label, param_ids, g, a)
-          None    -> a
-        }
-        collect_again_impure(pe, clocals, target_label, param_ids, c.body, a1)
-      })
-    }
-    Repeat(_, inits, body) -> {
-      (l1, a1) = List.fold(inits, from: (locals, acc), f: |(lm, am), (pid, init_e)| {
-        (_, ival) = eval_purity(pe, locals, init_e)
-        lm1 = if ival == PPure { lm } else { Table.set(lm, pid, ival) }
-        am1 = collect_again_impure(pe, locals, target_label, param_ids, init_e, am)
-        (lm1, am1)
-      })
-      collect_again_impure(pe, l1, target_label, param_ids, body, a1)
-    }
-    Rescue(body:, cases:, ..) -> {
-      a1 = collect_again_impure(pe, locals, target_label, param_ids, body, acc)
-      List.fold(cases, from: a1, f: |a, c| {
-        a2 = c.guard match {
-          Some(g) -> collect_again_impure(pe, locals, target_label, param_ids, g, a)
-          None    -> a
-        }
-        collect_again_impure(pe, locals, target_label, param_ids, c.body, a2)
-      })
-    }
-    RescueDefect(body:, on_defect:, ..) -> {
-      a1 = collect_again_impure(pe, locals, target_label, param_ids, body, acc)
-      collect_again_impure(pe, locals, target_label, param_ids, on_defect, a1)
-    }
-    _ -> acc
-  }
-}
-
-fn eval_purity(
-  pe: PurityEnv,
-  locals: Table[Int, PurityVal],
-  e: Core,
-) -> (Bool, PurityVal) {
-  e match {
-    Local(id) -> (False, Table.at(locals, id) |> Option.or(PPure))
-    Global(name:, ..) -> (
-      Table.contains(pe.impure_consts, name),
-      Table.get(pe.ret_impure_consts, name) |> Option.or(PPure),
-    )
-    FnValue(name:, ..) -> {
-      if Table.contains(pe.impure_fns, name) {
-        (False, PImpureFn)
-      } else {
-        ret = Table.get(pe.ret_impure_fns, name) |> Option.or(PPure)
-        (False, if ret == PPure { PPure } else { PRetImpureFn })
-      }
-    }
-    ShowOf(mode, _, a) -> {
-      (aio, apv) = eval_purity(pe, locals, a)
-      (mode == 2 || aio, if mode == 2 { apv } else { PPure })
-    }
-    Prim(op, args) -> {
-      (aio, apv) = eval_purity_list(pe, locals, args)
-      (is_io_prim(op) || aio, apv)
-    }
-    CallFn(name:, args:, ..) -> {
-      ep = Table.get(pe.eager_params, name) |> Option.or([])
-      (args_io, args_pv, arg_triggers_io) = List.fold(
-        List.enumerate(args),
-        from: (False, PPure, False),
-        f: |(io, pv, trig), (idx, a)| {
-          (aio, apv) = eval_purity(pe, locals, a)
-          t = apv == PImpureFn && List.any(ep, |p| p == idx)
-          (io || aio, join_pval(pv, apv), trig || t)
-        },
-      )
-      callee_io = Table.contains(pe.impure_fns, name)
-      callee_ret = Table.get(pe.ret_impure_fns, name) |> Option.or(PPure)
-      (callee_io || args_io || arg_triggers_io, join_pval(callee_ret, args_pv))
-    }
-    Apply(f, args) -> {
-      (f_io, f_pv) = eval_purity(pe, locals, f)
-      (a_io, _) = eval_purity_list(pe, locals, args)
-      out_pv = if f_pv == PRetImpureFn { PImpureFn } else { PPure }
-      (f_io || a_io || f_pv == PImpureFn, out_pv)
-    }
-    Make(_, args) -> eval_purity_list(pe, locals, args)
-    Part(r, _)    -> eval_purity(pe, locals, r)
-    Let(id, bound, body) -> {
-      (b_io, b_pv) = eval_purity(pe, locals, bound)
-      l1 = if b_pv == PPure { locals } else { Table.set(locals, id, b_pv) }
-      (body_io, body_pv) = eval_purity(pe, l1, body)
-      (b_io || body_io, body_pv)
-    }
-    Seq(a, b) -> {
-      (a_io, _) = eval_purity(pe, locals, a)
-      (b_io, b_pv) = eval_purity(pe, locals, b)
-      (a_io || b_io, b_pv)
-    }
-    Branch(c, y, n) -> {
-      (c_io, _) = eval_purity(pe, locals, c)
-      (y_io, y_pv) = eval_purity(pe, locals, y)
-      (n_io, n_pv) = eval_purity(pe, locals, n)
-      (c_io || y_io || n_io, join_pval(y_pv, n_pv))
-    }
-    Select(scrut, cases) -> {
-      sval = Table.at(locals, scrut) |> Option.or(PPure)
-      List.fold(cases, from: (False, PPure), f: |(io, pv), c| {
-        clocals = if sval == PPure {
-          locals
-        } else {
-          List.fold(pat_bound_ids_purity(c.pattern, []), from: locals, f: |m, id| {
-            Table.set(m, id, sval)
-          })
-        }
-        g_io = c.guard match {
-          Some(g) -> {
-            (gio, _) = eval_purity(pe, clocals, g)
-            gio
-          }
-          None -> False
-        }
-        (b_io, b_pv) = eval_purity(pe, clocals, c.body)
-        (io || g_io || b_io, join_pval(pv, b_pv))
-      })
-    }
-    Closure(body:, ..) -> {
-      (b_io, b_pv) = eval_purity(pe, locals, body)
-      val = if b_io {
-        PImpureFn
-      } else if b_pv != PPure {
-        PRetImpureFn
-      } else {
-        PPure
-      }
-      (False, val)
-    }
-    Repeat(label:, inits:, body:) -> {
-      (inits_io, locals0) = List.fold(inits, from: (False, locals), f: |(io, lm), (pid, init_e)| {
-        (e_io, e_val) = eval_purity(pe, locals, init_e)
-        lm1 = if e_val == PPure { lm } else { Table.set(lm, pid, e_val) }
-        (io || e_io, lm1)
-      })
-      param_ids = List.map(inits, |(pid, _)| pid)
-      (body_io, body_val) = loop go(lm: locals0) {
-        (b_io, b_val) = eval_purity(pe, lm, body)
-        lm1 = collect_again_impure(pe, lm, label, param_ids, body, lm)
-        changed = List.any(param_ids, |pid| {
-          (Table.at(lm, pid) |> Option.or(PPure)) != (Table.at(lm1, pid) |> Option.or(PPure))
-        })
-        if changed { go(lm1) } else { (b_io, b_val) }
-      }
-      (inits_io || body_io, body_val)
-    }
-    Again(args:, ..) -> {
-      (a_io, _) = eval_purity_list(pe, locals, args)
-      (a_io, PPure)
-    }
-    Compare(left:, right:, ..) -> {
-      (l_io, _) = eval_purity(pe, locals, left)
-      (r_io, _) = eval_purity(pe, locals, right)
-      (l_io || r_io, PPure)
-    }
-    Join(parts) -> {
-      (p_io, _) = eval_purity_list(pe, locals, parts)
-      (p_io, PPure)
-    }
-    Raise(a) -> {
-      (a_io, _) = eval_purity(pe, locals, a)
-      (a_io, PPure)
-    }
-    Rescue(body:, cases:, ..) -> {
-      (b_io, b_pv) = eval_purity(pe, locals, body)
-      List.fold(cases, from: (b_io, b_pv), f: |(io, pv), c| {
-        g_io = c.guard match {
-          Some(g) -> {
-            (gio, _) = eval_purity(pe, locals, g)
-            gio
-          }
-          None -> False
-        }
-        (c_io, c_pv) = eval_purity(pe, locals, c.body)
-        (io || g_io || c_io, join_pval(pv, c_pv))
-      })
-    }
-    RescueDefect(body:, on_defect:, ..) -> {
-      (b_io, b_pv) = eval_purity(pe, locals, body)
-      (d_io, d_pv) = eval_purity(pe, locals, on_defect)
-      (b_io || d_io, join_pval(b_pv, d_pv))
-    }
-    _ -> (False, PPure)
-  }
-}
-
-## Enforces that every `const` initializer is pure (no eager `Io` effects outside closures,
-## matching spec 5.6 / upstream E4301).
-pub fn check_const_purity(
-  program: Program,
-  with_impure_fns: Table[String, Bool],
-  with_impure_consts: Table[String, Bool],
-  const_locs: List[(String, String, Int)],
-) -> () fails ConstCompileError {
-  all_fns = List.filter(Table.values(program.functions), |f| !is_pure_defect_fn(f.name))
-  all_consts = Table.values(program.consts)
-  pe0 = PurityEnv(
-    with_impure_fns,
-    Table.empty(),
-    Table.empty(),
-    with_impure_consts,
-    Table.empty(),
+## Registers an `@external` function in the Io flow graph as having effect `Io`.
+pub fn register_external_io(io_graph: IoGraph, name: String) -> IoGraph {
+  body_io = io_graph.next_io
+  IoGraph(
+    next_io: body_io + 1,
+    edges: [(1, body_io), ..io_graph.edges],
+    insts: io_graph.insts,
+    defs: Table.insert(io_graph.defs, name, IoDef(name, [], body_io)),
+    const_bodies: io_graph.const_bodies,
   )
-  pe_final = loop fix(pe: pe0) {
-    (pe1, ch1) = List.fold(all_fns, from: (pe, False), f: |(cur, ch), f| {
-      already_impure = Table.contains(cur.impure_fns, f.name)
-      (f_io, f_ret) = eval_purity(cur, Table.empty(), f.body)
-      (imp1, c1) = if f_io && !already_impure {
-        (Table.insert(cur.impure_fns, f.name, True), True)
+}
+
+## Quantifies live effect variables (`>= 2`) in `ty` as `-1, -2, ...`, reusing indices already in
+## `ios` (0-based -> `-(idx + 1)`) and appending newly discovered live effect variables to `ios`.
+fn quantify_live_io_from(ios: List[Int], ty: Ty) -> (Ty, List[Int]) {
+  ty match {
+    Con(_, []) -> (ty, ios)
+    Con(name, ts) -> {
+      (ts_rev, ios1) = List.fold(ts, from: ([], ios), f: |(acc, cur), t| {
+        (t1, next) = quantify_live_io_from(cur, t)
+        ([t1, ..acc], next)
+      })
+      (Con(name, List.reverse(ts_rev)), ios1)
+    }
+    Fun(ps, r, io) -> {
+      (q_io, ios1) = if io >= 2 {
+        List.find_index(ios, |x| x == io) match {
+          Some(idx) -> (0 - idx - 1, ios)
+          None -> {
+            idx = List.length(ios)
+            (0 - idx - 1, List.append(ios, [io]))
+          }
+        }
       } else {
-        (cur.impure_fns, ch)
+        (io, ios)
       }
-      prev_ret = Table.get(cur.ret_impure_fns, f.name) |> Option.or(PPure)
-      next_ret = join_pval(prev_ret, f_ret)
-      (ret1, c2) = if next_ret != prev_ret {
-        (Table.insert(cur.ret_impure_fns, f.name, next_ret), True)
-      } else {
-        (cur.ret_impure_fns, c1)
-      }
-      cur1 = PurityEnv(impure_fns: imp1, ret_impure_fns: ret1, ..cur)
-      if Table.contains(cur1.impure_fns, f.name) || List.is_empty(f.params) {
-        (cur1, c2)
-      } else {
-        old_ep = Table.get(cur1.eager_params, f.name) |> Option.or([])
-        (new_ep, c3) = List.fold(
-          List.enumerate(f.params),
-          from: (old_ep, c2),
-          f: |(ep_acc, ch_p), (idx, pid)| {
-            if List.any(ep_acc, |p| p == idx) {
-              (ep_acc, ch_p)
-            } else {
-              (p_io, _) = eval_purity(cur1, Table.set(Table.empty(), pid, PImpureFn), f.body)
-              if p_io { ([idx, ..ep_acc], True) } else { (ep_acc, ch_p) }
-            }
-          },
-        )
-        if c3 {
-          (PurityEnv(eager_params: Table.insert(cur1.eager_params, f.name, new_ep), ..cur1), True)
+      (ps_rev, ios2) = List.fold(ps, from: ([], ios1), f: |(acc, cur), t| {
+        (t1, next) = quantify_live_io_from(cur, t)
+        ([t1, ..acc], next)
+      })
+      (r1, ios3) = quantify_live_io_from(ios2, r)
+      (Fun(List.reverse(ps_rev), r1, q_io), ios3)
+    }
+    Open(_) -> (ty, ios)
+  }
+}
+
+fn add_adj_edge(adj: Table[Int, List[Int]], from: Int, to: Int) -> Table[Int, List[Int]] {
+  if from == 0 || to == 1 || from == to {
+    adj
+  } else {
+    cur = Table.at(adj, from) |> Option.or([])
+    if List.any(cur, |x| x == to) { adj } else { Table.set(adj, from, [to, ..cur]) }
+  }
+}
+
+fn dfs_io_reach(start: Int, adj: Table[Int, List[Int]]) -> Table[Int, Bool] {
+  loop go(stack: [start], vis: Table.empty()) {
+    stack match {
+      [] -> vis
+      [u, ..rest] -> {
+        if Option.is_some(Table.at(vis, u)) {
+          go(rest, vis)
         } else {
-          (cur1, c2)
+          vis1 = Table.set(vis, u, True)
+          nbrs = Table.at(adj, u) |> Option.or([])
+          stack1 = List.fold(nbrs, from: rest, f: |stk, w| {
+            if Option.is_some(Table.at(vis1, w)) { stk } else { [w, ..stk] }
+          })
+          go(stack1, vis1)
         }
       }
-    })
-    (pe2, ch2) = List.fold(all_consts, from: (pe1, ch1), f: |(cur, ch), c| {
-      (c_io, c_ret) = eval_purity(cur, Table.empty(), c.body)
-      (ic1, c1) = if c_io && !Table.contains(cur.impure_consts, c.name) {
-        (Table.insert(cur.impure_consts, c.name, True), True)
-      } else {
-        (cur.impure_consts, ch)
-      }
-      prev_ret = Table.get(cur.ret_impure_consts, c.name) |> Option.or(PPure)
-      next_ret = join_pval(prev_ret, c_ret)
-      (rc1, c2) = if next_ret != prev_ret {
-        (Table.insert(cur.ret_impure_consts, c.name, next_ret), True)
-      } else {
-        (cur.ret_impure_consts, c1)
-      }
-      (PurityEnv(impure_consts: ic1, ret_impure_consts: rc1, ..cur), c2)
-    })
-    if ch2 { fix(pe2) } else { pe2 }
+    }
   }
-  loop check_consts(rest: const_locs) {
+}
+
+fn apply_summary_edge(
+  adj: Table[Int, List[Int]],
+  insts: List[IoInst],
+  src_idx: Int,
+  dst_idx: Int,
+  k: Int,
+) -> Table[Int, List[Int]] {
+  List.fold(insts, from: adj, f: |a, IoInst(_, actual_params, actual_body)| {
+    src_node = if src_idx < 0 { 1 } else { List.get(actual_params, src_idx) |> Option.or(0) }
+    dst_node = if dst_idx == k { actual_body } else { List.get(actual_params, dst_idx) |> Option.or(0) }
+    if src_node != 0 && dst_node != 0 { add_adj_edge(a, src_node, dst_node) } else { a }
+  })
+}
+
+fn propagate_from_reach(
+  reach: Table[Int, Bool],
+  src_idx: Int,
+  k: Int,
+  targets: List[(Int, Int)],
+  insts: List[IoInst],
+  state: (Table[Int, List[Int]], Table[Int, Bool], Bool),
+) -> (Table[Int, List[Int]], Table[Int, Bool], Bool) {
+  List.fold(targets, from: state, f: |(a, s, ch), (dst_idx, dst_node)| {
+    if src_idx == dst_idx {
+      (a, s, ch)
+    } else if Option.is_some(Table.at(reach, dst_node)) {
+      key = (src_idx + 1) * (k + 1) + dst_idx
+      if Option.is_some(Table.at(s, key)) {
+        (a, s, ch)
+      } else {
+        a1 = apply_summary_edge(a, insts, src_idx, dst_idx, k)
+        (a1, Table.set(s, key, True), True)
+      }
+    } else {
+      (a, s, ch)
+    }
+  })
+}
+
+## Solves the program-wide type-level Io effect-variable flow graph and rejects any `const`
+## initializer whose eager execution context receives effect `Io` (spec 5.6 / E4301).
+pub fn solve_const_io(io_graph: IoGraph) -> () fails ConstCompileError {
+  adj0 = List.fold(io_graph.edges, from: Table.empty(), f: |a, (u, v)| add_adj_edge(a, u, v))
+  (insts_by_callee, active_rev) = List.fold(
+    io_graph.insts,
+    from: (Table.empty(), []),
+    f: |(m, act), inst| {
+      if Table.contains(io_graph.defs, inst.callee) {
+        cur = Table.get(m, inst.callee) |> Option.or([])
+        act1 = if List.is_empty(cur) { [inst.callee, ..act] } else { act }
+        (Table.insert(m, inst.callee, [inst, ..cur]), act1)
+      } else {
+        (m, act)
+      }
+    },
+  )
+  active_callees = List.reverse(active_rev)
+  from_one_final = loop fix(adj: adj0, known: Table.empty()) {
+    from_one = dfs_io_reach(1, adj)
+    # Pass A: propagate concrete HasIo (1) to callee formal params and body_io.
+    (adj1, known1, ch1) = List.fold(
+      active_callees,
+      from: (adj, known, False),
+      f: |(a_acc, k_acc, ch), cname| {
+        Table.get(io_graph.defs, cname) match {
+          None -> (a_acc, k_acc, ch)
+          Some(def) -> {
+            k = List.length(def.param_ios)
+            insts = Table.get(insts_by_callee, cname) |> Option.or([])
+            seen = Table.get(k_acc, cname) |> Option.or(Table.empty())
+            targets = List.append(List.enumerate(def.param_ios), [(k, def.body_io)])
+            (a2, s2, ch_loc) = propagate_from_reach(
+              from_one,
+              -1,
+              k,
+              targets,
+              insts,
+              (a_acc, seen, False),
+            )
+            if ch_loc { (a2, Table.insert(k_acc, cname, s2), True) } else { (a2, k_acc, ch) }
+          }
+        }
+      },
+    )
+    # Pass B: for higher-order definitions (k > 0), propagate formal param -> param / body_io.
+    (adj2, known2, ch2) = List.fold(
+      active_callees,
+      from: (adj1, known1, ch1),
+      f: |(a_acc, k_acc, ch), cname| {
+        Table.get(io_graph.defs, cname) match {
+          None -> (a_acc, k_acc, ch)
+          Some(def) where List.is_empty(def.param_ios) -> (a_acc, k_acc, ch)
+          Some(def) -> {
+            k = List.length(def.param_ios)
+            insts = Table.get(insts_by_callee, cname) |> Option.or([])
+            seen = Table.get(k_acc, cname) |> Option.or(Table.empty())
+            targets = List.append(List.enumerate(def.param_ios), [(k, def.body_io)])
+            (a2, s2, ch_loc) = List.fold(
+              List.enumerate(def.param_ios),
+              from: (a_acc, seen, False),
+              f: |(a_i, s_i, ch_i), (i, p_node)| {
+                reach_p = dfs_io_reach(p_node, a_i)
+                propagate_from_reach(reach_p, i, k, targets, insts, (a_i, s_i, ch_i))
+              },
+            )
+            if ch_loc { (a2, Table.insert(k_acc, cname, s2), True) } else { (a2, k_acc, ch) }
+          }
+        }
+      },
+    )
+    if ch2 { fix(adj2, known2) } else { from_one }
+  }
+  loop check_consts(rest: List.reverse(io_graph.const_bodies)) {
     rest match {
       [] -> ()
-      [(qname, mod_name, at), ..more] -> {
-        if Table.contains(pe_final.impure_consts, qname) {
+      [(_, mod_name, at, body_io), ..more] -> {
+        if Option.is_some(Table.at(from_one_final, body_io)) {
           fail ConstCompileError(mod_name, at, "constant values cannot use effect `Io`")
         }
         check_consts(more)
@@ -2518,6 +2455,7 @@ fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State)
     ListOf(es, tail)             -> check_list(env, st, es, tail, e.at, want)
     With(handlers, body) -> {
       provided = provide(env, handlers, e.at, env.provided)
+      st = mark_io(st, env.current_io)
       check(Env(provided:, ..inner(env)), st, body, want)
     }
   }
@@ -2645,7 +2583,10 @@ fn raises(env: Env, st: State, names: List[String], at: Int) -> State fails Comp
 fn check_variable(env: Env, st: State, name: Name, at: Int, want: Ty) -> (Core, State)
   fails CompileError | NeedsPromote {
   local_meaning(env, name) match {
-    Some(Value(id:, ty:, ..)) -> (Local(id), unify(st, want, ty, at))
+    Some(Value(id:, ty:, ..)) -> {
+      (w_ty, st) = widen_io(st, ty, True)
+      (Local(id), unify(st, want, w_ty, at))
+    }
     Some(LoopName(..)) -> {
       fail CompileError(at, "the name of a loop can only be called")
     }
@@ -2658,15 +2599,26 @@ fn check_variable(env: Env, st: State, name: Name, at: Int, want: Ty) -> (Core, 
           }
           c.literal match {
             Some(n) -> (Num(n), unify(st, want, c.ty, at))
-            None -> if List.is_empty(c.type_params) {
-              (Global(q, []), unify(st, want, c.ty, at))
-            } else {
-              (targs, st) = fresh_types(st, List.length(c.type_params))
-              st = List.fold(List.zip(c.type_params, targs), from: st, f: |st, (p, ty)| {
-                List.fold(p.bounds, from: st, f: |st, b| owe(st, b, ty, at))
-              })
-              given = assign(List.map(c.type_params, |p| p.name), targs)
-              (Global(q, targs), unify(st, want, replace(given, c.ty), at))
+            None -> {
+              (targs, ty1, st) = if List.is_empty(c.type_params) {
+                ([], c.ty, st)
+              } else {
+                (targs0, st1) = fresh_types(st, List.length(c.type_params))
+                st2 = List.fold(List.zip(c.type_params, targs0), from: st1, f: |s, (p, ty)| {
+                  List.fold(p.bounds, from: s, f: |s0, b| owe(s0, b, ty, at))
+                })
+                given = assign(List.map(c.type_params, |p| p.name), targs0)
+                (targs0, replace(given, c.ty), st2)
+              }
+              (ty2, st) = if c.io_param_count > 0 {
+                (p_ios, st1) = fresh_ios(st, c.io_param_count)
+                (c_body_io, st2) = fresh_io(st1)
+                st3 = record_io_inst(st2, q, p_ios, c_body_io)
+                (subst_io(p_ios, ty1), st3)
+              } else {
+                widen_io(st, ty1, True)
+              }
+              (Global(q, targs), unify(st, want, ty2, at))
             }
           }
         }
@@ -2692,8 +2644,8 @@ fn function_value(env: Env, st: State, f: FnInfo, at: Int, want: Ty) -> (Core, S
   if !List.is_empty(f.fails) {
     fail CompileError(at, "a function that fails as a value is outside the supported subset")
   }
-  (type_args, params, returns, st) = instantiate_for(env, st, f, at)
-  st = unify(st, want, Fun(params, returns), at)
+  (type_args, params, returns, body_io, st) = instantiate_for(env, st, f, at)
+  st = unify(st, want, Fun(params, returns, body_io), at)
   if f.is_intrinsic {
     (ids, st) = fresh_ids(st, List.length(params))
     (own, st) = fresh(st)
@@ -2725,28 +2677,40 @@ fn visible(env: Env, f: FnInfo, at: Int) -> () fails CompileError {
   }
 }
 
-## The type arguments, parameter types, and return type for one use of `f`.
+## The type arguments, parameter types, return type, and body Io var for one use of `f`.
 ## Within the same inference SCC, unannotated functions are referred to monomorphically.
-fn instantiate_for(env: Env, st: State, f: FnInfo, at: Int) -> (List[Ty], List[Ty], Ty, State) {
+fn instantiate_for(env: Env, st: State, f: FnInfo, at: Int) -> (List[Ty], List[Ty], Ty, Int, State) {
   Table.get(env.home.scc_fn_opens, f.name) match {
     Some(opens) -> {
       st1 = List.fold(List.zip(f.type_params, opens), from: st, f: |s, (p, ty)| {
         List.fold(p.bounds, from: s, f: |s0, b| owe(s0, b, ty, at))
       })
-      (opens, List.map(f.params, |(_, ty)| ty), f.returns, st1)
+      (_, body_io) = Table.get(env.home.scc_fn_ios, f.name) |> Option.or(([], 0))
+      (opens, List.map(f.params, |(_, ty)| ty), f.returns, body_io, st1)
     }
     None -> instantiate(st, f, at)
   }
 }
 
-## The type arguments, parameter types, and return type for one use of `f`.
-fn instantiate(st: State, f: FnInfo, at: Int) -> (List[Ty], List[Ty], Ty, State) {
+## The type arguments, parameter types, return type, and body Io var for one use of `f`.
+fn instantiate(st: State, f: FnInfo, at: Int) -> (List[Ty], List[Ty], Ty, Int, State) {
   (types, st) = fresh_types(st, List.length(f.type_params))
   st = List.fold(List.zip(f.type_params, types), from: st, f: |st, (p, ty)| {
     List.fold(p.bounds, from: st, f: |st, b| owe(st, b, ty, at))
   })
   given = assign(List.map(f.type_params, |p| p.name), types)
-  (types, List.map(f.params, |(_, ty)| replace(given, ty)), replace(given, f.returns), st)
+  (p_ios, st) = fresh_ios(st, f.io_param_count)
+  (body_io, st) = fresh_io(st)
+  st = if f.is_intrinsic {
+    if is_io_intrinsic(f.name) { mark_io(st, body_io) } else { st }
+  } else if is_pure_defect_fn(f.name) {
+    st
+  } else {
+    record_io_inst(st, f.name, p_ios, body_io)
+  }
+  inst_params = List.map(f.params, |(_, ty)| subst_io(p_ios, replace(given, ty)))
+  inst_ret = subst_io(p_ios, replace(given, f.returns))
+  (types, inst_params, inst_ret, body_io, st)
 }
 
 # ---- Constructors ----
@@ -2765,7 +2729,8 @@ fn check_constructor(env: Env, st: State, name: Name, at: Int, want: Ty) -> (Cor
   if List.is_empty(fields) {
     (Num(c.shape.tag), unify(st, want, ty, at))
   } else {
-    st = unify(st, want, Fun(fields, ty), at)
+    (e_ctor, st) = fresh_io(st)
+    st = unify(st, want, Fun(fields, ty, e_ctor), at)
     (ids, st) = fresh_ids(st, List.length(fields))
     (own, st) = fresh(st)
     (Closure(own, ids, Make(c.shape, List.map(ids, Local))), st)
@@ -2911,7 +2876,10 @@ fn check_call(
     Variable(name) -> local_meaning(env, name) match {
       Some(Value(id:, ty:, labels: [label, ..labels])) -> {
         (types, st) = fresh_types(st, List.length(labels) + 1)
-        st = unify(st, Fun(types, want), ty, at)
+        (w_ty, st) = widen_io(st, ty, True)
+        (e_call, st) = fresh_io(st)
+        st = add_io_flow(st, e_call, env.current_io)
+        st = unify(st, Fun(types, want, e_call), w_ty, at)
         (bound, cores, st) = arguments(env, st, [label, ..labels], types, [], args, at)
         (let_all(bound, Apply(Local(id), cores)), st)
       }
@@ -2949,7 +2917,9 @@ fn check_apply(
     fail CompileError(at, "a function value takes positional arguments only")
   }
   (types, st) = fresh_types(st, List.length(args))
-  (f, st) = check(inner(env), st, callee, Fun(types, want))
+  (e_call, st) = fresh_io(st)
+  st = add_io_flow(st, e_call, env.current_io)
+  (f, st) = check(inner(env), st, callee, Fun(types, want, e_call))
   values = List.map(args, |a| a.value)
   (cores, st) = check_each(inner(env), st, List.zip(values, types), [])
   (Apply(f, cores), st)
@@ -2977,7 +2947,8 @@ fn call_function(
   } else {
     st
   }
-  (type_args, types, returns, st) = instantiate_for(env, st, f, at)
+  (type_args, types, returns, body_io, st) = instantiate_for(env, st, f, at)
+  st = add_io_flow(st, body_io, env.current_io)
   st = (given_types, types) match {
     ([a, ..], [b, ..]) -> unify(st, b, a, at)
     _                  -> st
@@ -3185,7 +3156,7 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
     }
     [Bind(pattern, written_type, value), ..rest] -> {
       (ty, st) = written_type match {
-        Some(t) -> (home_type_of(env.home, t), st)
+        Some(t) -> home_type_of(env.home, st, t)
         None    -> fresh_type(st)
       }
       (core, st) = check(inner(env), st, value, ty)
@@ -3217,16 +3188,23 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
       } else {
         List.map(info.params, |(l, t)| (l, replace(subst, t)))
       }
+      (params_fresh_rev, st) = List.fold(params_sub, from: ([], st), f: |(acc, s), (l, t)| {
+        (t1, s1) = freshen_fun_io(s, t)
+        ([(l, t1), ..acc], s1)
+      })
+      params_live = List.reverse(params_fresh_rev)
       (own, st) = fresh(st)
       (ret_ty, st) = if info.has_return_annotation {
-        (if Table.is_empty(subst) { info.returns } else { replace(subst, info.returns) }, st)
+        r0 = if Table.is_empty(subst) { info.returns } else { replace(subst, info.returns) }
+        freshen_fun_io(st, r0)
       } else {
         fresh_type(st)
       }
-      ty = Fun(List.map(params_sub, |(_, t)| t), ret_ty)
-      labels = List.map(params_sub, |(label, _)| label)
+      (e_local, st) = fresh_io(st)
+      ty = Fun(List.map(params_live, |(_, t)| t), ret_ty, e_local)
+      labels = List.map(params_live, |(label, _)| label)
       env = Env(locals: Table.insert(env.locals, f.name, Value(own, ty, labels)), ..env)
-      (ids, body_env, st) = define_params(closed(env), st, params_sub, [])
+      (ids, body_env, st) = define_params(Env(current_io: e_local, ..closed(env)), st, params_live, [])
       body = f.body |> Option.or(Expr(Block([]), f.at))
       saved_scc_calls = st.scc_calls
       (core, st_b) = check(body_env, State(scc_calls: [], ..st), body, ret_ty)
@@ -3271,8 +3249,16 @@ fn check_lambda(
 ) -> (Core, State) fails CompileError | NeedsPromote {
   (types, st) = fresh_types(st, List.length(params))
   (returns, st) = fresh_type(st)
-  st = unify(st, want, Fun(types, returns), at)
-  (ids, cases, body_env, st) = lambda_params(closed(env), st, List.zip(params, types), at, [], [])
+  (e_lam, st) = fresh_io(st)
+  st = unify(st, want, Fun(types, returns, e_lam), at)
+  (ids, cases, body_env, st) = lambda_params(
+    Env(current_io: e_lam, ..closed(env)),
+    st,
+    List.zip(params, types),
+    at,
+    [],
+    [],
+  )
   saved_scc_calls = st.scc_calls
   (core, st_b) = check(body_env, State(scc_calls: [], ..st), body, returns)
   closed_calls = List.map(st_b.scc_calls, |(c, excl, _)| (c, excl, True))
@@ -3294,21 +3280,21 @@ fn lambda_params(
   params match {
     [] -> (List.reverse(ids), cases, env, st)
     [((pattern, ann), ty), ..rest] -> {
-      st = ann match {
+      (param_ty, st) = ann match {
         Some(t) -> {
-          ann_ty = home_type_of(env.home, t)
-          unify(st, ty, ann_ty, at)
+          (ann_ty, st1) = home_type_of(env.home, st, t)
+          (ann_ty, unify(st1, ann_ty, ty, at))
         }
-        None -> st
+        None -> (ty, st)
       }
       (id, st) = fresh(st)
       pattern match {
         Binder(name:, ..) -> {
-          lambda_params(define(env, name, id, ty), st, rest, at, [id, ..ids], cases)
+          lambda_params(define(env, name, id, param_ty), st, rest, at, [id, ..ids], cases)
         }
         Wildcard -> lambda_params(env, st, rest, at, [id, ..ids], cases)
         _ -> {
-          (pat, env, st) = check_pattern(env, st, pattern, ty, at)
+          (pat, env, st) = check_pattern(env, st, pattern, param_ty, at)
           always_matches(pat, at)
           lambda_params(env, st, rest, at, [id, ..ids], [(id, pat), ..cases])
         }

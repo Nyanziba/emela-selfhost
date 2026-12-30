@@ -32,6 +32,7 @@ import Core.{
   Ty,
 }
 import Elf
+import Infer.{IoGraph}
 import JsCodegen
 import Lexer.{CompileError}
 import Macho
@@ -351,12 +352,19 @@ fn pair_sources(args: List[String], acc: List[Source]) -> List[Source] fails Fai
 fn build_bytes(target: Target, modules: List[Source], is_test: Bool) -> Bytes fails Failure {
   known = List.fold(modules, from: Table.empty(), f: |m, s| Table.insert(m, s.name, True))
   units = read(modules, known, [])
-  (globals0, first_open) = declare(units)
+  (globals0, first_open, first_io) = declare(units)
   validate_all_derives(units, globals0)
-  (globals1, inferred_fns, const_fns) = check_inferred(units, globals0, first_open)
-  (checked, globals) = check_units(target, units, globals1, Program(inferred_fns, const_fns))
+  io_graph0 = Infer.empty_io_graph(first_io)
+  (globals1, inferred_fns, const_fns, io_graph1) = check_inferred(units, globals0, first_open, io_graph0)
+  (checked, globals, io_graph2) = check_units(
+    target,
+    units,
+    globals1,
+    Program(inferred_fns, const_fns),
+    io_graph1,
+  )
   check_poly_recursion(units, checked)
-  check_consts_pure(units, checked)
+  check_consts_pure(units, io_graph2)
   entry_name = if is_test { "$test_runner.main" } else { "Main.main" }
   raw_program = if is_test { with_tests(globals, checked, units) } else { checked }
   mono_program = Mono.specialize(globals, raw_program) escape {
@@ -436,34 +444,8 @@ fn check_poly_recursion(units: List[Unit], program: Program) -> () fails Failure
   }
 }
 
-fn check_consts_pure(units: List[Unit], program: Program) -> () fails Failure {
-  (with_fns, with_consts, const_locs_rev) = List.fold(
-    units,
-    from: (Table.empty(), Table.empty(), []),
-    f: |(wf, wc, cl), u| {
-      List.fold(u.module.decls, from: (wf, wc, cl), f: |(wf1, wc1, cl1), d| {
-        d match {
-          FunctionDecl(f) -> f.body match {
-            Some(b) where Check.expr_has_eager_with(b) -> {
-              (Table.insert(wf1, "#{u.module.name}.#{f.name}", True), wc1, cl1)
-            }
-            _ -> (wf1, wc1, cl1)
-          }
-          ConstantDecl(c) -> {
-            qname = "#{u.module.name}.#{c.name}"
-            wc2 = if Check.expr_has_eager_with(c.value) {
-              Table.insert(wc1, qname, True)
-            } else {
-              wc1
-            }
-            (wf1, wc2, [(qname, u.source.name, c.at), ..cl1])
-          }
-          _ -> (wf1, wc1, cl1)
-        }
-      })
-    },
-  )
-  Check.check_const_purity(program, with_fns, with_consts, List.reverse(const_locs_rev)) escape {
+fn check_consts_pure(units: List[Unit], io_graph: IoGraph) -> () fails Failure {
+  Check.solve_const_io(io_graph) escape {
     ConstCompileError(module:, at:, message:) -> {
       src = List.find(units, |u| u.source.name == module) match {
         Some(u) -> u.source
@@ -501,7 +483,7 @@ fn read_module(source: Source, known: Table[String, Bool]) -> Unit fails Compile
   Unit(source, module, Scope.scope_of(module, known))
 }
 
-fn declare(units: List[Unit]) -> (Globals, Int) fails Failure {
+fn declare(units: List[Unit]) -> (Globals, Int, Int) fails Failure {
   types = loop go(rest: units, g: Scope.no_globals()) {
     rest match {
       [] -> g
@@ -513,14 +495,21 @@ fn declare(units: List[Unit]) -> (Globals, Int) fails Failure {
       }
     }
   }
-  loop go(rest: units, g: types, next_error: 1, next_open: 0) {
+  loop go(rest: units, g: types, next_error: 1, next_open: 0, next_io: 2) {
     rest match {
-      [] -> (g, next_open)
+      [] -> (g, next_open, next_io)
       [u, ..rest] -> {
-        (g, next_error, next_open) = Scope.declare_values(g, u.scope, u.module, next_error, next_open) escape {
+        (g, next_error, next_open, next_io) = Scope.declare_values(
+          g,
+          u.scope,
+          u.module,
+          next_error,
+          next_open,
+          next_io,
+        ) escape {
           CompileError(at:, message:) -> fail located(u.source, at, message)
         }
-        go(rest, g, next_error, next_open)
+        go(rest, g, next_error, next_open, next_io)
       }
     }
   }
@@ -530,7 +519,8 @@ fn check_inferred(
   units: List[Unit],
   g: Globals,
   first_open: Int,
-) -> (Globals, Table[String, CoreFn], Table[String, CoreFn]) fails Failure {
+  io_graph: IoGraph,
+) -> (Globals, Table[String, CoreFn], Table[String, CoreFn], IoGraph) fails Failure {
   const_items = List.flat_map(units, |u| {
     List.filter_map(u.module.decls, |d| {
       d match {
@@ -570,7 +560,7 @@ fn check_inferred(
       }
     }
   }
-  Check.check_all_inferred(g, const_items, fn_items, first_open) escape {
+  Check.check_all_inferred(g, const_items, fn_items, first_open, io_graph) escape {
     ConstCompileError(module:, at:, message:) -> {
       src = List.find(units, |u| u.source.name == module) match {
         Some(u) -> u.source
@@ -586,14 +576,15 @@ fn check_units(
   units: List[Unit],
   g: Globals,
   program: Program,
-) -> (Program, Globals) fails Failure {
+  io_graph: IoGraph,
+) -> (Program, Globals, IoGraph) fails Failure {
   units match {
-    [] -> (program, g)
+    [] -> (program, g, io_graph)
     [u, ..rest] -> {
-      (program1, g1) = check_decls(target, u.module.decls, u.scope, g, program) escape {
+      (program1, g1, io_graph1) = check_decls(target, u.module.decls, u.scope, g, program, io_graph) escape {
         CompileError(at:, message:) -> fail located(u.source, at, message)
       }
-      check_units(target, rest, g1, program1)
+      check_units(target, rest, g1, program1, io_graph1)
     }
   }
 }
@@ -680,20 +671,23 @@ fn check_decls(
   scope: Scope,
   g: Globals,
   program: Program,
-) -> (Program, Globals) fails CompileError {
+  io_graph: IoGraph,
+) -> (Program, Globals, IoGraph) fails CompileError {
   decls match {
-    [] -> (program, g)
+    [] -> (program, g, io_graph)
     [decl, ..rest] -> {
-      (next_prog, next_g) = decl match {
-        DataDecl(_)     -> (program, g)
-        ConstantDecl(_) -> (program, g)
+      (next_prog, next_g, next_io) = decl match {
+        DataDecl(_)     -> (program, g, io_graph)
+        ConstantDecl(_) -> (program, g, io_graph)
         FunctionDecl(f) -> {
           qname = "#{scope.module}.#{f.name}"
           if !List.is_empty(f.externals) {
             checked = check_external(target, g, scope, f)
+            io1 = Check.register_external_io(io_graph, checked.name)
             (
               Program(functions: Table.insert(program.functions, checked.name, checked), ..program),
               g,
+              io1,
             )
           } else if Option.is_none(f.body) {
             if f.is_test {
@@ -702,9 +696,9 @@ fn check_decls(
             if !is_core(scope.module) && !is_std(scope.module) {
               fail CompileError(f.at, "`@intrinsic` is only for the modules of the library")
             }
-            (program, g)
+            (program, g, io_graph)
           } else if Table.contains(program.functions, qname) {
-            (program, g)
+            (program, g, io_graph)
           } else {
             if f.is_test {
               if !List.is_empty(f.params) {
@@ -714,15 +708,16 @@ fn check_decls(
                 fail CompileError(f.at, "a `@test` function cannot have type parameters")
               }
             }
-            (checked, _) = Check.check_function(g, scope, f)
+            (checked, _, io1) = Check.check_function(g, scope, f, io_graph)
             (
               Program(functions: Table.insert(program.functions, checked.name, checked), ..program),
               g,
+              io1,
             )
           }
         }
       }
-      check_decls(target, rest, scope, next_g, next_prog)
+      check_decls(target, rest, scope, next_g, next_prog, next_io)
     }
   }
 }
