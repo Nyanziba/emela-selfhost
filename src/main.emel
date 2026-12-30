@@ -7,7 +7,7 @@
 #   (build | test) --hex [--target NAME] { module source }
 
 import Assembler
-import Check.{ConstCompileError, ConstItem}
+import Check.{ConstCompileError, ConstItem, FnItem}
 import Codegen
 import Core.{
   Any,
@@ -24,6 +24,7 @@ import Core.{
   Prim,
   Program,
   Rescue,
+  RescueDefect,
   Seq,
   ShowOf,
   Str,
@@ -352,43 +353,63 @@ fn build_bytes(target: Target, modules: List[Source], is_test: Bool) -> Bytes fa
   units = read(modules, known, [])
   (globals0, first_open) = declare(units)
   validate_all_derives(units, globals0)
-  (globals1, const_fns) = check_consts(units, globals0, first_open)
-  (checked, globals) = check_units(units, globals1, Program(Table.empty(), const_fns))
+  (globals1, inferred_fns, const_fns) = check_inferred(units, globals0, first_open)
+  (checked, globals) = check_units(target, units, globals1, Program(inferred_fns, const_fns))
   check_poly_recursion(units, checked)
+  entry_name = if is_test { "$test_runner.main" } else { "Main.main" }
   raw_program = if is_test { with_tests(globals, checked, units) } else { checked }
   mono_program = Mono.specialize(raw_program) escape {
     MonoError(message:) -> fail Failure("error: #{message}")
   }
-  program = ShowLower.lower(globals, mono_program) escape {
+  program = ShowLower.lower(globals, mono_program, !is_test) escape {
     ShowError(message:) -> fail Failure("error: #{message}")
   }
   returns_code = !is_test && main_returns_code(globals)
   target match {
     MacOsArm64 -> {
-      image = Assembler.assemble(Codegen.generate(target, program, returns_code))
+      image = Assembler.assemble(Codegen.generate(target, program, entry_name, returns_code))
       Macho.executable(image, 0, "main")
     }
     LinuxArm64 -> {
-      image = Assembler.assemble(Codegen.generate(target, program, returns_code))
+      image = Assembler.assemble(Codegen.generate(target, program, entry_name, returns_code))
       Elf.executable(image, 0, LinuxArm64)
     }
     LinuxX86_64 -> {
-      image = X64Assembler.assemble(X64Codegen.generate(program, returns_code))
+      image = X64Assembler.assemble(X64Codegen.generate(program, entry_name, returns_code))
       Elf.executable(image, 0, LinuxX86_64)
     }
-    Js -> Bytes.encode_utf8(JsCodegen.generate(program, returns_code))
-    Wasm -> WasmCodegen.generate(program, returns_code)
+    Js -> Bytes.encode_utf8(JsCodegen.generate(program, entry_name, returns_code))
+    Wasm -> WasmCodegen.generate(program, entry_name, returns_code)
   }
 }
 
 fn validate_all_derives(units: List[Unit], g: Globals) -> () fails Failure {
-  units match {
-    [] -> ()
-    [u, ..rest] -> {
-      () = Check.validate_derives(g, u.module.name, u.module.decls) escape {
-        CompileError(at:, message:) -> fail located(u.source, at, message)
+  () = loop go(rest: units) {
+    rest match {
+      [] -> ()
+      [u, ..more] -> {
+        () = Check.validate_derives(g, u.module.name, u.module.decls) escape {
+          CompileError(at:, message:) -> fail located(u.source, at, message)
+        }
+        go(more)
       }
-      validate_all_derives(rest, g)
+    }
+  }
+  data_locs = List.fold(units, from: Table.empty(), f: |m, u| {
+    List.fold(u.module.decls, from: m, f: |m1, d| {
+      d match {
+        DataDecl(dt) -> Table.insert(m1, "#{u.module.name}.#{dt.name}", (u.source.name, dt.at))
+        _            -> m1
+      }
+    })
+  })
+  Check.validate_data_types(g, data_locs) escape {
+    ConstCompileError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> Source(module, "")
+      }
+      fail located(src, at, message)
     }
   }
 }
@@ -398,6 +419,7 @@ fn check_poly_recursion(units: List[Unit], program: Program) -> () fails Failure
     List.fold(u.module.decls, from: m, f: |m1, d| {
       d match {
         FunctionDecl(f) -> Table.insert(m1, "#{u.module.name}.#{f.name}", (u.source.name, f.at))
+        ConstantDecl(c) -> Table.insert(m1, "#{u.module.name}.#{c.name}", (u.source.name, c.at))
         _               -> m1
       }
     })
@@ -465,12 +487,12 @@ fn declare(units: List[Unit]) -> (Globals, Int) fails Failure {
   }
 }
 
-fn check_consts(
+fn check_inferred(
   units: List[Unit],
   g: Globals,
   first_open: Int,
-) -> (Globals, Table[String, CoreFn]) fails Failure {
-  items = List.flat_map(units, |u| {
+) -> (Globals, Table[String, CoreFn], Table[String, CoreFn]) fails Failure {
+  const_items = List.flat_map(units, |u| {
     List.filter_map(u.module.decls, |d| {
       d match {
         ConstantDecl(c) -> Some(ConstItem(u.scope, c))
@@ -478,7 +500,38 @@ fn check_consts(
       }
     })
   })
-  Check.check_all_consts(g, items, first_open) escape {
+  fn_items = List.flat_map(units, |u| {
+    List.filter_map(u.module.decls, |d| {
+      d match {
+        FunctionDecl(f) where Option.is_none(f.returns) && Option.is_some(f.body) && List.is_empty(f.externals) -> {
+          Some(FnItem(u.scope, f))
+        }
+        _ -> None
+      }
+    })
+  })
+  # Validate `@test` signature rules on unannotated functions before typechecking.
+  () = loop check_tests(rest: fn_items) {
+    rest match {
+      [] -> ()
+      [FnItem(scope, f), ..more] -> {
+        if f.is_test {
+          src = List.find(units, |u| u.source.name == scope.module) match {
+            Some(u) -> u.source
+            None    -> Source(scope.module, "")
+          }
+          if !List.is_empty(f.params) {
+            fail located(src, f.at, "a `@test` function takes no parameters")
+          }
+          if !List.is_empty(f.type_params) {
+            fail located(src, f.at, "a `@test` function cannot have type parameters")
+          }
+        }
+        check_tests(more)
+      }
+    }
+  }
+  Check.check_all_inferred(g, const_items, fn_items, first_open) escape {
     ConstCompileError(module:, at:, message:) -> {
       src = List.find(units, |u| u.source.name == module) match {
         Some(u) -> u.source
@@ -489,14 +542,19 @@ fn check_consts(
   }
 }
 
-fn check_units(units: List[Unit], g: Globals, program: Program) -> (Program, Globals) fails Failure {
+fn check_units(
+  target: Target,
+  units: List[Unit],
+  g: Globals,
+  program: Program,
+) -> (Program, Globals) fails Failure {
   units match {
     [] -> (program, g)
     [u, ..rest] -> {
-      (program1, g1) = check_decls(u.module.decls, u.scope, g, program) escape {
+      (program1, g1) = check_decls(target, u.module.decls, u.scope, g, program) escape {
         CompileError(at:, message:) -> fail located(u.source, at, message)
       }
-      check_units(rest, g1, program1)
+      check_units(target, rest, g1, program1)
     }
   }
 }
@@ -505,20 +563,63 @@ fn is_valid_external_print_attr(e: ExternalAttr) -> Bool {
   is_js = e.target == "js" && e.args == ["console.log"]
   is_c = e.target == "c" && (e.args match {
     [_, "emela_test_print"] -> True
+    ["emela_test_print"]    -> True
     _                       -> False
   })
-  is_js || is_c
+  is_wasm = e.target == "wasm" && (e.args match {
+    ["env", "print"]        -> True
+    [_, "emela_test_print"] -> True
+    _                       -> False
+  })
+  is_js || is_c || is_wasm
 }
 
-fn is_external_print(exts: List[ExternalAttr]) -> Bool {
-  !List.is_empty(exts) && List.all(exts, is_valid_external_print_attr)
+fn validate_external_attrs(f: Function, needed_lang: String) -> () fails CompileError {
+  (has_needed, _) = loop go(rest: f.externals, seen: [], found: False) {
+    rest match {
+      [] -> (found, seen)
+      [e, ..more] -> {
+        if e.target != "js" && e.target != "c" && e.target != "wasm" {
+          fail CompileError(f.at, "unknown `@external` target language `#{e.target}`")
+        }
+        argc = List.length(e.args)
+        if argc != 1 && argc != 2 {
+          fail CompileError(f.at, "invalid `@external` arguments for `#{f.name}`")
+        }
+        if List.any(seen, |x| x == e.target) {
+          fail CompileError(f.at, "duplicate `@external` attribute for target `#{e.target}`")
+        }
+        if !is_valid_external_print_attr(e) {
+          fail CompileError(f.at, "unsupported `@external` declaration")
+        }
+        go(more, [e.target, ..seen], found || e.target == needed_lang)
+      }
+    }
+  }
+  if !has_needed {
+    fail CompileError(
+      f.at,
+      "`@external` function `#{f.name}` has no declaration for target `#{needed_lang}`",
+    )
+  }
+  ()
 }
 
-fn check_external(g: Globals, scope: Scope, f: Function) -> CoreFn fails CompileError {
+fn check_external(target: Target, g: Globals, scope: Scope, f: Function) -> CoreFn
+  fails CompileError {
   if f.is_test {
     fail CompileError(f.at, "`@test` cannot be used on an `@external` function")
   }
   info = Scope.function_info(g, scope, f, [])
+  if !info.has_return_annotation {
+    fail CompileError(f.at, "`@external` function `#{f.name}` must declare a return type")
+  }
+  needed_lang = target match {
+    Js   -> "js"
+    Wasm -> "wasm"
+    _    -> "c"
+  }
+  validate_external_attrs(f, needed_lang)
   valid_sig = List.is_empty(info.type_params)
     && (info.params match {
       [(_, pty)] -> pty == TEXT
@@ -526,7 +627,7 @@ fn check_external(g: Globals, scope: Scope, f: Function) -> CoreFn fails Compile
     })
     && info.returns == UNIT
     && List.is_empty(info.fails)
-  if is_external_print(f.externals) && valid_sig {
+  if valid_sig {
     body = Prim("Std.Process.write", [Num(1), Join([Local(0), Str("\n")])])
     CoreFn(info.name, [], [0], body, False, Table.empty())
   } else {
@@ -535,6 +636,7 @@ fn check_external(g: Globals, scope: Scope, f: Function) -> CoreFn fails Compile
 }
 
 fn check_decls(
+  target: Target,
   decls: List[Decl],
   scope: Scope,
   g: Globals,
@@ -547,8 +649,9 @@ fn check_decls(
         DataDecl(_)     -> (program, g)
         ConstantDecl(_) -> (program, g)
         FunctionDecl(f) -> {
+          qname = "#{scope.module}.#{f.name}"
           if !List.is_empty(f.externals) {
-            checked = check_external(g, scope, f)
+            checked = check_external(target, g, scope, f)
             (
               Program(functions: Table.insert(program.functions, checked.name, checked), ..program),
               g,
@@ -561,6 +664,8 @@ fn check_decls(
               fail CompileError(f.at, "`@intrinsic` is only for the modules of the library")
             }
             (program, g)
+          } else if Table.contains(program.functions, qname) {
+            (program, g)
           } else {
             if f.is_test {
               if !List.is_empty(f.params) {
@@ -570,30 +675,15 @@ fn check_decls(
                 fail CompileError(f.at, "a `@test` function cannot have type parameters")
               }
             }
-            (checked, ret_ty) = Check.check_function(g, scope, f)
-            updated_g = if scope.module == "Main" && f.name == "main" {
-              Table.get(g.functions, "Main.main") match {
-                Some(old_info) -> Globals(
-                  functions: Table.insert(
-                    g.functions,
-                    "Main.main",
-                    FnInfo(returns: ret_ty, ..old_info),
-                  ),
-                  ..g
-                )
-                None -> g
-              }
-            } else {
-              g
-            }
+            (checked, _) = Check.check_function(g, scope, f)
             (
               Program(functions: Table.insert(program.functions, checked.name, checked), ..program),
-              updated_g,
+              g,
             )
           }
         }
       }
-      check_decls(rest, scope, next_g, next_prog)
+      check_decls(target, rest, scope, next_g, next_prog)
     }
   }
 }
@@ -611,8 +701,8 @@ fn main_returns_code(g: Globals) -> Bool fails Failure {
   }
 }
 
-## The program whose main runs the test functions, reporting ok or failure for each and exiting
-## with code 1 if any test fails with a `fail` error.
+## The program whose synthetic runner executes all `@test` functions, isolating both `fail` errors
+## and defects (spec 13.3), reporting ok or failure for each, and exiting with code 1 if any fails.
 fn with_tests(g: Globals, program: Program, units: List[Unit]) -> Program {
   tests = List.flat_map(
     units,
@@ -626,8 +716,8 @@ fn with_tests(g: Globals, program: Program, units: List[Unit]) -> Program {
   error_types = List.filter(Table.values(g.types), |t| t.kind == ErrorKind)
   (body, _) = build_test_body(program, error_types, tests, 0, 1)
   main_body = Let(0, Num(0), body)
-  main = CoreFn("Main.main", [], [], main_body, False, Table.empty())
-  Program(functions: Table.insert(program.functions, "Main.main", main), ..program)
+  runner = CoreFn("$test_runner.main", [], [], main_body, False, Table.empty())
+  Program(functions: Table.insert(program.functions, "$test_runner.main", runner), ..program)
 }
 
 fn build_test_body(
@@ -642,20 +732,20 @@ fn build_test_body(
     [name, ..rest] -> {
       can_fail = Table.get(program.functions, name) |> Option.map(|f| f.can_fail) |> Option.or(False)
       ok_report = Prim("Std.Process.write", [Num(1), Str("#{name} ... ok\n")])
-      if !can_fail {
-        (after, next_after) = build_test_body(program, error_types, rest, failed_id, next_id)
-        (Seq(CallFn(name, [], [], False), Seq(ok_report, after)), next_after)
+      caught_id = next_id
+      defect_id = next_id + 1
+      res_id = next_id + 2
+      next_failed = next_id + 3
+      (after, next_after) = build_test_body(
+        program,
+        error_types,
+        rest,
+        next_failed,
+        next_id + 4,
+      )
+      try_inner = if !can_fail {
+        Seq(CallFn(name, [], [], False), Seq(ok_report, Num(0)))
       } else {
-        caught_id = next_id
-        res_id = next_id + 1
-        next_failed = next_id + 2
-        (after, next_after) = build_test_body(
-          program,
-          error_types,
-          rest,
-          next_failed,
-          next_id + 3,
-        )
         cases = List.filter_map(error_types, |info| {
           info.constructors match {
             [ctor] -> {
@@ -679,14 +769,17 @@ fn build_test_body(
           Seq(Prim("Std.Process.write", [Num(2), Str("#{name} ... FAILED\n")]), Num(1)),
         )
         try_body = Seq(CallFn(name, [], [], True), Seq(ok_report, Num(0)))
-        rescued = Rescue(try_body, caught_id, List.append(cases, [fallback]))
-        step = Let(
-          res_id,
-          rescued,
-          Let(next_failed, Prim("Int.bit_or", [Local(failed_id), Local(res_id)]), after),
-        )
-        (step, next_after)
+        Rescue(try_body, caught_id, List.append(cases, [fallback]))
       }
+      defect_msg = Join([Str("#{name} ... FAILED: defect: "), Local(defect_id), Str("\n")])
+      defect_handler = Seq(Prim("Std.Process.write", [Num(2), defect_msg]), Num(1))
+      rescued = RescueDefect(try_inner, defect_id, defect_handler)
+      step = Let(
+        res_id,
+        rescued,
+        Let(next_failed, Prim("Int.bit_or", [Local(failed_id), Local(res_id)]), after),
+      )
+      (step, next_after)
     }
   }
 }
