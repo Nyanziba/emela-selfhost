@@ -1793,6 +1793,459 @@ fn check_scc_poly_rec(
   }
 }
 
+# ---- Const Initializer Purity (spec 5.6 / E4301) ----
+
+enum PurityVal {
+  PPure
+  PRetImpureFn
+  PImpureFn
+}
+  derive Eq
+
+type PurityEnv(
+  impure_fns: Table[String, Bool],
+  eager_params: Table[String, List[Int]],
+  ret_impure_fns: Table[String, PurityVal],
+  impure_consts: Table[String, Bool],
+  ret_impure_consts: Table[String, PurityVal],
+)
+
+fn join_pval(a: PurityVal, b: PurityVal) -> PurityVal {
+  (a, b) match {
+    (PImpureFn, _)    -> PImpureFn
+    (_, PImpureFn)    -> PImpureFn
+    (PRetImpureFn, _) -> PRetImpureFn
+    (_, PRetImpureFn) -> PRetImpureFn
+    _                 -> PPure
+  }
+}
+
+fn is_pure_defect_fn(name: String) -> Bool {
+  (
+    name == "Prelude.panic" ||
+      name == "Prelude.todo" ||
+      name == "Prelude.panic_neg_shift" ||
+      name == "Prelude.panic_float_to_int" ||
+      name == "Prelude.panic_const_cycle"
+  )
+}
+
+fn is_io_prim(name: String) -> Bool {
+  (
+    name == "Prelude.write" ||
+      name == "Prelude.exit" ||
+      name == "Std.Process.write" ||
+      name == "Std.Process.arg_count" ||
+      name == "Std.Process.arg_at" ||
+      name == "Std.Process.program_path" ||
+      String.starts_with(name, "Std.Fs.")
+  )
+}
+
+## True if `e` contains an eager `with ... { ... }` outside any lambda or local function body.
+pub fn expr_has_eager_with(e: Expr) -> Bool {
+  e.node match {
+    With(_, _)         -> True
+    Lambda(_, _)       -> False
+    Interpolate(parts) -> List.any(parts, expr_has_eager_with)
+    Call(callee, args) -> {
+      expr_has_eager_with(callee) || List.any(args, |a| expr_has_eager_with(a.value))
+    }
+    Update(_, args, base) -> {
+      expr_has_eager_with(base) || List.any(args, |a| expr_has_eager_with(a.value))
+    }
+    Method(recv, _, args) -> {
+      expr_has_eager_with(recv) || List.any(args, |a| expr_has_eager_with(a.value))
+    }
+    Field(rec, _)   -> expr_has_eager_with(rec)
+    Binary(_, a, b) -> expr_has_eager_with(a) || expr_has_eager_with(b)
+    Negate(a)       -> expr_has_eager_with(a)
+    Not(a)          -> expr_has_eager_with(a)
+    If(c, y, n) -> (
+      expr_has_eager_with(c) ||
+        expr_has_eager_with(y) ||
+        (n match {
+          Some(ne) -> expr_has_eager_with(ne)
+          None     -> False
+        })
+    )
+    Match(scrut, arms) -> expr_has_eager_with(scrut) || arms_have_eager_with(arms)
+    Escape(body, arms) -> expr_has_eager_with(body) || arms_have_eager_with(arms)
+    Fail(a)            -> expr_has_eager_with(a)
+    Assert(a)          -> expr_has_eager_with(a)
+    Block(stmts)       -> List.any(stmts, stmt_has_eager_with)
+    Loop(_, args, body) -> {
+      List.any(args, |a| expr_has_eager_with(a.value)) || expr_has_eager_with(body)
+    }
+    Tuple(es) -> List.any(es, expr_has_eager_with)
+    ListOf(es, tail) -> (
+      List.any(es, expr_has_eager_with) ||
+        (tail match {
+          Some(t) -> expr_has_eager_with(t)
+          None    -> False
+        })
+    )
+    _ -> False
+  }
+}
+
+fn arms_have_eager_with(arms: List[Arm]) -> Bool {
+  List.any(arms, |a| {
+    (a.guard match {
+      Some(g) -> expr_has_eager_with(g)
+      None    -> False
+    }) || expr_has_eager_with(a.body)
+  })
+}
+
+fn stmt_has_eager_with(s: Statement) -> Bool {
+  s match {
+    Bind(_, _, value) -> expr_has_eager_with(value)
+    Do(e)             -> expr_has_eager_with(e)
+    LocalFn(_)        -> False
+    Alias(..)         -> False
+  }
+}
+
+fn pat_bound_ids_purity(p: Pat, acc: List[Int]) -> List[Int] {
+  p match {
+    Bound(id)     -> [id, ..acc]
+    Tagged(_, ps) -> List.fold(ps, from: acc, f: |a, sub| pat_bound_ids_purity(sub, a))
+    _             -> acc
+  }
+}
+
+fn eval_purity_list(
+  pe: PurityEnv,
+  locals: Table[Int, PurityVal],
+  es: List[Core],
+) -> (Bool, PurityVal) {
+  List.fold(es, from: (False, PPure), f: |(io, pv), a| {
+    (aio, apv) = eval_purity(pe, locals, a)
+    (io || aio, join_pval(pv, apv))
+  })
+}
+
+fn collect_again_impure(
+  pe: PurityEnv,
+  locals: Table[Int, PurityVal],
+  target_label: Int,
+  param_ids: List[Int],
+  e: Core,
+  acc: Table[Int, PurityVal],
+) -> Table[Int, PurityVal] {
+  e match {
+    Again(lbl, args) where lbl == target_label -> {
+      List.fold(List.zip(param_ids, args), from: acc, f: |m, (pid, a)| {
+        (_, aval) = eval_purity(pe, locals, a)
+        prev = Table.at(m, pid) |> Option.or(PPure)
+        next = join_pval(prev, aval)
+        if next == prev { m } else { Table.set(m, pid, next) }
+      })
+    }
+    Let(id, bound, body) -> {
+      (_, bval) = eval_purity(pe, locals, bound)
+      l1 = if bval == PPure { locals } else { Table.set(locals, id, bval) }
+      a1 = collect_again_impure(pe, locals, target_label, param_ids, bound, acc)
+      collect_again_impure(pe, l1, target_label, param_ids, body, a1)
+    }
+    Seq(a, b) -> {
+      a1 = collect_again_impure(pe, locals, target_label, param_ids, a, acc)
+      collect_again_impure(pe, locals, target_label, param_ids, b, a1)
+    }
+    Branch(c, y, n) -> {
+      a1 = collect_again_impure(pe, locals, target_label, param_ids, c, acc)
+      a2 = collect_again_impure(pe, locals, target_label, param_ids, y, a1)
+      collect_again_impure(pe, locals, target_label, param_ids, n, a2)
+    }
+    Select(scrut, cases) -> {
+      sval = Table.at(locals, scrut) |> Option.or(PPure)
+      List.fold(cases, from: acc, f: |a, c| {
+        clocals = if sval == PPure {
+          locals
+        } else {
+          List.fold(pat_bound_ids_purity(c.pattern, []), from: locals, f: |m, id| {
+            Table.set(m, id, sval)
+          })
+        }
+        a1 = c.guard match {
+          Some(g) -> collect_again_impure(pe, clocals, target_label, param_ids, g, a)
+          None    -> a
+        }
+        collect_again_impure(pe, clocals, target_label, param_ids, c.body, a1)
+      })
+    }
+    Repeat(_, inits, body) -> {
+      (l1, a1) = List.fold(inits, from: (locals, acc), f: |(lm, am), (pid, init_e)| {
+        (_, ival) = eval_purity(pe, locals, init_e)
+        lm1 = if ival == PPure { lm } else { Table.set(lm, pid, ival) }
+        am1 = collect_again_impure(pe, locals, target_label, param_ids, init_e, am)
+        (lm1, am1)
+      })
+      collect_again_impure(pe, l1, target_label, param_ids, body, a1)
+    }
+    Rescue(body:, cases:, ..) -> {
+      a1 = collect_again_impure(pe, locals, target_label, param_ids, body, acc)
+      List.fold(cases, from: a1, f: |a, c| {
+        a2 = c.guard match {
+          Some(g) -> collect_again_impure(pe, locals, target_label, param_ids, g, a)
+          None    -> a
+        }
+        collect_again_impure(pe, locals, target_label, param_ids, c.body, a2)
+      })
+    }
+    RescueDefect(body:, on_defect:, ..) -> {
+      a1 = collect_again_impure(pe, locals, target_label, param_ids, body, acc)
+      collect_again_impure(pe, locals, target_label, param_ids, on_defect, a1)
+    }
+    _ -> acc
+  }
+}
+
+fn eval_purity(
+  pe: PurityEnv,
+  locals: Table[Int, PurityVal],
+  e: Core,
+) -> (Bool, PurityVal) {
+  e match {
+    Local(id) -> (False, Table.at(locals, id) |> Option.or(PPure))
+    Global(name:, ..) -> (
+      Table.contains(pe.impure_consts, name),
+      Table.get(pe.ret_impure_consts, name) |> Option.or(PPure),
+    )
+    FnValue(name:, ..) -> {
+      if Table.contains(pe.impure_fns, name) {
+        (False, PImpureFn)
+      } else {
+        ret = Table.get(pe.ret_impure_fns, name) |> Option.or(PPure)
+        (False, if ret == PPure { PPure } else { PRetImpureFn })
+      }
+    }
+    ShowOf(mode, _, a) -> {
+      (aio, apv) = eval_purity(pe, locals, a)
+      (mode == 2 || aio, if mode == 2 { apv } else { PPure })
+    }
+    Prim(op, args) -> {
+      (aio, apv) = eval_purity_list(pe, locals, args)
+      (is_io_prim(op) || aio, apv)
+    }
+    CallFn(name:, args:, ..) -> {
+      ep = Table.get(pe.eager_params, name) |> Option.or([])
+      (args_io, args_pv, arg_triggers_io) = List.fold(
+        List.enumerate(args),
+        from: (False, PPure, False),
+        f: |(io, pv, trig), (idx, a)| {
+          (aio, apv) = eval_purity(pe, locals, a)
+          t = apv == PImpureFn && List.any(ep, |p| p == idx)
+          (io || aio, join_pval(pv, apv), trig || t)
+        },
+      )
+      callee_io = Table.contains(pe.impure_fns, name)
+      callee_ret = Table.get(pe.ret_impure_fns, name) |> Option.or(PPure)
+      (callee_io || args_io || arg_triggers_io, join_pval(callee_ret, args_pv))
+    }
+    Apply(f, args) -> {
+      (f_io, f_pv) = eval_purity(pe, locals, f)
+      (a_io, _) = eval_purity_list(pe, locals, args)
+      out_pv = if f_pv == PRetImpureFn { PImpureFn } else { PPure }
+      (f_io || a_io || f_pv == PImpureFn, out_pv)
+    }
+    Make(_, args) -> eval_purity_list(pe, locals, args)
+    Part(r, _)    -> eval_purity(pe, locals, r)
+    Let(id, bound, body) -> {
+      (b_io, b_pv) = eval_purity(pe, locals, bound)
+      l1 = if b_pv == PPure { locals } else { Table.set(locals, id, b_pv) }
+      (body_io, body_pv) = eval_purity(pe, l1, body)
+      (b_io || body_io, body_pv)
+    }
+    Seq(a, b) -> {
+      (a_io, _) = eval_purity(pe, locals, a)
+      (b_io, b_pv) = eval_purity(pe, locals, b)
+      (a_io || b_io, b_pv)
+    }
+    Branch(c, y, n) -> {
+      (c_io, _) = eval_purity(pe, locals, c)
+      (y_io, y_pv) = eval_purity(pe, locals, y)
+      (n_io, n_pv) = eval_purity(pe, locals, n)
+      (c_io || y_io || n_io, join_pval(y_pv, n_pv))
+    }
+    Select(scrut, cases) -> {
+      sval = Table.at(locals, scrut) |> Option.or(PPure)
+      List.fold(cases, from: (False, PPure), f: |(io, pv), c| {
+        clocals = if sval == PPure {
+          locals
+        } else {
+          List.fold(pat_bound_ids_purity(c.pattern, []), from: locals, f: |m, id| {
+            Table.set(m, id, sval)
+          })
+        }
+        g_io = c.guard match {
+          Some(g) -> {
+            (gio, _) = eval_purity(pe, clocals, g)
+            gio
+          }
+          None -> False
+        }
+        (b_io, b_pv) = eval_purity(pe, clocals, c.body)
+        (io || g_io || b_io, join_pval(pv, b_pv))
+      })
+    }
+    Closure(body:, ..) -> {
+      (b_io, b_pv) = eval_purity(pe, locals, body)
+      val = if b_io {
+        PImpureFn
+      } else if b_pv != PPure {
+        PRetImpureFn
+      } else {
+        PPure
+      }
+      (False, val)
+    }
+    Repeat(label:, inits:, body:) -> {
+      (inits_io, locals0) = List.fold(inits, from: (False, locals), f: |(io, lm), (pid, init_e)| {
+        (e_io, e_val) = eval_purity(pe, locals, init_e)
+        lm1 = if e_val == PPure { lm } else { Table.set(lm, pid, e_val) }
+        (io || e_io, lm1)
+      })
+      param_ids = List.map(inits, |(pid, _)| pid)
+      (body_io, body_val) = loop go(lm: locals0) {
+        (b_io, b_val) = eval_purity(pe, lm, body)
+        lm1 = collect_again_impure(pe, lm, label, param_ids, body, lm)
+        changed = List.any(param_ids, |pid| {
+          (Table.at(lm, pid) |> Option.or(PPure)) != (Table.at(lm1, pid) |> Option.or(PPure))
+        })
+        if changed { go(lm1) } else { (b_io, b_val) }
+      }
+      (inits_io || body_io, body_val)
+    }
+    Again(args:, ..) -> {
+      (a_io, _) = eval_purity_list(pe, locals, args)
+      (a_io, PPure)
+    }
+    Compare(left:, right:, ..) -> {
+      (l_io, _) = eval_purity(pe, locals, left)
+      (r_io, _) = eval_purity(pe, locals, right)
+      (l_io || r_io, PPure)
+    }
+    Join(parts) -> {
+      (p_io, _) = eval_purity_list(pe, locals, parts)
+      (p_io, PPure)
+    }
+    Raise(a) -> {
+      (a_io, _) = eval_purity(pe, locals, a)
+      (a_io, PPure)
+    }
+    Rescue(body:, cases:, ..) -> {
+      (b_io, b_pv) = eval_purity(pe, locals, body)
+      List.fold(cases, from: (b_io, b_pv), f: |(io, pv), c| {
+        g_io = c.guard match {
+          Some(g) -> {
+            (gio, _) = eval_purity(pe, locals, g)
+            gio
+          }
+          None -> False
+        }
+        (c_io, c_pv) = eval_purity(pe, locals, c.body)
+        (io || g_io || c_io, join_pval(pv, c_pv))
+      })
+    }
+    RescueDefect(body:, on_defect:, ..) -> {
+      (b_io, b_pv) = eval_purity(pe, locals, body)
+      (d_io, d_pv) = eval_purity(pe, locals, on_defect)
+      (b_io || d_io, join_pval(b_pv, d_pv))
+    }
+    _ -> (False, PPure)
+  }
+}
+
+## Enforces that every `const` initializer is pure (no eager `Io` effects outside closures,
+## matching spec 5.6 / upstream E4301).
+pub fn check_const_purity(
+  program: Program,
+  with_impure_fns: Table[String, Bool],
+  with_impure_consts: Table[String, Bool],
+  const_locs: List[(String, String, Int)],
+) -> () fails ConstCompileError {
+  all_fns = List.filter(Table.values(program.functions), |f| !is_pure_defect_fn(f.name))
+  all_consts = Table.values(program.consts)
+  pe0 = PurityEnv(
+    with_impure_fns,
+    Table.empty(),
+    Table.empty(),
+    with_impure_consts,
+    Table.empty(),
+  )
+  pe_final = loop fix(pe: pe0) {
+    (pe1, ch1) = List.fold(all_fns, from: (pe, False), f: |(cur, ch), f| {
+      already_impure = Table.contains(cur.impure_fns, f.name)
+      (f_io, f_ret) = eval_purity(cur, Table.empty(), f.body)
+      (imp1, c1) = if f_io && !already_impure {
+        (Table.insert(cur.impure_fns, f.name, True), True)
+      } else {
+        (cur.impure_fns, ch)
+      }
+      prev_ret = Table.get(cur.ret_impure_fns, f.name) |> Option.or(PPure)
+      next_ret = join_pval(prev_ret, f_ret)
+      (ret1, c2) = if next_ret != prev_ret {
+        (Table.insert(cur.ret_impure_fns, f.name, next_ret), True)
+      } else {
+        (cur.ret_impure_fns, c1)
+      }
+      cur1 = PurityEnv(impure_fns: imp1, ret_impure_fns: ret1, ..cur)
+      if Table.contains(cur1.impure_fns, f.name) || List.is_empty(f.params) {
+        (cur1, c2)
+      } else {
+        old_ep = Table.get(cur1.eager_params, f.name) |> Option.or([])
+        (new_ep, c3) = List.fold(
+          List.enumerate(f.params),
+          from: (old_ep, c2),
+          f: |(ep_acc, ch_p), (idx, pid)| {
+            if List.any(ep_acc, |p| p == idx) {
+              (ep_acc, ch_p)
+            } else {
+              (p_io, _) = eval_purity(cur1, Table.set(Table.empty(), pid, PImpureFn), f.body)
+              if p_io { ([idx, ..ep_acc], True) } else { (ep_acc, ch_p) }
+            }
+          },
+        )
+        if c3 {
+          (PurityEnv(eager_params: Table.insert(cur1.eager_params, f.name, new_ep), ..cur1), True)
+        } else {
+          (cur1, c2)
+        }
+      }
+    })
+    (pe2, ch2) = List.fold(all_consts, from: (pe1, ch1), f: |(cur, ch), c| {
+      (c_io, c_ret) = eval_purity(cur, Table.empty(), c.body)
+      (ic1, c1) = if c_io && !Table.contains(cur.impure_consts, c.name) {
+        (Table.insert(cur.impure_consts, c.name, True), True)
+      } else {
+        (cur.impure_consts, ch)
+      }
+      prev_ret = Table.get(cur.ret_impure_consts, c.name) |> Option.or(PPure)
+      next_ret = join_pval(prev_ret, c_ret)
+      (rc1, c2) = if next_ret != prev_ret {
+        (Table.insert(cur.ret_impure_consts, c.name, next_ret), True)
+      } else {
+        (cur.ret_impure_consts, c1)
+      }
+      (PurityEnv(impure_consts: ic1, ret_impure_consts: rc1, ..cur), c2)
+    })
+    if ch2 { fix(pe2) } else { pe2 }
+  }
+  loop check_consts(rest: const_locs) {
+    rest match {
+      [] -> ()
+      [(qname, mod_name, at), ..more] -> {
+        if Table.contains(pe_final.impure_consts, qname) {
+          fail ConstCompileError(mod_name, at, "constant values cannot use effect `Io`")
+        }
+        check_consts(more)
+      }
+    }
+  }
+}
+
 fn collect_def_refs(e: Core, acc: List[(String, List[Ty])]) -> List[(String, List[Ty])] {
   e match {
     Global(name:, type_args:) -> [(name, type_args), ..acc]
