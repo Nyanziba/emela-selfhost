@@ -4,6 +4,7 @@
 import Core.{
   Again,
   Apply,
+  Bound,
   Branch,
   CallFn,
   Case,
@@ -22,6 +23,7 @@ import Core.{
   Num,
   Open,
   Part,
+  Pat,
   Prim,
   Program,
   Raise,
@@ -30,7 +32,9 @@ import Core.{
   RescueDefect,
   Select,
   Seq,
+  Shape,
   ShowOf,
+  Tagged,
   Ty,
   resolve,
 }
@@ -421,6 +425,290 @@ fn unpack_once(once_name: String, captured: List[Int], tmp_id: Int, tail: Core) 
   }
 }
 
+type SplitEnv(
+  types: Table[Int, Ty],
+  sens_fns: Table[String, Bool],
+  sens_consts: Table[String, Bool],
+)
+
+type OnceLeaf(tag: Int, bind_ids: List[Int], template: Core)
+
+type OnceSplit(
+  once_body: Core,
+  leaves: List[OnceLeaf],
+  next_id: Int,
+)
+
+fn pat_bound_ids(p: Pat, acc: List[Int]) -> List[Int] {
+  p match {
+    Bound(id)      -> [id, ..acc]
+    Tagged(_, ps)  -> List.fold(ps, from: acc, f: |a, sub| pat_bound_ids(sub, a))
+    _              -> acc
+  }
+}
+
+fn free_outer_locals(bound_outer: List[Int], e: Core) -> List[Int] {
+  used = collect_used_locals(e, Table.empty())
+  List.filter(bound_outer, |id| Option.is_some(Table.at(used, id)))
+}
+
+fn patch_once_shapes(all_shapes: List[(Int, Int)], e: Core) -> Core {
+  e match {
+    Make(Shape(tag:, arity:, ..), args) where tag < 0 -> {
+      Make(Shape(-1 - tag, arity, all_shapes), args)
+    }
+    Let(id, a, b) -> Let(id, a, patch_once_shapes(all_shapes, b))
+    Seq(a, b)     -> Seq(a, patch_once_shapes(all_shapes, b))
+    Branch(c, y, n) -> {
+      Branch(c, patch_once_shapes(all_shapes, y), patch_once_shapes(all_shapes, n))
+    }
+    Select(id, cases) -> {
+      Select(
+        id,
+        List.map(cases, |c| Case(c.pattern, c.guard, patch_once_shapes(all_shapes, c.body))),
+      )
+    }
+    Rescue(body:, caught:, cases:) -> {
+      Rescue(
+        patch_once_shapes(all_shapes, body),
+        caught,
+        List.map(cases, |c| Case(c.pattern, c.guard, patch_once_shapes(all_shapes, c.body))),
+      )
+    }
+    RescueDefect(body:, caught:, on_defect:) -> {
+      RescueDefect(
+        patch_once_shapes(all_shapes, body),
+        caught,
+        patch_once_shapes(all_shapes, on_defect),
+      )
+    }
+    _ -> e
+  }
+}
+
+fn split_make_args(
+  senv: SplitEnv,
+  bound_outer: List[Int],
+  args: List[Core],
+  next_id: Int,
+  vals_rev: List[Core],
+  ids_rev: List[Int],
+  tpl_rev: List[Core],
+) -> Option[(List[Core], List[Int], List[Core], Int)] {
+  args match {
+    [] -> Some((List.reverse(vals_rev), List.reverse(ids_rev), List.reverse(tpl_rev), next_id))
+    [a, ..rest] -> a match {
+      Closure(own:, params:, body:) -> {
+        fvs = free_outer_locals(bound_outer, body)
+        new_fvs = List.filter(fvs, |id| !List.any(ids_rev, |x| x == id))
+        vals1 = List.fold(new_fvs, from: vals_rev, f: |acc, id| [Local(id), ..acc])
+        ids1 = List.fold(new_fvs, from: ids_rev, f: |acc, id| [id, ..acc])
+        split_make_args(
+          senv,
+          bound_outer,
+          rest,
+          next_id,
+          vals1,
+          ids1,
+          [Closure(own, params, body), ..tpl_rev],
+        )
+      }
+      _ -> if !expr_is_sensitive(senv.types, senv.sens_fns, senv.sens_consts, a) {
+        vid = next_id
+        split_make_args(
+          senv,
+          bound_outer,
+          rest,
+          next_id + 1,
+          [a, ..vals_rev],
+          [vid, ..ids_rev],
+          [Local(vid), ..tpl_rev],
+        )
+      } else {
+        None
+      }
+    }
+  }
+}
+
+fn split_tail_once(
+  senv: SplitEnv,
+  bound_outer: List[Int],
+  e: Core,
+  leaves_rev: List[OnceLeaf],
+  next_id: Int,
+) -> Option[(Core, List[OnceLeaf], Int)] {
+  e match {
+    Seq(first, after) -> {
+      if expr_is_sensitive(senv.types, senv.sens_fns, senv.sens_consts, first) {
+        None
+      } else {
+        split_tail_once(senv, bound_outer, after, leaves_rev, next_id) match {
+          Some((a1, ls1, nid1)) -> Some((Seq(first, a1), ls1, nid1))
+          None                  -> None
+        }
+      }
+    }
+    Let(id, bound, body) -> {
+      if expr_is_sensitive(senv.types, senv.sens_fns, senv.sens_consts, bound) {
+        None
+      } else {
+        split_tail_once(senv, [id, ..bound_outer], body, leaves_rev, next_id) match {
+          Some((b1, ls1, nid1)) -> Some((Let(id, bound, b1), ls1, nid1))
+          None                  -> None
+        }
+      }
+    }
+    Branch(cond, yes, no) -> {
+      if expr_is_sensitive(senv.types, senv.sens_fns, senv.sens_consts, cond) {
+        None
+      } else {
+        split_tail_once(senv, bound_outer, yes, leaves_rev, next_id) match {
+          Some((y1, ls1, nid1)) -> {
+            split_tail_once(senv, bound_outer, no, ls1, nid1) match {
+              Some((n1, ls2, nid2)) -> Some((Branch(cond, y1, n1), ls2, nid2))
+              None                  -> None
+            }
+          }
+          None -> None
+        }
+      }
+    }
+    Select(id, cases) -> {
+      split_cases_once(senv, bound_outer, cases, [], leaves_rev, next_id) match {
+        Some((cs1, ls1, nid1)) -> Some((Select(id, cs1), ls1, nid1))
+        None                   -> None
+      }
+    }
+    Rescue(body:, caught:, cases:) -> {
+      split_tail_once(senv, bound_outer, body, leaves_rev, next_id) match {
+        Some((b1, ls1, nid1)) -> {
+          split_cases_once(senv, [caught, ..bound_outer], cases, [], ls1, nid1) match {
+            Some((cs1, ls2, nid2)) -> Some((Rescue(b1, caught, cs1), ls2, nid2))
+            None                   -> None
+          }
+        }
+        None -> None
+      }
+    }
+    RescueDefect(body:, caught:, on_defect:) -> {
+      split_tail_once(senv, bound_outer, body, leaves_rev, next_id) match {
+        Some((b1, ls1, nid1)) -> {
+          split_tail_once(senv, [caught, ..bound_outer], on_defect, ls1, nid1) match {
+            Some((d1, ls2, nid2)) -> Some((RescueDefect(b1, caught, d1), ls2, nid2))
+            None                  -> None
+          }
+        }
+        None -> None
+      }
+    }
+    Closure(own:, params:, body:) -> {
+      tag = List.length(leaves_rev)
+      fvs = free_outer_locals(bound_outer, body)
+      leaf = OnceLeaf(tag, fvs, Closure(own, params, body))
+      once_e = Make(Shape(-1 - tag, List.length(fvs), []), List.map(fvs, Local))
+      Some((once_e, [leaf, ..leaves_rev], next_id))
+    }
+    Make(sh, args) -> {
+      split_make_args(senv, bound_outer, args, next_id, [], [], []) match {
+        Some((vals, ids, tpl_args, nid1)) -> {
+          tag = List.length(leaves_rev)
+          leaf = OnceLeaf(tag, ids, Make(sh, tpl_args))
+          once_e = Make(Shape(-1 - tag, List.length(vals), []), vals)
+          Some((once_e, [leaf, ..leaves_rev], nid1))
+        }
+        None -> None
+      }
+    }
+    _ -> if !expr_is_sensitive(senv.types, senv.sens_fns, senv.sens_consts, e) {
+      tag = List.length(leaves_rev)
+      vid = next_id
+      leaf = OnceLeaf(tag, [vid], Local(vid))
+      once_e = Make(Shape(-1 - tag, 1, []), [e])
+      Some((once_e, [leaf, ..leaves_rev], next_id + 1))
+    } else {
+      None
+    }
+  }
+}
+
+fn split_cases_once(
+  senv: SplitEnv,
+  bound_outer: List[Int],
+  cases: List[Case],
+  acc_rev: List[Case],
+  leaves_rev: List[OnceLeaf],
+  next_id: Int,
+) -> Option[(List[Case], List[OnceLeaf], Int)] {
+  cases match {
+    [] -> Some((List.reverse(acc_rev), leaves_rev, next_id))
+    [c, ..rest] -> {
+      guard_sens = c.guard match {
+        Some(g) -> expr_is_sensitive(senv.types, senv.sens_fns, senv.sens_consts, g)
+        None    -> False
+      }
+      if guard_sens {
+        None
+      } else {
+        b_outer1 = pat_bound_ids(c.pattern, bound_outer)
+        split_tail_once(senv, b_outer1, c.body, leaves_rev, next_id) match {
+          Some((b1, ls1, nid1)) -> {
+            split_cases_once(
+              senv,
+              bound_outer,
+              rest,
+              [Case(c.pattern, c.guard, b1), ..acc_rev],
+              ls1,
+              nid1,
+            )
+          }
+          None -> None
+        }
+      }
+    }
+  }
+}
+
+fn try_split_const_once(
+  types: Table[Int, Ty],
+  sens_fns: Table[String, Bool],
+  sens_consts: Table[String, Bool],
+  body: Core,
+  next_id: Int,
+) -> Option[OnceSplit] {
+  senv = SplitEnv(types, sens_fns, sens_consts)
+  body match {
+    Closure(..) -> None
+    _ -> split_tail_once(senv, [], body, [], next_id) match {
+      Some((raw_once, leaves_rev, nid1)) -> {
+        leaves = List.reverse(leaves_rev)
+        all_shapes = List.map(leaves, |l| (l.tag, List.length(l.bind_ids)))
+        patched_once = patch_once_shapes(all_shapes, raw_once)
+        Some(OnceSplit(patched_once, leaves, nid1))
+      }
+      None -> None
+    }
+  }
+}
+
+fn build_spec_from_once(
+  once_name: String,
+  leaves: List[OnceLeaf],
+  tmp_id: Int,
+) -> Core {
+  leaves match {
+    [OnceLeaf(bind_ids: [], template:, ..)] -> Seq(Global(once_name, []), template)
+    _ -> {
+      all_shapes = List.map(leaves, |l| (l.tag, List.length(l.bind_ids)))
+      cases = List.map(leaves, |l| {
+        sh = Shape(l.tag, List.length(l.bind_ids), all_shapes)
+        Case(Tagged(sh, List.map(l.bind_ids, Bound)), None, l.template)
+      })
+      Let(tmp_id, Global(once_name, []), Select(tmp_id, cases))
+    }
+  }
+}
+
 fn drain_queue(st: MonoState) -> MonoState {
   if Option.is_some(st.err) {
     st
@@ -437,52 +725,81 @@ fn drain_queue(st: MonoState) -> MonoState {
               None -> drain_queue(st1)
               Some(c) -> {
                 next_id0 = max_local_id(c.body, 0) + 1
-                (steps, tail, next_id1) = peel_const_prefix(
-                  c.types,
-                  st1.sens_fns,
-                  st1.sens_consts,
-                  c.body,
-                  next_id0,
-                  [],
-                )
                 subst = assign(c.type_params, job.type_args)
-                if List.is_empty(steps) {
-                  (body, st2) = rewrite(c.types, subst, st1, c.body)
-                  nc = CoreFn(job.mangled, [], c.params, body, False, Table.empty())
-                  drain_queue(
-                    MonoState(done_consts: Table.insert(st2.done_consts, job.mangled, nc), ..st2),
-                  )
-                } else {
-                  once_name = "$once$#{c.name}"
-                  used_in_tail = collect_used_locals(tail, Table.empty())
-                  captured = List.filter_map(steps, |step| {
-                    step match {
-                      PLet(id, _) where Option.is_some(Table.at(used_in_tail, id)) -> Some(id)
-                      _                                                           -> None
+                try_split_const_once(c.types, st1.sens_fns, st1.sens_consts, c.body, next_id0) match {
+                  Some(OnceSplit(once_body:, leaves:, next_id: next_id1)) -> {
+                    once_name = "$once$#{c.name}"
+                    st2 = if Table.contains(st1.done_consts, once_name) {
+                      st1
+                    } else {
+                      (once_rw, s_once) = rewrite(c.types, Table.empty(), st1, once_body)
+                      once_cfn = CoreFn(once_name, [], [], once_rw, False, Table.empty())
+                      MonoState(
+                        done_consts: Table.insert(s_once.done_consts, once_name, once_cfn),
+                        ..s_once
+                      )
                     }
-                  })
-                  st2 = if Table.contains(st1.done_consts, once_name) {
-                    st1
-                  } else {
-                    once_ret = captured match {
-                      []   -> Num(0)
-                      [id] -> Local(id)
-                      _    -> Make(tuple_shape(List.length(captured)), List.map(captured, Local))
-                    }
-                    once_raw = wrap_prefix(steps, once_ret)
-                    (once_rw, s_once) = rewrite(c.types, Table.empty(), st1, once_raw)
-                    once_cfn = CoreFn(once_name, [], [], once_rw, False, Table.empty())
-                    MonoState(
-                      done_consts: Table.insert(s_once.done_consts, once_name, once_cfn),
-                      ..s_once
+                    raw_spec = build_spec_from_once(once_name, leaves, next_id1)
+                    (spec_rw, st3) = rewrite(c.types, subst, st2, raw_spec)
+                    nc = CoreFn(job.mangled, [], c.params, spec_rw, False, Table.empty())
+                    drain_queue(
+                      MonoState(done_consts: Table.insert(st3.done_consts, job.mangled, nc), ..st3),
                     )
                   }
-                  (tail_rw, st3) = rewrite(c.types, subst, st2, tail)
-                  spec_body = unpack_once(once_name, captured, next_id1, tail_rw)
-                  nc = CoreFn(job.mangled, [], c.params, spec_body, False, Table.empty())
-                  drain_queue(
-                    MonoState(done_consts: Table.insert(st3.done_consts, job.mangled, nc), ..st3),
-                  )
+                  None -> {
+                    (steps, tail, next_id1) = peel_const_prefix(
+                      c.types,
+                      st1.sens_fns,
+                      st1.sens_consts,
+                      c.body,
+                      next_id0,
+                      [],
+                    )
+                    if List.is_empty(steps) {
+                      (body, st2) = rewrite(c.types, subst, st1, c.body)
+                      nc = CoreFn(job.mangled, [], c.params, body, False, Table.empty())
+                      drain_queue(
+                        MonoState(
+                          done_consts: Table.insert(st2.done_consts, job.mangled, nc),
+                          ..st2
+                        ),
+                      )
+                    } else {
+                      once_name = "$once$#{c.name}"
+                      used_in_tail = collect_used_locals(tail, Table.empty())
+                      captured = List.filter_map(steps, |step| {
+                        step match {
+                          PLet(id, _) where Option.is_some(Table.at(used_in_tail, id)) -> Some(id)
+                          _                                                           -> None
+                        }
+                      })
+                      st2 = if Table.contains(st1.done_consts, once_name) {
+                        st1
+                      } else {
+                        once_ret = captured match {
+                          []   -> Num(0)
+                          [id] -> Local(id)
+                          _    -> Make(tuple_shape(List.length(captured)), List.map(captured, Local))
+                        }
+                        once_raw = wrap_prefix(steps, once_ret)
+                        (once_rw, s_once) = rewrite(c.types, Table.empty(), st1, once_raw)
+                        once_cfn = CoreFn(once_name, [], [], once_rw, False, Table.empty())
+                        MonoState(
+                          done_consts: Table.insert(s_once.done_consts, once_name, once_cfn),
+                          ..s_once
+                        )
+                      }
+                      (tail_rw, st3) = rewrite(c.types, subst, st2, tail)
+                      spec_body = unpack_once(once_name, captured, next_id1, tail_rw)
+                      nc = CoreFn(job.mangled, [], c.params, spec_body, False, Table.empty())
+                      drain_queue(
+                        MonoState(
+                          done_consts: Table.insert(st3.done_consts, job.mangled, nc),
+                          ..st3
+                        ),
+                      )
+                    }
+                  }
                 }
               }
             }
