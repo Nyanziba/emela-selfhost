@@ -76,7 +76,7 @@ bin/conformance --linux build/stage2-linux-arm64 build/stage2
 ```
 
 GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) bootstraps from
-`seed/emelac.mjs` independently on `macos-14` (`macos-arm64`), `ubuntu-24.04` (`linux-x86_64`),
+`seed/emelac.mjs` independently on `macos-latest` (`macos-arm64`), `ubuntu-24.04` (`linux-x86_64`),
 and `ubuntu-24.04-arm` (`linux-arm64`), builds all 5 targets on each runner, tests all 13
 conformance programs across Native, JS, and Wasm, and asserts via `diff -u` that all 3 runners
 produce byte-for-byte identical binaries for every target.
