@@ -66,18 +66,44 @@ type OnceLeaf(
   template: Core,
 )
 
+enum PrefixStep {
+  PSeq(Core)
+  PLet(Int, Core)
+}
+
 enum OncePlan {
   OnceDirect(once_body: Core)
   OnceSplit(
     once_body: Core,
     leaves: List[OnceLeaf],
     needed_onces: List[String],
+    needed_once_fns: List[String],
     needs_unit_mat: Bool,
     unit_mat_tys: List[Ty],
     root_mode: DescMode,
     next_id: Int,
   )
-  OnceFallback
+  OncePeel(
+    steps: List[PrefixStep],
+    tail: Core,
+    captured: List[Int],
+    next_id: Int,
+  )
+  OnceNone
+}
+
+enum FnOncePlan {
+  FnOnceSplit(
+    once_body: Core,
+    leaves: List[OnceLeaf],
+    needed_onces: List[String],
+    needed_once_fns: List[String],
+    needs_unit_mat: Bool,
+    unit_mat_tys: List[Ty],
+    root_mode: DescMode,
+    next_id: Int,
+  )
+  FnOnceFallback
 }
 
 type MonoState(
@@ -87,7 +113,11 @@ type MonoState(
   orig_fns: Table[String, CoreFn],
   orig_consts: Table[String, CoreFn],
   once_plans: Table[String, OncePlan],
+  fn_once_plans: Table[String, FnOncePlan],
+  planning_once: Table[String, Bool],
+  planning_fn: Table[String, Bool],
   building_once: Table[String, Bool],
+  building_fn: Table[String, Bool],
   mat_started: Table[String, Bool],
   done_fns: Table[String, CoreFn],
   done_consts: Table[String, CoreFn],
@@ -352,6 +382,10 @@ pub fn specialize(globals: Globals, program: Program) -> Program fails MonoError
     Table.empty(),
     Table.empty(),
     Table.empty(),
+    Table.empty(),
+    Table.empty(),
+    Table.empty(),
+    Table.empty(),
     [],
     Table.empty(),
     Table.empty(),
@@ -413,7 +447,11 @@ fn ty_has_fun(globals: Globals, visited: Table[String, Bool], ty: Ty) -> Bool {
   }
 }
 
-fn mode_for_ty(globals: Globals, ty: Ty) -> DescMode {
+fn root_mode_for_ty(globals: Globals, ty: Ty) -> DescMode {
+  if ty_has_fun(globals, Table.empty(), ty) { MDesc } else { MNorm }
+}
+
+fn compound_field_mode(globals: Globals, ty: Ty) -> DescMode {
   ty match {
     Fun(_, _) -> MDesc
     _         -> if ty_has_fun(globals, Table.empty(), ty) { MCompound(ty) } else { MNorm }
@@ -448,14 +486,11 @@ fn ctor_field_types(globals: Globals, ty: Ty, sh: Shape) -> Option[List[Ty]] {
   }
 }
 
-fn const_has_once(orig_consts: Table[String, CoreFn], name: String) -> Bool {
-  Table.get(orig_consts, name) match {
-    Some(c) -> c.body match {
-      Closure(..) -> False
-      FnValue(..) -> False
-      _           -> True
-    }
-    None -> False
+fn is_pure_fun_const(c: CoreFn) -> Bool {
+  c.body match {
+    Closure(..) -> True
+    FnValue(..) -> True
+    _           -> False
   }
 }
 
@@ -592,70 +627,90 @@ fn collect_binders(
   e: Core,
   binders: Table[Int, Bool],
   loops: Table[Int, List[Int]],
-) -> (Table[Int, Bool], Table[Int, List[Int]]) {
+  scruts: Table[Int, Bool],
+) -> (Table[Int, Bool], Table[Int, List[Int]], Table[Int, Bool]) {
   e match {
     Let(id, a, b) -> {
-      (b1, l1) = collect_binders(a, Table.set(binders, id, True), loops)
-      collect_binders(b, b1, l1)
+      (b1, l1, s1) = collect_binders(b, Table.set(binders, id, True), loops, scruts)
+      s2 = if Option.is_some(Table.at(s1, id)) {
+        a match {
+          Local(src) -> Table.set(s1, src, True)
+          _          -> s1
+        }
+      } else {
+        s1
+      }
+      collect_binders(a, b1, l1, s2)
     }
     Seq(a, b) -> {
-      (b1, l1) = collect_binders(a, binders, loops)
-      collect_binders(b, b1, l1)
+      (b1, l1, s1) = collect_binders(a, binders, loops, scruts)
+      collect_binders(b, b1, l1, s1)
     }
     Branch(c, y, n) -> {
-      (b1, l1) = collect_binders(c, binders, loops)
-      (b2, l2) = collect_binders(y, b1, l1)
-      collect_binders(n, b2, l2)
+      (b1, l1, s1) = collect_binders(c, binders, loops, scruts)
+      (b2, l2, s2) = collect_binders(y, b1, l1, s1)
+      collect_binders(n, b2, l2, s2)
     }
-    Select(_, cases) -> List.fold(cases, from: (binders, loops), f: |(b, l), c| {
-      (b1, l1) = c.guard match {
-        Some(g) -> collect_binders(g, b, l)
-        None    -> (b, l)
-      }
-      collect_binders(c.body, b1, l1)
-    })
+    Select(id, cases) -> {
+      s0 = Table.set(scruts, id, True)
+      List.fold(cases, from: (binders, loops, s0), f: |(b, l, s), c| {
+        (b1, l1, s1) = c.guard match {
+          Some(g) -> collect_binders(g, b, l, s)
+          None    -> (b, l, s)
+        }
+        collect_binders(c.body, b1, l1, s1)
+      })
+    }
     Repeat(label:, inits:, body:) -> {
       pids = List.map(inits, |(pid, _)| pid)
       b0 = List.fold(pids, from: binders, f: |bm, pid| Table.set(bm, pid, True))
       l0 = Table.set(loops, label, pids)
-      (b1, l1) = List.fold(inits, from: (b0, l0), f: |(b, l), (_, a)| collect_binders(a, b, l))
-      collect_binders(body, b1, l1)
+      (b1, l1, s1) = List.fold(inits, from: (b0, l0, scruts), f: |(b, l, s), (_, a)| {
+        collect_binders(a, b, l, s)
+      })
+      collect_binders(body, b1, l1, s1)
     }
-    Again(args:, ..)  -> List.fold(args, from: (binders, loops), f: |(b, l), x| collect_binders(x, b, l))
-    CallFn(args:, ..) -> List.fold(args, from: (binders, loops), f: |(b, l), x| collect_binders(x, b, l))
-    Prim(_, args)     -> List.fold(args, from: (binders, loops), f: |(b, l), x| collect_binders(x, b, l))
+    Again(args:, ..)  -> List.fold(args, from: (binders, loops, scruts), f: |(b, l, s), x| collect_binders(x, b, l, s))
+    CallFn(args:, ..) -> List.fold(args, from: (binders, loops, scruts), f: |(b, l, s), x| collect_binders(x, b, l, s))
+    Prim(_, args)     -> List.fold(args, from: (binders, loops, scruts), f: |(b, l, s), x| collect_binders(x, b, l, s))
     Apply(f, args) -> {
-      (b1, l1) = collect_binders(f, binders, loops)
-      List.fold(args, from: (b1, l1), f: |(b, l), x| collect_binders(x, b, l))
+      (b1, l1, s1) = collect_binders(f, binders, loops, scruts)
+      List.fold(args, from: (b1, l1, s1), f: |(b, l, s), x| collect_binders(x, b, l, s))
     }
-    Make(_, args)   -> List.fold(args, from: (binders, loops), f: |(b, l), x| collect_binders(x, b, l))
-    Part(r, _)      -> collect_binders(r, binders, loops)
-    ShowOf(_, _, a) -> collect_binders(a, binders, loops)
+    Make(_, args) -> List.fold(args, from: (binders, loops, scruts), f: |(b, l, s), x| collect_binders(x, b, l, s))
+    Part(r, _) -> {
+      s0 = r match {
+        Local(id) -> Table.set(scruts, id, True)
+        _         -> scruts
+      }
+      collect_binders(r, binders, loops, s0)
+    }
+    ShowOf(_, _, a) -> collect_binders(a, binders, loops, scruts)
     Compare(left:, right:, ..) -> {
-      (b1, l1) = collect_binders(left, binders, loops)
-      collect_binders(right, b1, l1)
+      (b1, l1, s1) = collect_binders(left, binders, loops, scruts)
+      collect_binders(right, b1, l1, s1)
     }
-    Join(parts) -> List.fold(parts, from: (binders, loops), f: |(b, l), x| collect_binders(x, b, l))
-    Raise(a)    -> collect_binders(a, binders, loops)
+    Join(parts) -> List.fold(parts, from: (binders, loops, scruts), f: |(b, l, s), x| collect_binders(x, b, l, s))
+    Raise(a)    -> collect_binders(a, binders, loops, scruts)
     Rescue(body:, cases:, ..) -> {
-      (b1, l1) = collect_binders(body, binders, loops)
-      List.fold(cases, from: (b1, l1), f: |(b, l), c| {
-        (b2, l2) = c.guard match {
-          Some(g) -> collect_binders(g, b, l)
-          None    -> (b, l)
+      (b1, l1, s1) = collect_binders(body, binders, loops, scruts)
+      List.fold(cases, from: (b1, l1, s1), f: |(b, l, s), c| {
+        (b2, l2, s2) = c.guard match {
+          Some(g) -> collect_binders(g, b, l, s)
+          None    -> (b, l, s)
         }
-        collect_binders(c.body, b2, l2)
+        collect_binders(c.body, b2, l2, s2)
       })
     }
     RescueDefect(body:, on_defect:, ..) -> {
-      (b1, l1) = collect_binders(body, binders, loops)
-      collect_binders(on_defect, b1, l1)
+      (b1, l1, s1) = collect_binders(body, binders, loops, scruts)
+      collect_binders(on_defect, b1, l1, s1)
     }
-    _ -> (binders, loops)
+    _ -> (binders, loops, scruts)
   }
 }
 
-fn expr_produces_fun(globals: Globals, vm: Table[Int, DescMode], e: Core) -> Bool {
+fn expr_produces_fun_strict(globals: Globals, vm: Table[Int, DescMode], e: Core) -> Bool {
   e match {
     Closure(..) -> True
     FnValue(..) -> True
@@ -670,18 +725,159 @@ fn expr_produces_fun(globals: Globals, vm: Table[Int, DescMode], e: Core) -> Boo
       }
       None -> False
     }
-    Seq(_, b)         -> expr_produces_fun(globals, vm, b)
-    Let(_, _, b)      -> expr_produces_fun(globals, vm, b)
-    Branch(_, y, n)   -> expr_produces_fun(globals, vm, y) || expr_produces_fun(globals, vm, n)
-    Select(_, cases)  -> List.any(cases, |c| expr_produces_fun(globals, vm, c.body))
-    Repeat(body:, ..) -> expr_produces_fun(globals, vm, body)
+    CallFn(name:, ..) -> Table.get(globals.functions, name) match {
+      Some(fi) -> fi.returns match {
+        Fun(_, _) -> True
+        _         -> False
+      }
+      None -> False
+    }
+    Seq(_, b)         -> expr_produces_fun_strict(globals, vm, b)
+    Let(_, _, b)      -> expr_produces_fun_strict(globals, vm, b)
+    Branch(_, y, n)   -> expr_produces_fun_strict(globals, vm, y) || expr_produces_fun_strict(globals, vm, n)
+    Select(_, cases)  -> List.any(cases, |c| expr_produces_fun_strict(globals, vm, c.body))
+    Repeat(body:, ..) -> expr_produces_fun_strict(globals, vm, body)
     Rescue(body:, cases:, ..) -> {
-      expr_produces_fun(globals, vm, body) || List.any(cases, |c| expr_produces_fun(globals, vm, c.body))
+      expr_produces_fun_strict(globals, vm, body) || List.any(cases, |c| expr_produces_fun_strict(globals, vm, c.body))
     }
     RescueDefect(body:, on_defect:, ..) -> {
-      expr_produces_fun(globals, vm, body) || expr_produces_fun(globals, vm, on_defect)
+      expr_produces_fun_strict(globals, vm, body) || expr_produces_fun_strict(globals, vm, on_defect)
     }
     _ -> False
+  }
+}
+
+fn expr_produces_desc(globals: Globals, vm: Table[Int, DescMode], e: Core) -> Bool {
+  e match {
+    Closure(..) -> True
+    FnValue(..) -> True
+    Make(_, _)  -> True
+    Local(id) -> Table.at(vm, id) match {
+      Some(MDesc) -> True
+      _           -> False
+    }
+    Global(name:, ..) -> Table.get(globals.consts, name) match {
+      Some(ci) -> ty_has_fun(globals, Table.empty(), ci.ty)
+      None     -> False
+    }
+    CallFn(name:, ..) -> Table.get(globals.functions, name) match {
+      Some(fi) -> ty_has_fun(globals, Table.empty(), fi.returns)
+      None     -> False
+    }
+    Seq(_, b)         -> expr_produces_desc(globals, vm, b)
+    Let(_, _, b)      -> expr_produces_desc(globals, vm, b)
+    Branch(_, y, n)   -> expr_produces_desc(globals, vm, y) || expr_produces_desc(globals, vm, n)
+    Select(_, cases)  -> List.any(cases, |c| expr_produces_desc(globals, vm, c.body))
+    Repeat(body:, ..) -> expr_produces_desc(globals, vm, body)
+    Rescue(body:, cases:, ..) -> {
+      expr_produces_desc(globals, vm, body) || List.any(cases, |c| expr_produces_desc(globals, vm, c.body))
+    }
+    RescueDefect(body:, on_defect:, ..) -> {
+      expr_produces_desc(globals, vm, body) || expr_produces_desc(globals, vm, on_defect)
+    }
+    _ -> False
+  }
+}
+
+enum RawTyRes {
+  RawInvalid
+  RawWild
+  RawConcrete(Ty)
+}
+
+fn merge_raw_ty(a: Ty, b: Ty) -> Option[Ty] {
+  if a == b {
+    Some(a)
+  } else if a == UNIT {
+    Some(b)
+  } else if b == UNIT {
+    Some(a)
+  } else {
+    (a, b) match {
+      (Fun(ps1, r1), Fun(_, _)) -> Some(Fun(ps1, r1))
+      (Con(n1, ts1), Con(n2, ts2)) where n1 == n2 && List.length(ts1) == List.length(ts2) -> {
+        merged = List.fold(List.zip(ts1, ts2), from: Some([]), f: |acc, (t1, t2)| {
+          acc match {
+            None -> None
+            Some(rev) -> merge_raw_ty(t1, t2) match {
+              Some(mt) -> Some([mt, ..rev])
+              None     -> None
+            }
+          }
+        })
+        Option.map(merged, |rev| Con(n1, List.reverse(rev)))
+      }
+      _ -> None
+    }
+  }
+}
+
+fn combine_raw_ty(a: RawTyRes, b: RawTyRes) -> RawTyRes {
+  (a, b) match {
+    (RawInvalid, _)            -> RawInvalid
+    (_, RawInvalid)            -> RawInvalid
+    (RawWild, x)               -> x
+    (x, RawWild)               -> x
+    (RawConcrete(t1), RawConcrete(t2)) -> merge_raw_ty(t1, t2) match {
+      Some(t) -> RawConcrete(t)
+      None    -> RawInvalid
+    }
+  }
+}
+
+fn infer_raw_field_ty(globals: Globals, vm: Table[Int, DescMode], e: Core) -> Ty {
+  if expr_produces_fun_strict(globals, vm, e) {
+    Fun([], UNIT)
+  } else {
+    infer_raw_compound_ty(globals, vm, e) match {
+      RawConcrete(t) -> t
+      _              -> UNIT
+    }
+  }
+}
+
+fn infer_raw_compound_ty(globals: Globals, vm: Table[Int, DescMode], e: Core) -> RawTyRes {
+  e match {
+    Num(_) -> RawWild
+    Local(id) -> Table.at(vm, id) match {
+      Some(MCompound(t)) -> RawConcrete(t)
+      _                  -> RawInvalid
+    }
+    Make(sh, args) -> {
+      n = List.length(args)
+      if n > 0 && sh == tuple_shape(n) {
+        RawConcrete(Con("()", List.map(args, |a| infer_raw_field_ty(globals, vm, a))))
+      } else if n == 0 && sh == nil_shape() {
+        RawWild
+      } else if n == 2 && sh == cons_shape() {
+        args match {
+          [h, _] -> RawConcrete(Con("List.List", [infer_raw_field_ty(globals, vm, h)]))
+          _      -> RawInvalid
+        }
+      } else if n == 0 && sh == Shape(0, 0, [(0, 0), (1, 1)]) {
+        RawWild
+      } else if n == 1 && sh == Shape(1, 1, [(0, 0), (1, 1)]) {
+        args match {
+          [v] -> RawConcrete(Con("Option.Option", [infer_raw_field_ty(globals, vm, v)]))
+          _   -> RawInvalid
+        }
+      } else {
+        RawInvalid
+      }
+    }
+    Seq(_, b)         -> infer_raw_compound_ty(globals, vm, b)
+    Let(_, _, b)      -> infer_raw_compound_ty(globals, vm, b)
+    Branch(_, y, n)   -> combine_raw_ty(infer_raw_compound_ty(globals, vm, y), infer_raw_compound_ty(globals, vm, n))
+    Select(_, cases)  -> List.fold(cases, from: RawWild, f: |acc, c| combine_raw_ty(acc, infer_raw_compound_ty(globals, vm, c.body)))
+    Repeat(body:, ..) -> infer_raw_compound_ty(globals, vm, body)
+    Rescue(body:, cases:, ..) -> {
+      r0 = infer_raw_compound_ty(globals, vm, body)
+      List.fold(cases, from: r0, f: |acc, c| combine_raw_ty(acc, infer_raw_compound_ty(globals, vm, c.body)))
+    }
+    RescueDefect(body:, on_defect:, ..) -> {
+      combine_raw_ty(infer_raw_compound_ty(globals, vm, body), infer_raw_compound_ty(globals, vm, on_defect))
+    }
+    _ -> RawInvalid
   }
 }
 
@@ -697,6 +893,7 @@ type ModeEnv(
   sens_consts: Table[String, Bool],
   binders: Table[Int, Bool],
   loop_params: Table[Int, List[Int]],
+  select_scruts: Table[Int, Bool],
 )
 
 fn set_var_mode(
@@ -718,6 +915,58 @@ fn set_var_mode(
   }
 }
 
+fn bind_pat_modes(
+  globals: Globals,
+  pat: Pat,
+  ty: Ty,
+  vm: Table[Int, DescMode],
+  ch: Bool,
+) -> (Table[Int, DescMode], Bool) {
+  pat match {
+    Bound(pid) -> {
+      m = compound_field_mode(globals, ty)
+      m match {
+        MNorm -> (vm, ch)
+        _ -> {
+          if Option.is_none(Table.at(vm, pid)) {
+            (Table.set(vm, pid, m), True)
+          } else {
+            (vm, ch)
+          }
+        }
+      }
+    }
+    Tagged(sh, subpats) -> ctor_field_types(globals, ty, sh) match {
+      Some(ftys) where List.length(ftys) == List.length(subpats) -> {
+        List.fold(List.zip(subpats, ftys), from: (vm, ch), f: |(v, f_ch), (sp, fty)| {
+          bind_pat_modes(globals, sp, fty, v, f_ch)
+        })
+      }
+      _ -> (vm, ch)
+    }
+    _ -> (vm, ch)
+  }
+}
+
+fn mark_unmatched_pat_vars(
+  globals: Globals,
+  pat: Pat,
+  ty: Ty,
+  acc: Table[Int, Bool],
+) -> Table[Int, Bool] {
+  pat match {
+    Tagged(sh, subpats) -> ctor_field_types(globals, ty, sh) match {
+      Some(ftys) where List.length(ftys) == List.length(subpats) -> {
+        List.fold(List.zip(subpats, ftys), from: acc, f: |a, (sp, fty)| {
+          mark_unmatched_pat_vars(globals, sp, fty, a)
+        })
+      }
+      _ -> List.fold(pat_bound_ids(pat, []), from: acc, f: |m, pid| Table.set(m, pid, True))
+    }
+    _ -> acc
+  }
+}
+
 fn infer_modes_expr(
   env: ModeEnv,
   mode: DescMode,
@@ -732,17 +981,37 @@ fn infer_modes_expr(
       infer_modes_expr(env, mode, b, vm1, ch1)
     }
     Let(id, bound, body) -> {
-      (vm1, ch1) = infer_modes_expr(env, mode, body, vm, ch)
+      is_scrut = Option.is_some(Table.at(env.select_scruts, id))
+      (vm0, ch0) = if (
+        is_scrut &&
+          Option.is_none(Table.at(vm, id)) &&
+          (
+            expr_contains_sens_fun(env.types, env.sens_fns, env.sens_consts, bound) ||
+              expr_mentions_desc(vm, bound)
+          )
+      ) {
+        infer_raw_compound_ty(env.globals, vm, bound) match {
+          RawConcrete(cty) where ty_has_fun(env.globals, Table.empty(), cty) -> {
+            set_var_mode(env, id, MCompound(cty), vm, ch)
+          }
+          _ -> (vm, ch)
+        }
+      } else {
+        (vm, ch)
+      }
+      (vm1, ch1) = infer_modes_expr(env, mode, body, vm0, ch0)
       (vm2, ch2) = Table.at(vm1, id) match {
         Some(_) -> (vm1, ch1)
         None -> {
-          needs_desc = (
-            (
-              expr_is_sensitive(env.types, env.sens_fns, env.sens_consts, bound) ||
-                expr_mentions_desc(vm1, bound)
-            ) && expr_produces_fun(env.globals, vm1, bound)
+          has_sens = (
+            expr_contains_sens_fun(env.types, env.sens_fns, env.sens_consts, bound) ||
+              expr_mentions_desc(vm1, bound)
           )
-          if needs_desc { set_var_mode(env, id, MDesc, vm1, ch1) } else { (vm1, ch1) }
+          if !is_scrut && has_sens && expr_produces_desc(env.globals, vm1, bound) {
+            set_var_mode(env, id, MDesc, vm1, ch1)
+          } else {
+            (vm1, ch1)
+          }
         }
       }
       m_id = Table.at(vm2, id) |> Option.or(MNorm)
@@ -753,13 +1022,23 @@ fn infer_modes_expr(
       (vm2, ch2) = infer_modes_expr(env, mode, y, vm1, ch1)
       infer_modes_expr(env, mode, n, vm2, ch2)
     }
-    Select(_, cases) -> List.fold(cases, from: (vm, ch), f: |(v, f_ch), c| {
-      (v1, f1) = c.guard match {
-        Some(g) -> infer_modes_expr(env, MNorm, g, v, f_ch)
-        None    -> (v, f_ch)
+    Select(scrut, cases) -> {
+      scrut_cty = Table.at(vm, scrut) match {
+        Some(MCompound(ty)) -> Some(ty)
+        _                   -> None
       }
-      infer_modes_expr(env, mode, c.body, v1, f1)
-    })
+      List.fold(cases, from: (vm, ch), f: |(v, f_ch), c| {
+        (v0, f0) = scrut_cty match {
+          Some(cty) -> bind_pat_modes(env.globals, c.pattern, cty, v, f_ch)
+          None      -> (v, f_ch)
+        }
+        (v1, f1) = c.guard match {
+          Some(g) -> infer_modes_expr(env, MNorm, g, v0, f0)
+          None    -> (v0, f0)
+        }
+        infer_modes_expr(env, mode, c.body, v1, f1)
+      })
+    }
     Rescue(body:, cases:, ..) -> {
       (vm1, ch1) = infer_modes_expr(env, mode, body, vm, ch)
       List.fold(cases, from: (vm1, ch1), f: |(v, f_ch), c| {
@@ -780,13 +1059,16 @@ fn infer_modes_expr(
         (v1, f1) = Table.at(v, pid) match {
           Some(_) -> (v, f_ch)
           None -> {
-            needs_desc = (
-              (
-                expr_is_sensitive(env.types, env.sens_fns, env.sens_consts, init) ||
-                  expr_mentions_desc(v, init)
-              ) && expr_produces_fun(env.globals, v, init)
+            is_scrut = Option.is_some(Table.at(env.select_scruts, pid))
+            has_sens = (
+              expr_contains_sens_fun(env.types, env.sens_fns, env.sens_consts, init) ||
+                expr_mentions_desc(v, init)
             )
-            if needs_desc { set_var_mode(env, pid, MDesc, v, f_ch) } else { (v, f_ch) }
+            if !is_scrut && has_sens && expr_produces_desc(env.globals, v, init) {
+              set_var_mode(env, pid, MDesc, v, f_ch)
+            } else {
+              (v, f_ch)
+            }
           }
         }
         m_p = Table.at(v1, pid) |> Option.or(MNorm)
@@ -799,13 +1081,16 @@ fn infer_modes_expr(
         (v1, f1) = Table.at(v, pid) match {
           Some(_) -> (v, f_ch)
           None -> {
-            needs_desc = (
-              (
-                expr_is_sensitive(env.types, env.sens_fns, env.sens_consts, arg) ||
-                  expr_mentions_desc(v, arg)
-              ) && expr_produces_fun(env.globals, v, arg)
+            is_scrut = Option.is_some(Table.at(env.select_scruts, pid))
+            has_sens = (
+              expr_contains_sens_fun(env.types, env.sens_fns, env.sens_consts, arg) ||
+                expr_mentions_desc(v, arg)
             )
-            if needs_desc { set_var_mode(env, pid, MDesc, v, f_ch) } else { (v, f_ch) }
+            if !is_scrut && has_sens && expr_produces_desc(env.globals, v, arg) {
+              set_var_mode(env, pid, MDesc, v, f_ch)
+            } else {
+              (v, f_ch)
+            }
           }
         }
         m_p = Table.at(v1, pid) |> Option.or(MNorm)
@@ -816,12 +1101,23 @@ fn infer_modes_expr(
       MCompound(ty) -> ctor_field_types(env.globals, ty, sh) match {
         Some(ftys) where List.length(ftys) == List.length(args) -> {
           List.fold(List.zip(args, ftys), from: (vm, ch), f: |(v, f_ch), (a, fty)| {
-            infer_modes_expr(env, mode_for_ty(env.globals, fty), a, v, f_ch)
+            infer_modes_expr(env, compound_field_mode(env.globals, fty), a, v, f_ch)
           })
         }
         _ -> List.fold(args, from: (vm, ch), f: |(v, f_ch), a| infer_modes_expr(env, MNorm, a, v, f_ch))
       }
-      _ -> List.fold(args, from: (vm, ch), f: |(v, f_ch), a| infer_modes_expr(env, MNorm, a, v, f_ch))
+      MDesc -> List.fold(args, from: (vm, ch), f: |(v, f_ch), a| {
+        a_m = if (
+          expr_contains_sens_fun(env.types, env.sens_fns, env.sens_consts, a) ||
+            expr_mentions_desc(v, a)
+        ) {
+          MDesc
+        } else {
+          MNorm
+        }
+        infer_modes_expr(env, a_m, a, v, f_ch)
+      })
+      MNorm -> List.fold(args, from: (vm, ch), f: |(v, f_ch), a| infer_modes_expr(env, MNorm, a, v, f_ch))
     }
     Closure(body:, ..) -> mode match {
       MDesc -> (vm, ch)
@@ -857,6 +1153,7 @@ fn infer_var_modes(
 }
 
 fn collect_sens_norm_vars(
+  globals: Globals,
   types: Table[Int, Ty],
   sens_fns: Table[String, Bool],
   sens_consts: Table[String, Bool],
@@ -878,8 +1175,8 @@ fn collect_sens_norm_vars(
       } else {
         acc
       }
-      acc2 = collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, bound, acc1)
-      collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, body, acc2)
+      acc2 = collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, bound, acc1)
+      collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, body, acc2)
     }
     Repeat(inits:, body:, ..) -> {
       acc1 = List.fold(inits, from: acc, f: |a, (pid, init)| {
@@ -894,9 +1191,9 @@ fn collect_sens_norm_vars(
         } else {
           a
         }
-        collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, init, a1)
+        collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, init, a1)
       })
-      collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, body, acc1)
+      collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, body, acc1)
     }
     Again(label:, args:) -> {
       pids = Table.at(loop_params, label) |> Option.or([])
@@ -912,46 +1209,61 @@ fn collect_sens_norm_vars(
         } else {
           a
         }
-        collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, arg, a1)
+        collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, arg, a1)
       })
     }
     Seq(a, b) -> {
-      a1 = collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, a, acc)
-      collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, b, a1)
+      a1 = collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, a, acc)
+      collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, b, a1)
     }
     Branch(c, y, n) -> {
-      a1 = collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, c, acc)
-      a2 = collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, y, a1)
-      collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, n, a2)
+      a1 = collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, c, acc)
+      a2 = collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, y, a1)
+      collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, n, a2)
     }
     Select(scrut, cases) -> {
-      scrut_bad = Option.is_some(Table.at(acc, scrut))
+      scrut_bad = (
+        Option.is_some(Table.at(acc, scrut)) ||
+          (
+            Table.at(vm, scrut) match {
+              Some(MDesc) -> True
+              _           -> False
+            }
+          )
+      )
+      scrut_cty = Table.at(vm, scrut) match {
+        Some(MCompound(ty)) -> Some(ty)
+        _                   -> None
+      }
       List.fold(cases, from: acc, f: |a, c| {
         a0 = if scrut_bad {
           List.fold(pat_bound_ids(c.pattern, []), from: a, f: |m, pid| Table.set(m, pid, True))
         } else {
-          a
+          scrut_cty match {
+            Some(cty) -> mark_unmatched_pat_vars(globals, c.pattern, cty, a)
+            None      -> a
+          }
         }
         a1 = c.guard match {
-          Some(g) -> collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, g, a0)
+          Some(g) -> collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, g, a0)
           None    -> a0
         }
-        collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, c.body, a1)
+        collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, c.body, a1)
       })
     }
     Rescue(body:, cases:, ..) -> {
-      a1 = collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, body, acc)
+      a1 = collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, body, acc)
       List.fold(cases, from: a1, f: |a, c| {
         a2 = c.guard match {
-          Some(g) -> collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, g, a)
+          Some(g) -> collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, g, a)
           None    -> a
         }
-        collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, c.body, a2)
+        collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, c.body, a2)
       })
     }
     RescueDefect(body:, on_defect:, ..) -> {
-      a1 = collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, body, acc)
-      collect_sens_norm_vars(types, sens_fns, sens_consts, vm, loop_params, on_defect, a1)
+      a1 = collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, body, acc)
+      collect_sens_norm_vars(globals, types, sens_fns, sens_consts, vm, loop_params, on_defect, a1)
     }
     _ -> acc
   }
@@ -959,16 +1271,16 @@ fn collect_sens_norm_vars(
 
 type OnceState(
   c_name: String,
-  globals: Globals,
+  is_fn: Bool,
+  self_tparams: List[String],
+  st: MonoState,
   types: Table[Int, Ty],
-  sens_fns: Table[String, Bool],
-  sens_consts: Table[String, Bool],
-  orig_consts: Table[String, CoreFn],
   var_modes: Table[Int, DescMode],
   sens_norm_vars: Table[Int, Bool],
   loop_params: Table[Int, List[Int]],
   leaves_rev: List[OnceLeaf],
   needed_onces: List[String],
+  needed_once_fns: List[String],
   needs_unit_mat: Bool,
   unit_mat_tys: List[Ty],
   next_id: Int,
@@ -983,8 +1295,16 @@ fn add_needed_once(os: OnceState, name: String) -> OnceState {
   }
 }
 
-fn mat_unit_name(c_name: String) -> String {
-  "$mat_unit$#{c_name}"
+fn add_needed_once_fn(os: OnceState, name: String) -> OnceState {
+  if List.any(os.needed_once_fns, |x| x == name) {
+    os
+  } else {
+    OnceState(needed_once_fns: [name, ..os.needed_once_fns], ..os)
+  }
+}
+
+fn mat_unit_name(is_fn: Bool, name: String) -> String {
+  if is_fn { "$mat_fn_unit$#{name}" } else { "$mat_unit$#{name}" }
 }
 
 fn mat_ty_name(mat_fn_name: String, ty: Ty) -> String {
@@ -997,11 +1317,11 @@ fn materialize_norm_local(os: OnceState, id: Int) -> (Core, OnceState) {
     Some(MNorm) -> (Local(id), os)
     Some(MDesc) -> {
       os1 = OnceState(needs_unit_mat: True, ..os)
-      (CallFn(mat_unit_name(os.c_name), [], [Local(id)], False), os1)
+      (CallFn(mat_unit_name(os.is_fn, os.c_name), [], [Local(id)], False), os1)
     }
     Some(MCompound(ty)) -> {
       os1 = OnceState(needs_unit_mat: True, unit_mat_tys: [ty, ..os.unit_mat_tys], ..os)
-      (CallFn(mat_ty_name(mat_unit_name(os.c_name), ty), [], [Local(id)], False), os1)
+      (CallFn(mat_ty_name(mat_unit_name(os.is_fn, os.c_name), ty), [], [Local(id)], False), os1)
     }
   }
 }
@@ -1032,9 +1352,10 @@ fn transform_cases(mode: DescMode, cases: List[Case], os: OnceState) -> (List[Ca
 fn transform_select(mode: DescMode, id: Int, cases: List[Case], os: OnceState) -> (Core, OnceState) {
   (cs1, os1) = transform_cases(mode, cases, os)
   Table.at(os1.var_modes, id) match {
-    None        -> (Select(id, cs1), os1)
-    Some(MNorm) -> (Select(id, cs1), os1)
-    _ -> {
+    None               -> (Select(id, cs1), os1)
+    Some(MNorm)        -> (Select(id, cs1), os1)
+    Some(MCompound(_)) -> (Select(id, cs1), os1)
+    Some(MDesc) -> {
       (mat_e, os2) = materialize_norm_local(os1, id)
       sid = os2.next_id
       os3 = OnceState(next_id: sid + 1, ..os2)
@@ -1085,7 +1406,7 @@ fn transform_call_desc(
     args,
     from: ([], [], [], [], os),
     f: |(vs, ids, ms, tpls, s), a| {
-      a_sens = expr_is_sensitive(s.types, s.sens_fns, s.sens_consts, a)
+      a_sens = expr_is_sensitive(s.types, s.st.sens_fns, s.st.sens_consts, a)
       a_fvs = Table.keys(collect_free_locals(a, Table.empty(), Table.empty()))
       a_uses_desc = List.any(a_fvs, |id| Option.is_some(Table.at(s.var_modes, id)))
       a_uses_bad = List.any(a_fvs, |id| Option.is_some(Table.at(s.sens_norm_vars, id)))
@@ -1189,8 +1510,22 @@ fn transform_norm_leaf(e: Core, os: OnceState) -> (Core, OnceState) {
       (Make(sh, nargs), os1)
     }
     Part(r, i) -> {
-      (nr, os1) = transform_once(MNorm, r, os)
-      (Part(nr, i), os1)
+      direct = r match {
+        Local(id) -> Table.at(os.var_modes, id) match {
+          Some(MCompound(Con("()", elem_tys))) -> List.get(elem_tys, i) match {
+            Some(ety) -> !ty_has_fun(os.st.globals, Table.empty(), ety)
+            None      -> False
+          }
+          _ -> False
+        }
+        _ -> False
+      }
+      if direct {
+        (Part(r, i), os)
+      } else {
+        (nr, os1) = transform_once(MNorm, r, os)
+        (Part(nr, i), os1)
+      }
     }
     Compare(op:, ty:, left:, right:) -> {
       (nl, os1) = transform_once(MNorm, left, os)
@@ -1217,6 +1552,13 @@ fn transform_desc_leaf(e: Core, os: OnceState) -> (Core, OnceState) {
   e match {
     Local(id) -> Table.at(os.var_modes, id) match {
       Some(MDesc) -> (Local(id), os)
+      Some(MCompound(cty)) -> {
+        tag = List.length(os.leaves_rev)
+        vid = os.next_id
+        leaf = OnceLeaf(tag, [vid], [MCompound(cty)], Local(vid))
+        once_e = Make(Shape(-1 - tag, 1, []), [Local(id)])
+        (once_e, OnceState(leaves_rev: [leaf, ..os.leaves_rev], next_id: vid + 1, ..os))
+      }
       _ -> {
         if Option.is_some(Table.at(os.sens_norm_vars, id)) {
           (e, OnceState(ok: False, ..os))
@@ -1226,6 +1568,38 @@ fn transform_desc_leaf(e: Core, os: OnceState) -> (Core, OnceState) {
           leaf = OnceLeaf(tag, [vid], [MNorm], Local(vid))
           once_e = Make(Shape(-1 - tag, 1, []), [Local(id)])
           (once_e, OnceState(leaves_rev: [leaf, ..os.leaves_rev], next_id: vid + 1, ..os))
+        }
+      }
+    }
+    Part(Local(id), idx) -> Table.at(os.var_modes, id) match {
+      Some(MCompound(Con("()", elem_tys))) -> List.get(elem_tys, idx) match {
+        Some(Fun(_, _)) -> (Part(Local(id), idx), os)
+        Some(ety) where ty_has_fun(os.st.globals, Table.empty(), ety) -> {
+          tag = List.length(os.leaves_rev)
+          vid = os.next_id
+          leaf = OnceLeaf(tag, [vid], [MCompound(ety)], Local(vid))
+          once_e = Make(Shape(-1 - tag, 1, []), [Part(Local(id), idx)])
+          (once_e, OnceState(leaves_rev: [leaf, ..os.leaves_rev], next_id: vid + 1, ..os))
+        }
+        Some(_) -> {
+          tag = List.length(os.leaves_rev)
+          vid = os.next_id
+          leaf = OnceLeaf(tag, [vid], [MNorm], Local(vid))
+          once_e = Make(Shape(-1 - tag, 1, []), [Part(Local(id), idx)])
+          (once_e, OnceState(leaves_rev: [leaf, ..os.leaves_rev], next_id: vid + 1, ..os))
+        }
+        None -> (e, OnceState(ok: False, ..os))
+      }
+      _ -> {
+        if Option.is_some(Table.at(os.sens_norm_vars, id)) {
+          (e, OnceState(ok: False, ..os))
+        } else {
+          (e1, os1) = transform_once(MNorm, e, os)
+          tag = List.length(os1.leaves_rev)
+          vid = os1.next_id
+          leaf = OnceLeaf(tag, [vid], [MNorm], Local(vid))
+          once_e = Make(Shape(-1 - tag, 1, []), [e1])
+          (once_e, OnceState(leaves_rev: [leaf, ..os1.leaves_rev], next_id: vid + 1, ..os1))
         }
       }
     }
@@ -1249,21 +1623,97 @@ fn transform_desc_leaf(e: Core, os: OnceState) -> (Core, OnceState) {
       tag = List.length(os.leaves_rev)
       leaf = OnceLeaf(tag, [], [], Global(name, type_args))
       desc_make = Make(Shape(-1 - tag, 0, []), [])
-      if Table.contains(os.sens_consts, name) {
-        if const_has_once(os.orig_consts, name) {
-          os1 = add_needed_once(os, name)
+      if Table.contains(os.st.sens_consts, name) {
+        if !os.is_fn && name == os.c_name {
           once_e = Seq(Global("$once$#{name}", []), desc_make)
-          (once_e, OnceState(leaves_rev: [leaf, ..os1.leaves_rev], ..os1))
+          (once_e, OnceState(leaves_rev: [leaf, ..os.leaves_rev], ..os))
+        } else if Table.contains(os.st.planning_once, name) {
+          (e, OnceState(ok: False, ..os))
         } else {
-          (desc_make, OnceState(leaves_rev: [leaf, ..os.leaves_rev], ..os))
+          Table.get(os.st.orig_consts, name) match {
+            None -> (desc_make, OnceState(leaves_rev: [leaf, ..os.leaves_rev], ..os))
+            Some(gc) -> {
+              (gplan, st1) = plan_once_const(os.st, gc)
+              os1 = OnceState(st: st1, ..os)
+              gplan match {
+                OnceDirect(..) -> {
+                  os2 = add_needed_once(os1, name)
+                  once_e = Seq(Global("$once$#{name}", []), desc_make)
+                  (once_e, OnceState(leaves_rev: [leaf, ..os2.leaves_rev], ..os2))
+                }
+                OnceSplit(..) -> {
+                  os2 = add_needed_once(os1, name)
+                  once_e = Seq(Global("$once$#{name}", []), desc_make)
+                  (once_e, OnceState(leaves_rev: [leaf, ..os2.leaves_rev], ..os2))
+                }
+                OncePeel(..) -> {
+                  os2 = add_needed_once(os1, name)
+                  once_e = Seq(Global("$once$#{name}", []), desc_make)
+                  (once_e, OnceState(leaves_rev: [leaf, ..os2.leaves_rev], ..os2))
+                }
+                OnceNone -> {
+                  if is_pure_fun_const(gc) {
+                    (desc_make, OnceState(leaves_rev: [leaf, ..os1.leaves_rev], ..os1))
+                  } else {
+                    (e, OnceState(ok: False, ..os1))
+                  }
+                }
+              }
+            }
+          }
         }
       } else {
         once_e = Seq(Global(name, []), desc_make)
         (once_e, OnceState(leaves_rev: [leaf, ..os.leaves_rev], ..os))
       }
     }
+    Make(sh, args) -> {
+      sens = expr_is_sensitive(os.types, os.st.sens_fns, os.st.sens_consts, e)
+      fvs = Table.keys(collect_free_locals(e, Table.empty(), Table.empty()))
+      uses_desc = List.any(fvs, |id| Option.is_some(Table.at(os.var_modes, id)))
+      uses_bad = List.any(fvs, |id| Option.is_some(Table.at(os.sens_norm_vars, id)))
+      if !sens && !uses_desc && !uses_bad {
+        (e1, os1) = transform_once(MNorm, e, os)
+        tag = List.length(os1.leaves_rev)
+        vid = os1.next_id
+        leaf = OnceLeaf(tag, [vid], [MNorm], Local(vid))
+        once_e = Make(Shape(-1 - tag, 1, []), [e1])
+        (once_e, OnceState(leaves_rev: [leaf, ..os1.leaves_rev], next_id: vid + 1, ..os1))
+      } else {
+        (vals_rev, ids_rev, modes_rev, tpl_rev, os1) = List.fold(
+          args,
+          from: ([], [], [], [], os),
+          f: |(vs, ids, ms, tpls, s), a| {
+            a_fvs = Table.keys(collect_free_locals(a, Table.empty(), Table.empty()))
+            a_uses_desc = List.any(a_fvs, |id| Option.is_some(Table.at(s.var_modes, id)))
+            a_uses_bad = List.any(a_fvs, |id| Option.is_some(Table.at(s.sens_norm_vars, id)))
+            a_needs_desc = (
+              expr_contains_sens_fun(s.types, s.st.sens_fns, s.st.sens_consts, a) ||
+                a_uses_desc ||
+                a_uses_bad
+            )
+            if a_needs_desc {
+              (na, s1) = transform_once(MDesc, a, s)
+              vid = s1.next_id
+              s2 = OnceState(next_id: vid + 1, ..s1)
+              ([na, ..vs], [vid, ..ids], [MDesc, ..ms], [Local(vid), ..tpls], s2)
+            } else {
+              (na, s1) = transform_once(MNorm, a, s)
+              vid = s1.next_id
+              s2 = OnceState(next_id: vid + 1, ..s1)
+              ([na, ..vs], [vid, ..ids], [MNorm, ..ms], [Local(vid), ..tpls], s2)
+            }
+          },
+        )
+        tag = List.length(os1.leaves_rev)
+        all_vals = List.reverse(vals_rev)
+        leaf = OnceLeaf(tag, List.reverse(ids_rev), List.reverse(modes_rev), Make(sh, List.reverse(tpl_rev)))
+        once_e = Make(Shape(-1 - tag, List.length(all_vals), []), all_vals)
+        (once_e, OnceState(leaves_rev: [leaf, ..os1.leaves_rev], ..os1))
+      }
+    }
     _ -> {
-      sens = expr_is_sensitive(os.types, os.sens_fns, os.sens_consts, e)
+      sens = expr_is_sensitive(os.types, os.st.sens_fns, os.st.sens_consts, e)
       fvs = Table.keys(collect_free_locals(e, Table.empty(), Table.empty()))
       uses_desc = List.any(fvs, |id| Option.is_some(Table.at(os.var_modes, id)))
       uses_bad = List.any(fvs, |id| Option.is_some(Table.at(os.sens_norm_vars, id)))
@@ -1277,7 +1727,50 @@ fn transform_desc_leaf(e: Core, os: OnceState) -> (Core, OnceState) {
       } else {
         e match {
           CallFn(name:, type_args:, args:, can_fail:) -> {
-            transform_call_desc(name, type_args, args, can_fail, os)
+            call_sens = (
+              Table.contains(os.st.sens_fns, name) &&
+                List.any(type_args, |t| has_type_param(resolve(os.types, t)))
+            )
+            args_safe = List.all(args, |a| {
+              a_sens = expr_is_sensitive(os.types, os.st.sens_fns, os.st.sens_consts, a)
+              a_fvs = Table.keys(collect_free_locals(a, Table.empty(), Table.empty()))
+              a_uses_desc = List.any(a_fvs, |id| Option.is_some(Table.at(os.var_modes, id)))
+              a_uses_bad = List.any(a_fvs, |id| Option.is_some(Table.at(os.sens_norm_vars, id)))
+              !a_sens && !a_uses_desc && !a_uses_bad
+            })
+            if call_sens && args_safe {
+              if os.is_fn && name == os.c_name {
+                id_targs = List.map(os.self_tparams, |tp| Con("'#{tp}", []))
+                res_targs = List.map(type_args, |t| resolve(os.types, t))
+                (nargs, os1) = transform_list(MNorm, args, os)
+                if res_targs == id_targs {
+                  (CallFn("$once_fn$#{name}", [], nargs, can_fail), os1)
+                } else {
+                  vid = os1.next_id
+                  tag = List.length(os1.leaves_rev)
+                  leaf = OnceLeaf(tag, [vid], [MNorm], CallFn("$mat_fn$#{name}", type_args, [Local(vid)], False))
+                  once_e = Make(Shape(-1 - tag, 1, []), [CallFn("$once_fn$#{name}", [], nargs, can_fail)])
+                  (once_e, OnceState(leaves_rev: [leaf, ..os1.leaves_rev], next_id: vid + 1, ..os1))
+                }
+              } else {
+                (fplan, st1) = plan_once_fn(os.st, name)
+                os1 = OnceState(st: st1, ..os)
+                fplan match {
+                  FnOnceSplit(..) -> {
+                    (nargs, os2) = transform_list(MNorm, args, os1)
+                    os3 = add_needed_once_fn(os2, name)
+                    vid = os3.next_id
+                    tag = List.length(os3.leaves_rev)
+                    leaf = OnceLeaf(tag, [vid], [MNorm], CallFn("$mat_fn$#{name}", type_args, [Local(vid)], False))
+                    once_e = Make(Shape(-1 - tag, 1, []), [CallFn("$once_fn$#{name}", [], nargs, can_fail)])
+                    (once_e, OnceState(leaves_rev: [leaf, ..os3.leaves_rev], next_id: vid + 1, ..os3))
+                  }
+                  FnOnceFallback -> transform_call_desc(name, type_args, args, can_fail, os1)
+                }
+              }
+            } else {
+              transform_call_desc(name, type_args, args, can_fail, os)
+            }
           }
           _ -> {
             os1 = if uses_bad { OnceState(ok: False, ..os) } else { os }
@@ -1300,10 +1793,10 @@ fn transform_compound_leaf(ty: Ty, e: Core, os: OnceState) -> (Core, OnceState) 
       Some(MCompound(_)) -> (Local(id), os)
       _                  -> (e, OnceState(ok: False, ..os))
     }
-    Make(sh, args) -> ctor_field_types(os.globals, ty, sh) match {
+    Make(sh, args) -> ctor_field_types(os.st.globals, ty, sh) match {
       Some(ftys) where List.length(ftys) == List.length(args) -> {
         (nargs_rev, os1) = List.fold(List.zip(args, ftys), from: ([], os), f: |(acc, s), (a, fty)| {
-          (na, s1) = transform_once(mode_for_ty(s.globals, fty), a, s)
+          (na, s1) = transform_once(compound_field_mode(s.st.globals, fty), a, s)
           ([na, ..acc], s1)
         })
         (Make(sh, List.reverse(nargs_rev)), os1)
@@ -1380,30 +1873,62 @@ fn patch_once_shapes(all_shapes: List[(Int, Int)], e: Core) -> Core {
   }
 }
 
+fn compute_fallback_plan(st: MonoState, c: CoreFn) -> OncePlan {
+  next_id0 = max_local_id(c.body, 0) + 1
+  (steps, tail, next_id1) = peel_const_prefix(
+    c.types,
+    st.sens_fns,
+    st.sens_consts,
+    c.body,
+    next_id0,
+    [],
+  )
+  if List.is_empty(steps) {
+    OnceNone
+  } else {
+    used_in_tail = collect_used_locals(tail, Table.empty())
+    captured = List.filter_map(steps, |step| {
+      step match {
+        PLet(id, _) where Option.is_some(Table.at(used_in_tail, id)) -> Some(id)
+        _                                                           -> None
+      }
+    })
+    OncePeel(steps, tail, captured, next_id1)
+  }
+}
+
 fn plan_once_const(st: MonoState, c: CoreFn) -> (OncePlan, MonoState) {
   Table.get(st.once_plans, c.name) match {
     Some(plan) -> (plan, st)
     None -> {
-      plan = compute_once_plan(st, c)
-      (plan, MonoState(once_plans: Table.insert(st.once_plans, c.name, plan), ..st))
+      saved_planning = st.planning_once
+      st0 = MonoState(planning_once: Table.insert(st.planning_once, c.name, True), ..st)
+      (plan, st1) = compute_once_plan(st0, c)
+      st2 = MonoState(
+        planning_once: saved_planning,
+        once_plans: Table.insert(st1.once_plans, c.name, plan),
+        ..st1
+      )
+      (plan, st2)
     }
   }
 }
 
-fn compute_once_plan(st: MonoState, c: CoreFn) -> OncePlan {
+fn compute_once_plan(st: MonoState, c: CoreFn) -> (OncePlan, MonoState) {
   c.body match {
-    Closure(..) -> OnceFallback
-    FnValue(..) -> OnceFallback
+    Closure(..) -> (OnceNone, st)
+    FnValue(..) -> (OnceNone, st)
     _ -> {
       c_ty = Table.get(st.globals.consts, c.name) |> Option.map(|ci| ci.ty) |> Option.or(UNIT)
-      root_mode = mode_for_ty(st.globals, c_ty)
+      root_mode = root_mode_for_ty(st.globals, c_ty)
       root_mode match {
-        MNorm -> OnceDirect(c.body)
+        MNorm -> (OnceDirect(c.body), st)
         _ -> {
-          (binders, loops) = collect_binders(c.body, Table.empty(), Table.empty())
-          menv = ModeEnv(st.globals, c.types, st.sens_fns, st.sens_consts, binders, loops)
+          (binders, loops, scruts) = collect_binders(c.body, Table.empty(), Table.empty(), Table.empty())
+          menv = ModeEnv(st.globals, c.types, st.sens_fns, st.sens_consts, binders, loops, scruts)
           var_modes = infer_var_modes(menv, root_mode, c.body)
           sens_norm = collect_sens_norm_vars(
+            st.globals,
             c.types,
             st.sens_fns,
             st.sens_consts,
@@ -1415,14 +1940,14 @@ fn compute_once_plan(st: MonoState, c: CoreFn) -> OncePlan {
           next_id0 = max_local_id(c.body, 0) + 1
           os0 = OnceState(
             c.name,
-            st.globals,
+            False,
+            c.type_params,
+            st,
             c.types,
-            st.sens_fns,
-            st.sens_consts,
-            st.orig_consts,
             var_modes,
             sens_norm,
             loops,
+            [],
             [],
             [],
             False,
@@ -1432,21 +1957,111 @@ fn compute_once_plan(st: MonoState, c: CoreFn) -> OncePlan {
           )
           (raw_once, os1) = transform_once(root_mode, c.body, os0)
           if !os1.ok {
-            OnceFallback
+            (compute_fallback_plan(os1.st, c), os1.st)
           } else {
             leaves = List.reverse(os1.leaves_rev)
             all_shapes = List.map(leaves, |l| (l.tag, List.length(l.bind_ids)))
             patched_once = patch_once_shapes(all_shapes, raw_once)
-            OnceSplit(
+            plan = OnceSplit(
               patched_once,
               leaves,
               List.reverse(os1.needed_onces),
+              List.reverse(os1.needed_once_fns),
               os1.needs_unit_mat,
               os1.unit_mat_tys,
               root_mode,
               os1.next_id,
             )
+            (plan, os1.st)
           }
+        }
+      }
+    }
+  }
+}
+
+fn plan_once_fn(st: MonoState, fname: String) -> (FnOncePlan, MonoState) {
+  Table.get(st.fn_once_plans, fname) match {
+    Some(plan) -> (plan, st)
+    None -> {
+      if Table.contains(st.planning_fn, fname) {
+        (FnOnceFallback, st)
+      } else {
+        (Table.get(st.orig_fns, fname), Table.get(st.globals.functions, fname)) match {
+          (Some(f), Some(finfo)) -> {
+            eligible = (
+              Table.contains(st.sens_fns, fname) &&
+                !List.is_empty(f.type_params) &&
+                !finfo.is_intrinsic &&
+                List.is_empty(finfo.externals) &&
+                List.length(f.params) == List.length(finfo.params) &&
+                List.all(finfo.params, |(_, pty)| !has_type_param(pty)) &&
+                ty_has_fun(st.globals, Table.empty(), finfo.returns)
+            )
+            if !eligible {
+              (FnOnceFallback, MonoState(fn_once_plans: Table.insert(st.fn_once_plans, fname, FnOnceFallback), ..st))
+            } else {
+              saved_planning = st.planning_fn
+              st0 = MonoState(planning_fn: Table.insert(st.planning_fn, fname, True), ..st)
+              (binders, loops, scruts) = collect_binders(f.body, Table.empty(), Table.empty(), Table.empty())
+              menv = ModeEnv(st0.globals, f.types, st0.sens_fns, st0.sens_consts, binders, loops, scruts)
+              var_modes = infer_var_modes(menv, MDesc, f.body)
+              sens_norm = collect_sens_norm_vars(
+                st0.globals,
+                f.types,
+                st0.sens_fns,
+                st0.sens_consts,
+                var_modes,
+                loops,
+                f.body,
+                Table.empty(),
+              )
+              max_p = List.fold(f.params, from: 0, f: Int.max)
+              next_id0 = Int.max(max_local_id(f.body, 0), max_p) + 1
+              os0 = OnceState(
+                fname,
+                True,
+                f.type_params,
+                st0,
+                f.types,
+                var_modes,
+                sens_norm,
+                loops,
+                [],
+                [],
+                [],
+                False,
+                [],
+                next_id0,
+                True,
+              )
+              (raw_once, os1) = transform_once(MDesc, f.body, os0)
+              plan = if !os1.ok || List.is_empty(os1.leaves_rev) {
+                FnOnceFallback
+              } else {
+                leaves = List.reverse(os1.leaves_rev)
+                all_shapes = List.map(leaves, |l| (l.tag, List.length(l.bind_ids)))
+                patched_once = patch_once_shapes(all_shapes, raw_once)
+                FnOnceSplit(
+                  patched_once,
+                  leaves,
+                  List.reverse(os1.needed_onces),
+                  List.reverse(os1.needed_once_fns),
+                  os1.needs_unit_mat,
+                  os1.unit_mat_tys,
+                  MDesc,
+                  os1.next_id,
+                )
+              }
+              st2 = MonoState(
+                planning_fn: saved_planning,
+                fn_once_plans: Table.insert(os1.st.fn_once_plans, fname, plan),
+                ..os1.st
+              )
+              (plan, st2)
+            }
+          }
+          _ -> (FnOnceFallback, MonoState(fn_once_plans: Table.insert(st.fn_once_plans, fname, FnOnceFallback), ..st))
         }
       }
     }
@@ -1546,6 +2161,107 @@ fn build_mat_ty_body(
   }
 }
 
+fn ensure_mat_ty_fn_poly(
+  st: MonoState,
+  mat_fn_name: String,
+  type_params: List[String],
+  ty: Ty,
+) -> (String, MonoState) {
+  fname = mat_ty_name(mat_fn_name, ty)
+  if Table.contains(st.mat_started, fname) {
+    (fname, st)
+  } else {
+    st1 = MonoState(
+      mat_started: Table.insert(st.mat_started, fname, True),
+      sens_fns: Table.insert(st.sens_fns, fname, True),
+      ..st
+    )
+    (body, st2) = build_mat_ty_body_poly(st1, mat_fn_name, type_params, ty, 0)
+    cfn = CoreFn(fname, type_params, [0], body, False, Table.empty())
+    (fname, MonoState(orig_fns: Table.insert(st2.orig_fns, fname, cfn), ..st2))
+  }
+}
+
+fn emit_mat_ty_val_poly(
+  st: MonoState,
+  mat_fn_name: String,
+  type_params: List[String],
+  ty: Ty,
+  val_expr: Core,
+) -> (Core, MonoState) {
+  id_targs = List.map(type_params, |tp| Con("'#{tp}", []))
+  ty match {
+    Fun(_, _) -> (CallFn(mat_fn_name, id_targs, [val_expr], False), st)
+    _ -> {
+      if !ty_has_fun(st.globals, Table.empty(), ty) {
+        (val_expr, st)
+      } else {
+        (fname, st1) = ensure_mat_ty_fn_poly(st, mat_fn_name, type_params, ty)
+        (CallFn(fname, id_targs, [val_expr], False), st1)
+      }
+    }
+  }
+}
+
+fn build_mat_ty_body_poly(
+  st: MonoState,
+  mat_fn_name: String,
+  type_params: List[String],
+  ty: Ty,
+  param_id: Int,
+) -> (Core, MonoState) {
+  ty match {
+    Con("()", elem_tys) -> {
+      (args_rev, st1) = List.fold(
+        List.enumerate(elem_tys),
+        from: ([], st),
+        f: |(acc, s), (i, ety)| {
+          (me, s1) = emit_mat_ty_val_poly(s, mat_fn_name, type_params, ety, Part(Local(param_id), i))
+          ([me, ..acc], s1)
+        },
+      )
+      (Make(tuple_shape(List.length(elem_tys)), List.reverse(args_rev)), st1)
+    }
+    Con("List.List", [elem]) -> {
+      (hd_mat, st1) = emit_mat_ty_val_poly(st, mat_fn_name, type_params, elem, Local(1))
+      (tl_mat, st2) = emit_mat_ty_val_poly(st1, mat_fn_name, type_params, Con("List.List", [elem]), Local(2))
+      nil_case = Case(Tagged(nil_shape(), []), None, Make(nil_shape(), []))
+      cons_case = Case(
+        Tagged(cons_shape(), [Bound(1), Bound(2)]),
+        None,
+        Make(cons_shape(), [hd_mat, tl_mat]),
+      )
+      (Select(param_id, [nil_case, cons_case]), st2)
+    }
+    Con(name, targs) -> Table.get(st.globals.types, name) match {
+      None -> (Local(param_id), st)
+      Some(info) -> {
+        sub = assign(info.params, targs)
+        (cases_rev, st1) = List.fold(info.constructors, from: ([], st), f: |(acc, s), ctor| {
+          ftys = List.map(ctor.fields, |(_, fty)| replace(sub, fty))
+          fids = List.range(1, 1 + List.length(ftys))
+          (margs_rev, s1) = List.fold(
+            List.zip(fids, ftys),
+            from: ([], s),
+            f: |(ma, s0), (fid, fty)| {
+              (me, s_n) = emit_mat_ty_val_poly(s0, mat_fn_name, type_params, fty, Local(fid))
+              ([me, ..ma], s_n)
+            },
+          )
+          c = Case(
+            Tagged(ctor.shape, List.map(fids, Bound)),
+            None,
+            Make(ctor.shape, List.reverse(margs_rev)),
+          )
+          ([c, ..acc], s1)
+        })
+        (Select(param_id, List.reverse(cases_rev)), st1)
+      }
+    }
+    _ -> (Local(param_id), st)
+  }
+}
+
 fn emit_mat_fn(
   st: MonoState,
   c: CoreFn,
@@ -1594,6 +2310,101 @@ fn emit_mat_fn(
   }
 }
 
+fn emit_poly_mat_fn(
+  st: MonoState,
+  f: CoreFn,
+  mat_fn_name: String,
+  leaves: List[OnceLeaf],
+  next_id: Int,
+) -> MonoState {
+  if Table.contains(st.orig_fns, mat_fn_name) {
+    st
+  } else {
+    id_targs = List.map(f.type_params, |tp| Con("'#{tp}", []))
+    d_param = next_id
+    all_shapes = List.map(leaves, |l| (l.tag, List.length(l.bind_ids)))
+    st0 = MonoState(sens_fns: Table.insert(st.sens_fns, mat_fn_name, True), ..st)
+    (cases_rev, _, st1) = List.fold(
+      leaves,
+      from: ([], next_id + 1, st0),
+      f: |(cacc, nid, s), leaf| {
+        (pats_rev, wraps_rev, nid1, s1) = List.fold(
+          List.zip(leaf.bind_ids, leaf.bind_modes),
+          from: ([], [], nid, s),
+          f: |(ps, ws, cur_id, s0), (fv, fm)| {
+            fm match {
+              MNorm -> ([Bound(fv), ..ps], ws, cur_id, s0)
+              MDesc -> {
+                raw_id = cur_id
+                mat_call = CallFn(mat_fn_name, id_targs, [Local(raw_id)], False)
+                ([Bound(raw_id), ..ps], [(fv, mat_call), ..ws], cur_id + 1, s0)
+              }
+              MCompound(fty) -> {
+                raw_id = cur_id
+                (mat_e, s_n) = emit_mat_ty_val_poly(s0, mat_fn_name, f.type_params, fty, Local(raw_id))
+                ([Bound(raw_id), ..ps], [(fv, mat_e), ..ws], cur_id + 1, s_n)
+              }
+            }
+          },
+        )
+        body = List.fold(wraps_rev, from: leaf.template, f: |acc, (fv, rhs)| Let(fv, rhs, acc))
+        sh = Shape(leaf.tag, List.length(leaf.bind_ids), all_shapes)
+        ([Case(Tagged(sh, List.reverse(pats_rev)), None, body), ..cacc], nid1, s1)
+      },
+    )
+    raw_body = Select(d_param, List.reverse(cases_rev))
+    cfn = CoreFn(mat_fn_name, f.type_params, [d_param], raw_body, False, f.types)
+    MonoState(orig_fns: Table.insert(st1.orig_fns, mat_fn_name, cfn), ..st1)
+  }
+}
+
+fn ensure_once_fn(st: MonoState, fname: String) -> MonoState {
+  once_fn_name = "$once_fn$#{fname}"
+  if Table.contains(st.done_fns, once_fn_name) || Table.contains(st.building_fn, fname) {
+    st
+  } else {
+    Table.get(st.orig_fns, fname) match {
+      None -> st
+      Some(f) -> {
+        st0 = MonoState(building_fn: Table.insert(st.building_fn, fname, True), ..st)
+        (plan, st1) = plan_once_fn(st0, fname)
+        unit_subst = assign(f.type_params, List.map(f.type_params, |_| UNIT))
+        plan match {
+          FnOnceSplit(
+            once_body:,
+            leaves:,
+            needed_onces:,
+            needed_once_fns:,
+            needs_unit_mat:,
+            unit_mat_tys:,
+            next_id:,
+            ..,
+          ) -> {
+            st2a = List.fold(needed_onces, from: st1, f: |s, dep| ensure_once_const(s, dep))
+            st2b = List.fold(needed_once_fns, from: st2a, f: |s, fdep| ensure_once_fn(s, fdep))
+            mat_name = "$mat_fn$#{fname}"
+            st2 = emit_poly_mat_fn(st2b, f, mat_name, leaves, next_id)
+            st3 = if needs_unit_mat {
+              mname = mat_unit_name(True, f.name)
+              s_m = emit_mat_fn(st2, f, unit_subst, mname, leaves, next_id)
+              List.fold(unit_mat_tys, from: s_m, f: |s, uty| {
+                (_, s_n) = ensure_mat_ty_fn(s, mname, uty)
+                s_n
+              })
+            } else {
+              st2
+            }
+            (once_rw, st4) = rewrite(f.types, unit_subst, st3, once_body)
+            once_cfn = CoreFn(once_fn_name, [], f.params, once_rw, f.can_fail, Table.empty())
+            MonoState(done_fns: Table.insert(st4.done_fns, once_fn_name, once_cfn), ..st4)
+          }
+          FnOnceFallback -> st1
+        }
+      }
+    }
+  }
+}
+
 fn ensure_once_const(st: MonoState, name: String) -> MonoState {
   once_name = "$once$#{name}"
   if Table.contains(st.done_consts, once_name) || Table.contains(st.building_once, name) {
@@ -1611,10 +2422,20 @@ fn ensure_once_const(st: MonoState, name: String) -> MonoState {
             once_cfn = CoreFn(once_name, [], [], once_rw, False, Table.empty())
             MonoState(done_consts: Table.insert(st2.done_consts, once_name, once_cfn), ..st2)
           }
-          OnceSplit(once_body:, leaves:, needed_onces:, needs_unit_mat:, unit_mat_tys:, next_id:, ..) -> {
-            st2 = List.fold(needed_onces, from: st1, f: |s, dep| ensure_once_const(s, dep))
+          OnceSplit(
+            once_body:,
+            leaves:,
+            needed_onces:,
+            needed_once_fns:,
+            needs_unit_mat:,
+            unit_mat_tys:,
+            next_id:,
+            ..,
+          ) -> {
+            st2a = List.fold(needed_onces, from: st1, f: |s, dep| ensure_once_const(s, dep))
+            st2 = List.fold(needed_once_fns, from: st2a, f: |s, fdep| ensure_once_fn(s, fdep))
             st3 = if needs_unit_mat {
-              mname = mat_unit_name(c.name)
+              mname = mat_unit_name(False, c.name)
               s_m = emit_mat_fn(st2, c, unit_subst, mname, leaves, next_id)
               List.fold(unit_mat_tys, from: s_m, f: |s, uty| {
                 (_, s_n) = ensure_mat_ty_fn(s, mname, uty)
@@ -1627,10 +2448,18 @@ fn ensure_once_const(st: MonoState, name: String) -> MonoState {
             once_cfn = CoreFn(once_name, [], [], once_rw, False, Table.empty())
             MonoState(done_consts: Table.insert(st4.done_consts, once_name, once_cfn), ..st4)
           }
-          OnceFallback -> {
-            once_cfn = CoreFn(once_name, [], [], Num(0), False, Table.empty())
-            MonoState(done_consts: Table.insert(st1.done_consts, once_name, once_cfn), ..st1)
+          OncePeel(steps:, captured:, ..) -> {
+            once_ret = captured match {
+              []   -> Num(0)
+              [id] -> Local(id)
+              _    -> Make(tuple_shape(List.length(captured)), List.map(captured, Local))
+            }
+            once_raw = wrap_prefix(steps, once_ret)
+            (once_rw, st2) = rewrite(c.types, unit_subst, st1, once_raw)
+            once_cfn = CoreFn(once_name, [], [], once_rw, False, Table.empty())
+            MonoState(done_consts: Table.insert(st2.done_consts, once_name, once_cfn), ..st2)
           }
+          OnceNone -> st1
         }
       }
     }
@@ -1668,11 +2497,6 @@ fn build_inline_spec_from_once(
 }
 
 # ---- Prefix Peel Fallback (for rare non-descriptor-splittable cases) ----
-
-enum PrefixStep {
-  PSeq(Core)
-  PLet(Int, Core)
-}
 
 fn collect_used_locals(e: Core, acc: Table[Int, Bool]) -> Table[Int, Bool] {
   e match {
@@ -1834,61 +2658,22 @@ fn drain_queue(st: MonoState) -> MonoState {
                       MonoState(done_consts: Table.insert(st4.done_consts, job.mangled, nc), ..st4),
                     )
                   }
-                  OnceFallback -> {
-                    next_id0 = max_local_id(c.body, 0) + 1
-                    (steps, tail, next_id1) = peel_const_prefix(
-                      c.types,
-                      st2.sens_fns,
-                      st2.sens_consts,
-                      c.body,
-                      next_id0,
-                      [],
+                  OncePeel(tail:, captured:, next_id: next_id1, ..) -> {
+                    st3 = ensure_once_const(st2, c.name)
+                    once_name = "$once$#{c.name}"
+                    (tail_rw, st4) = rewrite(c.types, subst, st3, tail)
+                    spec_body = unpack_once(once_name, captured, next_id1, tail_rw)
+                    nc = CoreFn(job.mangled, [], c.params, spec_body, False, Table.empty())
+                    drain_queue(
+                      MonoState(done_consts: Table.insert(st4.done_consts, job.mangled, nc), ..st4),
                     )
-                    if List.is_empty(steps) {
-                      (body, st3) = rewrite(c.types, subst, st2, c.body)
-                      nc = CoreFn(job.mangled, [], c.params, body, False, Table.empty())
-                      drain_queue(
-                        MonoState(
-                          done_consts: Table.insert(st3.done_consts, job.mangled, nc),
-                          ..st3
-                        ),
-                      )
-                    } else {
-                      once_name = "$once$#{c.name}"
-                      used_in_tail = collect_used_locals(tail, Table.empty())
-                      captured = List.filter_map(steps, |step| {
-                        step match {
-                          PLet(id, _) where Option.is_some(Table.at(used_in_tail, id)) -> Some(id)
-                          _                                                           -> None
-                        }
-                      })
-                      st3 = if Table.contains(st2.done_consts, once_name) {
-                        st2
-                      } else {
-                        once_ret = captured match {
-                          []   -> Num(0)
-                          [id] -> Local(id)
-                          _    -> Make(tuple_shape(List.length(captured)), List.map(captured, Local))
-                        }
-                        once_raw = wrap_prefix(steps, once_ret)
-                        unit_subst = assign(c.type_params, List.map(c.type_params, |_| UNIT))
-                        (once_rw, s_once) = rewrite(c.types, unit_subst, st2, once_raw)
-                        once_cfn = CoreFn(once_name, [], [], once_rw, False, Table.empty())
-                        MonoState(
-                          done_consts: Table.insert(s_once.done_consts, once_name, once_cfn),
-                          ..s_once
-                        )
-                      }
-                      (tail_rw, st4) = rewrite(c.types, subst, st3, tail)
-                      spec_body = unpack_once(once_name, captured, next_id1, tail_rw)
-                      nc = CoreFn(job.mangled, [], c.params, spec_body, False, Table.empty())
-                      drain_queue(
-                        MonoState(
-                          done_consts: Table.insert(st4.done_consts, job.mangled, nc),
-                          ..st4
-                        ),
-                      )
-                    }
+                  }
+                  OnceNone -> {
+                    (body, st3) = rewrite(c.types, subst, st2, c.body)
+                    nc = CoreFn(job.mangled, [], c.params, body, False, Table.empty())
+                    drain_queue(
+                      MonoState(done_consts: Table.insert(st3.done_consts, job.mangled, nc), ..st3),
+                    )
                   }
                 }
               }
