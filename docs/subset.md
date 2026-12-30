@@ -37,9 +37,10 @@ tuples, and lists with a rest. A `match` has to cover every value.
 `Std.Fs`, `Std.Map` and `Std.Process`, each with a part of the functions of Emela. They are in
 `lib/`.
 
-`Std.Fs` provides direct file I/O using native macOS ARM64, Linux ARM64, and Linux x86_64 syscalls:
-`read_bytes`, `read_text`, `write_bytes`, `write_executable`, `write_text`, `exists`, `is_dir`,
-`mkdir`, `mkdir_all`, `list_dir`, `remove`, and `is_linux`.
+`Std.Fs` provides direct file I/O using native macOS ARM64, Linux ARM64, and Linux x86_64 syscalls
+(and `node:fs` on `--target js`): `read_bytes`, `read_text`, `write_bytes`, `write_executable`,
+`write_text`, `exists`, `is_dir`, `mkdir`, `mkdir_all`, `list_dir`, `remove`, and `is_linux`.
+On `--target wasm` (WASI preview1), `Std.Fs` operations are stubbed and return `None` / `False`.
 
 `Std.Process` additionally provides `program_path()` (`argv[0]`).
 
@@ -53,5 +54,6 @@ but Int, String and Bool, and functions with `fails` as values or as local funct
 
 - `main` has no `fails` clause. Under Stage-0 it may have one.
 - A failed `assert` writes `defect: assertion failed`, without the expression and its values.
-- The recursion depth is limited by a stack of 1 GiB, and not by the 8 MiB of the system. The
-  process needs that much address space.
+- On native targets, recursion depth is limited by a stack of 1 GiB rather than the 8 MiB system
+  stack. On `--target js` and `--target wasm`, tail calls run in constant stack space and deep
+  non-tail self-recursion is lowered to an explicit heap stack.

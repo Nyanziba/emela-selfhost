@@ -1,0 +1,496 @@
+# Transforms non-tail self-recursive functions into an explicit-stack state machine so JS and
+# Wasm backends handle arbitrary recursion depth (e.g. 1,000,000 frames) without overflowing the
+# host call stack.
+
+import Core.{
+  Again,
+  Any,
+  Apply,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Core,
+  CoreFn,
+  FnValue,
+  Global,
+  IntIs,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Part,
+  Pat,
+  Prim,
+  Raise,
+  Repeat,
+  Rescue,
+  Select,
+  Seq,
+  ShowOf,
+  Str,
+  Tagged,
+  TextIs,
+}
+import Table.{Table}
+
+pub type SmFn(
+  name: String,
+  params: List[Int],
+  all_locals: List[Int],
+  states: List[SmState],
+)
+
+pub type SmState(
+  id: Int,
+  restore: List[Int],
+  result_id: Int,
+  body: SmNode,
+)
+
+pub type SmCase(pattern: Pat, guard: Option[Core], body: SmNode)
+
+pub enum SmNode {
+  SmReturn(Core)
+  SmTailCall(List[Core])
+  SmCall(args: List[Core], save: List[Int], resume_state: Int)
+  SmGoto(assign_id: Int, val: Core, target: Int)
+  SmLet(id: Int, rhs: Core, next: SmNode)
+  SmSeq(first: Core, next: SmNode)
+  SmBranch(cond: Core, yes: SmNode, no: SmNode)
+  SmSelect(scrut: Int, cases: List[SmCase])
+}
+
+## True if `f` has a non-tail self-call and can be compiled into an explicit-stack state machine.
+pub fn is_candidate(f: CoreFn) -> Bool {
+  !f.can_fail
+    && !has_unsupported(f.name, f.body)
+    && has_nontail_self_call(f.name, f.body, True)
+}
+
+fn has_unsupported(self_name: String, e: Core) -> Bool {
+  e match {
+    Closure(..)               -> True
+    Rescue(..)                -> True
+    Repeat(..)                -> True
+    Again(..)                 -> True
+    CallFn(args:, ..)         -> List.any(args, |a| has_unsupported(self_name, a))
+    Prim(_, args)             -> List.any(args, |a| has_unsupported(self_name, a))
+    Apply(f, args)            -> has_unsupported(self_name, f) || List.any(args, |a| has_unsupported(self_name, a))
+    Make(_, args)             -> List.any(args, |a| has_unsupported(self_name, a))
+    Part(r, _)                -> has_unsupported(self_name, r)
+    Let(_, a, b)              -> has_unsupported(self_name, a) || has_unsupported(self_name, b)
+    Seq(a, b)                 -> has_unsupported(self_name, a) || has_unsupported(self_name, b)
+    Branch(c, y, n)           -> has_unsupported(self_name, c) || has_unsupported(self_name, y) || has_unsupported(self_name, n)
+    Select(_, cases) -> List.any(cases, |c| {
+      guard_bad = c.guard match {
+        Some(g) -> has_unsupported(self_name, g) || contains_self_call(self_name, g)
+        None    -> False
+      }
+      guard_bad || has_unsupported(self_name, c.body)
+    })
+    Compare(left:, right:, ..) -> has_unsupported(self_name, left) || has_unsupported(self_name, right)
+    ShowOf(_, a)               -> has_unsupported(self_name, a)
+    Join(parts)                -> List.any(parts, |a| has_unsupported(self_name, a))
+    Raise(a)                   -> has_unsupported(self_name, a)
+    _                          -> False
+  }
+}
+
+pub fn contains_self_call(self_name: String, e: Core) -> Bool {
+  e match {
+    CallFn(name:, args:, ..) -> {
+      name == self_name || List.any(args, |a| contains_self_call(self_name, a))
+    }
+    Prim(_, args)              -> List.any(args, |a| contains_self_call(self_name, a))
+    Apply(f, args)             -> contains_self_call(self_name, f) || List.any(args, |a| contains_self_call(self_name, a))
+    Make(_, args)              -> List.any(args, |a| contains_self_call(self_name, a))
+    Part(r, _)                 -> contains_self_call(self_name, r)
+    Let(_, a, b)               -> contains_self_call(self_name, a) || contains_self_call(self_name, b)
+    Seq(a, b)                  -> contains_self_call(self_name, a) || contains_self_call(self_name, b)
+    Branch(c, y, n)            -> contains_self_call(self_name, c) || contains_self_call(self_name, y) || contains_self_call(self_name, n)
+    Select(_, cases)           -> List.any(cases, |c| contains_self_call(self_name, c.body))
+    Compare(left:, right:, ..) -> contains_self_call(self_name, left) || contains_self_call(self_name, right)
+    ShowOf(_, a)               -> contains_self_call(self_name, a)
+    Join(parts)                -> List.any(parts, |a| contains_self_call(self_name, a))
+    Raise(a)                   -> contains_self_call(self_name, a)
+    _                          -> False
+  }
+}
+
+fn has_nontail_self_call(self_name: String, e: Core, is_tail: Bool) -> Bool {
+  e match {
+    CallFn(name:, args:, ..) -> {
+      (!is_tail && name == self_name) || List.any(args, |a| contains_self_call(self_name, a))
+    }
+    Prim(_, args)              -> List.any(args, |a| contains_self_call(self_name, a))
+    Apply(f, args)             -> contains_self_call(self_name, f) || List.any(args, |a| contains_self_call(self_name, a))
+    Make(_, args)              -> List.any(args, |a| contains_self_call(self_name, a))
+    Part(r, _)                 -> contains_self_call(self_name, r)
+    Let(_, a, b)               -> has_nontail_self_call(self_name, a, False) || has_nontail_self_call(self_name, b, is_tail)
+    Seq(a, b)                  -> has_nontail_self_call(self_name, a, False) || has_nontail_self_call(self_name, b, is_tail)
+    Branch(c, y, n) -> {
+      c_has = contains_self_call(self_name, c)
+      y_has = has_nontail_self_call(self_name, y, is_tail)
+      c_has || y_has || has_nontail_self_call(self_name, n, is_tail)
+    }
+    Select(_, cases)           -> List.any(cases, |c| has_nontail_self_call(self_name, c.body, is_tail))
+    Compare(left:, right:, ..) -> contains_self_call(self_name, left) || contains_self_call(self_name, right)
+    ShowOf(_, a)               -> contains_self_call(self_name, a)
+    Join(parts)                -> List.any(parts, |a| contains_self_call(self_name, a))
+    Raise(a)                   -> contains_self_call(self_name, a)
+    _                          -> False
+  }
+}
+
+# ---- ANF normalization of subexpressions containing self-calls ----
+
+fn max_local_in_pat(p: Pat, best: Int) -> Int {
+  p match {
+    Bound(id)       -> Int.max(best, id)
+    Tagged(_, args) -> List.fold(args, from: best, f: |acc, a| max_local_in_pat(a, acc))
+    _               -> best
+  }
+}
+
+fn max_local(e: Core, best: Int) -> Int {
+  e match {
+    Local(id)                  -> Int.max(best, id)
+    CallFn(args:, ..)          -> List.fold(args, from: best, f: |acc, a| max_local(a, acc))
+    Prim(_, args)              -> List.fold(args, from: best, f: |acc, a| max_local(a, acc))
+    Apply(f, args)             -> List.fold(args, from: max_local(f, best), f: |acc, a| max_local(a, acc))
+    Make(_, args)              -> List.fold(args, from: best, f: |acc, a| max_local(a, acc))
+    Part(r, _)                 -> max_local(r, best)
+    Let(id, a, b)              -> max_local(b, max_local(a, Int.max(best, id)))
+    Seq(a, b)                  -> max_local(b, max_local(a, best))
+    Branch(c, y, n)            -> max_local(n, max_local(y, max_local(c, best)))
+    Select(id, cases) -> List.fold(cases, from: Int.max(best, id), f: |acc, c| {
+      g_best = c.guard match {
+        Some(g) -> max_local(g, acc)
+        None    -> acc
+      }
+      max_local(c.body, max_local_in_pat(c.pattern, g_best))
+    })
+    Compare(left:, right:, ..) -> max_local(right, max_local(left, best))
+    ShowOf(_, a)               -> max_local(a, best)
+    Join(parts)                -> List.fold(parts, from: best, f: |acc, a| max_local(a, acc))
+    Raise(a)                   -> max_local(a, best)
+    _                          -> best
+  }
+}
+
+fn is_pure_atom(e: Core) -> Bool {
+  e match {
+    Num(_)      -> True
+    Str(_)      -> True
+    Local(_)    -> True
+    Make(_, []) -> True
+    _           -> False
+  }
+}
+
+## Lifts subexpressions of `args` up to the last one containing a self-call into `Let` bindings,
+## preserving left-to-right evaluation order.
+fn lift_args(
+  self_name: String,
+  args: List[Core],
+  next_id: Int,
+) -> (List[(Int, Core)], List[Core], Int) {
+  last_sc = loop find(rest: args, i: 0, best: -1) {
+    rest match {
+      [] -> best
+      [a, ..more] -> find(more, i + 1, if contains_self_call(self_name, a) { i } else { best })
+    }
+  }
+  if last_sc < 0 {
+    ([], args, next_id)
+  } else {
+    (binds_rev, new_args_rev, nid) = loop go(
+      rest: args,
+      i: 0,
+      binds: [],
+      out: [],
+      nid: next_id,
+    ) {
+      rest match {
+        [] -> (binds, out, nid)
+        [a, ..more] -> {
+          if i <= last_sc && !is_pure_atom(a) {
+            (na, nid2) = anf(self_name, a, nid)
+            id = nid2
+            go(more, i + 1, [(id, na), ..binds], [Local(id), ..out], nid2 + 1)
+          } else {
+            go(more, i + 1, binds, [a, ..out], nid)
+          }
+        }
+      }
+    }
+    (List.reverse(binds_rev), List.reverse(new_args_rev), nid)
+  }
+}
+
+fn wrap_lets(binds: List[(Int, Core)], body: Core) -> Core {
+  List.fold(List.reverse(binds), from: body, f: |acc, (id, rhs)| Let(id, rhs, acc))
+}
+
+## Normalizes `e` so self-calls never appear nested inside arguments/operands/conditions.
+fn anf(self_name: String, e: Core, next_id: Int) -> (Core, Int) {
+  if !contains_self_call(self_name, e) {
+    (e, next_id)
+  } else {
+    e match {
+      CallFn(name:, args:, can_fail:) -> {
+        (binds, new_args, nid) = lift_args(self_name, args, next_id)
+        (wrap_lets(binds, CallFn(name, new_args, can_fail)), nid)
+      }
+      Prim(op, args) -> {
+        (binds, new_args, nid) = lift_args(self_name, args, next_id)
+        (wrap_lets(binds, Prim(op, new_args)), nid)
+      }
+      Apply(f, args) -> {
+        (binds, new_all, nid) = lift_args(self_name, [f, ..args], next_id)
+        new_all match {
+          [nf, ..nargs] -> (wrap_lets(binds, Apply(nf, nargs)), nid)
+          []            -> (e, nid)
+        }
+      }
+      Make(shape, args) -> {
+        (binds, new_args, nid) = lift_args(self_name, args, next_id)
+        (wrap_lets(binds, Make(shape, new_args)), nid)
+      }
+      Part(r, idx) -> {
+        (nr, nid) = anf(self_name, r, next_id)
+        (Let(nid, nr, Part(Local(nid), idx)), nid + 1)
+      }
+      Let(id, a, b) -> {
+        (na, nid1) = anf(self_name, a, next_id)
+        (nb, nid2) = anf(self_name, b, nid1)
+        (Let(id, na, nb), nid2)
+      }
+      Seq(a, b) -> {
+        (na, nid1) = anf(self_name, a, next_id)
+        (nb, nid2) = anf(self_name, b, nid1)
+        (Seq(na, nb), nid2)
+      }
+      Branch(c, y, n) -> {
+        (ny, nid1) = anf(self_name, y, next_id)
+        (nn, nid2) = anf(self_name, n, nid1)
+        if contains_self_call(self_name, c) {
+          (nc, nid3) = anf(self_name, c, nid2)
+          (Let(nid3, nc, Branch(Local(nid3), ny, nn)), nid3 + 1)
+        } else {
+          (Branch(c, ny, nn), nid2)
+        }
+      }
+      Select(id, cases) -> {
+        (ncases_rev, nid) = List.fold(cases, from: ([], next_id), f: |(acc, nid), c| {
+          (nb, nid2) = anf(self_name, c.body, nid)
+          ([Case(c.pattern, c.guard, nb), ..acc], nid2)
+        })
+        (Select(id, List.reverse(ncases_rev)), nid)
+      }
+      Compare(op:, ty:, left:, right:) -> {
+        (binds, new_args, nid) = lift_args(self_name, [left, right], next_id)
+        new_args match {
+          [nl, nr] -> (wrap_lets(binds, Compare(op, ty, nl, nr)), nid)
+          _        -> (e, nid)
+        }
+      }
+      ShowOf(ty, a) -> {
+        (na, nid) = anf(self_name, a, next_id)
+        (Let(nid, na, ShowOf(ty, Local(nid))), nid + 1)
+      }
+      Join(parts) -> {
+        (binds, new_parts, nid) = lift_args(self_name, parts, next_id)
+        (wrap_lets(binds, Join(new_parts)), nid)
+      }
+      Raise(a) -> {
+        (na, nid) = anf(self_name, a, next_id)
+        (Let(nid, na, Raise(Local(nid))), nid + 1)
+      }
+      _ -> (e, next_id)
+    }
+  }
+}
+
+# ---- State-machine builder ----
+
+enum Cont {
+  CReturn
+  CBind(id: Int, rest: Core, next: Cont)
+  CSeq(rest: Core, next: Cont)
+  CGoto(assign_id: Int, target: Int, live: Table[Int, Bool])
+}
+
+type Builder(
+  self_name: String,
+  next_state: Int,
+  states: List[SmState],
+  all_locals: Table[Int, Bool],
+)
+
+fn add_local(b: Builder, id: Int) -> Builder {
+  if id < 0 { b } else { Builder(all_locals: Table.set(b.all_locals, id, True), ..b) }
+}
+
+fn add_pat_locals(b: Builder, p: Pat) -> Builder {
+  p match {
+    Bound(id)       -> add_local(b, id)
+    Tagged(_, args) -> List.fold(args, from: b, f: add_pat_locals)
+    _               -> b
+  }
+}
+
+fn add_pat_scope(scope: Table[Int, Bool], p: Pat) -> Table[Int, Bool] {
+  p match {
+    Bound(id)       -> Table.set(scope, id, True)
+    Tagged(_, args) -> List.fold(args, from: scope, f: add_pat_scope)
+    _               -> scope
+  }
+}
+
+fn core_uses(e: Core, acc: Table[Int, Bool]) -> Table[Int, Bool] {
+  e match {
+    Local(id)                  -> Table.set(acc, id, True)
+    CallFn(args:, ..)          -> List.fold(args, from: acc, f: |a, x| core_uses(x, a))
+    Prim(_, args)              -> List.fold(args, from: acc, f: |a, x| core_uses(x, a))
+    Apply(f, args)             -> List.fold(args, from: core_uses(f, acc), f: |a, x| core_uses(x, a))
+    Make(_, args)              -> List.fold(args, from: acc, f: |a, x| core_uses(x, a))
+    Part(r, _)                 -> core_uses(r, acc)
+    Let(_, a, b)               -> core_uses(b, core_uses(a, acc))
+    Seq(a, b)                  -> core_uses(b, core_uses(a, acc))
+    Branch(c, y, n)            -> core_uses(n, core_uses(y, core_uses(c, acc)))
+    Select(id, cases) -> List.fold(cases, from: Table.set(acc, id, True), f: |a, c| {
+      g = c.guard match {
+        Some(ge) -> core_uses(ge, a)
+        None     -> a
+      }
+      core_uses(c.body, g)
+    })
+    Compare(left:, right:, ..) -> core_uses(right, core_uses(left, acc))
+    ShowOf(_, a)               -> core_uses(a, acc)
+    Join(parts)                -> List.fold(parts, from: acc, f: |a, x| core_uses(x, a))
+    Raise(a)                   -> core_uses(a, acc)
+    _                          -> acc
+  }
+}
+
+fn cont_uses(k: Cont, acc: Table[Int, Bool]) -> Table[Int, Bool] {
+  k match {
+    CReturn              -> acc
+    CBind(_, rest, next) -> cont_uses(next, core_uses(rest, acc))
+    CSeq(rest, next)     -> cont_uses(next, core_uses(rest, acc))
+    CGoto(_, _, live)    -> List.fold(Table.keys(live), from: acc, f: |a, id| Table.set(a, id, True))
+  }
+}
+
+fn live_to_save(scope: Table[Int, Bool], k: Cont, exclude: Int) -> List[Int] {
+  needed = cont_uses(k, Table.empty())
+  List.filter(Table.keys(scope), |id| id != exclude && Option.is_some(Table.at(needed, id)))
+}
+
+fn finish_val(val: Core, k: Cont, scope: Table[Int, Bool], b: Builder) -> (SmNode, Builder) {
+  k match {
+    CReturn -> (SmReturn(val), b)
+    CBind(id, rest, next) -> {
+      b2 = add_local(b, id)
+      (n, b3) = lower(rest, next, Table.set(scope, id, True), b2)
+      (SmLet(id, val, n), b3)
+    }
+    CSeq(rest, next) -> {
+      (n, b2) = lower(rest, next, scope, b)
+      (SmSeq(val, n), b2)
+    }
+    CGoto(assign_id, target, _) -> (SmGoto(assign_id, val, target), b)
+  }
+}
+
+fn make_join(k: Cont, scope: Table[Int, Bool], b: Builder) -> (Cont, Builder) {
+  k match {
+    CReturn           -> (CReturn, b)
+    CGoto(..)         -> (k, b)
+    CBind(id, rest, next) -> {
+      join_id = b.next_state
+      b1 = add_local(Builder(next_state: join_id + 1, ..b), id)
+      (body, b2) = lower(rest, next, Table.set(scope, id, True), b1)
+      live = cont_uses(k, Table.empty())
+      st = SmState(join_id, [], -1, body)
+      (CGoto(id, join_id, live), Builder(states: [st, ..b2.states], ..b2))
+    }
+    CSeq(rest, next) -> {
+      join_id = b.next_state
+      b1 = Builder(next_state: join_id + 1, ..b)
+      (body, b2) = lower(rest, next, scope, b1)
+      live = cont_uses(k, Table.empty())
+      st = SmState(join_id, [], -1, body)
+      (CGoto(-1, join_id, live), Builder(states: [st, ..b2.states], ..b2))
+    }
+  }
+}
+
+fn lower(e: Core, k: Cont, scope: Table[Int, Bool], b: Builder) -> (SmNode, Builder) {
+  if !contains_self_call(b.self_name, e) {
+    finish_val(e, k, scope, b)
+  } else {
+    e match {
+      CallFn(name:, args:, ..) where name == b.self_name -> k match {
+        CReturn -> (SmTailCall(args), b)
+        _ -> {
+          (res_id, rest_cont, b1) = k match {
+            CBind(id, rest, next) -> (id, CSeq(rest, next), add_local(b, id))
+            CSeq(rest, next)      -> (-1, CSeq(rest, next), b)
+            CGoto(aid, tgt, live) -> {
+              (aid, CGoto(-1, tgt, live), add_local(b, aid))
+            }
+            CReturn -> (-1, CReturn, b)
+          }
+          resume_id = b1.next_state
+          b2 = Builder(next_state: resume_id + 1, ..b1)
+          save = live_to_save(scope, k, res_id)
+          next_scope = if res_id >= 0 { Table.set(scope, res_id, True) } else { scope }
+          (resume_body, b3) = rest_cont match {
+            CSeq(rest, next) -> lower(rest, next, next_scope, b2)
+            CGoto(_, tgt, _) -> (SmGoto(-1, Num(0), tgt), b2)
+            _                -> (SmReturn(Local(res_id)), b2)
+          }
+          st = SmState(resume_id, save, res_id, resume_body)
+          (SmCall(args, save, resume_id), Builder(states: [st, ..b3.states], ..b3))
+        }
+      }
+      Let(id, a, body) -> lower(a, CBind(id, body, k), scope, b)
+      Seq(a, body)     -> lower(a, CSeq(body, k), scope, b)
+      Branch(c, y, n) -> {
+        (arm_k, b1) = make_join(k, scope, b)
+        (ny, b2) = lower(y, arm_k, scope, b1)
+        (nn, b3) = lower(n, arm_k, scope, b2)
+        (SmBranch(c, ny, nn), b3)
+      }
+      Select(id, cases) -> {
+        (arm_k, b1) = make_join(k, scope, b)
+        (ncases_rev, b2) = List.fold(cases, from: ([], b1), f: |(acc, bd), c| {
+          bd1 = add_pat_locals(bd, c.pattern)
+          cscope = add_pat_scope(scope, c.pattern)
+          (nb, bd2) = lower(c.body, arm_k, cscope, bd1)
+          ([SmCase(c.pattern, c.guard, nb), ..acc], bd2)
+        })
+        (SmSelect(id, List.reverse(ncases_rev)), b2)
+      }
+      _ -> finish_val(e, k, scope, b)
+    }
+  }
+}
+
+pub fn compile_sm(f: CoreFn) -> SmFn {
+  init_max = List.fold(f.params, from: 0, f: Int.max)
+  next_id = max_local(f.body, init_max) + 1
+  (norm_body, _) = anf(f.name, f.body, next_id)
+  init_scope = List.fold(f.params, from: Table.empty(), f: |t, id| Table.set(t, id, True))
+  b0 = Builder(f.name, 1, [], init_scope)
+  (entry_node, b1) = lower(norm_body, CReturn, init_scope, b0)
+  entry_state = SmState(0, [], -1, entry_node)
+  all_states = List.sort_by([entry_state, ..b1.states], |a, c| Ord.compare(a.id, c.id))
+  SmFn(f.name, f.params, List.sort(Table.keys(b1.all_locals)), all_states)
+}
