@@ -1,0 +1,398 @@
+import Ir2Pipeline
+import Ir2Layout
+import Ir2Materialize
+import Ir2ResourceVerify
+import Ir2Simd
+import Ir2Machine
+import Target
+import IrFastPath
+import Core
+import Table
+import IrFacts
+import IrMeta
+import Ir2Arena
+import Ir2Types
+import Ir2CoreLower
+import Ir2Cfg
+import Ir2Facts
+import Ir2Effects
+import Ir2Handlers
+import Ir2RcFrame
+import Ir2Flatten
+import Ir2Flatten.{Keys, BindId, RegionId, BlockId, LoweredOpId, Edge, Mapping, Graph}
+import Ir2C11Outline
+import Ir2Facts.{Backend, BackendC11, DirectAsm, Wasm, Js, Request, Proof, Version, Table, FuncFactCounters}
+
+pub type Evidence(source: Core.Program, meta: IrMeta.ProgramMeta, request: Request, proofs: List[Proof], claim: Option[IrFacts.DenseClaim])
+pub type Options(target: Backend, emit_facts: Bool, remarks: Bool, budget: Int)
+pub type Result(params: List[Int], expr: Ir2CoreLower.Expr, ids: List[Int], remaining: Int, facts: Table, phase: Ir2Types.Phase, log: List[IrMeta.OptRemark], outline: Option[Ir2C11Outline.MachineOutline], machine: Option[Ir2Machine.Machine])
+pub type Observation(value: Int, output: List[String], exit: String, releases: List[Int])
+  derive Eq
+
+pub fn differential(old: Observation, new: Observation) -> Bool {
+  old == new
+}
+
+pub fn invariant(a: Result, b: Result) -> Bool {
+  a.expr == b.expr && a.ids == b.ids && a.remaining == b.remaining && a.facts.counters == b.facts.counters && List.map(a.facts.facts, |f| f.site) == List.map(b.facts.facts, |f| f.site) && a.phase == b.phase && Option.map(a.outline, |m| m.graph) == Option.map(b.outline, |m| m.graph)
+}
+
+fn empty() -> Table {
+  Table([], [], [], [], [], [], FuncFactCounters(0, 0, 0, 0))
+}
+
+fn point(q: Request) -> Ir2Facts.AdoptionPoint {
+  (q.backend, q.op) match {
+    (Js, _) -> Ir2Facts.JsExit
+    (BackendC11, Ir2Facts.DenseLoopKernel(_)) -> Ir2Facts.MachineOutline
+    _ -> Ir2Facts.ResourcePreFreeze
+  }
+}
+
+fn matches_source(f: Core.CoreFn, e: Evidence) -> Bool {
+  Table.get(e.source.functions, f.name) match {
+    Some(original) -> original.params == f.params && original.body == f.body && original.can_fail == f.can_fail
+    None -> False
+  }
+}
+
+fn kinds_for(f: Core.CoreFn, e: Evidence, old: IrFacts.FactTable) -> List[IrFastPath.FactKind] {
+  q = e.request
+  (q.op, e.claim, f.body) match {
+    (Ir2Facts.DenseLoopKernel(_), Some(c), Core.Prim(_, args)) where c.owner == f.name && !c.is_const && c.target == Target.MacOsArm64 && IrFacts.dense_args(c) == Some(args) -> {
+      t = IrFacts.consume_dense(old, c)
+      if Ir2CoreLower.dense_claim(t, c) == Some(q.op) && IrFacts.consistent(t, True) {
+        IrFastPath.required_facts(IrFacts.dense_op(c.kind), c.target)
+      } else { [] }
+    }
+    (Ir2Facts.BytesConcatN, None, _) -> IrFastPath.required_facts(IrFastPath.BytesConcatN, Target.MacOsArm64)
+    (Ir2Facts.StringConcatN, None, _) -> IrFastPath.required_facts(IrFastPath.StringConcatN, Target.MacOsArm64)
+    (Ir2Facts.BulkScan, None, _) -> IrFastPath.required_facts(IrFastPath.BulkScan, Target.MacOsArm64)
+    _ -> []
+  }
+}
+
+fn replay(f: Core.CoreFn, e: Evidence, old: IrFacts.FactTable) -> List[Proof] {
+  q = e.request
+  kinds = kinds_for(f, e, old)
+  verdict = IrMeta.plans_of(e.meta, f.name) match {
+    [p] -> IrFacts.verdict(e.source, old, p.contract)
+    _ -> IrFacts.Refuted
+  }
+  rows = List.map(kinds, |k| Ir2CoreLower.bridge_proof(q, k, verdict))
+  if Ir2Facts.complete(q, e.proofs) && List.all(e.proofs, |p| List.any(rows, |r| p.need == r.need)) { rows } else { [] }
+}
+
+fn collect(f: Core.CoreFn, x: Ir2CoreLower.Expr, o: Options, e: Evidence) -> Table {
+  q = e.request
+  (x, IrMeta.plans_of(e.meta, f.name)) match {
+    (Ir2CoreLower.Buffer(op, _, _), [p]) where op == q.op && o.target == q.backend && matches_source(f, e) && Ir2CoreLower.fits(x, q) -> {
+      old = IrFacts.harvest(e.source, e.meta)
+      at = point(q)
+      proofs = replay(f, e, old)
+      plan = Ir2CoreLower.handoff(e.source, old, p, q, proofs, at)
+      if plan == Ir2Facts.Adopted(at) {
+        v = Version(f.name, IrFacts.version(old, f.name))
+        row = Ir2Facts.Fact(1, f.name, [], [v], "Core")
+        used = Ir2Facts.Lowered(1, [v], q, at, proofs)
+        Ir2Facts.recounted(Table([Ir2Facts.Edge(f.name, 1, v.number)], [v], [row], [], [Ir2Facts.Planned(1, plan)], [used], empty().counters))
+      } else { empty() }
+    }
+    _ -> empty()
+  }
+}
+
+fn keys(i: Int) -> Keys {
+  Keys(BindId(i), RegionId(1), BlockId(10 + i), LoweredOpId(20 + i))
+}
+
+fn flatten(bs: List[Ir2Cfg.BlockRow], facts: Table) -> Graph {
+  count = List.fold(facts.lowered, from: 0, f: |n, l| n + List.length(l.proofs))
+  fs = List.map(List.range(1, count + 1), |i| Ir2Flatten.Fact(i, keys(1), [Ir2Flatten.Version(keys(1), 0)], [], True))
+  edges = List.filter_map(List.enumerate(bs), |(j, b)| b.term match {
+    Ir2Cfg.Invoke(_, Some(n), u, c) -> {
+      i = j + 1
+      (reason, dest) = c match {
+        Ir2Cfg.Normal(_) -> (Ir2RcFrame.Normal, n)
+        _ -> (Ir2RcFrame.Other(i), u.dest)
+      }
+      Some(Edge(i, keys(i), True, reason, BlockId(dest + 1), [], List.length(bs), "ensure", 1, i, i == 1 && count > 0))
+    }
+    _ -> None
+  })
+  vs = List.map(edges, |e| Ir2Flatten.Version(e.ids, 0))
+  g = Graph(None, 0, edges, Ir2Flatten.indexed(edges, fs, [], vs), Some(Ir2Flatten.rebuild(0, Ir2Flatten.cfg(edges, None))))
+  g
+}
+
+pub fn target_verify(t: Backend, facts: Table) -> Bool {
+  Ir2Facts.audit(facts) && List.all(facts.lowered, |r| r.request.backend == t && Ir2Facts.accepts(facts, r) && r.point == point(r.request))
+}
+
+pub fn asm_verify(t: Table) -> Bool {
+  target_verify(DirectAsm, t) && List.all(t.lowered, |r| r.point == Ir2Facts.ResourcePreFreeze || Ir2Facts.late_point(r.request, r.point))
+}
+
+pub fn wasm_verify(t: Table) -> Bool {
+  target_verify(Wasm, t) && List.all(t.lowered, |r| r.point == Ir2Facts.ResourcePreFreeze)
+}
+
+fn final_verify(t: Backend, facts: Table) -> Bool {
+  t match {
+    DirectAsm -> asm_verify(facts)
+    Wasm -> wasm_verify(facts)
+    BackendC11 -> target_verify(t, facts)
+    Js -> False
+  }
+}
+
+pub fn resources(nodes: List[Ir2RcFrame.Node], state: Ir2Handlers.LinearClosure, exit: Ir2Handlers.SetupExit) -> Bool {
+  Option.is_some(Ir2RcFrame.freeze(nodes)) && Option.is_some(Ir2Handlers.consume(state, exit))
+}
+
+fn successors(b: Ir2Cfg.BlockRow) -> List[Int] {
+  b.term match {
+    Ir2Cfg.Invoke(_, Some(n), u, _) -> [n, u.dest]
+    Ir2Cfg.Dispatch(_, _, n, u) -> [n, u.dest]
+    Ir2Cfg.Cleanup(_, _, u) -> [u.dest]
+    _ -> []
+  }
+}
+
+fn ordered(bs: List[Ir2Cfg.BlockRow]) -> Bool {
+  rows = List.map(List.enumerate(bs), |(i, b)| Ir2Flatten.Scc(i, successors(b)))
+  leaves = List.filter(rows, |r| List.is_empty(r.callees))
+  rest = List.reverse(List.filter(rows, |r| !List.is_empty(r.callees)))
+  Option.is_some(Ir2Flatten.mach(List.append(leaves, rest), []))
+}
+
+fn ready(r: Result, bs: List[Ir2Cfg.BlockRow]) -> Bool {
+  exit = Ir2Cfg.run(bs) match {
+    Ir2Cfg.Done(Ir2Cfg.Normal(_)) -> Ir2Handlers.ReachedProvide
+    Ir2Cfg.Done(Ir2Cfg.Fail(_, _)) -> Ir2Handlers.SetupFailed
+    _ -> Ir2Handlers.SetupDefected
+  }
+  owned = r.expr match {
+    Ir2CoreLower.Buffer(Ir2Facts.BulkScan, _, _) -> False
+    Ir2CoreLower.Buffer(_, _, _) -> True
+    _ -> False
+  }
+  nodes = List.map(List.enumerate(bs), |(i, b)| {
+    escapes = owned && List.is_empty(successors(b)) && !Ir2Cfg.pad(b)
+    Ir2RcFrame.Node(i, successors(b), Ir2RcFrame.Need(escapes, False, False, False, escapes))
+  })
+  resources(nodes, Ir2Handlers.Fresh, exit) && ordered(bs)
+}
+
+fn element(a: Ir2Facts.BufferRange) -> Ir2Layout.FullTypeLayout {
+  if a.stride == 1 { Ir2Layout.scalar("Byte", Ir2Arena.ByteSlot) } else { Ir2Layout.scalar("Int", Ir2Arena.IntSlot) }
+}
+
+fn storage(a: Ir2Facts.BufferRange, id: Int) -> Ir2Materialize.Storage {
+  index = if a.stride > 0 { a.offset / a.stride } else { 0 }
+  at = Ir2Effects.Site(id + 1, [id], 1, Some(0))
+  token = Ir2Effects.issue(Ir2Effects.GuardNormal, Ir2Facts.range_ok(a), id, a.alloc, Ir2Effects.InBounds(index), at)
+  physical = Ir2Facts.Layout(a.alloc, a.alloc, a.cap, a.stride, a.alignment, a.repr, a.mode)
+  Ir2Materialize.Storage(element(a), Ir2Facts.PendingBufferRange(a.alloc, a.count, index, id), physical, token, at)
+}
+
+fn material(r: Result) -> Option[Ir2Materialize.Program] {
+  ops = List.filter(r.facts.lowered, |l| l.point == Ir2Facts.ResourcePreFreeze)
+  pending = Table(plans: List.map(ops, |l| Ir2Facts.Planned(l.site, Ir2Facts.PendingRepr)), lowered: [], ..r.facts)
+  cs = List.map(ops, |l| {
+    i = l.request.inputs
+    loop_body = Ir2RcFrame.Loop(r.ids, [i.src.alloc], [i.dst.alloc], [Ir2RcFrame.Normal], if i.body.effects == 0 { [] } else { [i.body.effects] }, if l.request.output == Ir2Facts.Existing { 0 } else { 1 })
+    contract = Ir2Materialize.Contract(loop_body, [], [], [i.dst.alloc])
+    Ir2Materialize.Candidate(l, storage(i.src, l.site), storage(i.dst, l.site), contract)
+  })
+  Ir2Materialize.materialize(Table(counters: Ir2Facts.recount(pending), ..pending), cs)
+}
+
+fn resource_rows(r: Result, bs: List[Ir2Cfg.BlockRow]) -> Ir2ResourceVerify.Resources {
+  nodes = List.map(r.ids, |i| Ir2RcFrame.Node(i, [], Ir2RcFrame.Need(False, False, False, False, False)))
+  uses = List.map(r.ids, |i| Ir2ResourceVerify.Operand(0, i, True))
+  cap = Ir2RcFrame.Capture(Ir2RcFrame.CallerBorrow, False)
+  env = Ir2RcFrame.Object(1, [], True, 0, 0, List.length(nodes))
+  paths = List.map([Ir2RcFrame.Normal, Ir2RcFrame.Other(1)], |e| Ir2RcFrame.Path(e, 0, Ir2RcFrame.Bill(0, 0, 0, 0)))
+  frame = Ir2ResourceVerify.Frame(False, False, [], [], None, [])
+  blocks = List.map(List.enumerate(bs), |(i, b)| {
+    next = b.term match {
+      Ir2Cfg.Invoke(_, Some(k), u, _) -> [k, u.dest]
+      Ir2Cfg.Cleanup(_, _, u) -> [u.dest]
+      Ir2Cfg.Dispatch(_, _, k, u) -> [k, u.dest]
+      _ -> []
+    }
+    Ir2ResourceVerify.Block(i, if i == 0 { r.ids } else { [] }, [], next, b.term match {
+      Ir2Cfg.Return -> [Ir2RcFrame.Normal]
+      Ir2Cfg.Propagate -> [Ir2RcFrame.Other(1)]
+      _ -> []
+    }, [])
+  })
+  Ir2ResourceVerify.Resources(nodes, [], uses, [], cap, env, paths, frame, [], blocks)
+}
+
+fn checked(r: Result, bs: List[Ir2Cfg.BlockRow]) -> Option[Result] {
+  base = resource_rows(r, bs)
+  material(r) match {
+    None -> None
+    Some(p) -> {
+      fs = List.filter_map(p.code, |instruction| {
+        b = instruction match {
+          Ir2Materialize.Loop(_, _, contract) -> contract.body
+          Ir2Materialize.Scalar(_, contract) -> contract.body
+        }
+        if b.fresh == 1 { Some(Ir2ResourceVerify.Cleanup(Ir2ResourceVerify.AllocFail(b.owners), List.reverse(b.owners))) } else { None }
+      })
+      res = Ir2ResourceVerify.Resources(failures: fs, ..base)
+      layouts = List.fold(p.evidence, from: [result_layout(r.expr)], f: |ls, c| [c.src.element, c.dst.element, ..ls])
+      Ir2ResourceVerify.freeze(res, p.code) match {
+        Some(sig) where Ir2ResourceVerify.verify(p, sig, res, layouts) -> {
+          late = List.any(r.facts.lowered, |l| l.point == Ir2Facts.MachineOutline)
+          Some(Result(facts: if late { r.facts } else { p.table }, ..r))
+        }
+        _ -> None
+      }
+    }
+  }
+}
+
+fn result_layout(x: Ir2CoreLower.Expr) -> Ir2Layout.FullTypeLayout {
+  result_type(x) match {
+    Ir2Types.Con("String.String", _) -> Ir2Layout.sso()
+    Ir2Types.Con("Int.Int", _) -> Ir2Layout.scalar("Int", Ir2Arena.IntSlot)
+    Ir2Types.Con("Bool.Bool", _) -> Ir2Layout.scalar("Bool", Ir2Arena.ByteSlot)
+    _ -> Ir2Layout.scalar("Buffer", Ir2Arena.BoxSlot)
+  }
+}
+
+fn spec(o: Options) -> Ir2Simd.TargetSpec {
+  isa = o.target match {
+    DirectAsm -> Ir2Simd.Neon
+    Wasm -> Ir2Simd.WasmSimd128
+    _ -> Ir2Simd.NativeC11
+  }
+  Ir2Simd.TargetSpec(isa, o.target != BackendC11, o.emit_facts)
+}
+
+fn vector(t: Ir2Simd.TargetSpec, g: Graph, facts: Table) -> Option[Ir2Simd.CoreSimd] {
+  facts.lowered match {
+    [l] -> {
+      q = l.request
+      a = q.inputs.src
+      origin = if q.op == Ir2Facts.BulkScan { Ir2Simd.FastPathPlan(True) } else { Ir2Simd.SourceLoop }
+      elem = if a.stride == 1 { Ir2Simd.ByteElem } else { Ir2Simd.WordElem }
+      ps = List.map(l.proofs, |p| Ir2Simd.Replay(p.request, p.need, p.replay))
+      ids = List.map(g.table.facts, |f| f.id)
+      Ir2Simd.lower(t, g, Ir2Simd.LoopSite(keys(1), origin, elem, q, ps, ids, 1, False, 0, a.count))
+    }
+    _ -> None
+  }
+}
+
+fn publish(g: Graph, r: Result, o: Options, c: Ir2CoreLower.Code, ft: Ir2Types.FuncTable, sig: Ir2Types.Signature) -> Option[Result] {
+  bs = c.rows
+  t = spec(o)
+  code = if o.target == BackendC11 { None } else { vector(t, g, r.facts) }
+  accesses = List.map(List.filter(g.table.dep_ver, |v| v.dep == keys(1) && g.table.facts != []), |v| Ir2Machine.Access(v, Ir2Flatten.Lifetime(1, Ir2Flatten.Borrow, 0, List.length(bs), True), 0))
+  ms = List.map(g.edges, |e| Mapping(e.ids, keys(e.instance_id + 2), False))
+  tx = Ir2Machine.Transaction(t, ms, [], [], False, True, ft, 0)
+  Ir2Machine.run(Ir2Machine.Resource(g, code, accesses, sig), tx) match {
+    Ir2Machine.Published(m) where Ir2Flatten.mach([Ir2Flatten.Scc(1, [])], []) == Some([1]) && final_verify(o.target, r.facts) -> {
+      out = Ir2C11Outline.MachineOutline(r.params, r.expr, bs, c.entry, c.recovery, m.root, r.facts)
+      Some(Result(phase: ft.phase, machine: Some(m), outline: if o.target == BackendC11 { Some(out) } else { None }, ..r))
+    }
+    _ -> None
+  }
+}
+
+fn stage_two(bs: List[Ir2Cfg.BlockRow], facts: Table) -> Option[Graph] {
+  g = flatten(bs, facts)
+  ms = List.map(g.edges, |e| Mapping(e.ids, e.ids, False))
+  frame = Ir2Flatten.FrameCheck(False, False, [], [], None, [])
+  next = Ir2Pipeline.bracket(g, Ir2Handlers.Fresh, ms, [], False, True, frame)
+  sync = List.all(facts.lowered, |l| l.request.inputs.body.suspension == 0)
+  if sync && next != g { Some(next) } else { None }
+}
+
+fn machine(r: Result, o: Options, c: Ir2CoreLower.Code, ft: Ir2Types.FuncTable) -> Option[Result] {
+  bs = c.rows
+  if !ready(r, bs) { None } else { stage_two(bs, r.facts) match {
+    None -> None
+    Some(g) -> (checked(r, bs), Ir2Types.freeze(ft), ft.rows) match {
+      (Some(next), Some(m), [sig]) -> {
+        root = if next.facts.counters == r.facts.counters { Some(g) } else { stage_two(bs, next.facts) }
+        Option.and_then(root, |v| publish(v, next, o, c, m, sig))
+      }
+      _ -> None
+    }
+  }
+} }
+
+fn result_type(x: Ir2CoreLower.Expr) -> Ir2Types.Ty {
+  x match {
+    Ir2CoreLower.Text(_) -> Ir2Types.Con("String.String", [])
+    Ir2CoreLower.Buffer(Ir2Facts.StringConcatN, _, _) -> Ir2Types.Con("String.String", [])
+    Ir2CoreLower.Buffer(Ir2Facts.BytesConcatN, _, _) -> Ir2Types.Con("Std.Bytes.Bytes", [])
+    Ir2CoreLower.Buffer(Ir2Facts.BulkScan, _, _) -> Ir2Types.Con("Int.Int", [])
+    Ir2CoreLower.Buffer(Ir2Facts.BulkByteCompare, _, _) -> Ir2Types.Con("Bool.Bool", [])
+    Ir2CoreLower.Buffer(_, _, _) -> Ir2Types.Con("Std.Array.Array", [Ir2Types.Con("Int.Int", [])])
+    _ -> Ir2Types.Con("Int.Int", [])
+  }
+}
+
+fn value_table(f: Core.CoreFn, x: Ir2CoreLower.Expr) -> Option[Ir2Types.FuncTable] {
+  Ir2Types.intern(Ir2Types.TypeTable([]), result_type(x)) match {
+    None -> None
+    Some((_, id)) -> Ir2Arena.alloc(Ir2Arena.SegmentedArena(1, 0, 0, []), id) match {
+      Some((a, h)) where Ir2Arena.lookup(a, h) == Some(id) -> {
+        sig = Ir2Types.Signature(List.map(f.params, |_| id), [id])
+        Ir2Types.freeze(Ir2Types.FuncTable([sig], Ir2Types.Building))
+      }
+      _ -> None
+    }
+  }
+}
+
+pub fn value_verify(bs: List[Ir2Cfg.BlockRow]) -> Bool {
+  rows = List.filter_map(List.enumerate(bs), |(i, block)| block.term match {
+    Ir2Cfg.Invoke(_, _, u, _) -> Some(Ir2Cfg.EdgeRow(Ir2Arena.BindId(i), Ir2Arena.BlockId(u.dest), u.unwind_args))
+    _ -> None
+  })
+  !List.is_empty(rows) && Ir2Cfg.verify(bs) && Ir2Cfg.valid_edges(Ir2Cfg.UnwindEdgeTable(rows, List.map(rows, |row| row.site), List.length(bs)))
+}
+
+pub fn run(f: Core.CoreFn, o: Options, evidence: Option[Evidence]) -> Option[Result] {
+  count = Core.size_up_to(f.body, Option.or(Int.checked_add(o.budget, 1), o.budget))
+  if o.budget < 1 || count > o.budget || !Ir2RcFrame.distinct(f.params) || List.any(f.params, |i| i < 0) { None } else { prepare(f, o, evidence, count) }
+}
+
+fn prepare(f: Core.CoreFn, o: Options, evidence: Option[Evidence], count: Int) -> Option[Result] {
+  x = Ir2CoreLower.lower(f.body)
+  Option.and_then(Ir2CoreLower.code(x), |c| finish(f, o, evidence, count, x, c))
+}
+
+fn finish(f: Core.CoreFn, o: Options, evidence: Option[Evidence], count: Int, x: Ir2CoreLower.Expr, c: Ir2CoreLower.Code) -> Option[Result] {
+  bs = c.rows
+  if !Ir2CoreLower.bound(x, f.params) || !value_verify(bs) { None } else {
+    facts = if o.emit_facts { Option.or(Option.map(evidence, |e| collect(f, x, o, e)), empty()) } else { empty() }
+    log = if o.remarks { Option.or(Option.map(evidence, |e| IrMeta.plan_remarks(e.meta)), []) } else { [] }
+    value_table(f, x) match {
+      Some(ft) where Ir2Facts.audit(facts) -> {
+        r = Result(f.params, x, List.range(1, count + 1), o.budget - count, facts, ft.phase, log, None, None)
+        route(r, o, c, ft)
+      }
+      _ -> None
+    }
+  }
+}
+
+fn route(r: Result, o: Options, c: Ir2CoreLower.Code, ft: Ir2Types.FuncTable) -> Option[Result] {
+  if o.target == Js {
+    if target_verify(Js, r.facts) { Some(r) } else { None }
+  } else {
+    Ir2Types.freeze(ft) match {
+      Some(resources) -> machine(r, o, c, resources)
+      None -> None
+    }
+  }
+}

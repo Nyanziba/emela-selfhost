@@ -1,0 +1,129 @@
+import Ir2Arena
+import Ir2Layout
+import Ir2Effects
+import Ir2RcFrame
+import Ir2Facts
+import Ir2Facts.{Table, Planned, PendingRepr, Adopted, ResourcePreFreeze, Downgraded, Lowered, ReprReady, ResourceVerifier, BulkFill, BulkCopy, BulkByteCompare, BulkScan, Tombstone, FuncFactCounters}
+
+pub type Storage(element: Ir2Layout.FullTypeLayout, pending: Ir2Facts.PendingBufferRange, physical: Ir2Facts.Layout,
+  guard: Option[Ir2Effects.GuardToken], at: Ir2Effects.Site)
+
+pub type Contract(body: Ir2RcFrame.Loop, short_circuit: List[Int], cleanup: List[Int], result: List[Int])
+  derive Eq
+pub type Candidate(op: Lowered, src: Storage, dst: Storage, scalar: Contract)
+pub enum Instruction {
+  Loop(Int, Ir2Facts.Op, Contract)
+  Scalar(Int, Contract)
+}
+  derive Eq
+pub type Program(table: Table, code: List[Instruction], evidence: List[Candidate])
+
+pub fn invariant(before: Contract, after: Contract) -> Bool {
+  Ir2RcFrame.downgrade(True, True, before.body, after.body) && before == after
+}
+
+pub fn ready(s: Storage, expected: Ir2Facts.BufferRange) -> Bool {
+  x = s.element
+  r = s.physical
+  r.alloc >= 0 && r.repr == Ir2Layout.repr_code(x.repr_id) && r.alignment >= x.align && Ir2Layout.array_bytes(x, r.stride, s.pending.count) == Some(expected.bytes) && Ir2Facts.materialize(s.pending, r, s.guard, s.at) == Some(expected) && Ir2Facts.verifies(ResourceVerifier, ReprReady(expected), Adopted(ResourcePreFreeze), Ir2Effects.Proved)
+}
+
+fn disjoint(a: Ir2Facts.BufferRange, b: Ir2Facts.BufferRange) -> Bool {
+  a.alloc != b.alloc || a.bytes == 0 || b.bytes == 0 || a.offset + a.bytes <= b.offset || b.offset + b.bytes <= a.offset
+}
+
+fn bytes(a: Ir2Layout.FullTypeLayout, b: Ir2Layout.FullTypeLayout) -> Bool {
+  a == b && a == Ir2Layout.scalar("Byte", Ir2Arena.ByteSlot) && !a.has_rc
+}
+
+fn contract_ok(c: Candidate) -> Bool {
+  q = c.op.request
+  s = q.inputs.body
+  b = c.scalar.body
+  fresh = if q.output == Ir2Facts.Existing { 0 } else { 1 }
+  !s.allocates && !s.fresh && s.suspension == 0 && s.exits == Ir2Effects.NORMAL && b.exits == [Ir2RcFrame.Normal] && b.fresh == fresh && b.effects == (if s.effects == 0 { [] } else { [s.effects] })
+}
+
+fn properties(c: Candidate) -> Bool {
+  a = c.src.element
+  b = c.dst.element
+  q = c.op.request
+  i = q.inputs
+  (q.output == Ir2Facts.Existing || i.src.alloc != i.dst.alloc) && (q.op match {
+    BulkByteCompare -> a == b && Ir2Layout.byte_eq(a)
+    BulkScan -> Ir2Layout.byte_eq(a)
+    BulkFill -> b.size > 0 && !b.has_rc && !b.has_inactive_payload
+    BulkCopy -> a == b && !a.has_rc && (q.backend != Ir2Facts.BackendC11 || disjoint(i.src, i.dst))
+    Ir2Facts.DenseLoopKernel(Ir2Facts.IndependentMap) -> disjoint(i.src, i.dst)
+    Ir2Facts.BytesConcatN -> bytes(a, b)
+    Ir2Facts.StringConcatN -> bytes(a, b)
+    Ir2Facts.DenseLoopKernel(_) -> True
+  })
+}
+
+pub fn reprove(t: Table, c: Candidate) -> Bool {
+  i = c.op.request.inputs
+  contract_ok(c) && c.op.point == ResourcePreFreeze && Ir2Facts.accepts(t, c.op) && ready(c.src, i.src) && ready(c.dst, i.dst) && properties(c)
+}
+
+pub fn recount(t: Table) -> FuncFactCounters {
+  p = List.filter(t.plans, |x| x.plan == PendingRepr)
+  a = List.filter(t.plans, |x| x.plan == Adopted(ResourcePreFreeze))
+  FuncFactCounters(List.length(p), List.length(a), List.length(t.lowered), List.length(t.facts))
+}
+
+pub fn resolved(t: Table) -> Bool {
+  scan = recount(t)
+  scan.pending == 0 && scan == t.counters && scan.adopted == scan.lowered && Ir2Facts.audit(t) && List.all(t.lowered, |op| op.point == ResourcePreFreeze)
+}
+
+fn closure(t: Table, bad: List[Int]) -> List[Int] {
+  List.fold(t.facts, from: bad, f: |ids, f| {
+    if List.any(f.depends_on_facts, |k| Ir2Facts.contains(ids, k)) { [f.site, ..ids] } else { ids }
+  })
+}
+
+fn emit(t: Table, cs: List[Candidate]) -> Program {
+  ids = closure(t, List.map(List.filter(cs, |c| !reprove(t, c)), |c| c.op.site))
+  dead = |id| Ir2Facts.contains(ids, id)
+  lost = List.filter(t.facts, |f| dead(f.site))
+  marks = List.map(lost, |f| Tombstone(f.provenance, "FastPathDowngraded"))
+  plans = List.map(t.plans, |p| Planned(p.site, if dead(p.site) { Downgraded } else { Adopted(ResourcePreFreeze) }))
+  ops = List.map(List.filter(cs, |c| !dead(c.op.site)), |c| c.op)
+  next = Table(List.filter(t.rev_deps, |e| !dead(e.site)), t.dep_ver, List.filter(t.facts, |f| !dead(f.site)),
+    List.append(t.dead, marks), plans, ops, t.counters)
+  code = List.map(cs, |c| if dead(c.op.site) { Scalar(c.op.site, c.scalar) } else { Loop(c.op.site, c.op.request.op, c.scalar) })
+  Program(Ir2Facts.recounted(next), code, List.filter(cs, |c| !dead(c.op.site)))
+}
+
+pub fn materialize(t: Table, cs: List[Candidate]) -> Option[Program] {
+  expected = List.map(cs, |c| Planned(c.op.site, PendingRepr))
+  if !List.all(cs, contract_ok) || !Ir2Facts.audit(t) || t.plans != expected || List.length(t.lowered) != 0 { None } else {
+    out = emit(t, cs)
+    if resolved(out.table) { Some(out) } else { None }
+  }
+}
+
+fn site(i: Instruction) -> Int {
+  i match {
+    Loop(k, _, _) -> k
+    Scalar(k, _) -> k
+  }
+}
+
+pub fn lower_scalar(p: Program, id: Int) -> Option[Program] {
+  t = p.table
+  ids = closure(t, [id])
+  dead = |k| Ir2Facts.contains(ids, k)
+  lost = List.filter(t.facts, |f| dead(f.site))
+  marks = List.map(lost, |f| Tombstone(f.provenance, "FastPathDowngraded"))
+  plans = List.map(t.plans, |v| if dead(v.site) { Planned(v.site, Downgraded) } else { v })
+  next = Table(List.filter(t.rev_deps, |e| !dead(e.site)), t.dep_ver, List.filter(t.facts, |f| !dead(f.site)),
+    List.append(t.dead, marks), plans, List.filter(t.lowered, |op| !dead(op.site)), t.counters)
+  code = List.map(p.code, |i| i match {
+    Loop(k, _, x) -> if dead(k) { Scalar(k, x) } else { i }
+    _ -> i
+  })
+  out = Program(Ir2Facts.recounted(next), code, List.filter(p.evidence, |c| !dead(c.op.site)))
+  if resolved(t) && resolved(out.table) && List.any(t.lowered, |op| op.site == id) && List.map(code, site) == List.map(plans, |v| v.site) { Some(out) } else { None }
+}

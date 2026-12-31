@@ -1,0 +1,224 @@
+import Ir2Arena.{LIMIT}
+import Ir2Layout
+import Ir2Materialize
+import Ir2Materialize.{Program, Loop, Scalar, Contract}
+import Ir2Facts
+import Ir2Handlers
+import Ir2RcFrame
+import Ir2RcFrame.{Node, Life, ResumePoint, Row, Use, Object, Eval, Exit, Path}
+
+pub type Operand(pc: Int, id: Int, consumes: Bool)
+  derive Eq
+pub type Action(id: Int, use_mode: Use)
+  derive Eq
+
+pub fn insert_rc(xs: List[Operand], ns: List[Node], blocks: List[Block], rows: List[Live]) -> List[Action] {
+  xs match {
+    [] -> []
+    [x, ..rest] -> {
+      borrowed = List.any(ns, |n| n.key == x.id && Ir2RcFrame.borrow_no_escape(n.need))
+      local = List.any(rest, |y| y.pc == x.pc && y.id == x.id)
+      out = List.any(blocks, |b| b.pc == x.pc && List.any(rows, |r| Ir2RcFrame.contains(b.successors, r.pc) && Ir2RcFrame.contains(r.values, x.id)))
+      mode = Ir2RcFrame.perceus(x.consumes, borrowed || local || out)
+      [Action(x.id, mode), ..insert_rc(rest, ns, blocks, rows)]
+    }
+  }
+}
+
+pub type UpdateSite(old: Object, dest: Object, fields: List[Int], failed: Option[Int])
+  derive Eq
+pub type Rewrite(old: Object, dest: Object, fields: List[Int], failed: Option[Int], actual: Eval)
+  derive Eq
+pub fn reuse_ok(r: Rewrite) -> Bool {
+  expected = Ir2RcFrame.update(r.old, r.dest, r.fields, r.failed, [])
+  !Ir2RcFrame.invalid_update(r.old, r.fields) && expected == r.actual && (expected.mode != Ir2RcFrame.Reuse || (r.dest.boxed && Ir2RcFrame.unique(r.old)))
+}
+
+pub fn converge(nodes: List[Node], pins: List[Ir2Handlers.HostPin]) -> Option[List[Node]] {
+  ids = List.map(pins, |p| Ir2RcFrame.pin_node(p).key)
+  seeded = List.map(nodes, |n| {
+    if Ir2RcFrame.contains(ids, n.key) { Node(need: Ir2RcFrame.Need(pin: True, ..n.need), ..n) } else { n }
+  })
+  if List.all(ids, |k| List.any(nodes, |n| n.key == k)) { Ir2RcFrame.freeze(seeded) } else { None }
+}
+
+pub type Slot(value: Int, slot: Int)
+pub fn interval(s: Slot, points: List[ResumePoint]) -> Life {
+  pcs = List.map(List.filter(points, |p| Ir2RcFrame.contains(p.path.state.owned, s.value)), |p| p.path.state.pc)
+  first = List.fold(pcs, from: LIMIT, f: |a, b| if a < b { a } else { b })
+  last = List.fold(pcs, from: -1, f: |a, b| if a > b { a } else { b })
+  Life(s.value, s.slot, first, if last == LIMIT { LIMIT } else { last + 1 })
+}
+
+pub type Frame(outward: Bool, internal: Bool, slots: List[Slot], successors: List[ResumePoint], actual: Option[List[ResumePoint]], drops: List[Row])
+pub fn drop_table(points: List[ResumePoint]) -> List[Row] {
+  List.map(points, |p| Ir2RcFrame.row(p.path))
+}
+
+pub fn frame_ok(f: Frame) -> Bool {
+  lives = List.map(f.slots, |s| interval(s, f.successors))
+  valid = List.all(f.successors, |p| p.path.state.pc >= 0 && p.path.state.pc < LIMIT && Ir2RcFrame.distinct(p.path.state.initialized))
+  valid && Ir2RcFrame.verify_frame(f.outward, f.internal, lives, f.successors, f.actual, f.drops)
+}
+
+pub enum Failure {
+  AllocFail(List[Int])
+  PartialInit(Int, List[Int])
+  WaitCancel(Int, List[Int])
+}
+  derive Eq
+pub type Cleanup(reason: Failure, drops: List[Int])
+pub fn cleanup_ok(c: Cleanup) -> Bool {
+  expected = c.reason match {
+    AllocFail(acquired) -> List.reverse(acquired)
+    PartialInit(owner, initialized) -> List.append(List.reverse(initialized), [owner])
+    WaitCancel(wait, owned) -> [wait, ..owned]
+  }
+  c.drops == expected && Ir2RcFrame.distinct(expected) && List.all(expected, |v| v >= 0)
+}
+
+pub type ResSig(nodes: List[Node], actions: List[Action], exits: List[Exit], code: List[Ir2Materialize.Instruction], failures: List[Failure], routes: List[ResumePoint], capture: Ir2RcFrame.EnvCapture, stores: Bool, bills: List[Path], rewrites: List[Rewrite], blocks: List[Block], operands: List[Operand])
+  derive Eq
+pub type Resources(nodes: List[Node], pins: List[Ir2Handlers.HostPin], operands: List[Operand], rewrites: List[Rewrite],
+  capture: Ir2RcFrame.Capture, env: Object, paths: List[Path], frame: Frame, failures: List[Cleanup], blocks: List[Block])
+
+fn pinned(n: Node) -> Bool {
+  !n.need.pin || Ir2RcFrame.pinned(n.need, Ir2RcFrame.place(n.need, True))
+}
+
+fn body(i: Ir2Materialize.Instruction) -> Ir2RcFrame.Loop {
+  i match {
+    Loop(_, _, c) -> c.body
+    Scalar(_, c) -> c.body
+  }
+}
+
+fn exits_for(r: Resources, code: List[Ir2Materialize.Instruction]) -> List[Exit] {
+  routes = List.map(r.frame.successors, |p| p.path.reason)
+  cfg = List.fold(r.blocks, from: routes, f: |xs, b| List.append(xs, b.exits))
+  all = List.fold(code, from: cfg, f: |xs, i| List.append(xs, body(i).exits))
+  List.fold(all, from: [], f: |xs, e| if List.any(xs, |x| x == e) { xs } else { List.append(xs, [e]) })
+}
+
+fn update_failure(u: UpdateSite) -> Option[Failure] {
+  ev = Ir2RcFrame.update(u.old, u.dest, u.fields, u.failed, [])
+  if ev.mode == Ir2RcFrame.Fresh || u.failed == Some(-1) { Some(AllocFail(u.fields)) } else {
+    u.failed match {
+      None -> None
+      Some(k) -> Some(AllocFail(List.filter(ev.order, |v| v != k)))
+    }
+  }
+}
+
+fn failures_for(r: Resources, code: List[Ir2Materialize.Instruction], sites: List[UpdateSite]) -> List[Failure] {
+  waits = List.fold(r.frame.successors, from: [], f: |xs, p| {
+    s = p.path.state
+    s.wait match {
+      None -> xs
+      Some(k) -> {
+        w = WaitCancel(k, s.owned)
+        if List.any(xs, |v| v == w) { xs } else { List.append(xs, [w]) }
+      }
+    }
+  })
+  allocs = List.filter_map(code, |i| if body(i).fresh == 1 { Some(AllocFail(body(i).owners)) } else { None })
+  List.append(waits, List.append(allocs, List.filter_map(sites, update_failure)))
+}
+
+fn known(r: Resources, ns: List[Node]) -> Bool {
+  matched = List.all(r.operands, |x| List.any(ns, |n| n.key == x.id) && List.any(r.blocks, |b| b.pc == x.pc && Ir2RcFrame.contains(b.uses, x.id)))
+  closed = List.all(r.blocks, |b| b.successors != [] || b.exits != [])
+  List.all(ns, pinned) && matched && closed && List.all(r.blocks, |b| List.all(b.uses, |v| List.any(r.operands, |x| x.pc == b.pc && x.id == v)))
+}
+
+pub fn freeze(r: Resources, code: List[Ir2Materialize.Instruction]) -> Option[ResSig] {
+  (converge(r.nodes, r.pins), liveness(r.blocks)) match {
+    (Some(ns), Some(rows)) -> {
+      exits = exits_for(r, code)
+      sites = List.fold(r.blocks, from: [], f: |xs, b| List.append(xs, b.updates))
+      actual = List.map(r.rewrites, |w| UpdateSite(w.old, w.dest, w.fields, w.failed))
+      failures = failures_for(r, code, sites)
+      ok = known(r, ns) && sites == actual && exits == List.map(r.paths, |p| p.reason) && failures == List.map(r.failures, |c| c.reason)
+      if ok { Some(ResSig(ns, insert_rc(r.operands, ns, r.blocks, rows), exits, code, failures, r.frame.successors,
+        r.capture.env, r.capture.stores_into_result, r.paths, r.rewrites, r.blocks, r.operands)) } else { None }
+    }
+    _ -> None
+  }
+}
+
+pub fn downgrade(before: Ir2Materialize.Instruction, after: Ir2Materialize.Instruction) -> Bool {
+  (before, after) match {
+    (Loop(id, _, x), Scalar(k, y)) -> id == k && Ir2Materialize.invariant(x, y)
+    _ -> before == after
+  }
+}
+
+fn bound(t: Ir2Facts.Table, i: Ir2Materialize.Instruction) -> Bool {
+  i match {
+    Scalar(id, _) -> List.any(t.plans, |p| p.site == id && p.plan == Ir2Facts.Downgraded)
+    Loop(id, op, _) -> List.any(t.lowered, |l| l.site == id && l.request.op == op)
+  }
+}
+
+pub fn program_ok(p: Program) -> Bool {
+  ids = List.map(p.code, |i| i match {
+    Scalar(id, _) -> id
+    Loop(id, _, _) -> id
+  })
+  Ir2Materialize.resolved(p.table) && evidence_ok(p) && ids == List.map(p.table.plans, |v| v.site) && List.all(p.code, |i| bound(p.table, i))
+}
+
+pub fn verify(p: Program, frozen: ResSig, r: Resources, layouts: List[Ir2Layout.FullTypeLayout]) -> Bool {
+  balance = Ir2RcFrame.balanced(r.capture, r.env, frozen.exits, r.paths)
+  stable = freeze(r, frozen.code) == Some(frozen) && compatible_code(frozen.code, p.code)
+  storage = List.all(layouts, Ir2Layout.valid) && program_ok(p) && List.all(p.evidence, |c| List.any(layouts, |l| l == c.src.element) && List.any(layouts, |l| l == c.dst.element))
+  balance && stable && storage && live_frame(r.frame, r.blocks) && List.all(r.failures, cleanup_ok) && List.all(r.rewrites, reuse_ok)
+}
+
+pub type Block(pc: Int, uses: List[Int], defs: List[Int], successors: List[Int], exits: List[Exit], updates: List[UpdateSite])
+  derive Eq
+pub type Live(pc: Int, values: List[Int])
+  derive Eq
+
+fn union(xs: List[Int], ys: List[Int]) -> List[Int] {
+  List.fold(ys, from: xs, f: |acc, v| if Ir2RcFrame.contains(acc, v) { acc } else { [v, ..acc] })
+}
+
+fn transfer(b: Block, prior: List[Live]) -> Live {
+  succ = List.filter(prior, |x| Ir2RcFrame.contains(b.successors, x.pc))
+  out = List.fold(succ, from: [], f: |acc, x| union(acc, x.values))
+  kept = List.filter(out, |v| !Ir2RcFrame.contains(b.defs, v))
+  Live(b.pc, List.sort(union(kept, b.uses)))
+}
+
+pub fn liveness(blocks: List[Block]) -> Option[List[Live]] {
+  pcs = List.map(blocks, |b| b.pc)
+  ok = Ir2RcFrame.distinct(pcs) && List.all(blocks, |b| b.pc >= 0 && List.all(b.successors, |k| Ir2RcFrame.contains(pcs, k)))
+  loop go(rows: List.map(blocks, |b| Live(b.pc, []))) {
+    next = List.map(blocks, |b| transfer(b, rows))
+    if !ok { None } else if next == rows { Some(next) } else { go(next) }
+  }
+}
+
+pub fn live_frame(f: Frame, blocks: List[Block]) -> Bool {
+  liveness(blocks) match {
+    None -> False
+    Some(rows) -> frame_ok(f) && List.all(f.successors, |p| {
+      s = p.path.state
+      List.any(rows, |x| x.pc == s.pc && x.values == List.sort(s.owned))
+    })
+  }
+}
+
+fn evidence_ok(p: Program) -> Bool {
+  ops = p.table.lowered
+  same = List.map(ops, |op| op.site) == List.map(p.evidence, |c| c.op.site)
+  same && List.all(List.zip(ops, p.evidence), |(op, c)| {
+    op.request == c.op.request && Ir2Materialize.reprove(p.table, c) && List.any(p.code, |i| i == Loop(op.site, op.request.op, c.scalar))
+  })
+}
+
+
+pub fn compatible_code(before: List[Ir2Materialize.Instruction], after: List[Ir2Materialize.Instruction]) -> Bool {
+  List.length(before) == List.length(after) && List.all(List.zip(before, after), |(x, y)| downgrade(x, y))
+}

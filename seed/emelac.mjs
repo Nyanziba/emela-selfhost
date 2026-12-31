@@ -787,7 +787,7 @@ v14=f6(v9);
 }catch(t1){
 let v11=$error(t1,t0);
 S2:{
-if((v11.t&65535)===362){
+if((v11.t&65535)===612){
 v14={t:2,a:v11.a};
 break S2;
 }
@@ -846,7 +846,7 @@ else if(typeof v0!=="number"&&v0.a==="test"){
 v6={t:0,a:1,b:v0.b};
 }
 else {
-throw new $Fail({t:362,a:s3});
+throw new $Fail({t:612,a:s3});
 }
 let v10=f2936(v6.b,{t:0,a:v6.a,b:0,c:0,d:0,e:0,g:0,h:0,i:0,j:0});
 let t5;
@@ -865,7 +865,7 @@ let v18=v10.c;
 let v21=typeof v18!=="number"?f2907(v18.a):0;
 let v22=v10.j;
 if(typeof v22!=="number"){
-throw new $Fail({t:362,a:s4});
+throw new $Fail({t:612,a:s4});
 }
 let v38;
 let v27=v10.h;
@@ -880,7 +880,7 @@ v28={t:1,a:f2499(v27.a,v27.b.a),b:v28};
 v27=v27.b.b;
 continue L26;
 }
-throw new $Fail({t:362,a:"the module "+v27.a+" has no source"});
+throw new $Fail({t:612,a:"the module "+v27.a+" has no source"});
 }
 break L26;
 }
@@ -917,12 +917,12 @@ else if(typeof v1!=="number"&&v1.b===0){
 v4=v1.a;
 }
 else {
-throw new $Fail({t:362,a:s6});
+throw new $Fail({t:612,a:s6});
 }
 let v46;
 if(v4==="Pome.toml"||f880(v4,"/Pome.toml")){
 if(!$fs_exists(v4)){
-throw new $Fail({t:362,a:"error: manifest `"+v4+"` does not exist"});
+throw new $Fail({t:612,a:"error: manifest `"+v4+"` does not exist"});
 }
 let v12=f24(v4);
 let v19;
@@ -931,8 +931,8 @@ try{
 v19=f2910(v12,v0.a);
 }catch(t8){
 let v15=$error(t8,t7);
-if((v15.t&65535)===381){
-throw new $Fail({t:362,a:"error: "+v15.a});
+if((v15.t&65535)===631){
+throw new $Fail({t:612,a:"error: "+v15.a});
 }
 throw t8;
 }
@@ -945,8 +945,8 @@ try{
 v31=f2910(v4,v0.a);
 }catch(t11){
 let v27=$error(t11,t10);
-if((v27.t&65535)===381){
-throw new $Fail({t:362,a:"error: "+v27.a});
+if((v27.t&65535)===631){
+throw new $Fail({t:612,a:"error: "+v27.a});
 }
 throw t11;
 }
@@ -954,12 +954,12 @@ v46={t:0,a:{t:1,a:v4},b:v31.a,c:v31.b};
 }
 else if(f880(v4,".emel")){
 if(!$fs_exists(v4)){
-throw new $Fail({t:362,a:"error: file `"+v4+"` does not exist"});
+throw new $Fail({t:612,a:"error: file `"+v4+"` does not exist"});
 }
 v46={t:0,a:0,b:0,c:{t:1,a:{t:0,a:"Main",b:v4,c:0,d:0},b:0}};
 }
 else {
-throw new $Fail({t:362,a:"error: `"+v4+s13});
+throw new $Fail({t:612,a:"error: `"+v4+s13});
 }
 let v47=v46.a;
 let v48=v46.b;
@@ -993,7 +993,7 @@ v62=f2909();
 }
 else {
 if(typeof v54!=="number"){
-throw new $Fail({t:362,a:"error: unsupported target `"+v54.a+"` in Pome.toml"});
+throw new $Fail({t:612,a:"error: unsupported target `"+v54.a+"` in Pome.toml"});
 }
 v62=f2909();
 }
@@ -1009,7 +1009,7 @@ if($fs_is_dir(v65)){
 v97=v65;
 }
 else {
-throw new $Fail({t:362,a:s14});
+throw new $Fail({t:612,a:s14});
 }
 }
 else {
@@ -1018,7 +1018,7 @@ let v73=typeof v47!=="number"?{t:1,a:f2906(f2897(v47.a,"lib")),b:0}:0;
 let v89=f183({t:1,a:v73,b:{t:1,a:{t:1,a:f2906(f2897(v68,"../lib/emelac")),b:{t:1,a:f2906(f2897(v68,"../lib")),b:{t:1,a:f2906(f2897(v68,"lib")),b:{t:1,a:"lib",b:{t:1,a:"/usr/local/lib/emelac",b:0}}}}},b:0}});
 L88:for(;;){
 if(v89===0){
-throw new $Fail({t:362,a:s14});
+throw new $Fail({t:612,a:s14});
 }
 let v90=v89.a;
 if($fs_exists(f2897(v90,"prelude.emel"))){
@@ -1037,8 +1037,8 @@ try{
 v103=f2900(v97);
 }catch(t16){
 let v99=$error(t16,t15);
-if((v99.t&65535)===381){
-throw new $Fail({t:362,a:"error: "+v99.a});
+if((v99.t&65535)===631){
+throw new $Fail({t:612,a:"error: "+v99.a});
 }
 throw t16;
 }
@@ -1058,7 +1058,7 @@ v106=v106.b;
 v107={t:1,a:{t:0,a:v109.a,b:v112.a,c:v109.c,d:v109.d},b:v107};
 continue L105;
 }
-throw new $Fail({t:362,a:"error: could not read `"+v111+"`"});
+throw new $Fail({t:612,a:"error: could not read `"+v111+"`"});
 }
 break L105;
 }
@@ -1096,12 +1096,12 @@ continue L140;
 break L140;
 }
 if(!f8(f24(v135))||!$fs_write_file(v135,v150,420)){
-throw new $Fail({t:362,a:s18+v135+"`"});
+throw new $Fail({t:612,a:s18+v135+"`"});
 }
 }
 let v173=f24(v132);
 if(!f8(v173)){
-throw new $Fail({t:362,a:s19+v173+"`"});
+throw new $Fail({t:612,a:s19+v173+"`"});
 }
 let v183;
 if(v62===4){
@@ -1112,7 +1112,7 @@ let v181=$fs_remove(v132);
 v183=$fs_write_file(v132,v133.a,493);
 }
 if(!v183){
-throw new $Fail({t:362,a:s20+v132+"`"});
+throw new $Fail({t:612,a:s20+v132+"`"});
 }
 return 0;
 }
@@ -1711,7 +1711,7 @@ v14=f2383(4,v0);
 break;
 }
 default:{
-throw new $Fail({t:362,a:"error: there is no profile "+v4+s30});
+throw new $Fail({t:612,a:"error: there is no profile "+v4+s30});
 }
 }
 }
@@ -1751,7 +1751,7 @@ v35={t:0,a:f2480(v0,v29)};
 }catch(t32){
 let v32=$error(t32,t31);
 S33:{
-if((v32.t&65535)===366){
+if((v32.t&65535)===616){
 v35={t:1,a:v32.a};
 break S33;
 }
@@ -1789,8 +1789,8 @@ try{
 v70=f2428(v36,v64);
 }catch(t36){
 let v66=$error(t36,t35);
-if((v66.t&65535)===372){
-throw new $Fail({t:362,a:"error: "+v66.a});
+if((v66.t&65535)===622){
+throw new $Fail({t:612,a:"error: "+v66.a});
 }
 throw t36;
 }
@@ -1800,8 +1800,8 @@ try{
 v77=f2390(v36,v70,!v15?1:0);
 }catch(t39){
 let v73=$error(t39,t38);
-if((v73.t&65535)===419){
-throw new $Fail({t:362,a:"error: "+v73.a});
+if((v73.t&65535)===669){
+throw new $Fail({t:612,a:"error: "+v73.a});
 }
 throw t39;
 }
@@ -1817,8 +1817,8 @@ let v91=f1375(v90,v0);
 v100={t:0,a:v90,b:v85,c:v82.c,d:v82.d,e:v82.e};
 }catch(t42){
 let v96=$error(t42,t41);
-if((v96.t&65535)===331){
-throw new $Fail({t:362,a:s44+v96.a});
+if((v96.t&65535)===581){
+throw new $Fail({t:612,a:s44+v96.a});
 }
 throw t42;
 }
@@ -1826,12 +1826,12 @@ let v114;
 if(!v15){
 let v104=f1389(v36.c,"Main.main");
 if(v104===0){
-throw new $Fail({t:362,a:s45});
+throw new $Fail({t:612,a:s45});
 }
 let v106=v104.a;
 let v107=v106.d;
 if(!(v107===0?1:0)){
-throw new $Fail({t:362,a:s46});
+throw new $Fail({t:612,a:s46});
 }
 v114=$cmp(v106.e,{t:0,a:"Std.Process.ExitCode",b:0})===0?1:0;
 }
@@ -1845,13 +1845,13 @@ let t47=$used;
 try{
 let v122=f1375(v121,v0);
 if(!($cmp(f1378(v115.a),f1378(v121.a))===0&&$cmp(f1378(v115.b),f1378(v121.b))===0)){
-throw new $Fail({t:331,a:s49});
+throw new $Fail({t:581,a:s49});
 }
 v140=0;
 }catch(t48){
 let v136=$error(t48,t47);
-if((v136.t&65535)===331){
-throw new $Fail({t:362,a:s44+v136.a});
+if((v136.t&65535)===581){
+throw new $Fail({t:612,a:s44+v136.a});
 }
 throw t48;
 }
@@ -1864,7 +1864,7 @@ let v142=$error(t52,t51);
 if((v142.t&65535)===93){
 let v143=v142.a;
 let v144=f9(v143,"$");
-throw new $Fail({t:362,a:"error: "+(typeof v144!=="number"&&v144.a===""?v143:typeof v144!=="number"?v144.a:v143)+s54+f1374(v0)+", which has room for "+f3(4000)+s55});
+throw new $Fail({t:612,a:"error: "+(typeof v144!=="number"&&v144.a===""?v143:typeof v144!=="number"?v144.a:v143)+s54+f1374(v0)+", which has room for "+f3(4000)+s55});
 }
 throw t52;
 }
@@ -32750,7 +32750,7 @@ continue L13;
 break L13;
 }
 if(typeof v25!=="number"){
-throw new $Fail({t:331,a:"invalid machine primitive "+v25.a+" in "+v9.a});
+throw new $Fail({t:581,a:"invalid machine primitive "+v25.a+" in "+v9.a});
 }
 v8=v8.b;
 continue L7;
@@ -33249,7 +33249,7 @@ continue L3;
 // IrPipeline.checked
 function f1390(v0,v1,v2,v3,v4,v5,v6){
 if(!f1722(v2)){
-throw new $Fail({t:331,a:"inconsistent fact policy"});
+throw new $Fail({t:581,a:"inconsistent fact policy"});
 }
 let v12=v2.b?v2:f2383(4,v3);
 let v14=f2201(v0,v12.c,v3);
@@ -33267,7 +33267,7 @@ let v31=f1665(v23);
 let v34=f2367(v23,v19)?0:{t:1,a:"invalid value fact counters",b:0};
 let v41=f183({t:1,a:v27,b:{t:1,a:v30,b:{t:1,a:v31,b:{t:1,a:v34,b:{t:1,a:f2365(v0,v19,v23),b:0}}}}});
 if(typeof v41!=="number"){
-throw new $Fail({t:331,a:v41.a});
+throw new $Fail({t:581,a:v41.a});
 }
 let v45=v12.a;
 let v72;
@@ -33341,7 +33341,7 @@ let v158=v156.b;
 let v160=v156.d;
 let v161=f1785(v157,0,1,v140.c,v144.c,v148.c,v152.c,v156.c);
 if(!f1549(v161,0,1,v139,v160,v157,v158,v3,f1542,f1543)){
-throw new $Fail({t:331,a:s480});
+throw new $Fail({t:581,a:s480});
 }
 let v167=f1692(v139,v160,0);
 if(typeof v167!=="number"){
@@ -33493,9 +33493,9 @@ let v305=f1391(f1391(v19,v74),v79);
 let v306=v176.a;
 return {t:0,a:{t:0,a:v306,b:v306,c:v305,d:v176.b,e:v303},b:v176.c,c:v176.d};
 }
-throw new $Fail({t:331,a:"dense replay or remap failed"});
+throw new $Fail({t:581,a:"dense replay or remap failed"});
 }
-throw new $Fail({t:331,a:"invalid withdrawal"});
+throw new $Fail({t:581,a:"invalid withdrawal"});
 }
 // IrMeta.both
 function f1391(v0,v1){
@@ -45393,7 +45393,7 @@ break L47;
 }
 let v56=f5(v55,0);
 if((f150(v46)+f150(v56)|0)!==f150(v7)){
-throw new $Fail({t:331,a:"unexpected join binding"});
+throw new $Fail({t:581,a:"unexpected join binding"});
 }
 let v77={t:1,a:{t:0,a:0,b:v3},b:{t:1,a:{t:0,a:1,b:v4},b:{t:1,a:{t:0,a:2,b:v5},b:{t:1,a:{t:0,a:3,b:v6},b:{t:1,a:{t:0,a:4,b:v46},b:{t:1,a:{t:0,a:5,b:v56},b:0}}}}}};
 let v78=f1786(v1,v2);
@@ -45424,7 +45424,7 @@ break L83;
 }
 let v92=f5(v91,0);
 if(f150(v92)!==f150(v82)){
-throw new $Fail({t:331,a:s765});
+throw new $Fail({t:581,a:s765});
 }
 let v121;
 let v98=v82;
@@ -45443,7 +45443,7 @@ else {
 let v103=v99.a;
 let v109={t:0,a:v101.a,b:v101.b,c:v101.c,d:v103.d};
 if($cmp(v109,v103)!==0){
-throw new $Fail({t:331,a:s766});
+throw new $Fail({t:581,a:s766});
 }
 let v118=f1700(v100,{t:0,a:v109,b:{t:0,a:v1,b:v101.d},c:{t:0,a:v2,b:v101.e},d:v101.g});
 if(typeof v118!=="number"){
@@ -45452,7 +45452,7 @@ v99=v99.b;
 v100=v118.a;
 continue L97;
 }
-throw new $Fail({t:331,a:s767});
+throw new $Fail({t:581,a:s767});
 }
 }
 break L97;
@@ -45471,7 +45471,7 @@ function f1787(v0,v1,v2,v3,v4,v5,v6){
 let v8=f1789(v6.c,v5);
 let v9=f1789(v2,v5);
 if(!f1808(v0,v2)){
-throw new $Fail({t:331,a:s768});
+throw new $Fail({t:581,a:s768});
 }
 let v16=v4.a?f1803(v0,v2,v3,v5):{t:0,a:0,b:0,c:v5,d:64};
 let v18=f1802(v2);
@@ -45487,7 +45487,7 @@ return {t:0,a:v31,b:v33,c:f5(v30.b,0),d:f5(v30.c,0)};
 // IrConcat.no_problems
 function f1788(v0){
 if(typeof v0!=="number"){
-throw new $Fail({t:331,a:v0.a});
+throw new $Fail({t:581,a:v0.a});
 }
 return 0;
 }
@@ -45555,7 +45555,7 @@ let v84=v81.c;
 t773=!(v84===0?1:0)?1:0;
 }
 if(t773){
-throw new $Fail({t:331,a:v10.a+s769});
+throw new $Fail({t:581,a:v10.a+s769});
 }
 let v96=f1798(v80,v1?{t:1,a:v10.a}:{t:0,a:v10.a},v81,v13);
 let v143;
@@ -45820,11 +45820,11 @@ v67={t:0,a:v27+1|0,b:v28+1|0,c:{t:0,a:v29.a,b:{t:1,a:{t:0,a:v12,b:v1,c:v28,d:v44
 break S777;
 }
 }
-throw new $Fail({t:331,a:"unbound concat site"});
+throw new $Fail({t:581,a:"unbound concat site"});
 }
 break S776;
 }
-throw new $Fail({t:331,a:"missing concat site"});
+throw new $Fail({t:581,a:"missing concat site"});
 }
 break S775;
 }
@@ -46194,13 +46194,13 @@ let v20=v7.c;
 let v21=f1829(v7.b,v20,v7,v4,v6);
 let v24=f2059(f1838(v20,v5,v6,v8,v36=>0),v8);
 if(!f1830(v24.a,v1.a)||!f1830(v24.b,v1.b)){
-throw new $Fail({t:331,a:"untracked scan after inlining"});
+throw new $Fail({t:581,a:"untracked scan after inlining"});
 }
 }
 let v38=v16.c;
 let v40=f1810(f1667(v38,v6));
 if(!f1808(v0,v38)){
-throw new $Fail({t:331,a:"invalid original scan proofs"});
+throw new $Fail({t:581,a:"invalid original scan proofs"});
 }
 let v47=f1811(v2.a,v1.a,v7,f1828(v3),v4,v6,v15,0,0);
 let v53=f1811(v2.b,v1.b,v7,v47.b,v4,v6,v15,1,v47.c);
@@ -46211,14 +46211,14 @@ let v62=f1810(f1667(v58,v6));
 let v64=f1810(f1666(v58));
 let v66=f1810(f1665(v58));
 if(!f1808(v0,v58)){
-throw new $Fail({t:331,a:"invalid final scan proofs"});
+throw new $Fail({t:581,a:"invalid final scan proofs"});
 }
 return {t:0,a:v57,b:v58,c:f5(v53.c,0)};
 }
 // IrBulkScan.check
 function f1810(v0){
 if(typeof v0!=="number"){
-throw new $Fail({t:331,a:v0.a});
+throw new $Fail({t:581,a:v0.a});
 }
 return 0;
 }
@@ -46291,7 +46291,7 @@ break L28;
 }
 let v118=v115.b.b;
 if(!v115.b.a){
-throw new $Fail({t:331,a:"unproved scan after sharing"});
+throw new $Fail({t:581,a:"unproved scan after sharing"});
 }
 let v122=v14.a;
 let v124=f1827(v115.a,v122,v7,"$ir.array_scan",3,v115.b.c,v135=>{
@@ -46319,10 +46319,10 @@ let v19=1;
 L16:for(;;){
 if(v17===0){
 if(!v19){
-throw new $Fail({t:331,a:s784});
+throw new $Fail({t:581,a:s784});
 }
 if(v18&&f1743(v13,v6)){
-throw new $Fail({t:331,a:s712});
+throw new $Fail({t:581,a:s712});
 }
 }
 else {
@@ -46347,11 +46347,11 @@ continue L16;
 break L16;
 }
 if($cmp(f1813(v4.d),f1813(v6))!==0){
-throw new $Fail({t:331,a:"changed scan operands"});
+throw new $Fail({t:581,a:"changed scan operands"});
 }
 return 1;
 }
-throw new $Fail({t:331,a:"changed scan operands"});
+throw new $Fail({t:581,a:"changed scan operands"});
 }
 // IrBulkScan.operands
 function f1813(v0){
@@ -46814,7 +46814,7 @@ break L14;
 }
 let v42=v40.b;
 if(v40.a!==f150(f418(v5,0))){
-throw new $Fail({t:331,a:v1+s798+v3});
+throw new $Fail({t:581,a:v1+s798+v3});
 }
 let v53={t:1,a:{t:0,a:v0},b:0};
 let v54=0;
@@ -46854,7 +46854,7 @@ let v5=v2.g;
 let v6=v5.c;
 let v8=f1810(f1552(v1,v6,3));
 if(!f1559(v6,1)||!f1808(v2.a,v6)){
-throw new $Fail({t:331,a:"stale scan evidence"});
+throw new $Fail({t:581,a:"stale scan evidence"});
 }
 let v24=v2.h?f1831(v0,{t:0,a:v3,b:v4,c:v2.d},v2.e):{t:0,a:v0,b:f1828(v2.e)};
 let v25=v24.a;
@@ -46886,7 +46886,7 @@ break L36;
 t801=!v48?1:0;
 }
 if(t801||!f1830(v25.a,v1.a)||!f1830(v25.b,v1.b)){
-throw new $Fail({t:331,a:s800});
+throw new $Fail({t:581,a:s800});
 }
 return 0;
 }
@@ -57966,7 +57966,7 @@ function f2179(v0,v1,v2,v3,v4,v5,v6){
 let v8=f2181(v6.d,v5);
 let v9=f2181(v2,v5);
 if(!f1808(v0,v2)){
-throw new $Fail({t:331,a:s768});
+throw new $Fail({t:581,a:s768});
 }
 let v22=v6.a===0||!v4.a||!f2189(v5)?0:f2190(v3,v5);
 let v23=f2188(v2);
@@ -57975,7 +57975,7 @@ let v30=f2182(v1.b,v22,v6,v25.b,1,v25.c);
 let v35=v30.b.d;
 let v36=f2181(v35,v5);
 if(!f1559(v35,1)){
-throw new $Fail({t:331,a:"inconsistent comparison facts"});
+throw new $Fail({t:581,a:"inconsistent comparison facts"});
 }
 let v34={t:0,a:v25.a,b:v30.a};
 let v41=f2180(f1552(v34,v35,2));
@@ -57984,7 +57984,7 @@ return {t:0,a:v34,b:v35,c:f5(v30.c,0)};
 // IrBulkCompare.no_problems
 function f2180(v0){
 if(typeof v0!=="number"){
-throw new $Fail({t:331,a:v0.a});
+throw new $Fail({t:581,a:v0.a});
 }
 return 0;
 }
@@ -58015,7 +58015,7 @@ if((v21.t&65535)===12&&v21.a==="$ir.array_same"){
 let v26=v11.c;
 let v27=f2183(v26,v16);
 if(typeof v27!=="number"){
-throw new $Fail({t:331,a:v11.a+": "+v27.a});
+throw new $Fail({t:581,a:v11.a+": "+v27.a});
 }
 let v118;
 let v39={t:1,a:{t:0,a:v16},b:0};
@@ -58087,7 +58087,7 @@ break L38;
 }
 let v121=v118.b.b;
 if(!v118.b.a){
-throw new $Fail({t:331,a:v11.a+s978});
+throw new $Fail({t:581,a:v11.a+s978});
 }
 let v127=v11.a;
 let v129=f1827(v118.a,v127,v4,"$ir.array_same",2,v118.b.c,v139=>{
@@ -58228,7 +58228,7 @@ function f2191(v0,v1,v2,v3,v4,v5,v6){
 let v8=f2194(v6.c,v5);
 let v9=f2194(v3,v5);
 if(!f1808(v0,v3)){
-throw new $Fail({t:331,a:s768});
+throw new $Fail({t:581,a:s768});
 }
 let v19=v6.a===0||!v4.a?0:f2200(v0,v1,v3,v4,v5);
 let v22=f2195(v2.a,v19,v6,f2199(v3),0,0);
@@ -58242,14 +58242,14 @@ return {t:0,a:v31,b:v32,c:f5(v27.c,0)};
 // IrBulkCopy.verify_counts
 function f2192(v0,v1){
 if(!f1559(v1,1)){
-throw new $Fail({t:331,a:s643});
+throw new $Fail({t:581,a:s643});
 }
 return f2193(f1552(v0,v1,1));
 }
 // IrBulkCopy.no_problems
 function f2193(v0){
 if(typeof v0!=="number"){
-throw new $Fail({t:331,a:v0.a});
+throw new $Fail({t:581,a:v0.a});
 }
 return 0;
 }
@@ -58280,7 +58280,7 @@ if((v21.t&65535)===12&&v21.a==="$ir.array_slice"){
 let v26=v11.c;
 let v27=f2196(v26,v16);
 if(typeof v27!=="number"){
-throw new $Fail({t:331,a:v11.a+": "+v27.a});
+throw new $Fail({t:581,a:v11.a+": "+v27.a});
 }
 let v124;
 let v39={t:1,a:{t:0,a:v16},b:0};
@@ -58356,7 +58356,7 @@ break L38;
 }
 let v127=v124.b.b;
 if(!v124.b.a){
-throw new $Fail({t:331,a:v11.a+s984});
+throw new $Fail({t:581,a:v11.a+s984});
 }
 let v133=v11.a;
 let v135=f1827(v124.a,v133,v4,"$ir.array_slice",1,v124.b.c,v145=>{
@@ -63143,7 +63143,7 @@ function f2326(v0,v1,v2,v3,v4,v5){
 let v7=f2328(v5.c,v4);
 let v8=f2328(v3,v4);
 if(!f1808(v0,v3)){
-throw new $Fail({t:331,a:s768});
+throw new $Fail({t:581,a:s768});
 }
 let v15=v5.a===0?0:f2332(v0,v1,v3,v4);
 let v18=f2329(v2.a,v15,v5,{t:0,a:0,b:0,c:v3,d:0},0,0);
@@ -63159,11 +63159,11 @@ return {t:0,a:v27,b:v28,c:f5(v23.c,0)};
 function f2327(v0,v1){
 let v2=v1.c;
 if(!f1559(v2,1)){
-throw new $Fail({t:331,a:s643});
+throw new $Fail({t:581,a:s643});
 }
 let v6=f1552(v0,v2,0);
 if(typeof v6!=="number"){
-throw new $Fail({t:331,a:v6.a});
+throw new $Fail({t:581,a:v6.a});
 }
 let v33;
 let v16=f39(f305(v0.a,0),f305(v0.b,0));
@@ -63196,7 +63196,7 @@ continue L15;
 break L15;
 }
 if(v33!==v1.a){
-throw new $Fail({t:331,a:"orphaned array_zero proof"});
+throw new $Fail({t:581,a:"orphaned array_zero proof"});
 }
 return 0;
 }
@@ -63204,7 +63204,7 @@ return 0;
 function f2328(v0,v1){
 let v8=f183({t:1,a:f1665(v0),b:{t:1,a:f1666(v0),b:{t:1,a:f1667(v0,v1),b:0}}});
 if(typeof v8!=="number"){
-throw new $Fail({t:331,a:v8.a});
+throw new $Fail({t:581,a:v8.a});
 }
 return 0;
 }
@@ -63289,7 +63289,7 @@ break L31;
 let v136=v134.b;
 let v138=v136.b;
 if(!v136.a){
-throw new $Fail({t:331,a:v11.a+s1072});
+throw new $Fail({t:581,a:v11.a+s1072});
 }
 let v144=v11.a;
 let v146=f1827(v134.a,v144,v4,"$ir.array_zero",0,v136.c,v157=>{
@@ -63476,7 +63476,7 @@ return {t:0,a:v25,b:f5(v35,0)};
 function f2335(v0,v1){
 let v2=v1.d;
 if(!f1559(v2,1)){
-throw new $Fail({t:331,a:"inconsistent comparison facts"});
+throw new $Fail({t:581,a:"inconsistent comparison facts"});
 }
 let v7=f2180(f1552(v0,v2,2));
 let v35;
@@ -63530,7 +63530,7 @@ continue L9;
 break L9;
 }
 if($cmp(f555(v35),f268(0,v1.a))!==0){
-throw new $Fail({t:331,a:s1080});
+throw new $Fail({t:581,a:s1080});
 }
 return 0;
 }
@@ -63593,7 +63593,7 @@ continue L5;
 break L5;
 }
 if($cmp(f555(v32),f268(0,v1.a))!==0){
-throw new $Fail({t:331,a:s1082});
+throw new $Fail({t:581,a:s1082});
 }
 return 0;
 }
@@ -63653,7 +63653,7 @@ continue L8;
 break L8;
 }
 if(f150(f418(v35,0))!==v1.a){
-throw new $Fail({t:331,a:s1084});
+throw new $Fail({t:581,a:s1084});
 }
 return 0;
 }
@@ -63789,7 +63789,7 @@ continue L29;
 break L29;
 }
 if($cmp(f555(v59),f555(f418(v1.b,0)))!==0){
-throw new $Fail({t:331,a:s1088});
+throw new $Fail({t:581,a:s1088});
 }
 let v78;
 let v70=f39(f305(v6,0),f305(v17,0));
@@ -66076,7 +66076,7 @@ v22=0;
 break L10;
 }
 if(!v22){
-throw new $Fail({t:331,a:s1117});
+throw new $Fail({t:581,a:s1117});
 }
 let v25=v6.a;
 v4=v4.b;
@@ -66273,7 +66273,7 @@ v63=v45;
 }
 let v64=v63.g;
 if(typeof v64!=="number"){
-throw new $Fail({t:419,a:v64.a});
+throw new $Fail({t:669,a:v64.a});
 }
 return {t:0,a:v63.b,b:v44};
 }
@@ -67616,7 +67616,7 @@ break L88;
 }
 let v108=v107.l;
 if(typeof v108!=="number"){
-throw new $Fail({t:372,a:v108.a});
+throw new $Fail({t:622,a:v108.a});
 }
 return {t:0,a:v107.g,b:v107.h};
 }
@@ -68952,7 +68952,7 @@ continue L2;
 }
 // Main.located
 function f2467(v0,v1,v2){
-return {t:362,a:"error: "+f2468(v0,v1)+": "+v2};
+return {t:612,a:"error: "+f2468(v0,v1)+": "+v2};
 }
 // Main.place
 function f2468(v0,v1){
@@ -69254,7 +69254,7 @@ try{
 v21=f2738(v3,v11.c,v11.b);
 }catch(t1146){
 let v16=$error(t1146,t1145);
-if((v16.t&65535)===359){
+if((v16.t&65535)===609){
 throw new $Fail(f2467(v11.a,v16.a,v16.b));
 }
 throw t1146;
@@ -69279,7 +69279,7 @@ v40={t:0,a:f2699(v33,v3,v31,v26,v30)};
 }catch(t1149){
 let v37=$error(t1149,t1148);
 S1150:{
-if((v37.t&65535)===366){
+if((v37.t&65535)===616){
 v40={t:1,a:v37.a};
 break S1150;
 }
@@ -69318,10 +69318,10 @@ continue L32;
 }
 if((v40.t&65535)===1){
 if(v34===0?1:0){
-throw new $Fail({t:366,a:v40.a});
+throw new $Fail({t:616,a:v40.a});
 }
 }
-throw new $Fail({t:366,a:f5(v34,0)});
+throw new $Fail({t:616,a:f5(v34,0)});
 }
 break L32;
 }
@@ -69410,7 +69410,7 @@ try{
 v85=f2697(v56,v67.c,v72.a.a,v73,v74,v75);
 }catch(t1160){
 let v80=$error(t1160,t1159);
-if((v80.t&65535)===359){
+if((v80.t&65535)===609){
 throw new $Fail(f2511(v67.a,v80.a,v80.b));
 }
 throw t1160;
@@ -71220,7 +71220,7 @@ throw t1171;
 }
 // Main.refused
 function f2511(v0,v1,v2){
-return {t:366,a:{t:1,a:{t:0,a:v0,b:v1,c:v2},b:0}};
+return {t:616,a:{t:1,a:{t:0,a:v0,b:v1,c:v2},b:0}};
 }
 // Check.check_poly_rec
 function f2512(v0,v1){
@@ -71748,7 +71748,7 @@ try{
 v51=f2523(v0,v40.b.c,v40.c,v2,v9,v10,v11,v12);
 }catch(t1179){
 let v46=$error(t1179,t1178);
-if((v46.t&65535)===359){
+if((v46.t&65535)===609){
 throw new $Fail(f2511(v40.a,v46.a,v46.b));
 }
 throw t1179;
@@ -71827,11 +71827,11 @@ else {
 if(v40.k){
 let v63=v40.c;
 if(!(v63===0?1:0)){
-throw new $Fail({t:359,a:v40.n,b:s1181});
+throw new $Fail({t:609,a:v40.n,b:s1181});
 }
 let v68=v40.b;
 if(!(v68===0?1:0)){
-throw new $Fail({t:359,a:v40.n,b:s1182});
+throw new $Fail({t:609,a:v40.n,b:s1182});
 }
 }
 let v74=f2693(v10,v2,v40,v12,v13);
@@ -71840,10 +71840,10 @@ v95={t:0,a:{t:0,a:f1387(v59,v74.a.a,v74.a),b:v11.b},b:v10,c:v74.c,d:v74.d};
 }
 else {
 if(v40.k){
-throw new $Fail({t:359,a:v40.n,b:s1183});
+throw new $Fail({t:609,a:v40.n,b:s1183});
 }
 if(!f1399(v41)&&!f23(v41,"Std.")){
-throw new $Fail({t:359,a:v40.n,b:s1184});
+throw new $Fail({t:609,a:v40.n,b:s1184});
 }
 v95={t:0,a:v11,b:v10,c:v12,d:v13};
 }
@@ -71880,7 +71880,7 @@ L24:for(;;){
 if(!(v25===0)){
 let v28=v22.a;
 if(v25.a===v28){
-throw new $Fail({t:359,a:v22.c,b:"duplicate method `"+v28+"` in `impl`"});
+throw new $Fail({t:609,a:v22.c,b:"duplicate method `"+v28+"` in `impl`"});
 }
 v25=v25.b;
 continue L24;
@@ -71903,7 +71903,7 @@ continue L35;
 break L35;
 }
 if(!v42){
-throw new $Fail({t:359,a:v22.c,b:"trait `"+f438(v13)+"` has no method `"+v22.a+"`"});
+throw new $Fail({t:609,a:v22.c,b:"trait `"+f438(v13)+"` has no method `"+v22.a+"`"});
 }
 v20=v20.b;
 v21={t:1,a:v22.a,b:v21};
@@ -71956,7 +71956,7 @@ break L53;
 }
 let v74=f5(v73,0);
 if(!(v74===0?1:0)){
-throw new $Fail({t:359,a:v7,b:s1186+f438(v12)+": "+f438(v13)+"`: "+f34(v74,", ")});
+throw new $Fail({t:609,a:v7,b:s1186+f438(v12)+": "+f438(v13)+"`: "+f34(v74,", ")});
 }
 let v82=v16.d;
 let v92;
@@ -72118,7 +72118,7 @@ continue L166;
 }
 }
 }
-throw new $Fail({t:359,a:v7,b:"internal error: missing impl"});
+throw new $Fail({t:609,a:v7,b:"internal error: missing impl"});
 }
 // Table.insert$Infer.FailDef
 function f2525(v0,v1,v2){
@@ -72365,13 +72365,13 @@ let v53=v2.c;
 let v58=v53?f150(v51)===f150(v0.h)?1:0:0;
 if(v50!==v53&&!v58){
 if(v53){
-throw new $Fail({t:359,a:v14,b:"method `"+v15+s1187});
+throw new $Fail({t:609,a:v14,b:"method `"+v15+s1187});
 }
-throw new $Fail({t:359,a:v14,b:"method `"+v15+"` does not take `self`"});
+throw new $Fail({t:609,a:v14,b:"method `"+v15+"` does not take `self`"});
 }
 let v69=v50?f190(v0.h,1):v0.h;
 if(f150(v51)!==f150(v69)){
-throw new $Fail({t:359,a:v14,b:"expected "+f3(f150(v69))+" parameter(s) for `"+v15+"`, found "+f3(f150(v51))});
+throw new $Fail({t:609,a:v14,b:"expected "+f3(f150(v69))+" parameter(s) for `"+v15+"`, found "+f3(f150(v51))});
 }
 let v86;
 if(v50){
@@ -72405,7 +72405,7 @@ v114=$run(f2586(v106,v103.d,v49.c,v0.i));
 }catch(t1189){
 let v110=$error(t1189,t1188);
 if((v110.t&65535)===82){
-throw new $Fail({t:359,a:v14,b:s1191});
+throw new $Fail({t:609,a:v14,b:s1191});
 }
 throw t1189;
 }
@@ -72626,7 +72626,7 @@ continue L4;
 break L4;
 }
 if(typeof v19!=="number"){
-throw new $Fail({t:359,a:v19.a.c,b:s1192+v19.a.b+"`; add a type annotation"});
+throw new $Fail({t:609,a:v19.a.c,b:s1192+v19.a.b+"`; add a type annotation"});
 }
 let v27=f5(v1.c,0);
 L26:for(;;){
@@ -72640,7 +72640,7 @@ if(!f2408(v30,v31.a,v31.d,v34,v35,1)){
 let v40=f2540(f1450(v30,v35));
 let v43=v34==="OrdOrFloat"?"Ord":f438(v34);
 let v47=f2541(v31.b,f1450(v30,v35),f2415(v34));
-throw new $Fail({t:359,a:v28.c,b:typeof v47!=="number"?v47.a:v40+" does not satisfy "+v43});
+throw new $Fail({t:609,a:v28.c,b:typeof v47!=="number"?v47.a:v40+" does not satisfy "+v43});
 }
 v27=v27.b;
 continue L26;
@@ -72859,7 +72859,7 @@ else {
 v14=0;
 }
 if(!v14){
-throw new $Fail({t:359,a:v5.c,b:f2540(f1450(v7,v9))+" is not a numeric type"});
+throw new $Fail({t:609,a:v5.c,b:f2540(f1450(v7,v9))+" is not a numeric type"});
 }
 v4=v6;
 continue L3;
@@ -72878,7 +72878,7 @@ else {
 v21=0;
 }
 if(!v21){
-throw new $Fail({t:359,a:v5.c,b:f2540(f1450(v7,v9))+" cannot be negated"});
+throw new $Fail({t:609,a:v5.c,b:f2540(f1450(v7,v9))+" cannot be negated"});
 }
 v4=v6;
 continue L3;
@@ -72892,29 +72892,29 @@ function f2546(v0,v1,v2,v3,v4){
 if((v2.t&65535)===0&&v2.a==="Int.Int"&&v2.b===0){
 let v5=f2495(v3,v4);
 if(typeof v5!=="number")return 0;
-throw new $Fail({t:359,a:v1.c,b:s1211});
+throw new $Fail({t:609,a:v1.c,b:s1211});
 }
 if((v2.t&65535)===0&&v2.a==="Int64.Int64"&&v2.b===0){
 let v9=f2533(v3,v4);
 if(typeof v9!=="number")return 0;
-throw new $Fail({t:359,a:v1.c,b:s1212});
+throw new $Fail({t:609,a:v1.c,b:s1212});
 }
 if((v2.t&65535)===0&&v2.a==="UInt.UInt"&&v2.b===0){
 let v13=f2535(v3,v4);
 if(typeof v13!=="number")return 0;
-throw new $Fail({t:359,a:v1.c,b:s1213});
+throw new $Fail({t:609,a:v1.c,b:s1213});
 }
 if((v2.t&65535)===0&&v2.a==="UInt64.UInt64"&&v2.b===0){
 let v17=f2534(v3,v4);
 if(typeof v17!=="number")return 0;
-throw new $Fail({t:359,a:v1.c,b:s1214});
+throw new $Fail({t:609,a:v1.c,b:s1214});
 }
 if((v2.t&65535)===0&&v2.a==="UInt8.UInt8"&&v2.b===0){
 let v21=f2536(v3,v4);
 if(typeof v21!=="number")return 0;
-throw new $Fail({t:359,a:v1.c,b:s1215});
+throw new $Fail({t:609,a:v1.c,b:s1215});
 }
-throw new $Fail({t:359,a:v1.c,b:"expected "+f2540(f1450(v0.a,v2))+", found an integer literal"});
+throw new $Fail({t:609,a:v1.c,b:"expected "+f2540(f1450(v0.a,v2))+", found an integer literal"});
 }
 // Infer.default_nums
 function f2547(v0){
@@ -73053,7 +73053,7 @@ let v27=v23;
 L26:for(;;){
 if(!(v27===0)){
 if(v27.a===v24){
-throw new $Fail({t:359,a:v3,b:"duplicate parameter binding `"+v24+"`"});
+throw new $Fail({t:609,a:v3,b:"duplicate parameter binding `"+v24+"`"});
 }
 v27=v27.b;
 continue L26;
@@ -73107,7 +73107,7 @@ continue L7;
 // Check.always_matches
 function f2553(v0,v1){
 if(f2554({t:1,a:{t:1,a:v0,b:0},b:0},1)){
-throw new $Fail({t:359,a:v1,b:s1216});
+throw new $Fail({t:609,a:v1,b:s1216});
 }
 return 0;
 }
@@ -73268,7 +73268,7 @@ f2570(v28,v25,v26);
 let v30=f2475(v28,v25);
 let v37=$run(f841(f2569(v27.a.d,typeof v30!=="number"?v30.a:""),v116=>v116.h));
 if(typeof v37!=="number")return {t:0,a:{t:2,a:v37.a},b:v0,c:f2561(v1,v3,c30(),v26)};
-throw new $Fail({t:359,a:v26,b:s1217});
+throw new $Fail({t:609,a:v26,b:s1217});
 }
 case 5:{
 let v47=v2.d;
@@ -73314,7 +73314,7 @@ return {t:0,a:v0.a,b:v0.b,c:v0.c,d:{t:1,a:{t:0,a:v1,b:v2,c:v3},b:v0.d},e:v0.e,g:
 function f2561(v0,v1,v2,v3){
 let v29=f2562(v0.a,v0.j,v0.n,{t:1,a:{t:0,a:v1,b:v2,c:0},b:0});
 if(typeof v29!=="number")return {t:0,a:v29.a.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:v0.i,j:v29.a.b,k:v0.k,l:v0.l,m:v0.m,n:v29.a.c,o:v0.o,p:v0.p,q:v0.q,r:v0.r};
-throw new $Fail({t:359,a:v3,b:"expected "+f2540(f1450(v0.a,v1))+", found "+f2540(f1450(v0.a,v2))});
+throw new $Fail({t:609,a:v3,b:"expected "+f2540(f1450(v0.a,v1))+", found "+f2540(f1450(v0.a,v2))});
 }
 // Infer.solve
 function f2562(v0,v1,v2,v3){
@@ -73502,7 +73502,7 @@ return f2571(v0,f2475(v0,v1),v2);
 function f2571(v0,v1,v2){
 let v6=typeof v1!=="number"?f2542(v0,v1.a):0;
 if(typeof v6!=="number"){
-throw new $Fail({t:359,a:v2,b:v6.a});
+throw new $Fail({t:609,a:v2,b:v6.a});
 }
 return 0;
 }
@@ -73587,7 +73587,7 @@ continue L26;
 break L26;
 }
 if(typeof v42!=="number"){
-throw new $Fail({t:359,a:v3,b:"`"+v0.a+"` has no field `"+v42.a.a+"`"});
+throw new $Fail({t:609,a:v3,b:"`"+v0.a+"` has no field `"+v42.a.a+"`"});
 }
 let v68;
 let v48=0;
@@ -73651,7 +73651,7 @@ else {
 t1222=0;
 }
 if(t1222){
-throw new $Fail({t:359,a:v3,b:s1221+f438(v0.a)+"`"});
+throw new $Fail({t:609,a:v3,b:s1221+f438(v0.a)+"`"});
 }
 let v92;
 let v85=v69;
@@ -73739,12 +73739,12 @@ let v25=f1646(v0.a,v22.b);
 if(typeof v25!=="number"){
 let v26=v25.a;
 if(v26.b!==v1.a&&(v26.i||!v26.h)){
-throw new $Fail({t:359,a:v3,b:"the constructor `"+f2471(v2)+"` is private"});
+throw new $Fail({t:609,a:v3,b:"the constructor `"+f2471(v2)+"` is private"});
 }
 }
 return v22;
 }
-throw new $Fail({t:359,a:v3,b:"there is no constructor `"+f2471(v2)+"`"});
+throw new $Fail({t:609,a:v3,b:"there is no constructor `"+f2471(v2)+"`"});
 }
 // Infer.fresh_type
 function f2577(v0){
@@ -73809,7 +73809,7 @@ let v105=v4.c;
 let v106=v103.a;
 if(v106===""&&v103.b==="Self"){
 if(typeof v3!=="number")return {t:0,a:v3.a,b:v6};
-throw new $Fail({t:359,a:v105,b:s1228});
+throw new $Fail({t:609,a:v105,b:s1228});
 }
 let t1229;
 if(v106===""){
@@ -73823,7 +73823,7 @@ let v126=f2582(v0,v1,v103,v105);
 let v127=f150(v104);
 let v128=v126.d;
 if(v127!==f150(v128)){
-throw new $Fail({t:359,a:v105,b:"`"+f2471(v103)+"` takes "+f3(f150(v128))+" type arguments"});
+throw new $Fail({t:609,a:v105,b:"`"+f2471(v103)+"` takes "+f3(f150(v128))+" type arguments"});
 }
 let v136=f2580(v0,v1,v2,v3,v104,v5,v6,0);
 return {t:0,a:{t:0,a:v126.a,b:v136.a},b:v136.b};
@@ -73878,7 +73878,7 @@ continue L7;
 }
 let v27=f2582(v0,v1,v14,v4);
 if($cmp(v27.c,2)!==0){
-throw new $Fail({t:359,a:v4,b:"`"+f2471(v14)+"` is not an error"});
+throw new $Fail({t:609,a:v4,b:"`"+f2471(v14)+"` is not an error"});
 }
 v8=v15;
 v9={t:1,a:v27.a,b:v9};
@@ -73893,11 +73893,11 @@ let v10=typeof v6!=="number"?f1646(v0.a,v6.a):0;
 if(typeof v10!=="number"){
 let v11=v10.a;
 if(!v11.h&&v11.b!==v1.a){
-throw new $Fail({t:359,a:v3,b:"the type `"+f2471(v2)+"` is private"});
+throw new $Fail({t:609,a:v3,b:"the type `"+f2471(v2)+"` is private"});
 }
 return v11;
 }
-throw new $Fail({t:359,a:v3,b:"there is no type `"+f2471(v2)+"`"});
+throw new $Fail({t:609,a:v3,b:"there is no type `"+f2471(v2)+"`"});
 }
 // Scope.allowed
 function f2583(v0,v1){
@@ -73907,7 +73907,7 @@ if(typeof v1!=="number"&&typeof v1.a.a!=="number"&&v1.a.a.b===0){
 let v2=v1.a.a.a;
 if(f2584(v0,v2))return {t:2,a:v2.b};
 }
-throw new $Fail({t:359,a:v1.a.b,b:s1232});
+throw new $Fail({t:609,a:v1.a.b,b:s1232});
 }
 // Scope.is_param
 function f2584(v0,v1){
@@ -73984,7 +73984,7 @@ case 1:{
 let v12=v4.a;
 let v13=f2587(v12);
 if(typeof v13!=="number")return {t:0,a:{t:3,a:v13.a.a,b:v13.a.b},b:f2561(v1,v3,c35(),v2.b)};
-throw new $Fail({t:359,a:v2.b,b:"malformed Float literal `"+v12+"`"});
+throw new $Fail({t:609,a:v2.b,b:"malformed Float literal `"+v12+"`"});
 }
 case 2:return {t:0,a:{t:6,a:v4.a},b:f2561(v1,v3,c38(),v2.b)};
 case 3:{
@@ -74515,11 +74515,11 @@ let v8=f2605(v1,v5.a.b,1);
 return {t:0,a:{t:7,a:v5.a.a},b:f2561(v8.b,v4,v8.a,v3)};
 }
 if(typeof v5!=="number"&&(v5.a.t&65535)===1){
-throw new $Fail({t:359,a:v3,b:s1235});
+throw new $Fail({t:609,a:v3,b:s1235});
 }
 let v15=v2.a;
 if(v15===""&&v2.b==="self"){
-throw new $Fail({t:359,a:v3,b:s1236});
+throw new $Fail({t:609,a:v3,b:s1236});
 }
 let v21=v0.a;
 let v22=v21.b;
@@ -74532,7 +74532,7 @@ let v31=f1389(v27.c,v26);
 if(typeof v29!=="number"){
 let v35=v29.a;
 if(!v35.i&&v35.b!==v22.a){
-throw new $Fail({t:359,a:v3,b:"`"+f2471(v2)+"` is private"});
+throw new $Fail({t:609,a:v3,b:"`"+f2471(v2)+"` is private"});
 }
 let v45=v35.h;
 if(typeof v45!=="number")return {t:0,a:{t:0,a:v45.a},b:f2561(v1,v4,v35.d,v3)};
@@ -74631,7 +74631,7 @@ let v131=v130.a;
 let v134=v131.e;
 L133:for(;;){
 if(v134===0){
-throw new $Fail({t:359,a:v3,b:"trait `"+f438(v131.a)+"` has no method `"+v2.b+"`"});
+throw new $Fail({t:609,a:v3,b:"trait `"+f438(v131.a)+"` has no method `"+v2.b+"`"});
 }
 let v135=v134.a;
 if(v135.a===v2.b)return f2631(v0,v1,v131,v135,v3,v4);
@@ -74639,9 +74639,9 @@ v134=v134.b;
 continue L133;
 }
 }
-throw new $Fail({t:359,a:v3,b:"there is no `"+f2471(v2)+"`"});
+throw new $Fail({t:609,a:v3,b:"there is no `"+f2471(v2)+"`"});
 }
-throw new $Fail({t:359,a:v3,b:"there is no `"+f2471(v2)+"`"});
+throw new $Fail({t:609,a:v3,b:"there is no `"+f2471(v2)+"`"});
 }
 // Infer.widen_effects
 function f2605(v0,v1,v2){
@@ -74877,9 +74877,9 @@ v82=v71.a;
 else {
 let v74=f1450(v9.a,v70);
 if((v74.t&65535)===2){
-throw new $Fail({t:359,a:v5,b:"the error that `"+f438(v38)+"` fails with is not known here"});
+throw new $Fail({t:609,a:v5,b:"the error that `"+f438(v38)+"` fails with is not known here"});
 }
-throw new $Fail({t:359,a:v5,b:f2540(v74)+" is not an error"});
+throw new $Fail({t:609,a:v5,b:f2540(v74)+" is not an error"});
 }
 break S1239;
 }
@@ -75197,7 +75197,7 @@ return {t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:v0.i,j:v0.j,k:v0.
 // Check.visible
 function f2629(v0,v1,v2){
 if(!v1.v&&v1.b!==v0.a.b.a){
-throw new $Fail({t:359,a:v2,b:"`"+f438(v1.a)+"` is private"});
+throw new $Fail({t:609,a:v2,b:"`"+f438(v1.a)+"` is private"});
 }
 return f2630(v0,v1.x,v2);
 }
@@ -75223,7 +75223,7 @@ continue L8;
 break L8;
 }
 if(!v13){
-throw new $Fail({t:359,a:v2,b:"no `with` around handles "+v5});
+throw new $Fail({t:609,a:v2,b:"no `with` around handles "+v5});
 }
 v4=v4.b;
 continue L3;
@@ -75471,7 +75471,7 @@ if(typeof v37!=="number"&&(v37.a.t&65535)===0)return f2644(v0,v1,v2,v3,v4,v5);
 if(typeof v37!=="number"&&(v37.a.t&65535)===1){
 let v84=v37.a.a;
 if(v0.c!==v84){
-throw new $Fail({t:359,a:v4,b:s1242});
+throw new $Fail({t:609,a:v4,b:s1242});
 }
 let v92=f2638(v0,f2561(v1,v5,v37.a.d,v4),v37.a.b,v37.a.c,0,v3,v4);
 return {t:0,a:f2637(v92.a,{t:22,a:v84,b:v92.b}),b:v92.c};
@@ -75491,7 +75491,7 @@ let v113=v112.a;
 let v116=v113.e;
 L115:for(;;){
 if(v116===0){
-throw new $Fail({t:359,a:v4,b:"trait `"+f438(v113.a)+"` has no method `"+v36.b+"`"});
+throw new $Fail({t:609,a:v4,b:"trait `"+f438(v113.a)+"` has no method `"+v36.b+"`"});
 }
 let v117=v116.a;
 if(v117.a===v36.b)return f2647(v0,v1,v113,v117,0,v3,v4,v5);
@@ -75521,7 +75521,7 @@ continue L3;
 function f2638(v0,v1,v2,v3,v4,v5,v6){
 let v8=f2642(v2,v5,f150(v4),v6);
 if((f150(v8)+f150(v4)|0)!==f150(v3)){
-throw new $Fail({t:359,a:v6,b:"expected "+f3(f150(v3))+" arguments"});
+throw new $Fail({t:609,a:v6,b:"expected "+f3(f150(v3))+" arguments"});
 }
 let v19=f2641(f2601(v0),v1,v8,v3,0);
 let v21=v19.b;
@@ -75659,7 +75659,7 @@ let v14=0;
 let v15=v0;
 L13:for(;;){
 if(v15===0){
-throw new $Fail({t:359,a:v9.b.b,b:"there is no parameter `"+v11+"`"});
+throw new $Fail({t:609,a:v9.b.b,b:"there is no parameter `"+v11+"`"});
 }
 if(v15.a===v11){
 v25=v14;
@@ -75673,7 +75673,7 @@ break L13;
 }
 }
 if(v25>=f150(v0)){
-throw new $Fail({t:359,a:v3,b:"too many arguments"});
+throw new $Fail({t:609,a:v3,b:"too many arguments"});
 }
 let v37;
 let v30=v7;
@@ -75694,7 +75694,7 @@ continue L29;
 break L29;
 }
 if(v37){
-throw new $Fail({t:359,a:v9.b.b,b:"the argument is given twice"});
+throw new $Fail({t:609,a:v9.b.b,b:"the argument is given twice"});
 }
 v5=v5.b;
 v6=v6+1|0;
@@ -75712,7 +75712,7 @@ let v7=v3;
 L6:for(;;){
 if(!(v7===0)){
 if(v7.a.a!==""){
-throw new $Fail({t:359,a:v4,b:s1243});
+throw new $Fail({t:609,a:v4,b:s1243});
 }
 v7=v7.b;
 continue L6;
@@ -75859,7 +75859,7 @@ if(v28==="Eq.Eq"||v28==="Ord.Ord"||v28==="Show.Show"){
 let v36=f438(v28)+"."+v3.a;
 let v40=f1389(v0.a.a.c,v36);
 if(typeof v40!=="number")return f2646(v0,v1,v40.a,v17,v27,v5,v6,v7);
-throw new $Fail({t:359,a:v6,b:s1245+v36+"`"});
+throw new $Fail({t:609,a:v6,b:s1245+v36+"`"});
 }
 let v56;
 if(typeof v27!=="number"){
@@ -76008,7 +76008,7 @@ let v7=v0.a;
 let v10=f2576(v7.a,v7.b,v2,v5);
 let v11=v10.h;
 if(f150(v11.c)!==1){
-throw new $Fail({t:359,a:v5,b:s1247});
+throw new $Fail({t:609,a:v5,b:s1247});
 }
 let v16=f2574(v1,v10);
 let v17=v16.a;
@@ -76088,11 +76088,11 @@ if(typeof v21!=="number"){
 v27=v21.a;
 }
 else {
-throw new $Fail({t:359,a:v5,b:"the type of the receiver of `"+v3+"` is not known here"});
+throw new $Fail({t:609,a:v5,b:"the type of the receiver of `"+v3+"` is not known here"});
 }
 }
 else {
-throw new $Fail({t:359,a:v5,b:"the type of the receiver of `"+v3+"` is not known here"});
+throw new $Fail({t:609,a:v5,b:"the type of the receiver of `"+v3+"` is not known here"});
 }
 let v31=f2655(v27);
 if(v31!==""){
@@ -76101,7 +76101,7 @@ if(typeof v34!=="number"){
 let v36=f2646(v0,v13,v34.a,0,0,v4,v5,v6);
 return {t:0,a:{t:17,a:v12,b:v36.a},b:v36.b};
 }
-throw new $Fail({t:359,a:v5,b:"the effect has no operation `"+v3+"`"});
+throw new $Fail({t:609,a:v5,b:"the effect has no operation `"+v3+"`"});
 }
 let v43=f2653(v0,v8,v14,v3);
 let v50=f39(typeof v43!=="number"?{t:1,a:{t:0,a:v43.a.a,b:v43.a.b},b:0}:0,f2652(v0,v14,v8,v27,v3));
@@ -76110,14 +76110,14 @@ let v51=f383(v14,v8);
 let v55=(v51.t&65535)===2?{t:0,a:v27,b:0}:f1450(v14,v8);
 let v56=f2651(v0,v27,v3);
 let v58=f2540(v55)+" has no `"+v3+"`";
-throw new $Fail({t:359,a:v5,b:typeof v56!=="number"?v56.a:v58});
+throw new $Fail({t:609,a:v5,b:typeof v56!=="number"?v56.a:v58});
 }
 if(typeof v50!=="number"&&(v50.a.t&65535)===0&&v50.b===0){
 let v65=v4;
 L64:for(;;){
 if(!(v65===0)){
 if(v65.a.a!==""){
-throw new $Fail({t:359,a:v5,b:s1243});
+throw new $Fail({t:609,a:v5,b:s1243});
 }
 v65=v65.b;
 continue L64;
@@ -76159,7 +76159,7 @@ if(typeof v50!=="number"&&(v50.a.t&65535)===1&&v50.b===0)return f2646(v0,v13,v50
 if(typeof v50!=="number"&&(v50.a.t&65535)===2&&v50.b===0)return f2647(v0,v13,v50.a.a,v50.a.b,{t:1,a:{t:0,a:v12,b:v8},b:0},v4,v5,v6);
 let v129=f383(v14,v8);
 let v133=(v129.t&65535)===2?{t:0,a:v27,b:0}:f1450(v14,v8);
-throw new $Fail({t:359,a:v5,b:"ambiguous method call `"+v3+"` on "+f2540(v133)});
+throw new $Fail({t:609,a:v5,b:"ambiguous method call `"+v3+"` on "+f2540(v133)});
 }
 // Check.lost_method
 function f2651(v0,v1,v2){
@@ -76397,7 +76397,7 @@ let v21=0;
 let v22=v19;
 L20:for(;;){
 if(v22===0){
-throw new $Fail({t:359,a:v4,b:f2540({t:0,a:v15,b:0})+" has no field `"+v3+"`"});
+throw new $Fail({t:609,a:v4,b:f2540({t:0,a:v15,b:0})+" has no field `"+v3+"`"});
 }
 let v23=v22.a;
 if(v23.a===v3){
@@ -76415,16 +76415,16 @@ let v36=c41();
 let v49=f2605(v12,f2402(f2403(v18.c,v14.b),typeof v35!=="number"?v35.a.b:v36),1);
 return {t:0,a:{t:15,a:v10.a,b:v34},b:f2561(v49.b,v5,v49.a,v4)};
 }
-throw new $Fail({t:359,a:v4,b:f2540({t:0,a:v15,b:0})+" has no fields here"});
+throw new $Fail({t:609,a:v4,b:f2540({t:0,a:v15,b:0})+" has no fields here"});
 }
 if((v14.t&65535)===2){
 let v62=f2544(v13,v0.a.i,v14.a);
 if(typeof v62!=="number"){
-throw new $Fail({t:359,a:v4,b:f2540({t:0,a:v62.a,b:0})+" has no fields here"});
+throw new $Fail({t:609,a:v4,b:f2540({t:0,a:v62.a,b:0})+" has no fields here"});
 }
-throw new $Fail({t:359,a:v4,b:s1251+v3+"` is not known here"});
+throw new $Fail({t:609,a:v4,b:s1251+v3+"` is not known here"});
 }
-throw new $Fail({t:359,a:v4,b:s1251+v3+"` is not known here"});
+throw new $Fail({t:609,a:v4,b:s1251+v3+"` is not known here"});
 }
 // Check.check_binary
 function f2657(v0,v1,v2,v3,v4,v5,v6){
@@ -76474,7 +76474,7 @@ let v13=f2661(v0,v10.b,v3,v7,v5,0);
 let v14=v13.a;
 let v15=v13.b;
 if(f2554(f2660(v14),1)){
-throw new $Fail({t:359,a:v4,b:s1252});
+throw new $Fail({t:609,a:v4,b:s1252});
 }
 if((v11.t&65535)===7)return {t:0,a:{t:19,a:v11.a,b:v14},b:v15};
 let v22=f2548(v15);
@@ -76607,9 +76607,9 @@ v10={t:1,a:v62.a,b:v10};
 v11={t:1,a:v53,b:v11};
 continue L7;
 }
-throw new $Fail({t:359,a:v3,b:"`"+f438(v53)+"` is not an error"});
+throw new $Fail({t:609,a:v3,b:"`"+f438(v53)+"` is not an error"});
 }
-throw new $Fail({t:359,a:v3,b:s1253});
+throw new $Fail({t:609,a:v3,b:s1253});
 }
 }
 // Check.rows_of
@@ -76647,7 +76647,7 @@ let v5=v4.a;
 let v8=$run(f2586(f2601(v0),v4.b,v2,v5));
 let v12=f2621(v0,v8.b,v5,v0.g,v3);
 if(typeof v12!=="number")return {t:0,a:{t:26,a:v8.a},b:v12.a};
-throw new $Fail({t:359,a:v3,b:"`fail` takes an error"});
+throw new $Fail({t:609,a:v3,b:"`fail` takes an error"});
 }
 // Check.check_block
 function f2667(v0,v1,v2,v3,v4){
@@ -76689,7 +76689,7 @@ if(typeof v2!=="number"&&(v2.a.t&65535)===2){
 let v66=v2.a.a;
 let v67=v2.b;
 if(v67===0){
-throw new $Fail({t:359,a:v66.n,b:s1256});
+throw new $Fail({t:609,a:v66.n,b:s1256});
 }
 let v75=v0.a;
 let v79=v75.b;
@@ -76777,7 +76777,7 @@ let v222=f2475(v221,v217);
 let v224=typeof v222!=="number"?v222.a:"";
 if(f2655(v224)===""){
 f2570(v221,v217,v218);
-throw new $Fail({t:359,a:v218,b:s1260});
+throw new $Fail({t:609,a:v218,b:s1260});
 }
 f2630(v0,{t:1,a:v224,b:0},v218);
 let v231=f2548(v1);
@@ -76883,7 +76883,7 @@ let v17=v2.n;
 let v18=f2675(v1,v16,v17);
 let v19=v2.b;
 if(!(v19===0?1:0)){
-throw new $Fail({t:359,a:v17,b:s1261});
+throw new $Fail({t:609,a:v17,b:s1261});
 }
 let v30={t:0,a:v0,b:v1,c:v3,d:v4,e:v17};
 let v33=v2.c;
@@ -77020,7 +77020,7 @@ let v128=v125.a;
 if(v128===""&&v125.b==="Self"){
 let v133=v0.d;
 if(typeof v133!=="number")return {t:0,a:v133.a,b:v3};
-throw new $Fail({t:359,a:v127,b:s1228});
+throw new $Fail({t:609,a:v127,b:s1228});
 }
 let t1264;
 if(v128===""){
@@ -77034,7 +77034,7 @@ let v152=f2582(v0.a,v0.b,v125,v127);
 let v153=f150(v126);
 let v154=v152.d;
 if(v153!==f150(v154)){
-throw new $Fail({t:359,a:v127,b:"`"+f2471(v125)+"` takes "+f3(f150(v154))+" type arguments"});
+throw new $Fail({t:609,a:v127,b:"`"+f2471(v125)+"` takes "+f3(f150(v154))+" type arguments"});
 }
 let v162=f2674(v0,v126,v2,v3,0);
 return {t:0,a:{t:0,a:v152.a,b:v162.a},b:v162.b};
@@ -77072,7 +77072,7 @@ v5={t:1,a:v9,b:v5};
 continue L3;
 }
 }
-throw new $Fail({t:359,a:v2,b:s1266});
+throw new $Fail({t:609,a:v2,b:s1266});
 }
 break L3;
 }
@@ -77269,7 +77269,7 @@ v22={t:1,a:"Std.Console.Console",b:0};
 }
 else {
 f2570(v10,v7,v2);
-throw new $Fail({t:359,a:v2,b:s1267});
+throw new $Fail({t:609,a:v2,b:s1267});
 }
 v5=v5.b;
 v6=f39(v22,v6);
@@ -77330,7 +77330,7 @@ if((v39.t&65535)===9){
 let v40=v39.a;
 let v41=v39.b;
 if(!v27&&f2683(v40)){
-throw new $Fail({t:359,a:v6.b,b:s1269});
+throw new $Fail({t:609,a:v6.b,b:s1269});
 }
 let v47=f2577(v1);
 let v48=v47.a;
@@ -77341,7 +77341,7 @@ v56=$run(f2586(f2601(v38),v47.b,v40,v48));
 }catch(t1271){
 let v52=$error(t1271,t1270);
 if((v52.t&65535)===82){
-throw new $Fail({t:359,a:v7,b:s1191});
+throw new $Fail({t:609,a:v7,b:s1191});
 }
 throw t1271;
 }
@@ -77354,14 +77354,14 @@ let v61=v60.a;
 let v66=f2655(v61);
 if(v66!==""){
 if(f2683(v40)){
-throw new $Fail({t:359,a:v6.b,b:s1273});
+throw new $Fail({t:609,a:v6.b,b:s1273});
 }
 let v75=f1389(v0.a.a.c,v66+"_"+v41);
 if(typeof v75!=="number"){
 let v77=f2684(v0,v58,v75.a,v26,v17,v7,v5);
 return {t:0,a:{t:17,a:v57,b:v77.a},b:v77.b};
 }
-throw new $Fail({t:359,a:v6.b,b:"the effect has no operation `"+v41+"`"});
+throw new $Fail({t:609,a:v6.b,b:"the effect has no operation `"+v41+"`"});
 }
 let v85=f2653(v0,v48,v59,v41);
 let v92=f39(typeof v85!=="number"?{t:1,a:{t:0,a:v85.a.a,b:v85.a.b},b:0}:0,f2652(v0,v59,v48,v61,v41));
@@ -77371,11 +77371,11 @@ let v99=v97.b;
 if(v92===0){
 let v101=f2651(v0,v61,v41);
 let v104=f2540(f1450(v59,v48))+" has no `"+v41+"`";
-throw new $Fail({t:359,a:v6.b,b:typeof v101!=="number"?v101.a:v104});
+throw new $Fail({t:609,a:v6.b,b:typeof v101!=="number"?v101.a:v104});
 }
 if(typeof v92!=="number"&&(v92.a.t&65535)===0&&v92.b===0){
 if(f2683(v6)){
-throw new $Fail({t:359,a:v6.b,b:s1274});
+throw new $Fail({t:609,a:v6.b,b:s1274});
 }
 let v113=f2605(v58,v92.a.b,1);
 let v116=f2609(v113.b);
@@ -77386,12 +77386,12 @@ return {t:0,a:{t:29,a:v120,b:{t:13,a:{t:15,a:v57,b:v92.a.a},b:v26,c:0}},b:f2561(
 }
 if(typeof v92!=="number"&&(v92.a.t&65535)===1&&v92.b===0)return f2684(v0,v58,v92.a.a,{t:1,a:v57,b:v98},{t:1,a:v48,b:v99},v7,v5);
 if(typeof v92!=="number"&&(v92.a.t&65535)===2&&v92.b===0)return f2686(v0,v58,v92.a.a,v92.a.b,{t:1,a:v57,b:v98},{t:1,a:v48,b:v99},v7,v5);
-throw new $Fail({t:359,a:v6.b,b:"ambiguous method reference `"+v41+"` on "+f2540(f1450(v59,v48))});
+throw new $Fail({t:609,a:v6.b,b:"ambiguous method reference `"+v41+"` on "+f2540(f1450(v59,v48))});
 }
-throw new $Fail({t:359,a:v6.b,b:"the type of the receiver of `"+v41+"` is not known here"});
+throw new $Fail({t:609,a:v6.b,b:"the type of the receiver of `"+v41+"` is not known here"});
 }
 if(f2683(v6)){
-throw new $Fail({t:359,a:v6.b,b:s1275});
+throw new $Fail({t:609,a:v6.b,b:s1275});
 }
 let v150=f2609(v1);
 let v151=v150.a;
@@ -77405,7 +77405,7 @@ v167=$run(f2586(f2601(v0),v159,v6,{t:1,a:v17,b:v5,c:v151,d:v154}));
 }catch(t1277){
 let v163=$error(t1277,t1276);
 if((v163.t&65535)===82){
-throw new $Fail({t:359,a:v7,b:s1191});
+throw new $Fail({t:609,a:v7,b:s1191});
 }
 throw t1277;
 }
@@ -77527,7 +77527,7 @@ let v9=f2624(v1,v8);
 let v10=f150(v3);
 let v11=v2.d;
 if(v10!==f150(v11)){
-throw new $Fail({t:359,a:v5,b:"expected "+f3(f150(v11))+" arguments"});
+throw new $Fail({t:609,a:v5,b:"expected "+f3(f150(v11))+" arguments"});
 }
 let v18=f2625(v0,v9,v2,v5);
 let v19=v18.a;
@@ -77564,12 +77564,12 @@ if(v8==="Eq.Eq"||v8==="Ord.Ord"||v8==="Show.Show"){
 let v16=f438(v8)+"."+v3.a;
 let v20=f1389(v0.a.a.c,v16);
 if(typeof v20!=="number")return f2684(v0,v1,v20.a,v4,v5,v6,v7);
-throw new $Fail({t:359,a:v6,b:s1245+v16+"`"});
+throw new $Fail({t:609,a:v6,b:s1245+v16+"`"});
 }
 let v25=f150(v4);
 let v26=v3.d;
 if(v25!==f150(v26)){
-throw new $Fail({t:359,a:v6,b:"expected "+f3(f150(v26))+" arguments"});
+throw new $Fail({t:609,a:v6,b:"expected "+f3(f150(v26))+" arguments"});
 }
 let v36=typeof v5!=="number"?v5.a:c41();
 let v37=f2603(v1,v8,v36,v6);
@@ -77683,23 +77683,23 @@ let v10=typeof v6!=="number"?f2414(v0.e,v6.a):0;
 if(typeof v10!=="number"){
 let v11=v10.a;
 if(!v11.g&&v11.b!==v1.a){
-throw new $Fail({t:359,a:v3,b:"the trait `"+f2471(v2)+"` is private"});
+throw new $Fail({t:609,a:v3,b:"the trait `"+f2471(v2)+"` is private"});
 }
 return v11;
 }
-throw new $Fail({t:359,a:v3,b:"there is no trait `"+f2471(v2)+"`"});
+throw new $Fail({t:609,a:v3,b:"there is no trait `"+f2471(v2)+"`"});
 }
 // Main.check_external
 function f2689(v0,v1,v2,v3){
 if(v3.k){
-throw new $Fail({t:359,a:v3.n,b:s1280});
+throw new $Fail({t:609,a:v3.n,b:s1280});
 }
 let v9=v3.a;
 let v11=f1389(v1.c,v2.a+"."+v9);
 if(typeof v11!=="number"){
 let v12=v11.a;
 if(!v12.p){
-throw new $Fail({t:359,a:v3.n,b:"`@external` function `"+v9+"` must declare a return type"});
+throw new $Fail({t:609,a:v3.n,b:"`@external` function `"+v9+"` must declare a return type"});
 }
 f2690(v3,v0===3?"js":v0===4?"wasm":"c");
 let v23=v12.c;
@@ -77720,9 +77720,9 @@ else {
 t1282=0;
 }
 if(t1282)return {t:0,a:v12.a,b:0,c:{t:1,a:0,b:0},d:{t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:1},b:{t:1,a:{t:25,a:{t:1,a:{t:7,a:0},b:{t:1,a:{t:6,a:"\n"},b:0}}},b:0}}},e:0,g:0};
-throw new $Fail({t:359,a:v3.n,b:s1281});
+throw new $Fail({t:609,a:v3.n,b:s1281});
 }
-throw new $Fail({t:359,a:v3.n,b:s1283+v9+"`"});
+throw new $Fail({t:609,a:v3.n,b:s1283+v9+"`"});
 }
 // Main.validate_external_attrs
 function f2690(v0,v1){
@@ -77732,25 +77732,25 @@ let v6=0;
 L3:for(;;){
 if(v4===0){
 if(!v6){
-throw new $Fail({t:359,a:v0.n,b:"`@external` function `"+v0.a+s1284+v1+"`"});
+throw new $Fail({t:609,a:v0.n,b:"`@external` function `"+v0.a+s1284+v1+"`"});
 }
 }
 else {
 let v8=v4.a;
 let v10=v8.a;
 if(v10!=="js"&&v10!=="c"&&v10!=="wasm"){
-throw new $Fail({t:359,a:v0.n,b:s1285+v10+"`"});
+throw new $Fail({t:609,a:v0.n,b:s1285+v10+"`"});
 }
 let v19=v8.b;
 let v20=f150(v19);
 if(v20!==1&&v20!==2){
-throw new $Fail({t:359,a:v0.n,b:s1286+v0.a+"`"});
+throw new $Fail({t:609,a:v0.n,b:s1286+v0.a+"`"});
 }
 let v29=v5;
 L28:for(;;){
 if(!(v29===0)){
 if(v29.a===v10){
-throw new $Fail({t:359,a:v0.n,b:s1287+v10+"`"});
+throw new $Fail({t:609,a:v0.n,b:s1287+v10+"`"});
 }
 v29=v29.b;
 continue L28;
@@ -77759,7 +77759,7 @@ break L28;
 }
 let v40=v10==="js"?$cmp(v19,{t:1,a:"console.log",b:0})===0?1:0:0;
 if(!(v40||(v10==="c"?typeof v19!=="number"&&typeof v19.b!=="number"&&v19.b.a==="emela_test_print"&&v19.b.b===0?1:typeof v19!=="number"&&v19.a==="emela_test_print"&&v19.b===0?1:0:0)||(v10==="wasm"?typeof v19!=="number"&&v19.a==="env"&&typeof v19.b!=="number"&&v19.b.a==="print"&&v19.b.b===0?1:typeof v19!=="number"&&typeof v19.b!=="number"&&v19.b.a==="emela_test_print"&&v19.b.b===0?1:0:0))){
-throw new $Fail({t:359,a:v0.n,b:s1281});
+throw new $Fail({t:609,a:v0.n,b:s1281});
 }
 v4=v4.b;
 v5={t:1,a:v10,b:v5};
@@ -78094,7 +78094,7 @@ v219=$run(f2586(v207,v205.c,typeof v209!=="number"?v209.a:{t:0,a:{t:18,a:0},b:v5
 }catch(t1290){
 let v215=$error(t1290,t1289);
 if((v215.t&65535)===82){
-throw new $Fail({t:359,a:v52,b:s1191});
+throw new $Fail({t:609,a:v52,b:s1191});
 }
 throw t1290;
 }
@@ -78111,7 +78111,7 @@ let v252=f2627(v231)?{t:0,a:v222.i,b:v3.b,c:v3.c,d:v233,e:v3.e,g:v236}:{t:0,a:v2
 let v255=f2525(v4.e,v231,{t:0,a:v231,b:v5,c:v52,d:v46,e:v102,g:v91,h:v150,i:v49});
 return {t:0,a:{t:0,a:v231,b:v23,c:v205.a,d:v226,e:!(v151===0?1:0)?1:0,g:v225},b:v229,c:v252,d:{t:0,a:v222.m,b:f39(v222.n,v4.b),c:f39(v222.o,v4.c),d:f39(v222.p,v4.d),e:v255,g:f39(v222.q,v4.g)}};
 }
-throw new $Fail({t:359,a:v2.n,b:s1292+v7+"`"});
+throw new $Fail({t:609,a:v2.n,b:s1292+v7+"`"});
 }
 // Check.wire_fail_links_def
 function f2694(v0,v1,v2,v3,v4){
@@ -78198,7 +78198,7 @@ v31=v35;
 continue L29;
 }
 if(v31===0)return v30.a;
-throw new $Fail({t:366,a:f5(v31,0)});
+throw new $Fail({t:616,a:f5(v31,0)});
 }
 }
 // Main.one_round
@@ -78225,7 +78225,7 @@ v35={t:0,a:$run(v3({t:0,a:v21,b:{t:0,a:v23.a,b:v23.b,c:{t:1,a:v13,b:0}},c:v20},v
 }catch(t1294){
 let v30=$error(t1294,t1293);
 S1295:{
-if((v30.t&65535)===359){
+if((v30.t&65535)===609){
 v35={t:1,a:{t:0,a:v21,b:v30.a,c:v30.b}};
 break S1295;
 }
@@ -78360,7 +78360,7 @@ v87=$run(f2586(v79,v77.c,v22.a,v20.e));
 }catch(t1299){
 let v83=$error(t1299,t1298);
 if((v83.t&65535)===82){
-throw new $Fail({t:359,a:v53,b:s1191});
+throw new $Fail({t:609,a:v53,b:s1191});
 }
 throw t1299;
 }
@@ -79136,7 +79136,7 @@ try{
 v816=f2545({t:0,a:v805,b:v806,c:v807,d:v771.q,e:0,g:0,h:0,i:v755,j:0,k:0,l:0,m:v762,n:0,o:0,p:0,q:0,r:v809});
 }catch(t1313){
 let v812=$error(t1313,t1312);
-if((v812.t&65535)===359){
+if((v812.t&65535)===609){
 throw new $Fail({t:81,a:v774,b:v812.a,c:v812.b});
 }
 throw t1313;
@@ -79151,7 +79151,7 @@ try{
 v830=f2539({t:0,a:{t:0,a:v753,b:v773,c:v817,d:v771.e,e:0,g:0,h:0,i:0,j:"",k:0,l:0,m:v819},b:0,c:-1,d:0,e:v821,g:v822},{t:0,a:v805,b:v806,c:v807,d:0,e:0,g:0,h:0,i:v755,j:0,k:0,l:0,m:v762,n:0,o:0,p:0,q:0,r:v809});
 }catch(t1316){
 let v826=$error(t1316,t1315);
-if((v826.t&65535)===359){
+if((v826.t&65535)===609){
 throw new $Fail({t:81,a:v774,b:v826.a,c:v826.b});
 }
 throw t1316;
@@ -79322,7 +79322,7 @@ try{
 v630=f2545({t:0,a:v510,b:v620,c:v621,d:v607.h,e:0,g:0,h:0,i:v592,j:0,k:0,l:0,m:v599,n:0,o:0,p:0,q:0,r:v623});
 }catch(t1320){
 let v626=$error(t1320,t1319);
-if((v626.t&65535)===359){
+if((v626.t&65535)===609){
 throw new $Fail({t:81,a:v610,b:v626.a,c:v626.b});
 }
 throw t1320;
@@ -79435,7 +79435,7 @@ try{
 v711=f2539({t:0,a:{t:0,a:v590,b:v609,c:v700,d:v687.c,e:0,g:0,h:0,i:0,j:"",k:0,l:0,m:0},b:0,c:-1,d:0,e:v702,g:v703},{t:0,a:v688,b:v620,c:v621,d:0,e:0,g:0,h:0,i:v592,j:0,k:0,l:0,m:v599,n:0,o:0,p:0,q:0,r:v623});
 }catch(t1324){
 let v707=$error(t1324,t1323);
-if((v707.t&65535)===359){
+if((v707.t&65535)===609){
 throw new $Fail({t:81,a:v610,b:v707.a,c:v707.b});
 }
 throw t1324;
@@ -79577,7 +79577,7 @@ try{
 v465=$run(f2586(v446.b,v446.c,typeof v450!=="number"?v450.a:{t:0,a:{t:18,a:0},b:v351.n},v459));
 }catch(t1327){
 let v461=$error(t1327,t1326);
-if((v461.t&65535)===359){
+if((v461.t&65535)===609){
 throw new $Fail({t:81,a:v353,b:v461.a,c:v461.b});
 }
 throw t1327;
@@ -79622,7 +79622,7 @@ try{
 v308=$run(f2586({t:0,a:{t:0,a:v17,b:v277,c:0,d:0,e:0,g:v20,h:v21,i:0,j:v282,k:v3,l:0,m:0},b:0,c:-1,d:0,e:v294,g:v297},{t:0,a:v257,b:v258,c:0,d:0,e:0,g:0,h:0,i:v264,j:v265,k:v266,l:v267,m:v268,n:v269,o:v270,p:v271,q:v272,r:0},v278.c,v288));
 }catch(t1330){
 let v304=$error(t1330,t1329);
-if((v304.t&65535)===359){
+if((v304.t&65535)===609){
 throw new $Fail({t:81,a:v280,b:v304.a,c:v304.b});
 }
 throw t1330;
@@ -81508,7 +81508,7 @@ let v34=v32.b;
 v43=f2736(v1,v34.a,v34.c);
 }catch(t1342){
 let v38=$error(t1342,t1341);
-if((v38.t&65535)===359){
+if((v38.t&65535)===609){
 throw new $Fail(f2511(v32.a,v38.a,v38.b));
 }
 throw t1342;
@@ -81906,7 +81906,7 @@ let v12=v8;
 L11:for(;;){
 if(!(v12===0)){
 if(v12.a===v9){
-throw new $Fail({t:359,a:v2.i,b:"duplicate `"+v9+"` in `derive` clause for `"+v3+"`"});
+throw new $Fail({t:609,a:v2.i,b:"duplicate `"+v9+"` in `derive` clause for `"+v3+"`"});
 }
 v12=v12.b;
 continue L11;
@@ -81914,7 +81914,7 @@ continue L11;
 break L11;
 }
 if(v9!=="Eq"&&v9!=="Ord"&&v9!=="Show"){
-throw new $Fail({t:359,a:v2.i,b:"cannot derive unknown trait `"+v9+"`"});
+throw new $Fail({t:609,a:v2.i,b:"cannot derive unknown trait `"+v9+"`"});
 }
 let v28=f2415(v9);
 let v29=v2.c;
@@ -81948,7 +81948,7 @@ continue L41;
 break L41;
 }
 if(!f2408(0,v0,v39,"Eq.Eq",{t:0,a:v4,b:f5(v50,0)},1)){
-throw new $Fail({t:359,a:v2.i,b:"deriving `Ord` for `"+v3+s1353});
+throw new $Fail({t:609,a:v2.i,b:"deriving `Ord` for `"+v3+s1353});
 }
 }
 let v60=f1646(v0.a,v4);
@@ -81973,7 +81973,7 @@ if(!(v73===0)){
 let v74=v73.a;
 let v77=v74.b;
 if(!f2408(0,v0,v39,v28,v77,1)){
-throw new $Fail({t:359,a:v2.i,b:"cannot derive "+v9+" for "+v3+": "+f2540(v77)+" does not satisfy "+v9});
+throw new $Fail({t:609,a:v2.i,b:"cannot derive "+v9+" for "+v3+": "+f2540(v77)+" does not satisfy "+v9});
 }
 v73=v73.b;
 continue L72;
@@ -82007,7 +82007,7 @@ let v13=v6.a;
 let v14=v13+"."+v11;
 if(v13===v2.a){
 if(!(f443(v0.a,v14)||f443(v0.e,v14)||f443(v0.c,v14)||f443(v0.d,v14)||f443(v0.b,v14))){
-throw new $Fail({t:359,a:v6.c,b:"there is no `"+v11+"` in `"+v13+"`"});
+throw new $Fail({t:609,a:v6.c,b:"there is no `"+v11+"` in `"+v13+"`"});
 }
 v10=v12;
 continue L9;
@@ -82032,30 +82032,30 @@ v72=0;
 }
 if(!((typeof v37!=="number"?v37.a.h:0)||(typeof v44!=="number"?v44.a.g:0)||(typeof v51!=="number"?v51.a.v:0)||(typeof v58!=="number"?v58.a.i:0)||v72)){
 if(f443(v43,v14)){
-throw new $Fail({t:359,a:v6.c,b:"the trait `"+v11+"` in `"+v13+"` is private"});
+throw new $Fail({t:609,a:v6.c,b:"the trait `"+v11+"` in `"+v13+"` is private"});
 }
 if(f443(v36,v14)){
-throw new $Fail({t:359,a:v6.c,b:"the type `"+v11+"` in `"+v13+"` is private"});
+throw new $Fail({t:609,a:v6.c,b:"the type `"+v11+"` in `"+v13+"` is private"});
 }
 if(f443(v50,v14)){
-throw new $Fail({t:359,a:v6.c,b:"the function `"+v11+"` in `"+v13+"` is private"});
+throw new $Fail({t:609,a:v6.c,b:"the function `"+v11+"` in `"+v13+"` is private"});
 }
 if(f443(v57,v14)){
-throw new $Fail({t:359,a:v6.c,b:"the constant `"+v11+"` in `"+v13+"` is private"});
+throw new $Fail({t:609,a:v6.c,b:"the constant `"+v11+"` in `"+v13+"` is private"});
 }
 if(f443(v63,v14)){
-throw new $Fail({t:359,a:v6.c,b:"the constructor `"+v11+"` in `"+v13+"` is private"});
+throw new $Fail({t:609,a:v6.c,b:"the constructor `"+v11+"` in `"+v13+"` is private"});
 }
 let v99=v6.c;
 let v100=f2542(v1,v14);
 if(typeof v100!=="number"){
-throw new $Fail({t:359,a:v99,b:v100.a});
+throw new $Fail({t:609,a:v99,b:v100.a});
 }
 let v105=f2542(v1,v14+"()");
 if(typeof v105!=="number"){
-throw new $Fail({t:359,a:v99,b:v105.a});
+throw new $Fail({t:609,a:v99,b:v105.a});
 }
-throw new $Fail({t:359,a:v99,b:"there is no `"+v11+"` in `"+v13+"`"});
+throw new $Fail({t:609,a:v99,b:"there is no `"+v11+"` in `"+v13+"`"});
 }
 v10=v12;
 continue L9;
@@ -82086,7 +82086,7 @@ try{
 v14=f2769(v4,v5.b);
 }catch(t1355){
 let v9=$error(t1355,t1354);
-if((v9.t&65535)===359){
+if((v9.t&65535)===609){
 throw new $Fail(f2467(v5.a,v9.a,v9.b));
 }
 throw t1355;
@@ -82112,7 +82112,7 @@ try{
 v28=f2768(v18,v19.b);
 }catch(t1358){
 let v23=$error(t1358,t1357);
-if((v23.t&65535)===359){
+if((v23.t&65535)===609){
 throw new $Fail(f2467(v19.a,v23.a,v23.b));
 }
 throw t1358;
@@ -82134,7 +82134,7 @@ try{
 v97=f2761(v33);
 }catch(t1362){
 let v82=$error(t1362,t1361);
-if((v82.t&65535)===405){
+if((v82.t&65535)===655){
 let v83=v82.a;
 let v84=v82.b;
 let v85=v82.c;
@@ -82173,7 +82173,7 @@ try{
 return f2740(v129.a,v128.c,v128.b,v129.b);
 }catch(t1366){
 let v135=$error(t1366,t1365);
-if((v135.t&65535)===410){
+if((v135.t&65535)===660){
 throw new $Fail(f2467(v128.a,v135.a,v135.b));
 }
 throw t1366;
@@ -82207,10 +82207,10 @@ try{
 v155=f2740(v100,v141.c,v141.b,v101);
 }catch(t1369){
 let v146=$error(t1369,t1368);
-if((v146.t&65535)===359){
+if((v146.t&65535)===609){
 throw new $Fail(f2511(v141.a,v146.a,v146.b));
 }
-if((v146.t&65535)===410){
+if((v146.t&65535)===660){
 throw new $Fail(f2467(v141.a,v146.a,v146.b));
 }
 throw t1369;
@@ -82259,7 +82259,7 @@ try{
 v78=f2765(v33,v68.c,v68.b,v34);
 }catch(t1372){
 let v73=$error(t1372,t1371);
-if((v73.t&65535)===359){
+if((v73.t&65535)===609){
 throw new $Fail(f2511(v68.a,v73.a,v73.b));
 }
 throw t1372;
@@ -82293,7 +82293,7 @@ let v31=v28.a;
 let v32=v2.a+"."+v31;
 let v33=v7.c;
 if(f443(v33,v32)){
-throw new $Fail({t:410,a:v28.n,b:"`"+v31+"` is defined more than once"});
+throw new $Fail({t:660,a:v28.n,b:"`"+v31+"` is defined more than once"});
 }
 let v38=f2751(v7,v1,v28,0,v8);
 let v41=f2705(v33,v32,v38.a);
@@ -82588,7 +82588,7 @@ let v18=v4.c;
 let v19=v16.a;
 if(v19===""&&v16.b==="Self"){
 if(typeof v3!=="number")return v3.a;
-throw new $Fail({t:359,a:v18,b:s1228});
+throw new $Fail({t:609,a:v18,b:s1228});
 }
 let t1378;
 if(v19===""){
@@ -82602,7 +82602,7 @@ let v37=f2582(v0,v1,v16,v18);
 let v38=f150(v17);
 let v39=v37.d;
 if(v38!==f150(v39)){
-throw new $Fail({t:359,a:v18,b:"`"+f2471(v16)+"` takes "+f3(f150(v39))+" type arguments"});
+throw new $Fail({t:609,a:v18,b:"`"+f2471(v16)+"` takes "+f3(f150(v39))+" type arguments"});
 }
 return {t:0,a:v37.a,b:f2747(v0,v1,v2,v3,v17,0)};
 }
@@ -82685,7 +82685,7 @@ if(v6===0)return f5(v7,0);
 let v9=v6.a;
 let v11=f2582(v0,v1,v9,v3);
 if($cmp(v11.c,2)!==0){
-throw new $Fail({t:359,a:v3,b:"`"+f2471(v9)+"` is not an error"});
+throw new $Fail({t:609,a:v3,b:"`"+f2471(v9)+"` is not an error"});
 }
 v6=v6.b;
 v7={t:1,a:v11.a,b:v7};
@@ -82742,7 +82742,7 @@ else {
 t1381=0;
 }
 if(t1381){
-throw new $Fail({t:359,a:v31,b:s1266});
+throw new $Fail({t:609,a:v31,b:s1266});
 }
 let v50=f2757(v0,v1,v5,v31);
 let v57={t:0,a:v0,b:v1,c:v15,d:v31};
@@ -82939,7 +82939,7 @@ let v220=v1.b;
 let v221=v1.c;
 let v222=v219.a;
 if(v222===""&&v219.b==="Self"){
-throw new $Fail({t:359,a:v221,b:s1228});
+throw new $Fail({t:609,a:v221,b:s1228});
 }
 let t1383;
 if(v222===""){
@@ -82953,7 +82953,7 @@ let v243=f2582(v0.a,v0.b,v219,v221);
 let v244=f150(v220);
 let v245=v243.d;
 if(v244!==f150(v245)){
-throw new $Fail({t:359,a:v221,b:"`"+f2471(v219)+"` takes "+f3(f150(v245))+" type arguments"});
+throw new $Fail({t:609,a:v221,b:"`"+f2471(v219)+"` takes "+f3(f150(v245))+" type arguments"});
 }
 let v253=f2755(v0,v220,v2,v3,v4,0);
 return {t:0,a:{t:0,a:v243.a,b:v253.a},b:v253.b};
@@ -83039,7 +83039,7 @@ function f2759(v0,v1,v2){
 let v4=v2.e;
 let v5=f2688(v0,v1,v2.c,v4);
 if(v5.i){
-throw new $Fail({t:359,a:v4,b:s1384+f438(v5.a)+"`"});
+throw new $Fail({t:609,a:v4,b:s1384+f438(v5.a)+"`"});
 }
 let v11=v2.a;
 let v12=f2582(v0,v1,v11,v4);
@@ -83047,7 +83047,7 @@ let v13=v2.b;
 let v14=f150(v13);
 let v15=v12.d;
 if(v14!==f150(v15)){
-throw new $Fail({t:359,a:v4,b:"`"+f2471(v11)+"` takes "+f3(f150(v15))+" type parameters"});
+throw new $Fail({t:609,a:v4,b:"`"+f2471(v11)+"` takes "+f3(f150(v15))+" type parameters"});
 }
 let v24=v13;
 let v25=0;
@@ -83059,7 +83059,7 @@ L28:for(;;){
 if(!(v29===0)){
 let v32=v26.a;
 if(v29.a===v32){
-throw new $Fail({t:359,a:v4,b:"duplicate type parameter `"+v32+"` in `impl` head"});
+throw new $Fail({t:609,a:v4,b:"duplicate type parameter `"+v32+"` in `impl` head"});
 }
 v29=v29.b;
 continue L28;
@@ -83070,7 +83070,7 @@ let v38=v26.a;
 let v40=f2475(v1,{t:0,a:"",b:v38});
 let v44=typeof v40!=="number"?f1646(v0.a,v40.a):0;
 if(typeof v44!=="number"){
-throw new $Fail({t:359,a:v4,b:s1385+v38+"`; use a type parameter"});
+throw new $Fail({t:609,a:v4,b:s1385+v38+"`; use a type parameter"});
 }
 v24=v24.b;
 v25={t:1,a:v38,b:v25};
@@ -83084,14 +83084,14 @@ let v55=v50===v51?1:f1399(v51)?f1399(v50):0;
 let v56=v5.b;
 let v60=v56===v51?1:f1399(v51)?f1399(v56):0;
 if(!v55&&!v60){
-throw new $Fail({t:359,a:v4,b:"orphan `impl`: neither `"+f438(v12.a)+"` nor `"+f438(v5.a)+"` is defined in this module"});
+throw new $Fail({t:609,a:v4,b:"orphan `impl`: neither `"+f438(v12.a)+"` nor `"+f438(v5.a)+"` is defined in this module"});
 }
 let v70=v12.a;
 let v71=v5.a;
 let v72=v70+":"+v71;
 let v73=v0.g;
 if(f443(v73,v72)){
-throw new $Fail({t:410,a:v4,b:"duplicate `impl` of `"+f438(v71)+"` for `"+f438(v70)+"`"});
+throw new $Fail({t:660,a:v4,b:"duplicate `impl` of `"+f438(v71)+"` for `"+f438(v70)+"`"});
 }
 let v79=f438(v71);
 if(v71==="Eq.Eq"||v71==="Ord.Ord"||v71==="Show.Show"){
@@ -83099,7 +83099,7 @@ let v87=v12.e;
 L86:for(;;){
 if(!(v87===0)){
 if(v87.a===v79){
-throw new $Fail({t:410,a:v4,b:"`"+f438(v70)+"` already derives `"+v79+s1386});
+throw new $Fail({t:660,a:v4,b:"`"+f438(v70)+"` already derives `"+v79+s1386});
 }
 v87=v87.b;
 continue L86;
@@ -83108,7 +83108,7 @@ break L86;
 }
 }
 if(v70==="Std.Map.Map"&&(v71==="Eq.Eq"||v71==="Show.Show")){
-throw new $Fail({t:410,a:v4,b:"`Map` already implements `"+v79+"`"});
+throw new $Fail({t:660,a:v4,b:"`Map` already implements `"+v79+"`"});
 }
 let v102=f2757(v0,v1,v13,v4);
 let v112;
@@ -83292,9 +83292,9 @@ let v24=f34(f709(f2764(v14,v5,{t:1,a:v14,b:0}),v36=>"`"+f438(v36)+"`")," -> ");
 let v25=f2414(v0,v14);
 if(typeof v25!=="number"){
 let v26=v25.a;
-throw new $Fail({t:405,a:v26.b,b:v26.j,c:"supertrait cycle: "+v24});
+throw new $Fail({t:655,a:v26.b,b:v26.j,c:"supertrait cycle: "+v24});
 }
-throw new $Fail({t:405,a:"",b:0,c:"supertrait cycle: "+v24});
+throw new $Fail({t:655,a:"",b:0,c:"supertrait cycle: "+v24});
 }
 if(v18===0){
 v12=v15;
@@ -83355,7 +83355,7 @@ L15:for(;;){
 if(!(v16===0)){
 let v19=v13.a;
 if(v16.a===v19){
-throw new $Fail({t:359,a:v13.j,b:"duplicate method `"+v19+"` in trait"});
+throw new $Fail({t:609,a:v13.j,b:"duplicate method `"+v19+"` in trait"});
 }
 v16=v16.b;
 continue L15;
@@ -83364,7 +83364,7 @@ break L15;
 }
 let v25=v13.h;
 if(!(v25===0?1:0)){
-throw new $Fail({t:359,a:v13.j,b:s1266});
+throw new $Fail({t:609,a:v13.j,b:s1266});
 }
 let v31=v13.j;
 let v32=f2757(v0,v1,v13.b,v31);
@@ -83430,7 +83430,7 @@ let v15=v1.a;
 let v16=v13.a;
 let v17=v15+"."+v16;
 if(f443(v6,v17)){
-throw new $Fail({t:359,a:v13.e,b:"trait `"+v16+"` is defined more than once"});
+throw new $Fail({t:609,a:v13.e,b:"trait `"+v16+"` is defined more than once"});
 }
 v5=v5.b;
 v6=f1616(v6,v17,{t:0,a:v17,b:v15,c:0,d:0,e:0,g:v13.d,h:0,i:0,j:v13.e});
@@ -83452,7 +83452,7 @@ let v15=v1.a;
 let v16=v13.a;
 let v17=v15+"."+v16;
 if(f443(v6,v17)){
-throw new $Fail({t:359,a:v13.i,b:"`"+v16+"` is defined more than once"});
+throw new $Fail({t:609,a:v13.i,b:"`"+v16+"` is defined more than once"});
 }
 let v30;
 let v24=v13.c;
@@ -83910,7 +83910,7 @@ try{
 v12=f2775(v5,v1);
 }catch(t1390){
 let v8=$error(t1390,t1389);
-if((v8.t&65535)===359){
+if((v8.t&65535)===609){
 throw new $Fail(f2467(v5,v8.a,v8.b));
 }
 throw t1390;
@@ -83999,7 +83999,7 @@ v59=v51;
 break S1392;
 }
 }
-throw new $Fail({t:359,a:v49.c,b:"there is no module `"+v51+"`"});
+throw new $Fail({t:609,a:v49.c,b:"there is no module `"+v51+"`"});
 }
 v46=v46.b;
 v47={t:1,a:{t:0,a:v59,b:v49.b,c:v49.c,d:v49.d},b:v47};
@@ -84018,7 +84018,7 @@ if(!(v72===0)){
 let v73=v72.a;
 let v75=v73.a;
 if(!f443(v42,v75)){
-throw new $Fail({t:359,a:v73.c,b:"there is no module `"+v75+"`"});
+throw new $Fail({t:609,a:v73.c,b:"there is no module `"+v75+"`"});
 }
 v72=v72.b;
 continue L71;
@@ -84410,7 +84410,7 @@ break;
 }
 }
 }
-return {t:359,a:v2,b:"expected "+v1+", found "+v24};
+return {t:609,a:v2,b:"expected "+v1+", found "+v24};
 }
 // Parser.at
 function f2784(v0){
@@ -84429,7 +84429,7 @@ let v5=f190(v3,1);
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===10&&v3.a.a.a==="@"&&typeof v3.b!=="number"&&typeof v3.b.a.a!=="number"&&(v3.b.a.a.t&65535)===6&&v3.b.a.a.a==="test"){
 let v6=v3.b.b;
 if(f2787(v6,"(")){
-throw new $Fail({t:359,a:f2784(v6),b:s1396});
+throw new $Fail({t:609,a:f2784(v6),b:s1396});
 }
 v3=f2780(v6);
 v4={t:0,a:v4.a,b:v4.b,c:1,d:v4.d,e:v4.e,g:v4.g};
@@ -84468,13 +84468,13 @@ continue L2;
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===6&&v3.a.a.a==="pure"&&typeof v3.b!=="number"&&typeof v3.b.a.a!=="number"&&(v3.b.a.a.t&65535)===9&&v3.b.a.a.a==="fn"){
 let v60=v4.g;
 if(v60===0){
-throw new $Fail({t:359,a:v3.a.b,b:s1397});
+throw new $Fail({t:609,a:v3.a.b,b:s1397});
 }
 let v67=f2793(v3.b.b,{t:0,a:v4.a,b:v4.b,c:v4.c,d:v4.d,e:1,g:v60});
 return {t:0,a:{t:0,a:v67.a},b:v67.b};
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===6&&v3.a.a.a==="pure"){
-throw new $Fail({t:359,a:v3.a.b,b:s1397});
+throw new $Fail({t:609,a:v3.a.b,b:s1397});
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="fn"){
 let v76=f2793(v5,v4);
@@ -84491,14 +84491,14 @@ let v88=v4.g;
 t1399=!(v88===0?1:0)?1:0;
 }
 if(t1399){
-throw new $Fail({t:359,a:v81,b:s1398});
+throw new $Fail({t:609,a:v81,b:s1398});
 }
 return f2832(v5,v4,v81);
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="impl"){
 let v94=v3.a.b;
 if(v4.a){
-throw new $Fail({t:359,a:v94,b:"`impl` cannot be `pub`"});
+throw new $Fail({t:609,a:v94,b:"`impl` cannot be `pub`"});
 }
 let t1401;
 if(v4.c||v4.b||v4.d){
@@ -84509,31 +84509,31 @@ let v103=v4.g;
 t1401=!(v103===0?1:0)?1:0;
 }
 if(t1401){
-throw new $Fail({t:359,a:v94,b:s1400});
+throw new $Fail({t:609,a:v94,b:s1400});
 }
 return f2836(v5,v94);
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="type"){
 if(v4.c){
-throw new $Fail({t:359,a:f2784(v3),b:s1402});
+throw new $Fail({t:609,a:f2784(v3),b:s1402});
 }
 return f2839(v5,1,v4);
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="error"){
 if(v4.c){
-throw new $Fail({t:359,a:f2784(v3),b:s1402});
+throw new $Fail({t:609,a:f2784(v3),b:s1402});
 }
 return f2839(v5,2,v4);
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="enum"){
 if(v4.c){
-throw new $Fail({t:359,a:f2784(v3),b:s1402});
+throw new $Fail({t:609,a:f2784(v3),b:s1402});
 }
 return f2843(v5,v4);
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="const"){
 if(v4.c){
-throw new $Fail({t:359,a:f2784(v3),b:s1402});
+throw new $Fail({t:609,a:f2784(v3),b:s1402});
 }
 return f2844(v5,v4);
 }
@@ -84637,14 +84637,14 @@ let v31=v30.a;
 let v33=v1.e;
 if(v33){
 if(typeof v31!=="number"){
-throw new $Fail({t:359,a:f2784(v0),b:s1397});
+throw new $Fail({t:609,a:f2784(v0),b:s1397});
 }
 if(v19===0){
-throw new $Fail({t:359,a:f2784(v0),b:s1397});
+throw new $Fail({t:609,a:f2784(v0),b:s1397});
 }
 }
 if(v33&&v16){
-throw new $Fail({t:359,a:f2784(v0),b:s1406});
+throw new $Fail({t:609,a:f2784(v0),b:s1406});
 }
 return {t:0,a:{t:0,a:v2.a,b:v5.a,c:v9.a,d:v12.a,e:v12.b,g:v12.c,h:v19,i:v31,j:v1.a,k:v1.c,l:v33,m:v16,n:f2784(v0)},b:v30.b};
 }
@@ -84664,7 +84664,7 @@ let v10=f2796(v5);
 let v12=v10.b;
 let v15=f2787(v12,"}")?v12:f2782(v12,"statement");
 if(!f2787(f2780(v15),"}")&&(f2787(v5,"||")||f2787(v5,"|"))){
-throw new $Fail({t:359,a:f2784(v5),b:s1407});
+throw new $Fail({t:609,a:f2784(v5),b:s1407});
 }
 v3=v15;
 v4={t:1,a:v10.a,b:v4};
@@ -84674,7 +84674,7 @@ continue L2;
 // Parser.statement
 function f2796(v0){
 if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===6&&v0.a.a.a==="pure"&&typeof v0.b!=="number"&&typeof v0.b.a.a!=="number"&&(v0.b.a.a.t&65535)===9&&v0.b.a.a.a==="fn"){
-throw new $Fail({t:359,a:v0.a.b,b:s1397});
+throw new $Fail({t:609,a:v0.a.b,b:s1397});
 }
 if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===9&&v0.a.a.a==="fn"){
 let v5=f2793(v0.b,f2785());
@@ -84931,7 +84931,7 @@ let v18=v16.b;
 let v19={t:10,a:v9.a.a.a,b:v8,c:v16.a};
 if(v2===3){
 if(f2810(v18)===3){
-throw new $Fail({t:359,a:f2784(v18),b:s1410});
+throw new $Fail({t:609,a:f2784(v18),b:s1410});
 }
 return {t:0,a:{t:0,a:v19,b:v11},b:v18};
 }
@@ -85032,7 +85032,7 @@ return {t:0,a:{t:2,a:v12.a,b:v16.a,c:v19.b,d:v19.a},b:v19.c};
 if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===9&&v0.a.a.a==="Self"){
 let v26=v0.b;
 if(f2787(v26,"[")){
-throw new $Fail({t:359,a:f2784(v26),b:s1412});
+throw new $Fail({t:609,a:f2784(v26),b:s1412});
 }
 return {t:0,a:{t:0,a:{t:0,a:"",b:"Self"},b:0,c:v0.a.b},b:v26};
 }
@@ -85143,14 +85143,14 @@ v8=v13;
 continue L4;
 }
 }
-throw new $Fail({t:359,a:f2784(v8),b:s1414});
+throw new $Fail({t:609,a:f2784(v8),b:s1414});
 }
 if(typeof v8!=="number"&&typeof v8.a.a!=="number"&&(v8.a.a.t&65535)===10&&v8.a.a.a==="."&&typeof v8.b!=="number"&&typeof v8.b.a.a!=="number"&&(v8.b.a.a.t&65535)===6&&typeof v8.b.b!=="number"&&typeof v8.b.b.a.a!=="number"&&(v8.b.b.a.a.t&65535)===10&&v8.b.b.a.a.a==="("){
 let v27=v8.b.a.b;
 let v29=f2820(v8.b.b.b,0);
 let v31=v29.b;
 if(typeof v31!=="number"){
-throw new $Fail({t:359,a:v27,b:s1414});
+throw new $Fail({t:609,a:v27,b:s1414});
 }
 v5={t:8,a:v7,b:v8.b.a.a.a,c:v29.a};
 v6=v27;
@@ -85193,7 +85193,7 @@ let v36=v4;
 L35:for(;;){
 if(!(v36===0)){
 if(v36.a.a!==""){
-throw new $Fail({t:359,a:f2784(v3),b:s1415});
+throw new $Fail({t:609,a:f2784(v3),b:s1415});
 }
 v36=v36.b;
 continue L35;
@@ -85241,13 +85241,13 @@ let v96=f2820(f2789(v92.b,"("),0);
 let v97=v96.a;
 let v98=v96.b;
 if(typeof v98!=="number"){
-throw new $Fail({t:359,a:v1,b:s1416});
+throw new $Fail({t:609,a:v1,b:s1416});
 }
 let v102=v97;
 L101:for(;;){
 if(!(v102===0)){
 if(v102.a.a===""){
-throw new $Fail({t:359,a:v1,b:s1416});
+throw new $Fail({t:609,a:v1,b:s1416});
 }
 v102=v102.b;
 continue L101;
@@ -85373,7 +85373,7 @@ v15={t:1,a:f2802(v0)};
 }catch(t1419){
 let v12=$error(t1419,t1418);
 S1420:{
-if((v12.t&65535)===359){
+if((v12.t&65535)===609){
 v15=0;
 break S1420;
 }
@@ -85433,7 +85433,7 @@ let v4=v1;
 L2:for(;;){
 if(f2787(v3,")"))return {t:0,a:f5(v4,0),b:f190(v3,1)};
 if(f2801(v3,"self")){
-throw new $Fail({t:359,a:f2784(v3),b:s1421});
+throw new $Fail({t:609,a:f2784(v3),b:s1421});
 }
 let v12=f2791(v3);
 let v16=f2813(f2789(v12.b,":"),1);
@@ -85489,7 +85489,7 @@ function f2832(v0,v1,v2){
 let v3=f2835(v0);
 let v5=v3.b;
 if(f2787(v5,"[")){
-throw new $Fail({t:359,a:f2784(v5),b:s1422});
+throw new $Fail({t:609,a:f2784(v5),b:s1422});
 }
 let v13=f2787(v5,":")?f2831(f190(v5,1),0):{t:0,a:0,b:v5};
 let v17=f2833(f2789(v13.b,"{"),0);
@@ -85503,10 +85503,10 @@ L2:for(;;){
 let v5=f2780(v3);
 if(f2787(v5,"}"))return {t:0,a:f5(v4,0),b:f190(v5,1)};
 if(f2801(v5,"pub")){
-throw new $Fail({t:359,a:f2784(v5),b:s1423});
+throw new $Fail({t:609,a:f2784(v5),b:s1423});
 }
 if(f2817(v5,"derive")){
-throw new $Fail({t:359,a:f2784(v5),b:s1424});
+throw new $Fail({t:609,a:f2784(v5),b:s1424});
 }
 if(f2801(v5,"fn")){
 let v19=f2834(f190(v5,1),f2784(v5));
@@ -85536,7 +85536,7 @@ v26={t:0,a:0,b:0,c:f190(v8,1)};
 else if(f2801(v8,"self")){
 let v13=f190(v8,1);
 if(f2787(v13,":")){
-throw new $Fail({t:359,a:f2784(v13),b:s1425});
+throw new $Fail({t:609,a:f2784(v13),b:s1425});
 }
 let v18=f2829(f2790(v13,")"),0);
 v26={t:0,a:1,b:v18.a,c:v18.b};
@@ -85565,25 +85565,25 @@ throw new $Fail(f2783(v0,"a type name"));
 // Parser.impl_decl
 function f2836(v0,v1){
 if(f2787(v0,"[")){
-throw new $Fail({t:359,a:v1,b:s1426});
+throw new $Fail({t:609,a:v1,b:s1426});
 }
 let v4=f2797(v0);
 let v5=v4.a;
 let v6=v4.b;
 if(f2817(v6,"for")){
-throw new $Fail({t:359,a:v1,b:s1427});
+throw new $Fail({t:609,a:v1,b:s1427});
 }
 let v9=f2830(v6);
 let v10=v9.a;
 let v11=v9.b;
 if(f2801(v11,"where")){
-throw new $Fail({t:359,a:f2784(v11),b:s1428});
+throw new $Fail({t:609,a:f2784(v11),b:s1428});
 }
 let v16=f2797(f2789(v11,":"));
 let v17=v16.a;
 let v18=v16.b;
 if(f2801(v18,"where")){
-throw new $Fail({t:359,a:f2784(v18),b:s1428});
+throw new $Fail({t:609,a:f2784(v18),b:s1428});
 }
 let v24=f2789(v18,"{");
 let v25=0;
@@ -85594,7 +85594,7 @@ let v28=f5(v25,0);
 return {t:0,a:{t:4,a:{t:0,a:v5,b:v10,c:v17,d:v28,e:v1}},b:f190(v26,1)};
 }
 if(f2801(v26,"pub")){
-throw new $Fail({t:359,a:f2784(v26),b:s1429});
+throw new $Fail({t:609,a:f2784(v26),b:s1429});
 }
 if(f2801(v26,"fn")){
 let v37=f2837(f190(v26,1),f2784(v26));
@@ -85618,7 +85618,7 @@ let v2=f2791(v0);
 let v3=v2.a;
 let v4=v2.b;
 if(f2787(v4,"[")){
-throw new $Fail({t:359,a:f2784(v4),b:s1430});
+throw new $Fail({t:609,a:f2784(v4),b:s1430});
 }
 if(f2817(v4,"by")){
 let v10=f2798(f190(v4,1));
@@ -85632,7 +85632,7 @@ v34={t:0,a:0,b:0,c:f190(v16,1)};
 else if(f2801(v16,"self")){
 let v21=f190(v16,1);
 if(f2787(v21,":")){
-throw new $Fail({t:359,a:f2784(v21),b:s1425});
+throw new $Fail({t:609,a:f2784(v21),b:s1425});
 }
 let v26=f2838(f2790(v21,")"),0);
 v34={t:0,a:1,b:v26.a,c:v26.b};
@@ -85643,7 +85643,7 @@ v34={t:0,a:0,b:v30.a,c:v30.b};
 }
 let v37=v34.c;
 if(f2787(v37,"->")){
-throw new $Fail({t:359,a:f2784(v37),b:s1431});
+throw new $Fail({t:609,a:f2784(v37),b:s1431});
 }
 let v41=f2794(v37);
 return {t:0,a:{t:0,a:v3,b:{t:0,a:v34.a,b:v34.b,c:v41.a},c:v1},b:v41.b};
@@ -85655,7 +85655,7 @@ let v4=v1;
 L2:for(;;){
 if(f2787(v3,")"))return {t:0,a:f5(v4,0),b:f190(v3,1)};
 if(f2801(v3,"self")){
-throw new $Fail({t:359,a:f2784(v3),b:s1432});
+throw new $Fail({t:609,a:f2784(v3),b:s1432});
 }
 let v12=f2802(v3);
 let v14=v12.b;
@@ -85684,7 +85684,7 @@ let v17=v14;
 L16:for(;;){
 if(!(v17===0)){
 if(v17.a.a===""){
-throw new $Fail({t:359,a:f2784(v8),b:s1433});
+throw new $Fail({t:609,a:f2784(v8),b:s1433});
 }
 v17=v17.b;
 continue L16;
@@ -85730,7 +85730,7 @@ v4={t:1,a:{t:0,a:v10.a.a.a,b:v13.a,c:v9},b:v4};
 continue L2;
 }
 if(typeof v9!=="number"){
-throw new $Fail({t:359,a:f2784(v3),b:s1434});
+throw new $Fail({t:609,a:f2784(v3),b:s1434});
 }
 let v22=f2813(v10,1);
 v3=f2790(v22.b,")");
@@ -85744,7 +85744,7 @@ if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===10&&v0.a.a
 if(v0.b.a.a.a===v1){
 let v6=f2789(v0.b.b,"(");
 if(typeof v6!=="number"&&typeof v6.a.a!=="number"&&(v6.a.a.t&65535)===2)return {t:0,a:{t:1,a:v6.a.a.a},b:f2780(f2789(v6.b,")"))};
-throw new $Fail({t:359,a:v0.b.a.b,b:"`@"+v1+"` expects a string argument"});
+throw new $Fail({t:609,a:v0.b.a.b,b:"`@"+v1+"` expects a string argument"});
 }
 }
 return {t:0,a:0,b:v0};
@@ -85855,7 +85855,7 @@ else if(typeof v3!=="number"&&v3.a===0){
 v85={t:0,a:{t:10,a:"}"},b:v2+1|0,c:v3.b};
 }
 else {
-throw new $Fail({t:359,a:v2,b:"`}` without an opening `{`"});
+throw new $Fail({t:609,a:v2,b:"`}` without an opening `{`"});
 }
 v3=v85.c;
 v4={t:1,a:{t:0,a:v85.a,b:v2},b:v4};
@@ -85892,10 +85892,10 @@ case 93:return "]";
 case 124:return v4===124?"||":v4===62?"|>":"|";
 case 38:{
 if(v4===38)return "&&";
-throw new $Fail({t:359,a:v1,b:"unrecognized character"});
+throw new $Fail({t:609,a:v1,b:"unrecognized character"});
 }
 default:{
-throw new $Fail({t:359,a:v1,b:"unrecognized character"});
+throw new $Fail({t:609,a:v1,b:"unrecognized character"});
 }
 }
 }
@@ -85921,7 +85921,7 @@ v4=v22;
 continue L2;
 }
 if(v6===-1||v6===10){
-throw new $Fail({t:359,a:v1-1|0,b:s1436});
+throw new $Fail({t:609,a:v1-1|0,b:s1436});
 }
 v4=v4+1|0;
 continue L2;
@@ -85947,13 +85947,13 @@ if(v3===117&&f2848(v0,v1+2|0)===123){
 let v27=f2852(v0,v1,v1+3|0,16);
 let v29=v27.b;
 if(f2848(v0,v29)!==125||(v29-v1|0)>9){
-throw new $Fail({t:359,a:v1,b:"malformed `\\u{...}`"});
+throw new $Fail({t:609,a:v1,b:"malformed `\\u{...}`"});
 }
 let v36=f33(v27.a);
 if(typeof v36!=="number")return {t:0,a:v36.a,b:v29+1|0};
-throw new $Fail({t:359,a:v1,b:"not a Unicode scalar value"});
+throw new $Fail({t:609,a:v1,b:"not a Unicode scalar value"});
 }
-throw new $Fail({t:359,a:v1,b:"unknown escape"});
+throw new $Fail({t:609,a:v1,b:"unknown escape"});
 }
 // Lexer.digits
 function f2852(v0,v1,v2,v3){
@@ -85983,10 +85983,10 @@ break L4;
 let v25=v24.a;
 let v26=v24.b;
 if(v25<0){
-throw new $Fail({t:359,a:v1,b:s1211});
+throw new $Fail({t:609,a:v1,b:s1211});
 }
 if(v26===v2){
-throw new $Fail({t:359,a:v1,b:"malformed number"});
+throw new $Fail({t:609,a:v1,b:"malformed number"});
 }
 return {t:0,a:v25,b:v26};
 }
@@ -86006,7 +86006,7 @@ return $concat(f5({t:1,a:f2850(v0,v1,v2),b:v3},0));
 // Lexer.long_string
 function f2856(v0,v1){
 if(f2848(v0,v1+3|0)!==10){
-throw new $Fail({t:359,a:v1,b:"write a line break after `\"\"\"`"});
+throw new $Fail({t:609,a:v1,b:"write a line break after `\"\"\"`"});
 }
 let v8=v1+4|0;
 let v9=0;
@@ -86035,7 +86035,7 @@ continue L15;
 break L15;
 }
 if(typeof v27!=="number"){
-throw new $Fail({t:359,a:v27.a.a,b:s1437});
+throw new $Fail({t:609,a:v27.a.a,b:s1437});
 }
 let v42;
 let v31=v9;
@@ -86056,12 +86056,12 @@ break L30;
 return {t:0,a:f34(v42,"\n"),b:v11};
 }
 if(f2848(v0,v8)===-1){
-throw new $Fail({t:359,a:v1,b:"the string is not closed"});
+throw new $Fail({t:609,a:v1,b:"the string is not closed"});
 }
 let v48=f2857(v0,v8);
 let v49=f2850(v0,v8,v48);
 if(f1322(v49,"\\")||f1322(v49,"#{")){
-throw new $Fail({t:359,a:v8,b:s1438});
+throw new $Fail({t:609,a:v8,b:s1438});
 }
 v9={t:1,a:{t:0,a:v8,b:v49},b:v9};
 v8=v48+1|0;
@@ -86165,10 +86165,10 @@ let v3=f2848(v0,v1+1|0);
 if(f2848(v0,v1)===48&&(v3===120||v3===98)){
 let v12=f2864(v0,v1,v1+2|0,v3===120?16:2);
 if(f2863(f2848(v0,v12))){
-throw new $Fail({t:359,a:v1,b:"malformed number"});
+throw new $Fail({t:609,a:v1,b:"malformed number"});
 }
 if(f2848(v0,v12)===46&&f2854(f2848(v0,v12+1|0))){
-throw new $Fail({t:359,a:v1,b:"malformed number"});
+throw new $Fail({t:609,a:v1,b:"malformed number"});
 }
 return {t:0,a:{t:0,a:f872(v0,v1,v12)},b:v12};
 }
@@ -86187,12 +86187,12 @@ else {
 v47=v34;
 }
 if(f2863(f2848(v0,v47))){
-throw new $Fail({t:359,a:v1,b:"malformed number"});
+throw new $Fail({t:609,a:v1,b:"malformed number"});
 }
 return {t:0,a:{t:1,a:f872(v0,v1,v47)},b:v47};
 }
 if(f2863(v27)){
-throw new $Fail({t:359,a:v1,b:"malformed number"});
+throw new $Fail({t:609,a:v1,b:"malformed number"});
 }
 return {t:0,a:{t:0,a:f872(v0,v1,v26)},b:v26};
 }
@@ -86221,7 +86221,7 @@ continue L4;
 break L4;
 }
 if(v16===v2){
-throw new $Fail({t:359,a:v1,b:"malformed number"});
+throw new $Fail({t:609,a:v1,b:"malformed number"});
 }
 return v16;
 }
@@ -87010,7 +87010,7 @@ return "Shape_.Shaped.shape_in(x"+f3(v0)+", visiting)";
 // Derive.refuse
 function f2884(v0,v1){
 if(v0.h&&(v1==="Decode"||v1==="ObjectKey")){
-throw new $Fail({t:359,a:v0.i,b:"cannot derive "+v1+" for "+v0.a+": it is an opaque type"});
+throw new $Fail({t:609,a:v0.i,b:"cannot derive "+v1+" for "+v0.a+": it is an opaque type"});
 }
 let t1459;
 if(v1==="ObjectKey"){
@@ -87041,7 +87041,7 @@ else {
 t1459=0;
 }
 if(t1459){
-throw new $Fail({t:359,a:v0.i,b:"cannot derive ObjectKey for "+v0.a+s1458});
+throw new $Fail({t:609,a:v0.i,b:"cannot derive ObjectKey for "+v0.a+s1458});
 }
 return 0;
 }
@@ -87070,7 +87070,7 @@ v41={t:0,a:{t:0,a:v17.a,b:f2782(v17.b,"declaration")}};
 }catch(t1461){
 let v23=$error(t1461,t1460);
 S1462:{
-if((v23.t&65535)===359){
+if((v23.t&65535)===609){
 let v26=f2890(v8);
 let v27=f2888(v8);
 let v38;
@@ -87118,7 +87118,7 @@ v8=0;
 v10={t:1,a:v45,b:v10};
 continue L7;
 }
-throw new $Fail({t:359,a:v45.b,b:v45.c});
+throw new $Fail({t:609,a:v45.b,b:v45.c});
 }
 if(typeof v49!=="number"&&v49.a.a===12){
 if(v50===0){
@@ -87126,7 +87126,7 @@ v8=v49;
 v10={t:1,a:v45,b:v10};
 continue L7;
 }
-throw new $Fail({t:359,a:v45.b,b:v45.c});
+throw new $Fail({t:609,a:v45.b,b:v45.c});
 }
 if(typeof v49!=="number"&&v49.a.a===11){
 let v56=v49.b;
@@ -87265,7 +87265,7 @@ let v10=f2797(f2789(v6.b,":"));
 return {t:1,a:{t:0,a:v3.a,b:v10.a}};
 }catch(t1472){
 let v15=$error(t1472,t1471);
-if((v15.t&65535)===359)return 0;
+if((v15.t&65535)===609)return 0;
 throw t1472;
 }
 }
@@ -87456,7 +87456,7 @@ return typeof v2!=="number"?{t:1,a:$concat(f5(v2.a,0))}:0;
 // Pome.collect_tree
 function f2900(v0){
 if(!$fs_is_dir(v0)){
-throw new $Fail({t:381,a:"directory `"+v0+"` does not exist"});
+throw new $Fail({t:631,a:"directory `"+v0+"` does not exist"});
 }
 let v18;
 let v9=f27(f2901(v0,"",0),(v21,v22)=>$cmp(v21.a,v22.a)+1);
@@ -87502,7 +87502,7 @@ v11=v14;
 continue L10;
 }
 }
-throw new $Fail({t:381,a:"cannot read directory `"+v5+"`"});
+throw new $Fail({t:631,a:"cannot read directory `"+v5+"`"});
 }
 // Std.Fs.list_dir
 function f2902(v0){
@@ -87661,7 +87661,7 @@ function f2907(v0){
 if(v0==="native"||v0==="asm")return f2909();
 let v5=f2908(v0);
 if(typeof v5!=="number")return v5.a;
-throw new $Fail({t:362,a:"error: there is no target "+v0+s1477});
+throw new $Fail({t:612,a:"error: there is no target "+v0+s1477});
 }
 // Target.from_name
 function f2908(v0){
@@ -87691,19 +87691,19 @@ return 1;
 function f2910(v0,v1){
 let v2=f2906(v0);
 if(!$fs_is_dir(v2)){
-throw new $Fail({t:381,a:"project directory `"+v0+"` does not exist"});
+throw new $Fail({t:631,a:"project directory `"+v0+"` does not exist"});
 }
 let v7=f2897(v2,"src");
 let v8=f2919(v2);
 let v12=typeof v8!=="number"?0:!$fs_is_dir(v7)?1:0;
 if(v12){
-throw new $Fail({t:381,a:"`"+v0+s1478});
+throw new $Fail({t:631,a:"`"+v0+s1478});
 }
 let v42={t:0,a:v2,b:typeof v8!=="number"?v8.a.i:0};
 let v45=f2911(v2,typeof v8!=="number"?v8.a.g:0,v42,0,{t:0,a:0,b:0,c:{t:1,a:v2,b:0},d:0});
 let v47=v45.b;
 if(!$fs_is_dir(v7)){
-throw new $Fail({t:381,a:"project `"+v0+"` is missing `src/` directory"});
+throw new $Fail({t:631,a:"project `"+v0+"` is missing `src/` directory"});
 }
 let v52=f2900(v7);
 let v60;
@@ -87788,14 +87788,14 @@ let v11=v6.b;
 let v12=f2932(v0,v10,v2);
 let v13=v10.b;
 if(!$fs_is_dir(v12)){
-throw new $Fail({t:381,a:"dependency `"+v10.a+"` path `"+v12+"` does not exist"});
+throw new $Fail({t:631,a:"dependency `"+v10.a+"` path `"+v12+"` does not exist"});
 }
 let v15=typeof v13!=="number"?1:0;
 let v23=v8.c;
 L22:for(;;){
 if(!(v23===0)){
 if(v23.a===v12){
-throw new $Fail({t:381,a:"`"+v10.a+"` depends on itself"});
+throw new $Fail({t:631,a:"`"+v10.a+"` depends on itself"});
 }
 v23=v23.b;
 continue L22;
@@ -88004,7 +88004,7 @@ break L56;
 let v68=f5(v67,0);
 return {t:0,a:f2916(v15.a,v0,v46),b:f40(v15.b,v26,1),c:v6,d:f39(v15.d,v68)};
 }
-throw new $Fail({t:381,a:"dependency `"+v1.a+"` at `"+v0+"` has no `src/` directory"});
+throw new $Fail({t:631,a:"dependency `"+v1.a+"` at `"+v0+"` has no `src/` directory"});
 }
 // Table.insert$Table.Table[String.String,String.String]
 function f2916(v0,v1,v2){
@@ -88106,7 +88106,7 @@ let v2=f2897(v0,"Pome.toml");
 if($fs_exists(v2)){
 let v10=f2898(v2);
 if(typeof v10!=="number")return {t:1,a:f2920(v10.a)};
-throw new $Fail({t:381,a:"cannot read `"+v2+"`"});
+throw new $Fail({t:631,a:"cannot read `"+v2+"`"});
 }
 return 0;
 }
@@ -88142,11 +88142,11 @@ continue L3;
 }
 if(f23(v24,"[")){
 if(!f880(v24,"]")){
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v5)+": unclosed section header"});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v5)+": unclosed section header"});
 }
 let v38=f2926(f10(v24,1,v24.length-1|0));
 if(v38===""){
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v5)+": empty section header"});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v5)+": empty section header"});
 }
 v4=v10;
 v5=v5+1|0;
@@ -88162,7 +88162,7 @@ continue L3;
 // Pome.parse_entry
 function f2921(v0,v1,v2,v3){
 if(v2===""){
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v1)+s1482});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v1)+s1482});
 }
 let v8=f2925(v0,v1);
 let v9=v8.a;
@@ -88203,7 +88203,7 @@ return {t:0,a:v3.a,b:v3.b,c:v3.c,d:v3.d,e:v3.e,g:v3.g,h:v75,i:v3.i};
 if(v2==="replace"){
 let v86=f2929(f2924(v10,v1),"path");
 if(typeof v86!=="number")return {t:0,a:v3.a,b:v3.b,c:v3.c,d:v3.d,e:v3.e,g:v3.g,h:v3.h,i:{t:1,a:{t:0,a:v9,b:v86.a},b:v3.i}};
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v1)+s1483});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v1)+s1483});
 }
 if(f23(v2,"dependencies.")){
 if(v9==="path"){
@@ -88239,7 +88239,7 @@ else {
 t1488=(typeof v8!=="number"?v8.a:0)!==34?1:0;
 }
 if(t1488){
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v1)+s1484});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v1)+s1484});
 }
 let v48;
 let v20=1;
@@ -88254,7 +88254,7 @@ let v26=typeof v24!=="number"?v24.a:0;
 if(v26===92){
 let v28=v20+1|0;
 if(v28>=v7){
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v1)+s1485});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v1)+s1485});
 }
 let v33=f25(v0,v28);
 let v35=typeof v33!=="number"?v33.a:0;
@@ -88281,7 +88281,7 @@ v39=9;
 break;
 }
 default:{
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v1)+s1486});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v1)+s1486});
 }
 }
 v20=v20+2|0;
@@ -88289,7 +88289,7 @@ v21={t:1,a:v39,b:v21};
 continue L19;
 }
 if(v26===34){
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v1)+s1487});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v1)+s1487});
 }
 v20=v20+1|0;
 v21={t:1,a:v26,b:v21};
@@ -88300,12 +88300,12 @@ break L19;
 let v50=f491(v48);
 let v53=typeof v50!=="number"?f873(v50.a):0;
 if(typeof v53!=="number")return v53.a;
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v1)+": string is not valid UTF-8"});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v1)+": string is not valid UTF-8"});
 }
 // Pome.parse_inline
 function f2924(v0,v1){
 if(!f23(v0,"{")||!f880(v0,"}")){
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v1)+s1490});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v1)+s1490});
 }
 let v18=f2928(f2926(f10(v0,1,v0.length-1|0)),44);
 let v19=0;
@@ -88331,11 +88331,11 @@ let v3=v2.a;
 let v8=f2926(v3);
 let v14=f2926(f10(v0,v3.length+1|0,v0.length));
 if(v8===""){
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v1)+": missing key before `=`"});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v1)+": missing key before `=`"});
 }
 return {t:0,a:f2922(v8,v1),b:v14};
 }
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v1)+": expected `key = value`"});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v1)+": expected `key = value`"});
 }
 // Pome.trim
 function f2926(v0){
@@ -88460,7 +88460,7 @@ let v7=f2929(v6,"path");
 if(typeof v7!=="number")return {t:0,a:v0,b:v7,c:f2929(v6,"module")};
 let v9=f2929(v6,"version");
 if(typeof v9!=="number")return {t:0,a:v0,b:v7,c:f2929(v6,"module")};
-throw new $Fail({t:381,a:"Pome.toml:"+f3(v2)+s1493});
+throw new $Fail({t:631,a:"Pome.toml:"+f3(v2)+s1493});
 }
 // Pome.strip_comment
 function f2931(v0){
@@ -88526,7 +88526,7 @@ if(typeof v3!=="number")return f2906(f2897(v0,v3.a));
 let v8=v1.a;
 let v9=f2929(v2.b,v8);
 if(typeof v9!=="number")return f2906(f2897(v2.a,v9.a));
-throw new $Fail({t:381,a:"dependency `"+v8+s1494});
+throw new $Fail({t:631,a:"dependency `"+v8+s1494});
 }
 // Std.Bytes.hex_digit
 function f2933(v0){
@@ -88571,7 +88571,7 @@ v12=v12.b.b;
 continue L11;
 }
 if(typeof v12!=="number"&&v12.a==="--target"&&v12.b===0){
-throw new $Fail({t:362,a:s1495});
+throw new $Fail({t:612,a:s1495});
 }
 if(typeof v12!=="number"&&v12.a==="-o"&&typeof v12.b!=="number"){
 v16={t:1,a:v12.b.a};
@@ -88579,7 +88579,7 @@ v12=v12.b.b;
 continue L11;
 }
 if(typeof v12!=="number"&&v12.a==="-o"&&v12.b===0){
-throw new $Fail({t:362,a:s1496});
+throw new $Fail({t:612,a:s1496});
 }
 if(typeof v12!=="number"&&v12.a==="--out-dir"&&typeof v12.b!=="number"){
 v17={t:1,a:v12.b.a};
@@ -88587,7 +88587,7 @@ v12=v12.b.b;
 continue L11;
 }
 if(typeof v12!=="number"&&v12.a==="--out-dir"&&v12.b===0){
-throw new $Fail({t:362,a:s1497});
+throw new $Fail({t:612,a:s1497});
 }
 if(typeof v12!=="number"&&v12.a==="--lib"&&typeof v12.b!=="number"){
 v18={t:1,a:v12.b.a};
@@ -88595,7 +88595,7 @@ v12=v12.b.b;
 continue L11;
 }
 if(typeof v12!=="number"&&v12.a==="--lib"&&v12.b===0){
-throw new $Fail({t:362,a:s1498});
+throw new $Fail({t:612,a:s1498});
 }
 if(typeof v12!=="number"&&v12.a==="--opt-profile"&&typeof v12.b!=="number"){
 v20={t:1,a:v12.b.a};
@@ -88603,25 +88603,25 @@ v12=v12.b.b;
 continue L11;
 }
 if(typeof v12!=="number"&&v12.a==="--opt-profile"&&v12.b===0){
-throw new $Fail({t:362,a:s1499});
+throw new $Fail({t:612,a:s1499});
 }
 if(typeof v12!=="number"&&v12.a==="--opt-remarks"&&typeof v12.b!=="number"){
 let v52=v12.b.a;
 if(!f880(v52,".jsonl")){
-throw new $Fail({t:362,a:s1500+v52+"`"});
+throw new $Fail({t:612,a:s1500+v52+"`"});
 }
 v12=v12.b.b;
 v21={t:1,a:v52};
 continue L11;
 }
 if(typeof v12!=="number"&&v12.a==="--opt-remarks"&&v12.b===0){
-throw new $Fail({t:362,a:s1501});
+throw new $Fail({t:612,a:s1501});
 }
 let v61=v12.a;
 if(v14)return {t:0,a:v13,b:v14,c:v15,d:v16,e:v17,g:v18,h:f39(f5(v19,0),v12),i:v20,j:v21};
 if(!(v19===0?1:0)&&f2937({t:0,a:v13,b:v14,c:v15,d:v16,e:v17,g:v18,h:v19,i:v20,j:v21}))return {t:0,a:v13,b:v14,c:v15,d:v16,e:v17,g:v18,h:f39(f5(v19,0),v12),i:v20,j:v21};
 if(f23(v61,"-")){
-throw new $Fail({t:362,a:"error: unknown option `"+v61+"`"});
+throw new $Fail({t:612,a:"error: unknown option `"+v61+"`"});
 }
 v12=v12.b;
 v19={t:1,a:v61,b:v19};

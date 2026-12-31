@@ -1,0 +1,137 @@
+import Ir2Effects
+import Ir2Facts
+import Ir2Facts.{Request, Proof, DirectAsm, Wasm, FlatArray, DenseLoopKernel, IndependentMap, ReassociableReduction, BulkScan, StrictBinary64Ordered, ResourcePostRC, ResourcePreFreeze, Adopted}
+import Ir2Flatten
+import Ir2Flatten.{Graph, Keys, FuncFactCounters}
+import Ir2RcFrame
+
+pub enum Isa {
+  Neon
+  Sse2
+  Avx2
+  WasmSimd128
+  NativeC11
+  JavaScript
+}
+  derive Eq
+pub enum Element {
+  ByteElem
+  BoolElem
+  WordElem
+  LongElem
+  FloatElem
+  Boxed
+}
+  derive Eq
+pub enum Origin {
+  SourceLoop
+  FastPathPlan(Bool)
+}
+  derive Eq
+pub type TargetSpec(isa: Isa, feature: Bool, emit_facts: Bool)
+  derive Eq
+pub type Replay(request: Request, need: Ir2Facts.Need, result: Ir2Effects.Verdict)
+  derive Eq
+pub type LoopSite(at: Keys, origin: Origin, elem: Element, request: Request, proofs: List[Replay], required_facts: List[Int], acc_uses: Int, unwind: Bool, cleanup: Int, count: Int)
+  derive Eq
+pub type CoreSimd(site: LoopSite, plan: Ir2Facts.FastPathPlan, lanes: Int, stop: Int, rem: Option[Int], identity: Option[Int], initial_uses: Int)
+  derive Eq
+pub type Decision(code: Option[CoreSimd], remarks: List[Int])
+
+pub fn recount(g: Graph) -> FuncFactCounters {
+  ops = List.filter(g.edges, |e| e.required)
+  adopted = List.filter(ops, |e| List.any(g.table.facts, |f| f.proved && f.at == e.ids))
+  FuncFactCounters(0, List.length(adopted), List.length(ops), List.length(g.table.facts))
+}
+pub fn audited(g: Graph) -> Bool {
+  g.table.counters == recount(g) && Ir2Flatten.consistent(g)
+}
+fn stride(e: Element) -> Int {
+  e match {
+    ByteElem -> 1
+    BoolElem -> 1
+    WordElem -> 4
+    LongElem -> 8
+    FloatElem -> 8
+    Boxed -> 0
+  }
+}
+fn supported(t: TargetSpec, q: Request) -> Bool {
+  native = t.isa == Neon || t.isa == Sse2 || t.isa == Avx2
+  t.feature && t.emit_facts && ((native && q.backend == DirectAsm) || (t.isa == WasmSimd128 && q.backend == Wasm))
+}
+fn map_layout(s: LoopSite, bytes: Int) -> Bool {
+  i = s.request.inputs
+  a = i.src
+  b = i.dst
+  separate = a.alloc != b.alloc || a.offset + a.bytes <= b.offset || b.offset + b.bytes <= a.offset
+  s.request.op != DenseLoopKernel(IndependentMap) || (separate && b.count == a.count && b.repr == a.repr && b.stride == a.stride && b.alignment % bytes == 0)
+}
+fn layout(s: LoopSite, bytes: Int) -> Bool {
+  i = s.request.inputs
+  a = i.src
+  map_layout(s, bytes) && s.elem != Boxed && a.count == s.count && a.stride == stride(s.elem) && i.width == a.stride && a.alignment % bytes == 0
+}
+fn legal(s: LoopSite) -> Bool {
+  q = s.request
+  q.op match {
+    BulkScan -> s.origin == FastPathPlan(True) && stride(s.elem) == 1 && (s.elem != BoolElem || q.inputs.needle <= 1)
+    DenseLoopKernel(IndependentMap) -> s.origin == SourceLoop
+    DenseLoopKernel(ReassociableReduction) -> s.origin == SourceLoop && s.acc_uses == 1 && s.elem != FloatElem && s.elem != BoolElem && Ir2Facts.lane_identity(q.shape) != None
+    _ -> False
+  }
+}
+fn evidence(g: Graph, s: LoopSite) -> Bool {
+  ids = s.required_facts
+  site = List.any(g.edges, |e| e.ids == s.at && e.required && e.completion == Ir2RcFrame.Normal)
+  site && ids != [] && Ir2RcFrame.distinct(ids) && List.length(ids) == List.length(s.proofs)
+    && List.all(ids, |id| List.any(g.table.facts, |f| f.id == id && f.at == s.at && f.proved))
+}
+fn ready(t: TargetSpec, g: Graph, s: LoopSite) -> Bool {
+  exits = List.any(g.edges, |e| e.ids.region == s.at.region && (e.completion == Ir2RcFrame.ReleaseCutOff || e.completion == Ir2RcFrame.LaunchUnwind))
+  closed = !exits && !s.unwind && s.cleanup == 0 && Ir2Effects.pure_no_interrupt(s.request.inputs.body)
+  supported(t, s.request) && closed && audited(g) && evidence(g, s) && legal(s)
+}
+pub fn lower(t: TargetSpec, g: Graph, s: LoopSite) -> Option[CoreSimd] {
+  q = s.request
+  bytes = if t.isa == Avx2 { 32 } else { 16 }
+  point = if q.op == BulkScan { ResourcePreFreeze } else { ResourcePostRC }
+  if !ready(t, g, s) || q.domain != FlatArray || q.shape == StrictBinary64Ordered { None }
+  else if Ir2Facts.resolve(q, List.map(s.proofs, |p| Proof(p.request, p.need, p.result)), True, point) != Adopted(point) || !layout(s, bytes) { None }
+  else {
+    w = bytes / stride(s.elem)
+    r = s.count % w
+    red = q.op == DenseLoopKernel(ReassociableReduction)
+    init = if red { Ir2Facts.lane_identity(q.shape) } else { None }
+    Some(CoreSimd(s, Adopted(point), w, s.count - r, Some(r), init, if red { 1 } else { 0 }))
+  }
+}
+pub fn decide(t: TargetSpec, g: Graph, s: LoopSite, remarks: Bool) -> Decision {
+  code = lower(t, g, s)
+  Decision(code, if remarks && code != None { s.required_facts } else { [] })
+}
+fn earliest(xs: List[Int], needle: Int, start: Int) -> Option[Int] {
+  loop scan(rest: xs, pos: start) {
+    rest match {
+      [] -> None
+      [x, ..tail] -> if x == needle { Some(pos) } else { scan(tail, pos + 1) }
+    }
+  }
+}
+pub fn first_index(c: CoreSimd, xs: List[Int]) -> Option[Int] {
+  n = List.length(xs)
+  if c.site.request.op != BulkScan || n != c.site.count || c.lanes <= 0 { None }
+  else if c.stop != n - n % c.lanes || c.rem != Some(n % c.lanes) { None }
+  else {
+    needle = c.site.request.inputs.needle
+    loop blocks(rest: xs, pos: 0) {
+      if pos == c.stop { earliest(rest, needle, pos) }
+      else {
+        earliest(List.take(rest, c.lanes), needle, pos) match {
+          Some(i) -> Some(i)
+          None -> blocks(List.drop(rest, c.lanes), pos + c.lanes)
+        }
+      }
+    }
+  }
+}

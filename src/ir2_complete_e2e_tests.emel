@@ -1,0 +1,222 @@
+import Ir2HarvestTests
+import Core
+import IrPipeline
+import IrVerify
+import OptPolicy
+import Target
+import Table
+import Ir2M5Tests
+import Ir2Driver
+import Ir2Facts
+import Ir2Effects
+import Core.{Num, NumU32, Prim, Raise, Rescue, Case, Any}
+import Ir2Types
+import Ir2Simd
+
+fn phase_one(body: Core.Core) -> Core.Core {
+  f = Core.CoreFn("Main.f", [], [], body, True, Table.empty())
+  src = Core.Program(Table.insert(Table.empty(), f.name, f), Table.empty())
+  policy = OptPolicy.derive(OptPolicy.Dev, Target.Js)
+  out = IrPipeline.run(src, policy, Target.Js, f.name, False) escape { IrVerify.VerifyError(msg) -> panic(msg) }
+  Table.get(out.program.functions, f.name) match {
+    Some(g) -> g.body
+    None -> panic("missing Phase 1 function")
+  }
+}
+
+fn arithmetic(op: String, a: Int, b: Int) -> (Int, Int) {
+  overflow = a == Int.shift_left(1, 31) && b == -1
+  op match {
+    "+" -> (a + b, 0)
+    "*" -> (a * b, 0)
+    "/" -> if b == 0 { (0, 2) } else if overflow { (a, 0) } else { (a / b, 0) }
+    "%" -> if b == 0 { (0, 2) } else if overflow { (0, 0) } else { (a % b, 0) }
+    "UInt./" -> (UInt.to_int_bits(UInt.from_int_bits(a) / UInt.from_int_bits(b)), 0)
+    "UInt.%" -> (UInt.to_int_bits(UInt.from_int_bits(a) % UInt.from_int_bits(b)), 0)
+    "Int.shift_right" -> (Int.shift_right(a, if b >= 32 { 31 } else { b }), 0)
+    "UInt.shift_left" -> if b < 0 { (0, 2) } else { (Int.shift_left(a, b), 0) }
+    _ -> panic(op)
+  }
+}
+
+fn evaluate(x: Core.Core) -> (Int, Int) {
+  x match {
+    Num(n) -> (n, 0)
+    NumU32(n) -> (n, 0)
+    Raise(Num(n)) -> (n, 1)
+    Rescue(y, _, [Case(Any, None, z)]) -> {
+      (v, e) = evaluate(y)
+      if e == 1 { evaluate(z) } else { (v, e) }
+    }
+    Prim(op, [a, b]) -> {
+      (l, le) = evaluate(a)
+      (r, re) = evaluate(b)
+      if le != 0 { (l, le) } else if re != 0 { (r, re) } else { arithmetic(op, l, r) }
+    }
+    _ -> panic("unsupported reference expression")
+  }
+}
+
+pub fn reference() -> String {
+  rows = List.filter_map(List.enumerate(Ir2M5Tests.examples()), |(i, body)| {
+    if i >= 10 { None } else {
+      (v, e) = evaluate(phase_one(body))
+      Some("#{i} #{v} #{e} 1")
+    }
+  })
+  String.join(rows, "\n")
+}
+
+fn scan(t: Ir2Facts.Backend, align: Int) -> Option[Ir2Driver.Result] {
+  e = Ir2M5Tests.array_evidence(True)
+  i = e.request.inputs
+  a = Ir2Facts.BufferRange(alignment: align, count: 35, bytes: 35, cap: 35, ..i.src)
+  b = Ir2Facts.BufferRange(alloc: i.dst.alloc, mode: i.dst.mode, ..a)
+  q = Ir2Facts.Request(backend: t, inputs: Ir2Facts.Inputs(src: a, dst: b, ..i), ..e.request)
+  ps = List.map(Ir2Facts.required_facts(q), |n| Ir2Facts.Proof(q, n, Ir2Effects.Proved))
+  ev = Ir2Driver.Evidence(request: q, proofs: ps, ..e)
+  Ir2Driver.run(Ir2M5Tests.array_input(True), Ir2Driver.Options(t, True, False, 32), Some(ev))
+}
+
+fn code(t: Ir2Facts.Backend, a: Int) -> Option[Ir2Simd.CoreSimd] {
+  Option.and_then(scan(t, a), |r| Option.and_then(r.machine, |m| m.code))
+}
+
+@test
+fn direct_scan() { assert Option.map(code(Ir2Facts.DirectAsm, 16), |c| c.stop) == Some(32) }
+@test
+fn wasm_scan() { assert Option.map(code(Ir2Facts.Wasm, 16), |c| c.rem) == Some(Some(3)) }
+@test
+fn scalar_fallback() {
+  assert Option.map(scan(Ir2Facts.Wasm, 1), |r| r.phase) == Some(Ir2Types.MachineFrozen)
+  assert code(Ir2Facts.Wasm, 1) == None
+}
+@test
+fn c11_scalar() {
+  assert Option.map(scan(Ir2Facts.BackendC11, 16), |r| Option.is_some(r.outline) && Option.is_some(r.machine)) == Some(True)
+  assert code(Ir2Facts.BackendC11, 16) == None
+}
+@test
+fn early_exit() {
+  assert Option.map(scan(Ir2Facts.Js, 16), |r| r.phase == Ir2Types.ValueFrozen && r.machine == None) == Some(True)
+}
+
+@test
+fn reference_coverage() { assert List.length(String.split(reference(), "\n")) == 10 }
+
+type Context(program: Core.Program, env: List[(Int, Int)])
+
+fn local(c: Context, id: Int) -> Int {
+  List.find(c.env, |(i, _)| i == id) match {
+    Some((_, n)) -> n
+    None -> panic("reference local")
+  }
+}
+
+fn invoke(c: Context, name: String, args: List[Int]) -> Int {
+  Table.get(c.program.functions, name) match {
+    Some(f) -> interpret(Context(c.program, List.zip(f.params, args)), f.body)
+    None -> panic("reference function")
+  }
+}
+
+fn loop_value(c: Context, ids: List[Int], body: Core.Core, args: List[Int]) -> Int {
+  ctx = Context(c.program, List.append(List.zip(ids, args), c.env))
+  body match {
+    Core.Branch(test, done, Core.Again(_, next)) -> if interpret(ctx, test) != 0 {
+      interpret(ctx, done)
+    } else {
+      loop_value(c, ids, body, List.map(next, |e| interpret(ctx, e)))
+    }
+    _ -> panic("reference loop")
+  }
+}
+
+fn select_value(c: Context, n: Int, arms: List[Core.Case]) -> Int {
+  arms match {
+    [] -> panic("reference match")
+    [Case(p, guard, x), ..rest] -> {
+      accepts = p == Any || p == Core.IntIs(n)
+      if accepts && Option.or(Option.map(guard, |g| interpret(c, g)), 1) != 0 { interpret(c, x) } else { select_value(c, n, rest) }
+    }
+  }
+}
+
+fn control(c: Context, e: Core.Core) -> Int {
+  e match {
+    Core.Repeat(_, xs, body) -> loop_value(c, List.map(xs, |(i, _)| i), body, List.map(xs, |(_, x)| interpret(c, x)))
+    Core.Select(i, arms) -> select_value(c, local(c, i), arms)
+    Core.Rescue(Raise(x), _, arms) -> select_value(c, interpret(c, x), arms)
+    Core.RescueDefect(Prim("/", [Num(_), Num(0)]), i, Core.Select(j, [Case(Core.TextIs("division by zero"), None, x), .._])) where i == j -> interpret(c, x)
+    _ -> panic("reference control")
+  }
+}
+
+fn interpret(c: Context, e: Core.Core) -> Int {
+  e match {
+    Num(n) -> n
+    Core.Local(i) -> local(c, i)
+    Core.CallFn(name, _, args, _) -> invoke(c, name, List.map(args, |x| interpret(c, x)))
+    Core.Branch(test, a, b) -> interpret(c, if interpret(c, test) != 0 { a } else { b })
+    Core.Compare("<=", _, a, b) -> if interpret(c, a) <= interpret(c, b) { 1 } else { 0 }
+    Prim("-", [a, b]) -> interpret(c, a) - interpret(c, b)
+    Prim("+", [a, b]) -> interpret(c, a) + interpret(c, b)
+    Prim("*", [a, b]) -> interpret(c, a) * interpret(c, b)
+    _ -> control(c, e)
+  }
+}
+
+pub fn general_reference() -> String {
+  fs = List.fold(Ir2HarvestTests.functions(), from: Table.empty(), f: |t, f| Table.insert(t, f.name, f))
+  src = Core.Program(fs, Table.empty())
+  policy = OptPolicy.derive(OptPolicy.Dev, Target.Js)
+  out = IrPipeline.run(src, policy, Target.Js, "sum", False) escape { IrVerify.VerifyError(msg) -> panic(msg) }
+  ctx = Context(out.program, [])
+  cases = [("sum", [100]), ("fact", [6]), ("even", [20]), ("odd", [20]), ("recover", [6]), ("recover", [7]), ("recover", [8]), ("defect", [])]
+  rows = List.map(cases, |(name, args)| Int.to_string(invoke(ctx, name, args)))
+  arms = List.map(List.range(0, 14), |i| Int.to_string(invoke(ctx, "many", [i])))
+  String.join(List.append(rows, arms), " ")
+}
+
+fn transformed(body: Core.Core, params: List[Int]) -> Core.Core {
+  f = Core.CoreFn("Main.probe", [], params, body, True, Table.empty())
+  src = Core.Program(Table.insert(Table.empty(), f.name, f), Table.empty())
+  policy = OptPolicy.derive(OptPolicy.Dev, Target.Js)
+  out = IrPipeline.run(src, policy, Target.Js, f.name, False) escape { IrVerify.VerifyError(msg) -> panic(msg) }
+  Table.get(out.program.functions, f.name) match {
+    Some(g) -> g.body
+    None -> panic("reference probe")
+  }
+}
+
+fn string_value(e: Core.Core, a: String, b: String) -> String {
+  e match {
+    Core.Local(1) -> a
+    Core.Local(2) -> b
+    Prim("String.append", [x, y]) -> String.append(string_value(x, a, b), string_value(y, a, b))
+    Core.Join(xs) -> String.concat(List.map(xs, |x| string_value(x, a, b)))
+    _ -> panic("reference concat")
+  }
+}
+
+fn float_value(e: Core.Core) -> Float {
+  e match {
+    Core.Local(1) -> 1.5
+    Core.Local(2) -> 2.0
+    Core.Local(3) -> 4.0
+    Prim("Float.*", [a, b]) -> float_value(a) * float_value(b)
+    Prim("Float.+", [a, b]) -> float_value(a) + float_value(b)
+    _ -> panic("reference float")
+  }
+}
+
+pub fn probes() -> String {
+  a = Core.Local(1)
+  b = Core.Local(2)
+  op = Prim("Float.+", [Prim("Float.*", [a, b]), Core.Local(3)])
+  n = Float.truncate(float_value(transformed(op, [1, 2, 3])))
+  join = transformed(Prim("String.append", [a, b]), [1, 2])
+  dup = transformed(Prim("String.append", [a, a]), [1])
+  s = string_value(join, "ABCDEFGHIJKLMNOPQRSTUVW", "X")
+  String.join([s, string_value(dup, s, ""), Int.to_string(n)], " ")
+}

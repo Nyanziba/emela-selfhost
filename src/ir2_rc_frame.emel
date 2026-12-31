@@ -1,0 +1,598 @@
+import Ir2Handlers.{LinearClosure, InvokeOnce, DropWithoutInvoke, HostPin}
+
+pub enum Arm {
+  InlineSSO
+  Heap
+  Niche
+}
+  derive Eq
+pub enum Action {
+  BitCopy
+  ValueCopy
+  Inc
+  Dec
+  Skip
+}
+  derive Eq
+pub fn rc(a: Arm, dup: Bool) -> Action {
+  a match {
+    InlineSSO -> if dup { BitCopy } else { Skip }
+    Heap -> if dup { Inc } else { Dec }
+    Niche -> if dup { ValueCopy } else { Skip }
+  }
+}
+pub enum Layout {
+  BoxedHeap
+  Erased
+  Opaque
+  Record
+}
+  derive Eq
+pub fn layout(cycle: Bool, foreign: Bool, single: Bool) -> Layout {
+  if foreign { Opaque } else if cycle { BoxedHeap } else if single { Erased } else { Record }
+}
+pub fn niche_range(kind: Layout, unused: List[Int]) -> (Option[Int], List[Int]) {
+  if kind == Opaque { (None, []) } else {
+    unused match {
+      [] -> (None, [])
+      [tag, ..rest] -> (Some(tag), rest)
+    }
+  }
+}
+
+# One node per formal, captured field or expanded loop operand.
+pub type Need(escapes: Bool, retain: Bool, o1: Bool, pin: Bool, owned: Bool)
+  derive Eq
+pub type Node(key: Int, uses: List[Int], need: Need)
+  derive Eq
+pub fn forces_owned(b: Need) -> Bool {
+  b.owned || b.o1 || b.pin || b.escapes || b.retain
+}
+pub fn join(a: Need, b: Need) -> Need {
+  Need(a.escapes || b.escapes || b.pin, a.retain || b.retain, a.o1 || b.o1,
+    a.pin || b.pin, a.owned || forces_owned(b))
+}
+pub fn solve(xs: List[Node], fuel: Int) -> Option[List[Node]] {
+  next = List.map(xs, |x| {
+    n = List.fold(xs, from: join(x.need, x.need), f: |acc, y|
+      if List.any(x.uses, |k| k == y.key) { join(acc, y.need) } else { acc })
+    Node(need: n, ..x)
+  })
+  if next == xs { Some(xs) } else if fuel <= 0 { None } else { solve(next, fuel - 1) }
+}
+pub fn freeze(xs: List[Node]) -> Option[List[Node]] {
+  if List.all(xs, |x| List.all(x.uses, |k| List.any(xs, |y| y.key == k))) && distinct(List.map(xs, |x| x.key)) {
+    solve(xs, 5 * List.length(xs))
+  } else { None }
+}
+pub fn borrow_no_escape(n: Need) -> Bool {
+  !n.escapes && !n.retain && !n.owned && !n.pin && !n.o1
+}
+pub enum Place {
+  Stack
+  FiberFrame
+  HeapArena
+}
+  derive Eq
+pub fn place(n: Need, stops: Bool) -> Place {
+  if n.pin || n.escapes || n.retain { HeapArena } else if stops { FiberFrame } else if n.owned || n.o1 { HeapArena } else { Stack }
+}
+pub enum WriteEffect {
+  NoWrite
+  WriteStorage(Int)
+  UnknownWrite
+}
+  derive Eq
+pub fn barrier(storage: Option[Int], stops: Bool, write: WriteEffect) -> Bool {
+  storage match {
+    None -> False
+    Some(s) -> stops || write == WriteStorage(s) || write == UnknownWrite
+  }
+}
+pub fn boundary(string_arg: Bool, nul: Bool, terminated: Bool) -> Bool {
+  !string_arg || (!nul && terminated)
+}
+pub type Slice(off: Int, len: Int, ptr: Option[Int], copy: Bool, compare: Bool, borrowed: Bool)
+  derive Eq
+pub fn clamp(i: Int, size: Int) -> Int {
+  if i < 0 { 0 } else if i > size { size } else { i }
+}
+pub fn slice(size: Int, start: Int, stop: Int, n: Need, live: Bool, moved: Bool, suspended: Bool, specialized: Bool) -> Slice {
+  lo = clamp(start, size)
+  hi = clamp(stop, size)
+  len = if hi > lo { hi - lo } else { 0 }
+  view = borrow_no_escape(n) && live && !moved && !suspended && specialized
+  Slice(lo, len, if len == 0 { None } else { Some(lo) }, len > 0 && !view, len > 0, view)
+}
+
+pub enum Update {
+  Fresh
+  Fields
+  Reuse
+  Unboxed
+  Abort
+}
+  derive Eq
+pub type Object(count: Int, borrows: List[Int], boxed: Bool, repr: Int, shape: Int, alloc: Int)
+  derive Eq
+pub fn unique(o: Object) -> Bool {
+  o.count == 1 && o.borrows == []
+}
+pub fn ensure_unique(o: Object, must: Bool) -> Option[Object] {
+  if o.count <= 0 { None } else if unique(o) { Some(o) } else if must { None } else { Some(Object(count: 1, borrows: [], ..o)) }
+}
+pub type Eval(order: List[Int], mode: Update, old_drops: List[Int])
+  derive Eq
+pub fn invalid_update(o: Object, fields: List[Int]) -> Bool {
+  !distinct(fields) || (o.boxed && o.count <= 0)
+}
+pub fn update(o: Object, dest: Object, fields: List[Int], failed: Option[Int], rev: List[Int]) -> Eval {
+  if invalid_update(o, List.append(rev, fields)) { Eval([], Abort, []) } else { fields match {
+    [i, ..rest] -> if failed == Some(i) { Eval(List.reverse([i, ..rev]), Abort, []) } else {
+      update(o, dest, rest, failed, [i, ..rev])
+    }
+    [] -> {
+      order = List.reverse([-1, ..rev])
+      if failed == Some(-1) { Eval(order, Abort, []) }
+      else if !o.boxed { Eval(order, Unboxed, []) }
+      else if !unique(o) || o.alloc != dest.alloc { Eval(order, Fresh, []) }
+      else if o.repr == dest.repr && o.shape == dest.shape { Eval(order, Fields, List.reverse(rev)) }
+      else { Eval(order, Reuse, List.reverse(rev)) }
+    }
+    }
+  }
+}
+
+pub type Cell(key: Int, count: Int, children: List[Int])
+  derive Eq
+pub enum Event {
+  DeadButAllocated(Int)
+  Child(Int)
+  Free(Int)
+}
+  derive Eq
+pub type Work(cells: List[Cell], pending: List[Cell], trace: List[Event])
+  derive Eq
+pub fn decrement(w: Work, key: Int) -> Work {
+  List.filter(w.cells, |c| c.key == key) match {
+    [c] -> {
+      if c.count < 1 { panic("dead reference") } else {
+        cells = List.map(w.cells, |x| if x.key == key { Cell(count: x.count - 1, ..x) } else { x })
+        if c.count == 1 { Work(cells, [c, ..w.pending], [DeadButAllocated(key), ..w.trace]) }
+        else { Work(cells: cells, ..w) }
+      }
+    }
+    _ -> panic("invalid reference")
+  }
+}
+pub fn drain(w: Work) -> Work {
+  w.pending match {
+    [] -> Work(trace: List.reverse(w.trace), ..w)
+    [c, ..rest] -> {
+      next = List.fold(c.children, from: Work(pending: rest, ..w), f: |a, k|
+        decrement(Work(trace: [Child(k), ..a.trace], ..a), k))
+      drain(Work(List.filter(next.cells, |x| x.key != c.key), next.pending, [Free(c.key), ..next.trace]))
+    }
+  }
+}
+
+pub enum EnvCapture {
+  SharedEnv
+  MoveUniqueEnv
+  CallerBorrow
+}
+  derive Eq
+pub type Capture(env: EnvCapture, stores_into_result: Bool)
+  derive Eq
+pub type Bill(handle: Int, consume: Int, raw: Int, dups: Int)
+  derive Eq
+pub fn bill(c: Capture, env: Object, stores: Int) -> Option[Bill] {
+  n = if c.stores_into_result { stores } else { 0 }
+  c.env match {
+    SharedEnv -> Some(Bill(1, 0, 0, n))
+    MoveUniqueEnv -> if unique(env) { Some(Bill(0, 1, 1, n)) } else { None }
+    CallerBorrow -> Some(Bill(0, 0, 0, n))
+  }
+}
+pub enum Exit {
+  Normal
+  LaunchUnwind
+  ReleaseCutOff
+  Other(Int)
+}
+  derive Eq
+pub type Path(reason: Exit, stores: Int, charge: Bill)
+  derive Eq
+pub fn balanced(c: Capture, env: Object, exits: List[Exit], paths: List[Path]) -> Bool {
+  List.map(paths, |p| p.reason) == exits && List.all(paths, |p| p.stores >= 0 && bill(c, env, p.stores) == Some(p.charge))
+}
+pub fn linear(provided: Bool, events: List[LinearClosure]) -> Bool {
+  if provided { events == [InvokeOnce] } else { events == [DropWithoutInvoke] }
+}
+pub type Loop(args: List[Int], uses: List[Int], owners: List[Int], exits: List[Exit], effects: List[Int], fresh: Int)
+  derive Eq
+pub fn downgrade(frozen: Bool, scalar: Bool, before: Loop, after: Loop) -> Bool {
+  (!frozen || scalar) && before == after
+}
+
+pub fn frame(outward: Bool, internal: Bool) -> Bool {
+  outward || internal
+}
+pub type Life(value: Int, slot: Int, first: Int, stop: Int)
+  derive Eq
+pub fn pack(a: Life, b: Life) -> Bool {
+  a.first < a.stop && b.first < b.stop && (a.slot != b.slot || a.stop <= b.first || b.stop <= a.first)
+}
+pub type State(pc: Int, owned: List[Int], initialized: List[Int], active: List[Int], wait: Option[Int])
+  derive Eq
+pub type Route(reason: Exit, state: State)
+  derive Eq
+pub type Row(pc: Int, reason: Exit, drops: List[Int])
+  derive Eq
+pub fn row(r: Route) -> Row {
+  s = r.state
+  xs = s.wait match {
+    None -> s.owned
+    Some(w) -> [w, ..s.owned]
+  }
+  Row(s.pc, r.reason, xs)
+}
+pub fn distinct(xs: List[Int]) -> Bool {
+  xs match {
+    [] -> True
+    [x, ..rest] -> !List.any(rest, |y| y == x) && distinct(rest)
+  }
+}
+pub fn packed(lives: List[Life]) -> Bool {
+  distinct(List.map(lives, |a| a.value)) && List.all(lives, |a| a.slot >= 0 && a.first < a.stop && List.all(lives, |b| a.value == b.value || pack(a, b)))
+}
+pub fn covered(s: State, lives: List[Life]) -> Bool {
+  distinct(s.active) && List.all(s.owned, |k| List.any(lives, |a| a.value == k && a.first <= s.pc && s.pc < a.stop && contains(s.active, a.slot)))
+}
+pub fn frame_ok(lives: List[Life], paths: List[Route], table: List[Row]) -> Bool {
+  packed(lives) && List.all(paths, |p| {
+    s = p.state
+    covered(s, lives) && distinct(row(p).drops) && List.all(s.owned, |k| List.any(s.initialized, |i| i == k)) && List.all(paths, |q| s.pc != q.state.pc || s == q.state)
+  }) && List.map(paths, row) == table
+}
+
+pub enum Use {
+  Dup
+  Transfer
+  Drop
+  Keep
+}
+  derive Eq
+pub fn perceus(consumes: Bool, later: Bool) -> Use {
+  if consumes { if later { Dup } else { Transfer } } else if later { Keep } else { Drop }
+}
+pub fn token(o: Object, owner: Int, uses: List[Int]) -> Bool {
+  unique(o) && uses == [owner]
+}
+pub fn pinned(n: Need, p: Place) -> Bool {
+  n.pin && n.owned && n.escapes && p == HeapArena
+}
+
+
+
+@test
+fn arms_and_niches() {
+  assert List.map([InlineSSO, Heap, Niche], |a| rc(a, True)) == [BitCopy, Inc, ValueCopy]
+  assert List.map([InlineSSO, Heap, Niche], |a| rc(a, False)) == [Skip, Dec, Skip]
+  assert layout(True, False, True) == BoxedHeap
+  assert layout(False, False, True) == Erased
+  assert layout(False, False, False) == Record
+  assert layout(False, True, True) == Opaque
+  (tag, rest) = niche_range(Record, [7, 8])
+  assert tag == Some(7)
+  assert niche_range(Record, rest) == (Some(8), [])
+  assert niche_range(BoxedHeap, []) == (None, [])
+  assert niche_range(Opaque, [0]) == (None, [])
+}
+
+@test
+fn joint_cycle() {
+  a = Need(False, False, False, False, False)
+  b = Need(o1: True, ..a)
+  c = Need(pin: True, ..a)
+  r = Need(True, False, True, True, True)
+  xs = [Node(1, [2], a), Node(2, [3], b), Node(3, [1], c), Node(4, [], a)]
+  assert freeze(xs) == Some([Node(1, [2], r), Node(2, [3], r), Node(3, [1], r), Node(4, [], a)])
+  independent = [Node(1, [1], a), Node(2, [], r)]
+  assert freeze(independent) == Some(independent)
+  assert solve(xs, 0) == None
+  assert freeze([Node(1, [2], a)]) == None
+  assert freeze([Node(1, [], a), Node(1, [], a)]) == None
+  assert freeze([Node(1, [], b)]) == Some([Node(1, [], Need(owned: True, ..b))])
+  assert join(Need(True, True, True, True, True), a) == Need(True, True, True, True, True)
+  assert join(a, c) == Need(True, False, False, True, True)
+  assert join(a, Need(retain: True, ..a)) == Need(False, True, False, False, True)
+  assert join(a, Need(escapes: True, ..a)) == Need(True, False, False, False, True)
+  assert join(a, Need(owned: True, ..a)).owned
+  assert borrow_no_escape(a)
+  assert !borrow_no_escape(b)
+  assert !borrow_no_escape(c)
+  assert !borrow_no_escape(Need(escapes: True, ..a))
+  assert !borrow_no_escape(Need(retain: True, ..a))
+  assert !borrow_no_escape(Need(owned: True, ..a))
+  assert place(a, False) == Stack
+  assert place(a, True) == FiberFrame
+  assert place(c, True) == HeapArena
+  assert place(Need(escapes: True, ..a), False) == HeapArena
+  assert place(Need(owned: True, ..a), False) == HeapArena
+  assert pinned(r, HeapArena)
+  assert !pinned(r, Stack)
+  assert !pinned(r, FiberFrame)
+  assert !pinned(Need(owned: False, ..r), HeapArena)
+  assert !pinned(Need(pin: False, ..r), HeapArena)
+  assert !pinned(Need(escapes: False, ..r), HeapArena)
+}
+
+@test
+fn storage_and_external() {
+  assert !barrier(None, True, WriteStorage(1))
+  assert barrier(Some(1), True, NoWrite)
+  assert barrier(Some(1), False, WriteStorage(1))
+  assert !barrier(Some(1), False, WriteStorage(2))
+  assert boundary(True, False, True)
+  assert boundary(False, True, False)
+  assert !boundary(True, True, True)
+  assert !boundary(True, False, False)
+}
+
+@test
+fn slices() {
+  a = Need(False, False, False, False, False)
+  assert slice(5, -3, 9, a, True, False, False, True) == Slice(0, 5, Some(0), False, True, True)
+  assert slice(5, 9, -3, a, True, False, False, True) == Slice(5, 0, None, False, False, True)
+  assert slice(5, 2, 2, a, True, False, False, False) == Slice(2, 0, None, False, False, False)
+  assert slice(0, -1, 1, a, True, False, False, True) == Slice(0, 0, None, False, False, True)
+  m = Slice(1, 3, Some(1), True, True, False)
+  assert slice(5, 1, 4, a, False, False, False, True) == m
+  assert slice(5, 1, 4, a, True, True, False, True) == m
+  assert slice(5, 1, 4, a, True, False, True, True) == m
+  assert slice(5, 1, 4, a, True, False, False, False) == m
+  assert slice(5, 1, 4, Need(retain: True, ..a), True, False, False, True) == m
+}
+
+@test
+fn linear_rc() {
+  o = Object(1, [], True, 3, 4, 5)
+  s = Object(count: 2, ..o)
+  assert perceus(True, True) == Dup
+  assert perceus(True, False) == Transfer
+  assert perceus(False, False) == Drop
+  assert perceus(False, True) == Keep
+  assert token(o, 1, [1])
+  assert !token(o, 1, [])
+  assert !token(o, 1, [2])
+  assert !token(o, 1, [1, 1])
+  assert !token(s, 1, [1])
+  assert !unique(Object(count: 0, ..o))
+  assert ensure_unique(o, True) == Some(o)
+  assert ensure_unique(s, True) == None
+  assert ensure_unique(s, False) == Some(o)
+}
+
+@test
+fn spread() {
+  o = Object(1, [], True, 3, 4, 5)
+  assert update(o, o, [4, 2], None, []) == Eval([4, 2, -1], Fields, [4, 2])
+  assert update(o, o, [4, 2], Some(4), []) == Eval([4], Abort, [])
+  assert update(o, o, [4, 2], Some(-1), []) == Eval([4, 2, -1], Abort, [])
+  assert update(o, Object(repr: 7, ..o), [], None, []).mode == Reuse
+  assert update(o, Object(shape: 7, ..o), [], None, []).mode == Reuse
+  assert update(o, Object(alloc: 7, ..o), [], None, []).mode == Fresh
+  assert update(Object(count: 2, ..o), o, [], None, []).mode == Fresh
+  assert update(Object(borrows: [3], ..o), o, [], None, []).mode == Fresh
+  assert update(Object(boxed: False, ..o), o, [], None, []).mode == Unboxed
+}
+
+@test
+fn worklist() {
+  w = Work([Cell(1, 1, [2, 3]), Cell(2, 1, [3]), Cell(3, 3, [])], [], [])
+  assert decrement(w, 3).pending == []
+  result = drain(decrement(w, 1))
+  assert result.cells == [Cell(3, 1, [])]
+  assert result.trace == [DeadButAllocated(1), Child(2), DeadButAllocated(2), Child(3), Free(1), Child(3), Free(2)]
+  assert drain(decrement(result, 3)).cells == []
+}
+
+@test
+fn captures() {
+  o = Object(1, [], True, 3, 4, 5)
+  h = Bill(1, 0, 0, 0)
+  z = Bill(0, 0, 0, 0)
+  b = Bill(0, 1, 1, 0)
+  assert bill(Capture(SharedEnv, False), o, 2) == Some(h)
+  assert bill(Capture(CallerBorrow, False), o, 2) == Some(z)
+  assert bill(Capture(CallerBorrow, True), o, 2) == Some(Bill(0, 0, 0, 2))
+  assert bill(Capture(MoveUniqueEnv, False), Object(count: 2, ..o), 1) == None
+  exits = [Normal, LaunchUnwind, ReleaseCutOff, Other(7)]
+  paths = List.map(exits, |e| Path(e, 0, b))
+  assert balanced(Capture(MoveUniqueEnv, False), o, exits, paths)
+  assert !balanced(Capture(MoveUniqueEnv, False), o, exits, [])
+  assert balanced(Capture(MoveUniqueEnv, False), o, [Other(7)], [Path(Other(7), 3, b)])
+  assert !balanced(Capture(MoveUniqueEnv, False), o, [Normal], [Path(Normal, -1, b)])
+  assert !balanced(Capture(MoveUniqueEnv, False), o, [LaunchUnwind], [Path(LaunchUnwind, 0, Bill(raw: 0, ..b))])
+  assert !balanced(Capture(MoveUniqueEnv, False), o, [Normal], [Path(Normal, 0, Bill(consume: 2, ..b))])
+  assert !balanced(Capture(SharedEnv, False), o, [Normal], [Path(Normal, 1, b)])
+  assert !balanced(Capture(CallerBorrow, False), o, [Normal], [Path(Normal, 1, h)])
+  assert !balanced(Capture(CallerBorrow, True), o, [Normal], [Path(Normal, 2, z)])
+}
+@test
+fn bracket() {
+  assert linear(True, [InvokeOnce])
+  assert linear(False, [DropWithoutInvoke])
+  assert !linear(False, [])
+  assert !linear(False, [InvokeOnce])
+  assert !linear(True, [DropWithoutInvoke])
+  assert !linear(True, [InvokeOnce, DropWithoutInvoke])
+  assert !linear(True, [InvokeOnce, InvokeOnce])
+}
+@test
+fn scalar_only() {
+  x = Loop([1], [2], [3], [Normal], [5], 1)
+  assert downgrade(True, True, x, x)
+  assert downgrade(False, False, x, x)
+  assert !downgrade(True, False, x, x)
+  assert !downgrade(True, True, x, Loop(args: [], ..x))
+  assert !downgrade(True, True, x, Loop(uses: [], ..x))
+  assert !downgrade(True, True, x, Loop(owners: [], ..x))
+  assert !downgrade(True, True, x, Loop(exits: [], ..x))
+  assert !downgrade(True, True, x, Loop(effects: [], ..x))
+  assert !downgrade(True, True, x, Loop(fresh: 0, ..x))
+}
+
+@test
+fn packing() {
+  assert frame(True, False)
+  assert frame(False, True)
+  assert !frame(False, False)
+  a = Life(1, 1, 2, 6)
+  assert pack(a, Life(1, 1, 6, 7))
+  assert pack(a, Life(1, 1, 1, 2))
+  assert pack(a, Life(1, 2, 3, 4))
+  assert !pack(a, Life(1, 1, 5, 7))
+  assert !pack(a, Life(1, 2, 4, 4))
+  assert !pack(Life(1, 2, 4, 4), a)
+}
+@test
+fn all_routes() {
+  s = State(4, [1], [1, 2], [7], Some(9))
+  p = Route(LaunchUnwind, s)
+  q = Route(ReleaseCutOff, s)
+  t = [Row(4, LaunchUnwind, [9, 1]), Row(4, ReleaseCutOff, [9, 1])]
+  assert frame_ok([Life(1, 7, 4, 6)], [p, q], t)
+  assert !frame_ok([Life(1, 7, 4, 6)], [p, q], [row(p)])
+  assert !frame_ok([Life(1, 7, 4, 6)], [p, q], [row(p), Row(4, ReleaseCutOff, [1])])
+  accepts = |x| {
+    r = Route(Normal, x)
+    frame_ok([Life(1, 7, 4, 6)], [p, r], [row(p), row(r)])
+  }
+  assert !accepts(State(owned: [2], ..s))
+  assert !accepts(State(initialized: [1], ..s))
+  assert !accepts(State(active: [8], ..s))
+  assert !accepts(State(wait: None, ..s))
+  assert accepts(State(pc: 5, active: [7, 8], wait: None, ..s))
+  assert !accepts(State(pc: 5, initialized: [], ..s))
+  assert !accepts(State(pc: 5, wait: Some(1), ..s))
+}
+pub enum SliceOp {
+  BytesBorrowSlice(Int, Int, Int)
+  MaterializeBytesSlice(Int, Int, Int)
+}
+  derive Eq
+pub fn lower_slice(base: Int, s: Slice) -> SliceOp {
+  if s.borrowed { BytesBorrowSlice(base, s.off, s.len) } else { MaterializeBytesSlice(base, s.off, s.len) }
+}
+pub type FrameData(completion: Exit, cleanup_cursor: Int, mask_bound: List[Int], release_pc: Int, wait_slot: Option[Int])
+  derive Eq
+pub type ResumePoint(path: Route, data: FrameData)
+  derive Eq
+pub fn distinct_routes(xs: List[ResumePoint]) -> Bool {
+  xs match {
+    [] -> True
+    [p, ..rest] -> !List.any(rest, |q| p.path == q.path) && distinct_routes(rest)
+  }
+}
+pub fn verify_frame(outward: Bool, internal: Bool, lives: List[Life], expected: List[ResumePoint], actual: Option[List[ResumePoint]], table: List[Row]) -> Bool {
+  if frame(outward, internal) {
+    expected != [] && distinct_routes(expected) && actual == Some(expected) && List.all(expected, |p| p.data.wait_slot == p.path.state.wait) && frame_ok(lives, List.map(expected, |p| p.path), table)
+  } else { expected == [] && lives == [] && actual == None && table == [] }
+}
+@test
+fn frame_metadata() {
+  s = State(5, [1], [1], [2], Some(7))
+  p = Route(ReleaseCutOff, s)
+  d = FrameData(LaunchUnwind, 8, [2, 6], 3, Some(7))
+  xs = [ResumePoint(p, d)]
+  t = [Row(5, ReleaseCutOff, [7, 1])]
+  assert !verify_frame(True, False, [], [], Some([]), [])
+  twice = List.append(xs, xs)
+  assert !verify_frame(True, False, [Life(1, 2, 5, 6)], twice, Some(twice), List.append(t, t))
+  assert verify_frame(False, True, [Life(1, 2, 5, 6)], xs, Some(xs), t)
+  assert verify_frame(True, False, [Life(1, 2, 5, 6)], xs, Some(xs), t)
+  assert !verify_frame(True, False, [Life(1, 2, 5, 6)], xs, None, t)
+  assert !verify_frame(True, False, [Life(1, 2, 5, 6)], xs, Some(xs), [])
+  assert verify_frame(False, False, [], [], None, [])
+  assert !verify_frame(False, False, [], [], Some([]), [])
+  assert !verify_frame(False, False, [], [], None, t)
+  bad = [ResumePoint(p, FrameData(wait_slot: None, ..d))]
+  assert !verify_frame(True, True, [Life(1, 2, 5, 6)], bad, Some(bad), t)
+  accepts = |data| verify_frame(True, True, [Life(1, 2, 5, 6)], xs, Some([ResumePoint(p, data)]), t)
+  assert !accepts(FrameData(mask_bound: [6], ..d))
+  assert !accepts(FrameData(release_pc: 0, ..d))
+  assert !accepts(FrameData(cleanup_cursor: 0, ..d))
+  assert !accepts(FrameData(completion: Normal, ..d))
+}
+@test
+fn slice_lowering() {
+  assert lower_slice(9, slice(8, 1, 5, Need(False, False, False, False, False), True, False, False, True)) == BytesBorrowSlice(9, 1, 4)
+  assert lower_slice(9, slice(8, 1, 5, Need(False, False, False, False, False), True, False, False, False)) == MaterializeBytesSlice(9, 1, 4)
+  assert lower_slice(4, slice(8, 12, 2, Need(False, False, False, False, False), True, True, False, True)) == MaterializeBytesSlice(4, 8, 0)
+}
+
+@test
+fn ownership_regression() {
+  n = Need(False, False, False, False, False)
+  assert place(Need(retain: True, owned: True, ..n), True) == HeapArena
+  assert place(Need(retain: True, ..n), True) == HeapArena
+  assert place(Need(owned: True, ..n), True) == FiberFrame
+  assert place(Need(o1: True, ..n), True) == FiberFrame
+  assert place(Need(o1: True, ..n), False) == HeapArena
+  assert place(n, True) == FiberFrame
+  assert place(n, False) == Stack
+  assert barrier(Some(3), False, UnknownWrite)
+  o = Object(1, [], True, 3, 4, 5)
+  assert ensure_unique(Object(count: 1, borrows: [3], ..o), False) == Some(Object(count: 1, borrows: [], ..o))
+  a = Object(repr: o.repr + 1, ..o)
+  b = Object(shape: o.shape + 1, ..o)
+  assert update(o, a, [4, 2], None, []) == Eval([4, 2, -1], Reuse, [4, 2])
+  assert update(o, b, [4, 2], None, []) == Eval([4, 2, -1], Reuse, [4, 2])
+  assert update(o, b, [4, 2], Some(-1), []) == Eval([4, 2, -1], Abort, [])
+  exits = [Normal, LaunchUnwind, ReleaseCutOff, Other(1)]
+  assert balanced(Capture(SharedEnv, True), o, exits, List.map(exits, |e| Path(e, 2, Bill(1, 0, 0, 2))))
+  assert balanced(Capture(MoveUniqueEnv, True), o, exits, List.map(exits, |e| Path(e, 2, Bill(0, 1, 1, 2))))
+}
+@test
+fn invalid_packing() {
+  s = State(4, [1, 2], [1, 2], [7, 8], Some(9))
+  a = Life(1, 7, 4, 5)
+  b = Life(2, 8, 3, 6)
+  accepts = |state, lives| {
+    p = Route(Normal, state)
+    xs = [ResumePoint(p, FrameData(Normal, 1, [], 1, Some(9)))]
+    verify_frame(True, False, lives, xs, Some(xs), [row(p)])
+  }
+  assert accepts(s, [a, b])
+  assert !accepts(s, [a, Life(slot: 7, ..b)])
+  assert !accepts(State(active: [], ..s), [a, b])
+  assert !accepts(State(active: [7, 8, 8], ..s), [a, b])
+  assert !accepts(s, [a])
+  assert !accepts(s, [a, Life(stop: 4, ..b)])
+  assert !accepts(s, [a, Life(first: 5, ..b)])
+  assert !accepts(s, [a, b, Life(3, -1, 1, 2)])
+  assert !packed([Life(3, 9, 1, 1)])
+  assert !accepts(s, [a, b, Life(3, 9, 1, 1)])
+  assert !accepts(s, [a, b, a])
+  assert !verify_frame(False, False, [], [ResumePoint(Route(Normal, s), FrameData(Normal, 1, [], 1, Some(9)))], None, [])
+  assert !verify_frame(False, False, [a], [], None, [])
+}
+@test
+fn dead_objects() {
+  o = Object(1, [], True, 3, 4, 5)
+  z = Object(count: 0, ..o)
+  assert ensure_unique(z, False) == None
+  assert ensure_unique(Object(count: -1, ..o), False) == None
+  assert update(z, o, [4], None, []) == Eval([], Abort, [])
+  assert update(Object(boxed: False, ..z), o, [], None, []).mode == Unboxed
+  assert update(o, o, [4, 4], None, []) == Eval([], Abort, [])
+}
+
+pub fn pin_node(pin: HostPin) -> Node {
+  Node(pin.id, [], Need(False, False, False, True, False))
+}
+pub fn contains(xs: List[Int], n: Int) -> Bool {
+  List.any(xs, |x| x == n)
+}
