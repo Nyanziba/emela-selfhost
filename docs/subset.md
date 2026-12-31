@@ -100,7 +100,13 @@ the data of Unicode 17 (`lib/std/graphemes.emel`, `lib/UNICODE-LICENSE.txt`).
 `write_text`, `exists`, `is_dir`, `mkdir`, `mkdir_all`, `list_dir`, `remove`, and `is_linux`.
 On `--target wasm` (WASI preview1), `Std.Fs` operations are stubbed and return `None` / `False`.
 
-`Std.Process` additionally provides `program_path()` (`argv[0]`).
+`Std.Process` additionally provides `program_path()` (`argv[0]`) and
+`run_program(command: List[String]) -> Int`. Neither is in the official library.
+`run_program` runs the file named by the first argument without searching `PATH`, passes the
+remaining arguments as they are, and waits. The child inherits the environment and standard input,
+output and error. The result is the exit code or 128 plus the signal number. It is 127 if the
+program cannot start, the list is empty or any argument contains a NUL byte. On WASI the arguments
+are evaluated, but no program runs and the result is always 127.
 
 ## Dependencies
 
