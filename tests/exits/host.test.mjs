@@ -56,3 +56,8 @@ host.get=()=>{throw 'oops'};
 defect(m.byte,'uncaught exception: oops');
 assert.equal(m.abs(-7),7);
 console.log('ok JS boundary');
+assert.equal(typeof m.main,'function');
+defect(m.main,'must only run as entry');
+assert.equal(m.identity(host),host);
+assert.equal(m.convert(true,7),7);
+assert.equal(m.convert(false,-1),0);
