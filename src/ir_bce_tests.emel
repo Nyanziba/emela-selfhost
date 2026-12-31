@@ -1,0 +1,731 @@
+# Tests of `IrBce`. The loops here have the form that `IrInline` and `IrShare` give them. A small
+# evaluator with marks on its arrays runs them before and after the pass.
+import Core
+import Core.{Again, Branch, CallFn, Closure, Compare, Core, CoreFn, Let, Local, Make, Num, Prim, Program, Repeat, Seq}
+import IrBce
+import IrContract
+import IrPipeline
+import IrVerify.{VerifyError}
+import OptPolicy
+import Scope.{INT, tuple_shape}
+import Std.Array
+import Std.Array.{Array}
+import Table
+import Table.{Table}
+import Target
+import Target.{Target}
+
+const MAIN = "Main.main"
+
+const PLATFORMS: List[String] = ["macos-arm64", "linux-arm64", "linux-x86_64", "js", "wasm"]
+
+fn target_of(platform: String) -> Target {
+  Target.from_name(platform) match {
+    Some(t) -> t
+    None    -> panic(platform)
+  }
+}
+
+# ---- Programs ----
+
+fn function(params: List[Int], body: Core) -> CoreFn {
+  CoreFn(MAIN, [], params, body, False, Table.empty())
+}
+
+fn body_in(p: Program) -> Core {
+  Table.get(p.functions, MAIN) match {
+    Some(f) -> f.body
+    None    -> panic("no function")
+  }
+}
+
+fn eliminated(params: List[Int], body: Core, preset: OptPolicy.Preset) -> Core {
+  f = function(params, body)
+  p = Program(Table.insert(Table.empty(), MAIN, f), Table.empty())
+  body_in(IrBce.eliminate(p, OptPolicy.derive(preset, Target.MacOsArm64)))
+}
+
+fn bce(body: Core) -> Core {
+  eliminated([0, 1, 2, 3], body, OptPolicy.Balanced)
+}
+
+fn size(array: Core) -> Core {
+  Prim("Std.Array.size", [array])
+}
+
+fn less(a: Core, b: Core) -> Core {
+  Compare("<", INT, a, b)
+}
+
+fn from(a: Core, b: Core) -> Core {
+  Compare(">=", INT, a, b)
+}
+
+fn plus(a: Core, n: Int) -> Core {
+  Prim("+", [a, Num(n)])
+}
+
+fn stop(array: Core, index: Core) -> Core {
+  CallFn("Main.at.end0", [], [size(array), index], False)
+}
+
+## `Flat.at(array, index)` as `id` in `rest`, as it is after `IrInline`.
+fn read(id: Int, array: Core, index: Core, rest: Core) -> Core {
+  test = Branch(from(index, Num(0)), less(index, size(array)), Num(0))
+  Branch(test, Let(id, Prim("Std.Array.item_at", [array, index]), rest), stop(array, index))
+}
+
+fn write(array: Core, index: Core, value: Core) -> Core {
+  Prim("$ir.array_set", [array, index, value])
+}
+
+fn turn(j: Core, array: Core, sum: Core) -> Core {
+  Again(10, [j, array, sum])
+}
+
+## loop go(j: start, d: d0, sum: 0) { if j >= n { (d, sum, ..more) } else { turns } }, where the locals
+## are 0 for `n`, 1 for an array that is only read, 2 for `d0`, 3 for `start`; 11, 12, 13 in the loop.
+fn counting(start: Core, limit: Core, turns: Core) -> Core {
+  result = Make(tuple_shape(3), [Local(12), Local(13), Local(2)])
+  body = Branch(from(Local(11), limit), result, turns)
+  Repeat(10, [(11, start), (12, Local(2)), (13, Num(0))], body)
+}
+
+const J = Local(11)
+const D = Local(12)
+
+## The inner loop of `farthest_point`: `d[j] = min(d[j], xyz[3 j] + xyz[3 j + 1] + xyz[3 j + 2])`.
+fn nearer() -> Core {
+  sum = Prim("+", [Prim("+", [Local(16), Local(18)]), Local(20)])
+  changed = Branch(less(Local(21), Local(14)), write(D, J, Local(21)), D)
+  next = turn(plus(J, 1), Local(22), Prim("+", [Local(13), Local(14)]))
+  last = Let(21, sum, Let(22, changed, next))
+  z = Let(19, plus(Local(15), 2), read(20, Local(1), Local(19), last))
+  y = Let(17, plus(Local(15), 1), read(18, Local(1), Local(17), z))
+  counting(Num(0), Local(0), read(14, D, J, Let(15, Prim("*", [J, Num(3)]), read(16, Local(1), Local(15), y))))
+}
+
+## Writes `x` at `index` of `d` in every turn, with the test of `Array.set`.
+fn filling(index: Core, x: Core) -> Core {
+  outside = Branch(less(Local(14), Num(0)), Num(1), from(Local(14), Local(15)))
+  put = Let(16, write(D, Local(14), x), turn(plus(J, 1), Local(16), Local(13)))
+  stops = CallFn("Std.Array.set.end0", [], [Local(15), Local(14)], False)
+  Let(14, index, Let(15, size(D), Branch(outside, stops, put)))
+}
+
+fn count(e: Core, name: String) -> Int {
+  Core.fold_all(e, from: 0, f: |n, x| {
+    x match {
+      Prim(p, _) where p == name -> n + 1
+      _                          -> n
+    }
+  })
+}
+
+fn compares(e: Core) -> Int {
+  Core.fold_all(e, from: 0, f: |n, x| {
+    x match {
+      Compare(_, _, _, _) -> n + 1
+      _                   -> n
+    }
+  })
+}
+
+fn both_ways(e: Core) -> (Core, Core, Core) {
+  e match {
+    Branch(test, fast, slow) -> (test, fast, slow)
+    _                        -> panic("there is only one loop")
+  }
+}
+
+# ---- An evaluator ----
+
+error Defect(message: String, asked: Int, copies: Int)
+
+enum Value {
+  Number(Int)
+  ## The place of an array.
+  Ref(Int)
+  Both(List[Value])
+  ## The arguments of the next turn of a loop.
+  Next(Int, List[Value])
+}
+  derive Eq, Show
+
+type Cell(marked: Bool, items: List[Int])
+  derive Eq, Show
+
+## `asked` is how often `$ir.array_unique` ran, `copies` how often a marked array was copied,
+## and `tests` how many comparisons.
+type World(cells: List[Cell], asked: Int, copies: Int, tests: Int)
+
+fn cell(w: World, v: Value) -> Cell {
+  v match {
+    Ref(at) -> List.get(w.cells, at) |> Option.or(Cell(False, []))
+    _       -> panic("no array")
+  }
+}
+
+fn number(v: Value) -> Int {
+  v match {
+    Number(n) -> n
+    _         -> panic("no number")
+  }
+}
+
+fn run_all(es: List[Core], env: Table[Int, Value], w: World) -> (List[Value], World) fails Defect {
+  (rev, w) = List.fold(es, from: ([], w), f: |(rev, w), e| {
+    (v, w) = run(e, env, w)
+    ([v, ..rev], w)
+  })
+  (List.reverse(rev), w)
+}
+
+fn run(e: Core, env: Table[Int, Value], w: World) -> (Value, World) fails Defect {
+  e match {
+    Local(id) -> (Table.at(env, id) |> Option.or(Number(-7777)), w)
+    Let(id, value, rest) -> {
+      (v, w) = run(value, env, w)
+      run(rest, Table.set(env, id, v), w)
+    }
+    Seq(first, rest) -> {
+      (_, w) = run(first, env, w)
+      run(rest, env, w)
+    }
+    Branch(test, yes, no) -> {
+      (v, w) = run(test, env, w)
+      run(if v == Number(0) { no } else { yes }, env, w)
+    }
+    Repeat(label, inits, body) -> {
+      (ids, firsts) = List.unzip(inits)
+      (vs, w) = run_all(firsts, env, w)
+      run_loop(label, ids, body, env, vs, w)
+    }
+    _ -> {
+      parts = Core.fold_parts(e, from: [], f: |acc, x| [x, ..acc])
+      (vs, w) = run_all(List.reverse(parts), env, w)
+      finished(e, vs, w)
+    }
+  }
+}
+
+fn run_loop(
+  label: Int, ids: List[Int], body: Core, env: Table[Int, Value], vs: List[Value], w: World,
+) -> (Value, World) fails Defect {
+  loop go(vs: vs, w: w) {
+    inside = List.fold(List.zip(ids, vs), from: env, f: |env, (id, v)| Table.set(env, id, v))
+    (v, w) = run(body, inside, w)
+    v match {
+      Next(l, vs) where l == label -> go(vs, w)
+      _                            -> (v, w)
+    }
+  }
+}
+
+fn finished(e: Core, vs: List[Value], w: World) -> (Value, World) fails Defect {
+  e match {
+    Num(n)              -> (Number(n), w)
+    Again(label, _)     -> (Next(label, vs), w)
+    Make(_, _)          -> (Both(vs), w)
+    CallFn(name:, ..)   -> fail Defect("#{name} #{List.map(vs, number)}", w.asked, w.copies)
+    Compare(op, _, _, _) -> (compared(op, List.map(vs, number)), World(tests: w.tests + 1, ..w))
+    Prim(name, _)       -> operated(name, vs, w)
+    _                   -> panic("the evaluator does not know this")
+  }
+}
+
+fn compared(op: String, ns: List[Int]) -> Value {
+  (op, ns) match {
+    ("<", [a, b])  -> Number(if a < b { 1 } else { 0 })
+    ("<=", [a, b]) -> Number(if a <= b { 1 } else { 0 })
+    (">", [a, b])  -> Number(if a > b { 1 } else { 0 })
+    (">=", [a, b]) -> Number(if a >= b { 1 } else { 0 })
+    _              -> panic(op)
+  }
+}
+
+fn operated(name: String, vs: List[Value], w: World) -> (Value, World) {
+  (name, vs) match {
+    ("+", [Number(a), Number(b)])        -> (Number(a + b), w)
+    ("*", [Number(a), Number(b)])        -> (Number(a * b), w)
+    ("Std.Array.size", [a])              -> (Number(List.length(cell(w, a).items)), w)
+    ("Std.Array.item_at", [a, Number(i)]) -> List.get(cell(w, a).items, i) match {
+      Some(n) -> (Number(n), w)
+      None    -> panic("item_at reads outside of its array")
+    }
+    ("$ir.array_put", [Ref(at), Number(i), Number(x)]) -> (Number(0), stored(w, at, i, x))
+    ("$ir.array_unique", [a])            -> unmarked(World(asked: w.asked + 1, ..w), a)
+    ("$ir.share", [Ref(at)]) -> (Ref(at), with_mark(w, at))
+    ("$ir.array_set", [a, Number(i), Number(x)]) -> {
+      (a, w) = unmarked(w, a)
+      a match {
+        Ref(at) -> (a, stored(w, at, i, x))
+        _       -> (a, w)
+      }
+    }
+    _ -> panic("the evaluator does not know #{name}")
+  }
+}
+
+fn unmarked(w: World, a: Value) -> (Value, World) {
+  old = cell(w, a)
+  if old.marked {
+    cells = List.append(w.cells, [Cell(False, old.items)])
+    (Ref(List.length(w.cells)), World(cells:, copies: w.copies + 1, ..w))
+  } else {
+    (a, w)
+  }
+}
+
+fn with_mark(w: World, at: Int) -> World {
+  cells = List.map(List.enumerate(w.cells), |(n, c)| Cell(c.marked || n == at, c.items))
+  World(cells:, ..w)
+}
+
+fn stored(w: World, at: Int, i: Int, x: Int) -> World {
+  if i < 0 || i >= List.length(cell(w, Ref(at)).items) {
+    panic("a write outside of its array")
+  }
+  cells = List.map(List.enumerate(w.cells), |(n, c)| {
+    items = List.map(List.enumerate(c.items), |(k, old)| if n == at && k == i { x } else { old })
+    Cell(items:, ..c)
+  })
+  World(cells:, ..w)
+}
+
+## What a run gives: the numbers with the items of its arrays, or the message, how often it asked
+## for an array of its own, and how often a marked array was copied.
+type Outcome(text: String, asked: Int, copies: Int, tests: Int)
+  derive Eq, Show
+
+type Given(n: Int, read_only: Int, changed: Int, start: Int, marked: Bool)
+
+fn shown(v: Value, w: World) -> String {
+  v match {
+    Ref(_)   -> "#{cell(w, v).items}"
+    Both(vs) -> "(#{List.join(List.map(vs, |v| shown(v, w)), ", ")})"
+    _        -> "#{v}"
+  }
+}
+
+fn outcome(e: Core, g: Given) -> Outcome {
+  items = |n, k| List.map(List.range(0, n), |i| i * k % 11)
+  w = World([Cell(True, items(g.read_only, 4)), Cell(g.marked, items(g.changed, 7))], 0, 0, 0)
+  env = List.fold(
+    [(0, Number(g.n)), (1, Ref(0)), (2, Ref(1)), (3, Number(g.start))],
+    from: Table.empty(),
+    f: |t, (id, v)| Table.set(t, id, v),
+  )
+  result = Ok(run(e, env, w)) escape {
+    Defect(message:, asked:, copies:) -> Err((message, asked, copies))
+  }
+  result match {
+    Ok((v, w))                  -> Outcome(shown(v, w), w.asked, w.copies, w.tests)
+    Err((message, asked, copies)) -> Outcome(message, asked, copies, 0)
+  }
+}
+
+## The loop `e` before and after the pass does the same, including copy counts.
+fn same(e: Core, changed: Core, g: Given) -> Outcome {
+  before = outcome(e, g)
+  now = outcome(changed, g)
+  assert now.text == before.text && now.copies == before.copies
+  now
+}
+
+# ---- Tests ----
+
+@test
+fn a_loop_in_its_arrays_has_a_copy_without_tests() {
+  (test, fast, slow) = both_ways(bce(nearer()))
+  assert slow == nearer()
+  # What is left are the end of the loop and the comparison of two elements; conditional writes keep
+  # `$ir.array_set` instead of hoisting `$ir.array_unique`.
+  assert compares(fast) == 2 && count(fast, "Std.Array.size") == 0
+  assert count(fast, "Std.Array.item_at") == 4
+  assert count(fast, "$ir.array_set") == 1 && count(fast, "$ir.array_put") == 0
+  assert count(fast, "$ir.array_unique") == 0
+  few = Compare("<=", INT, Local(0), Num(715827882))
+  room = Compare("<=", INT, Prim("*", [Local(0), Num(3)]), size(Local(1)))
+  is_in = |e| !Core.all_in(test, |x| x != e)
+  assert is_in(few) && is_in(room) && is_in(Compare("<=", INT, Local(0), size(Local(2))))
+  # An unconditional write hoists `$ir.array_unique` and guards `n > 0`.
+  (wtest, wfast, _) = both_ways(bce(counting(Num(0), Local(0), filling(J, plus(J, 50)))))
+  assert count(wfast, "$ir.array_set") == 0 && count(wfast, "$ir.array_put") == 1
+  assert count(wfast, "$ir.array_unique") == 1
+  wfast match {
+    Repeat(_, [_, (_, first), _], _) -> { assert first == Prim("$ir.array_unique", [Local(2)]) }
+    _                                -> panic("no loop")
+  }
+  assert !Core.all_in(wtest, |x| x != Compare(">", INT, Local(0), Num(0)))
+}
+
+@test
+fn every_local_and_loop_keeps_a_number_of_its_own() {
+  made = Core.fold_all(bce(nearer()), from: [], f: |ids, e| {
+    labels = e match {
+      Repeat(label, _, _) -> [label]
+      _                   -> []
+    }
+    List.flatten([labels, Core.locals_made(e), ids])
+  })
+  sorted = List.sort(made)
+  assert List.all(List.zip(sorted, List.drop(sorted, 1)), |(a, b)| a < b)
+}
+
+@test
+fn a_run_gives_the_same_numbers_or_the_same_message() {
+  changed = bce(nearer())
+  List.each([-2147483647, -1, 0, 1, 2, 5], |n| List.each([0, 1, 2, 3, 5, 6, 14, 15, 16], |read_only| {
+    List.each([0, 1, 4, 5, 6], |room| List.each([False, True], |marked| {
+      now = same(nearer(), changed, Given(n, read_only, room, 0, marked))
+      assert now.asked == 0
+    }))
+  }))
+}
+
+@test
+fn a_short_array_stops_in_the_same_turn() {
+  changed = bce(nearer())
+  text = |n, read_only, room| same(nearer(), changed, Given(n, read_only, room, 0, False)).text
+  assert text(1, 2, 1) == "Main.at.end0 [2, 2]"
+  assert text(1, 3, 0) == "Main.at.end0 [0, 0]"
+  assert text(5, 14, 5) == "Main.at.end0 [14, 14]"
+  assert text(5, 15, 4) == "Main.at.end0 [4, 4]"
+}
+
+@test
+fn a_limit_that_is_too_high_to_be_multiplied_takes_the_loop_with_tests() {
+  # Only the rows are read, so nothing else keeps `n` small. 3 * 715827883 goes round to -2147483647,
+  # and 3 * 1431655766 to 2, which are less than the size.
+  next = turn(plus(J, 1), D, Prim("+", [Local(13), Local(14)]))
+  e = counting(Num(0), Local(0), read(14, Local(1), plus(Prim("*", [J, Num(3)]), 2), next))
+  changed = bce(e)
+  assert changed != e
+  text = |n| same(e, changed, Given(n, 7, 7, 0, True)).text
+  assert text(2) == "([0, 7, 3, 10, 6, 2, 9], Number(17), [0, 7, 3, 10, 6, 2, 9])"
+  List.each([715827882, 715827883, 1431655766, 2147483647], |n| {
+    assert text(n) == "Main.at.end0 [7, 8]"
+  })
+}
+
+@test
+fn another_owner_does_not_see_the_changes() {
+  # The third part of the result is the array that the loop began with.
+  loop_of = counting(Num(0), Local(0), filling(J, plus(J, 50)))
+  changed = bce(loop_of)
+  now = same(loop_of, changed, Given(3, 0, 4, 0, True))
+  assert now.asked == 1 && now.text == "([50, 51, 52, 10], Number(0), [0, 7, 3, 10])"
+  now = same(loop_of, changed, Given(5, 0, 4, 0, True))
+  assert now.text == "Std.Array.set.end0 [4, 4]"
+}
+
+@test
+fn a_start_that_is_not_known_is_tested() {
+  e = counting(Local(3), Local(0), filling(J, Num(1)))
+  changed = bce(e)
+  List.each([-2147483647, -1, 0, 1, 3, 4, 2147483647], |start| {
+    now = same(e, changed, Given(3, 0, 3, start, True))
+    assert (now.asked == 1) == (start >= 0 && start < 3)
+    assert now.copies == (if start >= 0 && start < 3 { 1 } else { 0 })
+  })
+  below = counting(Num(-1), Local(0), filling(J, Num(1)))
+  assert bce(below) == below
+}
+
+@test
+fn the_size_as_the_limit_needs_no_second_loop() {
+  # Read-only loop with `size(D)` as the limit needs no guard loop at all.
+  ro = counting(Num(0), size(D), read(14, D, J, turn(plus(J, 1), D, Prim("+", [Local(13), Local(14)]))))
+  ro_changed = bce(ro)
+  assert compares(ro_changed) == 1 && count(ro_changed, "$ir.array_unique") == 0
+  # Writing loop with `size(D)` guards `size(D) > 0` so empty shared arrays never ask or copy.
+  e = counting(Num(0), size(D), filling(J, plus(J, 1)))
+  changed = bce(e)
+  (test, fast, _) = both_ways(changed)
+  assert count(fast, "$ir.array_set") == 0 && count(fast, "$ir.array_unique") == 1
+  assert test == Compare(">", INT, size(Local(2)), Num(0))
+  now = same(e, changed, Given(0, 0, 3, 0, True))
+  assert now.asked == 1 && now.copies == 1
+  assert now.text == "([1, 2, 3], Number(0), [0, 7, 3])"
+  empty = same(e, changed, Given(0, 0, 0, 0, True))
+  assert empty.asked == 0 && empty.copies == 0 && empty.text == "([], Number(0), [])"
+}
+
+@test
+fn no_copy_on_zero_turns_skip_or_early_stop() {
+  uncond = counting(Local(3), Local(0), filling(J, Num(9)))
+  uncond_c = bce(uncond)
+  zero = same(uncond, uncond_c, Given(0, 0, 5, 0, True))
+  assert zero.asked == 0 && zero.copies == 0
+  past = same(uncond, uncond_c, Given(4, 0, 5, 5, True))
+  assert past.asked == 0 && past.copies == 0
+  ran = same(uncond, uncond_c, Given(3, 0, 5, 0, True))
+  assert ran.asked == 1 && ran.copies == 1
+  # Conditional write controlled by `size(read_only) > 0`: skipping all writes copies 0 times.
+  cond = counting(
+    Local(3),
+    Local(0),
+    Branch(Compare(">", INT, size(Local(1)), Num(0)), filling(J, Num(9)), turn(plus(J, 1), D, Local(13))),
+  )
+  cond_c = bce(cond)
+  assert count(cond_c, "$ir.array_unique") == 0
+  List.each([Given(0, 1, 5, 0, True), Given(4, 1, 5, 5, True), Given(3, 0, 5, 0, True)], |g| {
+    now = same(cond, cond_c, g)
+    assert now.asked == 0 && now.copies == 0
+  })
+  wrote = same(cond, cond_c, Given(3, 1, 5, 0, True))
+  assert wrote.asked == 0 && wrote.copies == 1
+  # Early stop before the write never hoists `$ir.array_unique` or copies.
+  early = counting(Local(3), Local(0), Seq(stop(D, J), filling(J, Num(9))))
+  early_c = bce(early)
+  assert count(early_c, "$ir.array_unique") == 0
+  stopped = same(early, early_c, Given(3, 0, 5, 0, True))
+  assert stopped.asked == 0 && stopped.copies == 0
+}
+
+## True if the pass changes the loop but leaves its writes as they are.
+fn keeps_its_writes(turns: Core) -> Bool {
+  e = counting(Num(0), Local(0), turns)
+  changed = bce(e)
+  now = List.map([0, 2, 4], |room| same(e, changed, Given(3, 9, room, 0, True)).asked)
+  changed != e && count(changed, "$ir.array_unique") == 0 && now == [0, 0, 0]
+}
+
+@test
+fn an_array_that_gets_away_is_not_changed_in_place() {
+  put = |x| turn(plus(J, 1), write(D, J, x), Local(13))
+  value = |e| read(14, D, J, Let(23, e, put(Num(5))))
+  assert keeps_its_writes(value(Prim("$ir.share", [D])))
+  assert keeps_its_writes(value(Make(tuple_shape(2), [D, J])))
+  copied = write(Prim("$ir.share", [D]), J, Num(1))
+  assert keeps_its_writes(read(14, D, J, turn(plus(J, 1), copied, Local(13))))
+  # These cannot be run here.
+  adopted = |e| count(bce(counting(Num(0), Local(0), value(e))), "$ir.array_unique")
+  assert adopted(CallFn("Main.look", [], [D], False)) == 0
+  assert adopted(Closure(24, [], size(D), False)) == 0
+  assert adopted(Local(1)) == 1
+}
+
+@test
+fn a_way_out_may_do_with_the_array_what_it_likes() {
+  # Write only on the continuing branch: exit can share, and `$ir.array_unique` is not hoisted.
+  out = Make(tuple_shape(2), [Prim("$ir.share", [D]), D])
+  go_on = turn(plus(J, 1), write(D, J, Num(9)), Local(13))
+  e = counting(Num(0), Local(0), read(14, D, J, Branch(less(Local(14), Num(3)), go_on, out)))
+  assert count(bce(e), "$ir.array_unique") == 0
+  # Write before the exit branch: exit shares the updated array, and `$ir.array_unique` IS hoisted.
+  out2 = Make(tuple_shape(2), [Prim("$ir.share", [Local(16)]), Local(16)])
+  go_on2 = turn(plus(J, 1), Local(16), Local(13))
+  before_exit = Let(16, write(D, J, Num(9)), Branch(less(Local(14), Num(3)), go_on2, out2))
+  e2 = counting(Num(0), Local(0), read(14, D, J, before_exit))
+  assert count(bce(e2), "$ir.array_unique") == 1
+}
+
+@test
+fn loops_that_are_not_proven_stay() {
+  stays = |e| bce(e) == e
+  turns = |j, d| read(14, D, J, turn(j, d, Local(13)))
+  assert stays(counting(Num(0), Local(0), turns(plus(J, 2), D)))
+  assert stays(counting(Num(0), Local(0), turns(Local(14), D)))
+  # Another array in the next turn can have another size.
+  assert stays(counting(Num(0), Local(0), turns(plus(J, 1), Local(1))))
+  # An offset that is not below the scale, or is below 0.
+  assert stays(counting(Num(0), Local(0), filling(plus(J, 1), Num(1))))
+  assert stays(counting(Num(0), Local(0), filling(Prim("-", [J, Num(1)]), Num(1))))
+  assert stays(counting(Num(0), Local(0), filling(Prim("*", [J, Num(-1)]), Num(1))))
+  # The next turn starts without the test.
+  no_test = Repeat(10, [(11, Num(0)), (12, Local(2)), (13, Num(0))], turns(plus(J, 1), D))
+  assert stays(no_test)
+}
+
+@test
+fn only_the_optimizer_makes_two_loops() {
+  assert eliminated([0, 1, 2, 3], nearer(), OptPolicy.Dev) == nearer()
+  dense = Seq(nearer(), Prim("$ir.dense_sum32", [Local(1), Local(0)]))
+  assert bce(dense) == dense
+}
+
+@test
+fn the_pipeline_does_it_for_every_target() {
+  set = CallFn("Std.Array.set", [INT], [D, J, Num(5)], False)
+  zeros = CallFn("Std.Array.repeat", [INT], [Num(0), Local(1)], False)
+  e = Repeat(10, [(11, Num(0)), (12, zeros)], Branch(from(J, Local(0)), D, Again(10, [plus(J, 1), set])))
+  library = List.flat_map([IrContract.ArrayRepeat, IrContract.ArraySet], IrContract.known_bodies)
+  fs = List.fold([function([0, 1], e), ..library], from: Table.empty(), f: |t, f| Table.insert(t, f.name, f))
+  List.each(PLATFORMS, |platform| {
+    target = target_of(platform)
+    policy = OptPolicy.derive(OptPolicy.Balanced, target)
+    out = IrPipeline.run(Program(fs, Table.empty()), policy, target, MAIN, False) escape {
+      VerifyError(message:) -> panic("#{platform}: #{message}")
+    }
+    body = body_in(out.program)
+    assert count(body, "$ir.array_unique") == 1 && count(body, "$ir.array_put") == 1
+    assert count(body, "$ir.array_set") == 1
+  })
+}
+
+# ---- Loops that this compiler compiles itself ----
+
+fn at[T](a: Array[T], i: Int) -> T {
+  Array.get(a, i) match {
+    Some(x) -> x
+    None    -> panic("the index #{i} is not in an array of #{Array.size(a)}")
+  }
+}
+
+## The distances to the nearest of the points so far, and the farthest one.
+fn nearest(n: Int, xyz: Array[Float], dist2: Array[Float], x: Float) -> (Array[Float], Int) {
+  loop go(j: 0, dist2: dist2, best: 0, most: -1.0) {
+    if j >= n {
+      (dist2, best)
+    } else {
+      old = at(dist2, j)
+      dx = at(xyz, j * 3) - x
+      d2 = dx * dx + at(xyz, j * 3 + 1) + at(xyz, j * 3 + 2)
+      now = Float.min(old, d2)
+      dist2 = if d2 < old { Array.set(dist2, j, d2) } else { dist2 }
+      if now > most { go(j + 1, dist2, j, now) } else { go(j + 1, dist2, best, most) }
+    }
+  }
+}
+
+@test
+fn arrays_with_two_owners_run_as_before() {
+  xyz = Array.from_list([1.0, 0.0, 0.0, 2.0, 0.5, 0.0, 5.0, 0.0, 0.25])
+  first = Array.repeat(9.0, 4)
+  (a, best) = nearest(3, xyz, first, 0.0)
+  assert best == 2 && Array.to_list(a) == [1.0, 4.5, 9.0, 9.0]
+  (b, best) = nearest(3, xyz, a, 5.0)
+  assert best == 1 && Array.to_list(b) == [1.0, 4.5, 0.25, 9.0]
+  assert Array.to_list(a) == [1.0, 4.5, 9.0, 9.0]
+  assert Array.to_list(first) == [9.0, 9.0, 9.0, 9.0]
+  (none, _) = nearest(0, xyz, Array.empty(), 0.0)
+  assert Array.is_empty(none)
+}
+
+@test
+fn arrays_of_arrays_run_as_before() {
+  rows = Array.from_list(List.map(List.range(0, 4), |i| Array.repeat(i, 2)))
+  changed = loop go(i: 0, all: rows) {
+    if i >= 4 { all } else { go(i + 1, Array.set(all, i, Array.set(at(all, i), 1, 7))) }
+  }
+  assert List.map(Array.to_list(changed), Array.to_list) == [[0, 7], [1, 7], [2, 7], [3, 7]]
+  assert List.map(Array.to_list(rows), Array.to_list) == [[0, 0], [1, 1], [2, 2], [3, 3]]
+}
+
+fn many_live_helper(a: Array[Int], n: Int) -> (Int, Int, Int, Int) {
+  x0 = n * 2
+  x1 = n * 3
+  x2 = n * 4
+  x3 = n * 5
+  x4 = n * 6
+  x5 = n * 7
+  x6 = n * 8
+  x7 = n * 9
+  x8 = n * 10
+  x9 = n * 11
+  x10 = n * 12
+  x11 = n * 13
+  x12 = n * 14
+  x13 = n * 15
+  x14 = n * 16
+  x15 = n * 17
+  x16 = n * 18
+  x17 = n * 19
+  out = loop go(i: 0, b: a) {
+    if i >= n {
+      b
+    } else {
+      go(
+        i + 1,
+        Array.set(
+          b,
+          i,
+          i + x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 + x11 + x12 + x13 + x14 + x15 + x16 + x17,
+        ),
+      )
+    }
+  }
+  (Array.size(a), at(out, 0), at(out, n - 1), at(a, 0))
+}
+
+fn spilled_put_helper(a: Array[Int], n: Int) -> (Int, Int, Int, Int) {
+  (out, chk) = loop go(
+    i: 0,
+    s0: 1,
+    s1: 2,
+    s2: 3,
+    s3: 4,
+    s4: 5,
+    s5: 6,
+    s6: 7,
+    s7: 8,
+    s8: 9,
+    s9: 10,
+    s10: 11,
+    b: a,
+    val: n * 100 + 7,
+  ) {
+    if i >= n {
+      (b, s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10)
+    } else {
+      t0 = s0 + i
+      t1 = s1 + s2
+      t2 = s3 + s4
+      t3 = s5 + s6
+      t4 = s7 + s8
+      t5 = s9 + s10
+      t6 = t0 + t1 + t2 + t3 + t4 + t5
+      b2 = Array.set(b, i, val)
+      go(i + 1, t0, t1, t2, t3, t4, t5, t6, s7 + 1, s8 + 1, s9 + 1, s10 + 1, b2, val)
+    }
+  }
+  (at(out, 0), at(out, n - 1), at(a, 0), chk)
+}
+
+fn spilled_set_helper(a: Array[Int], n: Int, write_on: Bool) -> (Int, Int, Int, Int) {
+  (out, chk) = loop go(
+    i: 0,
+    s0: 1,
+    s1: 2,
+    s2: 3,
+    s3: 4,
+    s4: 5,
+    s5: 6,
+    s6: 7,
+    s7: 8,
+    s8: 9,
+    s9: 10,
+    s10: 11,
+    b: a,
+    val: n * 100 + 7,
+  ) {
+    if i >= n {
+      (b, s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10)
+    } else {
+      t0 = s0 + i
+      t1 = s1 + s2
+      t2 = s3 + s4
+      t3 = s5 + s6
+      t4 = s7 + s8
+      t5 = s9 + s10
+      t6 = t0 + t1 + t2 + t3 + t4 + t5
+      b2 = if write_on { Array.set(b, i, val) } else { b }
+      go(i + 1, t0, t1, t2, t3, t4, t5, t6, s7 + 1, s8 + 1, s9 + 1, s10 + 1, b2, val)
+    }
+  }
+  (at(out, 0), at(out, n - 1), at(a, 0), chk)
+}
+
+@test
+fn many_live_locals_with_unique() {
+  assert many_live_helper(Array.repeat(0, 8), 7) == (8, 1323, 1329, 0)
+  assert many_live_helper(Array.repeat(1, 9), 9) == (9, 1701, 1709, 1)
+  (p0, p1, p_orig, p_chk) = spilled_put_helper(Array.repeat(5, 8), 6)
+  assert p0 == 607 && p1 == 607 && p_orig == 5 && p_chk > 0
+  (s0, s1, s_orig, s_chk) = spilled_set_helper(Array.repeat(5, 8), 6, True)
+  assert s0 == 607 && s1 == 607 && s_orig == 5 && s_chk == p_chk
+  (k0, k1, k_orig, k_chk) = spilled_set_helper(Array.repeat(5, 8), 6, False)
+  assert k0 == 5 && k1 == 5 && k_orig == 5 && k_chk == p_chk
+}
