@@ -184,18 +184,19 @@ EM_LOCAL _Noreturn void em_panic_zero(void) {
 
 const ALLOCATION = """
 /* Heap sizes and the budget count words. Only whole pages are made writable. */
-#define EM_MIN_BUDGET (32u * 1024 * 1024 / 8)
+#define EM_LEAST_BUDGET (64u * 1024 * 1024 / 8)
 #define EM_RUN 8192u
 static Word *em_heap, *em_stack, *em_stack_end, *em_next, *em_end;
-static size_t em_capacity, em_writable, em_top, em_used, em_budget = EM_MIN_BUDGET;
+static size_t em_capacity, em_writable, em_top, em_used, em_budget = EM_LEAST_BUDGET;
 #ifdef EM_GC_STRESS
 static int em_due = 1;
 #else
 static int em_due;
 #endif
 
-/* Small holes have a list for each size. Larger sizes share a list by top bit.
-   A hole holds the link and its length in its first two words. */
+/* Holes of less than 16 words have a list for each size. Larger sizes share a list by top bit.
+   A hole holds the link and its length in its first two words. The sweep makes the lists in the
+   order of the addresses. */
 static Word em_holes[64], em_nonempty;
 
 static unsigned em_bin(size_t n) {
@@ -211,13 +212,16 @@ static void em_free_run(Word *p, size_t n) {
   em_nonempty |= UINT64_C(1) << bin;
 }
 
-static Word *em_reserve_run(size_t need, size_t *length) {
-  if (need > em_capacity) return NULL;
-  Word candidates = em_nonempty & (UINT64_MAX << em_bin(need));
-  while (candidates) {
-    unsigned bin = __builtin_ctzll(candidates);
+/* Takes the start of a hole. In the list that has `need` between its sizes some holes are too short:
+   only so many of a list are tried. */
+static Word *em_take_hole(size_t need, size_t *length, size_t tries) {
+  Word lists = em_nonempty & (UINT64_MAX << em_bin(need));
+  /* A small hole has room for an object or two, so any other is better. */
+  if (lists >> 16) lists &= UINT64_MAX << 16;
+  for (; lists; lists &= lists - 1) {
+    unsigned bin = __builtin_ctzll(lists);
     Word *link = &em_holes[bin];
-    while (*link) {
+    for (size_t i = 0; *link && i < tries; ++i) {
       Word *p = (Word *)*link;
       size_t n = p[1];
       if (n >= need) {
@@ -229,8 +233,11 @@ static Word *em_reserve_run(size_t need, size_t *length) {
       }
       link = p;
     }
-    candidates &= candidates - 1;
   }
+  return NULL;
+}
+
+static Word *em_grow(size_t need, size_t *length) {
   if (need > em_capacity - em_top) return NULL;
   if (*length > em_capacity - em_top) *length = need;
   size_t end = em_top + *length;
@@ -246,6 +253,13 @@ static Word *em_reserve_run(size_t need, size_t *length) {
   em_top = end;
   if (em_capacity - end < 1024 * 1024 / 8) em_due = 1;
   return p;
+}
+
+static Word *em_reserve_run(size_t need, size_t *length) {
+  if (need > em_capacity) return NULL;
+  Word *p = em_take_hole(need, length, 16);
+  if (!p) p = em_grow(need, length);
+  return p ? p : em_take_hole(need, length, SIZE_MAX);
 }
 
 static void em_charge(size_t n) {
@@ -311,45 +325,53 @@ static void em_set_bits(size_t i, size_t n) {
   if (n % 64) p[n / 64] |= (UINT64_C(1) << (n % 64)) - 1;
 }
 
-/* Visit one field at a time. Only a descent with more siblings to visit
-   needs a saved range, so a flat array and a list of numbers take constant space. */
+/* An object that was found waits in a ring, so that the memory of several is fetched at the same time.
+   When the ring is full, the rest of the words is saved for later. A long list or a flat array
+   takes constant space. */
+#define EM_RING 256u
 struct EmRange { const Word *p; size_t n; };
 static struct EmRange *em_pending;
 static size_t em_slots;
 
 static size_t em_mark(const Word *p, size_t n) {
-  size_t depth = 0, live = 0;
+  const Word *ring[EM_RING];
+  const Word base = (Word)em_heap, size = em_top * 8;
+  size_t in = 0, out = 0, depth = 0, live = 0;
   for (;;) {
-    while (n) {
-      Word v = *p++;
-      --n;
-      if (v - (Word)em_heap >= em_top * 8) continue;
-      size_t at = (v - (Word)em_heap) / 8;
-      if ((em_map[at / 64] >> (at % 64)) & 1) continue;
-      const Word *obj = (const Word *)v;
-      uint32_t tag = (uint32_t)obj[0];
-      size_t fields = obj[0] >> 32;
-      int raw = (int32_t)tag < 0;
-      size_t words = 1 + (raw ? (fields + 7) / 8 : fields);
-      em_set_bits(at, words);
-      live += words;
-      if (raw || !fields) continue;
-      if (n) {
-        if (depth == em_slots) {
-          em_slots = em_slots ? em_slots * 2 : 256;
-          em_pending = em_resize(em_pending, em_slots * sizeof *em_pending);
-        }
-        em_pending[depth++] = (struct EmRange){p, n};
-      }
-      /* The address at the start of a closure is code. */
-      size_t skip = (tag & 65535u) == 0xfffe;
-      p = obj + 1 + skip;
-      n = fields - skip;
+    for (; n && in - out < EM_RING; --n) {
+      Word at = *p++ - base;
+      if (at >= size) continue;
+      Word *bits = &em_map[at / 512], bit = UINT64_C(1) << (at / 8 % 64);
+      if (*bits & bit) continue;
+      *bits |= bit;
+      __builtin_prefetch((const void *)(base + at));
+      ring[in++ % EM_RING] = (const Word *)(base + at);
     }
-    if (!depth) return live;
-    struct EmRange rest = em_pending[--depth];
-    p = rest.p;
-    n = rest.n;
+    if (n) {
+      if (depth == em_slots) {
+        em_slots = em_slots ? em_slots * 2 : 256;
+        em_pending = em_resize(em_pending, em_slots * sizeof *em_pending);
+      }
+      em_pending[depth++] = (struct EmRange){p, n};
+    }
+    if (depth && in - out < EM_RING / 4) {
+      struct EmRange rest = em_pending[--depth];
+      p = rest.p;
+      n = rest.n;
+      continue;
+    }
+    if (in == out) return live;
+    const Word *obj = ring[out++ % EM_RING];
+    uint32_t tag = (uint32_t)obj[0];
+    size_t fields = obj[0] >> 32;
+    int raw = (int32_t)tag < 0;
+    size_t words = 1 + (raw ? (fields + 7) / 8 : fields);
+    em_set_bits(obj - em_heap, words);
+    live += words;
+    /* The address at the start of a closure is code. */
+    size_t skip = (tag & 65535u) == 0xfffe;
+    p = obj + 1 + skip;
+    n = raw ? 0 : fields - skip;
   }
 }
 
@@ -367,7 +389,8 @@ static size_t em_find_bit(size_t at, Word fill) {
 }
 
 static void em_sweep(void) {
-  memset(em_holes, 0, sizeof em_holes);
+  Word *last[64];
+  for (unsigned i = 0; i < 64; ++i) last[i] = &em_holes[i];
   em_nonempty = 0;
   em_next = em_end = em_heap;
   size_t at = 0;
@@ -381,13 +404,26 @@ static void em_sweep(void) {
       em_top = from;
       break;
     }
-    em_free_run(em_heap + from, to - from);
+    if (to - from > 1) {
+      Word *p = em_heap + from;
+      unsigned bin = em_bin(to - from);
+      p[1] = to - from;
+      *last[bin] = (Word)p;
+      last[bin] = p;
+      em_nonempty |= UINT64_C(1) << bin;
+    }
     at = to;
   }
+  for (unsigned i = 0; i < 64; ++i) *last[i] = 0;
 }
 
 static void em_collect_with(Word *sp, const Word *roots, size_t count) {
   if ((Word)sp < (Word)em_stack || (Word)sp > (Word)em_stack_end) em_oom();
+#ifdef EM_GC_STRESS
+  /* -DEM_GC_STRESS=7 collects in every seventh call only, for programs that would take too long. */
+  static unsigned em_calls;
+  if (++em_calls % EM_GC_STRESS) return;
+#endif
   size_t words = (em_top + 63) / 64;
   if (words > em_map_size) {
     em_map_size = words + 1024;
@@ -399,7 +435,7 @@ static void em_collect_with(Word *sp, const Word *roots, size_t count) {
   live += em_mark(&em_what, 1);
   for (size_t i = 0; i < EM_CONSTS + 1; ++i) live += em_mark(&em_consts[i].value, 1);
   em_sweep();
-  em_budget = live > EM_MIN_BUDGET ? live : EM_MIN_BUDGET;
+  em_budget = 2 * live + EM_LEAST_BUDGET;
   em_used = 0;
 #ifndef EM_GC_STRESS
   em_due = 0;

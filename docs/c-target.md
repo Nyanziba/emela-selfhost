@@ -181,8 +181,13 @@ Only in the routines of the runtime that get an `sp`, and in polls: `if (em_due)
 objects between two of them.
 
 `em_new` gives memory for a small object and never collects. If there is no room in the current run of
-free words, it takes the next one, or new memory from the system, and sets `em_due` if as much was taken
-since the last collection as was alive after it (at least 32 MiB).
+free words, it takes the next hole, or new memory from the system. It sets `em_due` when twice as much was
+taken since the last collection as was alive after it, and 64 MiB more. The native targets collect as
+often.
+
+Wide holes are taken first, in the order of their addresses. A hole of less than 16 words has room for an
+object or two, so these are used last. An object that the collector finds waits in a ring before its
+fields are looked at. So the memory of several objects is fetched at the same time.
 
 So an object can be filled word by word after `em_new`, and its address can be in a local that the
 collector does not know, as long as there is no call that gets an `sp`. All fields of an object are
@@ -191,7 +196,7 @@ too: a routine that makes more than one object, as `em_read_chunks` does, has th
 far in `sp[..]` when it collects.
 
 With `-DEM_GC_STRESS` there is a collection at every place where there can be one, and free memory is
-filled with a pattern. That is for tests.
+filled with a pattern. That is for tests. `-DEM_GC_STRESS=7` only collects at every seventh of them.
 
 ## Consts
 

@@ -395,6 +395,82 @@ static void split_hole(Word *sp) {
   assert(!em_top);
 }
 
+/* The wide holes are used first, in the order of their addresses, then the small ones, then new
+   memory. */
+static void order_of_holes(Word *sp) {
+  static const size_t sizes[] = {3, 20, 24, 40};
+  Word *hole[4];
+  em_collect(sp);
+  sp[0] = NIL;
+  for (int i = 0; i < 4; ++i) {
+    hole[i] = em_new(sizes[i]);
+    sp[0] = pair(em_small(i), sp[0]);
+  }
+  em_collect(sp + 1);
+  size_t top = em_top;
+  assert(em_new(3) == hole[1] && em_new(17) == hole[1] + 3);
+  assert(em_new(3) == hole[2]);
+  assert(em_new(24) == hole[3] && em_new(16) == hole[3] + 24);
+  assert(em_new(3) == hole[0]);
+  assert(em_new(3) == em_heap + top);
+  for (int i = 3; i >= 0; --i) {
+    assert(em_field(sp[0], 0) == em_small(i));
+    sp[0] = em_field(sp[0], 1);
+  }
+  em_collect(sp);
+  assert(!em_top);
+}
+
+/* A hole that fits behind many that are too short is only looked for when the heap cannot grow. */
+static void short_holes(Word *sp) {
+  Word *fits = NULL;
+  em_collect(sp);
+  sp[0] = NIL;
+  for (int i = 0; i < 40; ++i) {
+    fits = em_new(i < 39 ? 17 : 30);
+    sp[0] = pair(em_small(i), sp[0]);
+  }
+  em_collect(sp + 1);
+  size_t top = em_top, capacity = em_capacity;
+  assert(em_new(30) == em_heap + top);
+  em_collect(sp + 1);
+  assert(em_top == top);
+  em_capacity = top;
+  assert(em_new(30) == fits);
+  size_t length = 31;
+  assert(!em_reserve_run(31, &length));
+  em_capacity = capacity;
+  em_collect(sp);
+  assert(!em_top);
+}
+
+/* More objects wait at the same time than there is room for in the ring, and most are found more
+   than once. */
+static void wide(Word *sp) {
+  const uint32_t n = 300;
+  em_collect(sp);
+  sp[0] = em_array_fill(sp, NIL, n);
+  for (int pass = 0; pass < 2; ++pass) {
+    uint32_t seed = 1;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!pass) ((Word *)sp[0])[1 + i] = em_array_fill(sp + 1, NIL, n);
+      Word row = em_field(sp[0], i);
+      for (uint32_t j = 0; j < n; ++j) {
+        seed = seed * 1103515245u + 12345u;
+        uint32_t k = seed >> 8;
+        Word other = i ? em_field(em_field(sp[0], k % i), k % n) : NIL;
+        if (!pass) ((Word *)row)[1 + j] = pair(em_small(k), other);
+        assert(em_field(em_field(row, j), 0) == em_small(k));
+        assert(em_field(em_field(row, j), 1) == other);
+      }
+    }
+    em_collect(sp + 1);
+    assert(em_budget == 2 * (size_t)(1 + n + n * (1 + n) + 3 * n * n) + EM_LEAST_BUDGET);
+  }
+  em_collect(sp);
+  assert(!em_top);
+}
+
 static void garbage(Word *sp) {
   sp[0] = pair(EM_SMALL(17), NIL);
   size_t peak = 0;
@@ -404,7 +480,7 @@ static void garbage(Word *sp) {
     if (em_top > peak) peak = em_top;
   }
   assert(em_field(sp[0], 0) == EM_SMALL(17));
-  assert(peak * 8 <= 34u * 1024 * 1024 && em_writable * 8 <= 35u * 1024 * 1024);
+  assert(peak * 8 <= 66u * 1024 * 1024 && em_writable * 8 <= 67u * 1024 * 1024);
   printf("garbage peak %zu bytes, writable %zu bytes\n", peak * 8, em_writable * 8);
 }
 
@@ -416,7 +492,7 @@ static void deep(Word *sp) {
     sp[0] = pair(em_small(i), sp[0]);
   }
   em_collect(sp + 1);
-  assert(em_budget == 3u * count);
+  assert(em_budget == 2 * (3 * (size_t)count) + EM_LEAST_BUDGET);
   for (int i = count; i > 0; --i) {
     assert(em_field(sp[0], 0) == em_small(i - 1));
     sp[0] = em_field(sp[0], 1);
@@ -441,7 +517,7 @@ static void deep(Word *sp) {
   assert(em_compare(sp[0], sp[1]) == 0);
   sp[0] = em_array_fill(sp, pair(EM_SMALL(9), NIL), count);
   em_collect(sp + 1);
-  assert(em_budget == (size_t)count + 4);
+  assert(em_budget == 2 * ((size_t)count + 4) + EM_LEAST_BUDGET);
   assert(em_field(em_field(sp[0], count - 1), 0) == EM_SMALL(9));
   em_collect(sp);
   assert(!em_top);
@@ -482,6 +558,9 @@ static int em_main(Word *sp) {
   if (!strcmp(mode, "unit")) {
     holes(sp);
     split_hole(sp);
+    order_of_holes(sp);
+    short_holes(sp);
+    wide(sp);
     values(sp);
     texts(sp);
     arrays(sp);
