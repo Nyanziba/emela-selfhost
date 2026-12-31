@@ -84,6 +84,39 @@ fn operation(r: Registers, op: IrVector.Op, pair: Int) -> List[Ins] {
   }
 }
 
+# Two vectors at once on a map. Only the last use advances the pointer.
+# In particular a read of the output row must not advance it before STP.
+fn paired_load(a: Registers, b: Registers, d: Int, row: Int, fp: Bool, rest: List[IrVector.Op]) -> List[Ins] {
+  x = reg(a, d)
+  y = reg(b, d)
+  last = row != 0 && !List.any(rest, |op| op match {
+    Read(_, id, _) -> id == row
+    _ -> False
+  })
+  base = if last { 0xACC1 } else { 0xAD40 }
+  load = Op(word(base, y * 1024 + at(a.ptrs, row) * 32 + x))
+  if fp { [load, Aarch.eor_16b(x, x, a.mask), Aarch.eor_16b(y, y, a.mask)] } else { [load] }
+}
+
+fn paired(a: Registers, b: Registers, ops: List[IrVector.Op], real: Bool) -> List[Ins] {
+  ops match {
+    [] -> {
+      x = reg(a, 0)
+      y = reg(b, 0)
+      store = Op(word(0xAC81, y * 1024 + at(a.ptrs, 0) * 32 + x))
+      if real { [Aarch.eor_16b(x, x, a.mask), Aarch.eor_16b(y, y, a.mask), store] } else { [store] }
+    }
+    [Read(d, row, fp), ..rest] -> List.append(paired_load(a, b, d, row, fp, rest), paired(a, b, rest, real))
+    # Three-address arithmetic can use the invariant directly, in the
+    # original operand order. Keep multiply and add separate.
+    [Move(d, k), Read(t, row, fp), Binary(dst, op, rhs), ..rest] where d == dst && t == rhs && d != t -> {
+      math = |r| binary(op, reg(r, d), reg(r, k), reg(r, t))
+      List.append(paired_load(a, b, t, row, fp, rest), [math(a), math(b), ..paired(a, b, rest, real)])
+    }
+    [op, ..rest] -> List.flatten([operation(a, op, 0), operation(b, op, 0), paired(a, b, rest, real)])
+  }
+}
+
 fn turn(r: Registers, p: Plan, pair: Int) -> List[Ins] {
   d = reg(r, 0)
   body = List.flat_map(p.ops, |op| operation(r, op, pair))
@@ -117,19 +150,19 @@ fn source(s: State, x: Core, tmp: Int) -> (Int, List[Ins]) {
 
 fn broadcast(s: State, d: Int, k: Constant, mask: Int) -> List[Ins] {
   fp = k.value match {
-    Local(id) -> look_up(s, id)
-    _ -> look_up(s, -2)
+    Local(id) -> {
+      v = look_up(s, id)
+      if v.form == REAL { v.raw } else { -1 }
+    }
+    _ -> -1
   }
-  k.value match {
-    Local(_) where fp.raw >= 0 && fp.form == REAL -> {
-      dup = Aarch.dup_2d_lane0(d, fp.raw)
-      if k.real { [dup] } else { [dup, Aarch.eor_16b(d, d, mask)] }
-    }
-    _ -> {
-      (n, load) = source(s, k.value, 17)
-      dup = Aarch.dup_q(d, n)
-      List.append(load, if k.real { [dup, Aarch.eor_16b(d, d, mask)] } else { [dup] })
-    }
+  if fp >= 0 {
+    dup = Aarch.dup_2d_lane0(d, fp)
+    if k.real { [dup] } else { [dup, Aarch.eor_16b(d, d, mask)] }
+  } else {
+    (n, load) = source(s, k.value, 17)
+    dup = Aarch.dup_q(d, n)
+    List.append(load, if k.real { [dup, Aarch.eor_16b(d, d, mask)] } else { [dup] })
   }
 }
 
@@ -197,8 +230,17 @@ fn kernel(s: State, p: Plan, r: Registers, i: Int, top: Int) -> List[Ins] {
   }
   pairs = IrVector.unroll(p)
   size = pairs * 2
-  body = List.flat_map(List.range(0, pairs), |j| turn(r, p, j))
-  bump = List.map(r.ptrs, |d| Aarch.add_i(d, d, size * 8))
+  (body, bump) = p.result match {
+    Write(fp) where List.length(r.temps) >= 2 * p.temps -> {
+      other = Registers(temps: List.drop(r.temps, p.temps), ..r)
+      block = paired(r, other, p.ops, fp)
+      (if pairs == 2 { block } else { List.append(block, block) }, [])
+    }
+    _ -> (
+      List.flat_map(List.range(0, pairs), |j| turn(r, p, j)),
+      List.map(r.ptrs, |d| Aarch.add_i(d, d, size * 8)),
+    )
+  }
   List.flatten([
     [Aarch.dup_2d_lane0(r.mask, 31)], constants, zero, start, [Mark(top)], body, bump,
     [Aarch.add_wi(i, i, size), Aarch.sub_wi(16, 16, size), Aarch.cmp_wi(16, size), GotoIf(Aarch.HS, top)],
@@ -247,10 +289,10 @@ fn emit(s: State, p: Plan) -> State {
         Ordered(id) -> look_up(s, id).raw
         _ -> at(qs, 2)
       }
-      r = Registers(List.take(pool, n), List.drop(qs, 3 + k), List.take(List.drop(qs, 3), k),
+      r = Registers(List.take(pool, n), List.drop(List.take(qs, List.length(qs) - List.length(borrow)), 3 + k), List.take(List.drop(qs, 3), k),
         at(qs, 0), at(qs, 1), acc)
       i = look_up(s, p.counter).word
-      parked = List.zip(borrow, List.drop(qs, 3 + k + p.temps))
+      parked = List.zip(borrow, List.drop(qs, List.length(qs) - List.length(borrow)))
       save = List.map(parked, |(x, d)| Aarch.fmov_d_x(d, x))
       restore = List.map(parked, |(x, d)| Aarch.fmov_x_d(x, d))
       base = if extra == 0 { 17 } else { at(pool, n) }
@@ -265,4 +307,16 @@ pub fn prefix(s: State, candidate: Option[Proof]) -> State {
     None -> s
     Some(proof) -> emit(s, IrVector.verified(proof))
   }
+}
+
+@test
+fn only_the_last_source_load_advances_each_pointer() {
+  a = Registers([2, 3], [0], [], 8, 9, 10)
+  b = Registers(temps: [1], ..a)
+  assert paired_load(a, b, 0, 0, False, []) == [Op(word(0xAD40, 0x0440))]
+  assert paired_load(a, b, 0, 1, False, [Read(0, 1, False)]) == [Op(word(0xAD40, 0x0460))]
+  assert paired_load(a, b, 0, 1, False, []) == [Op(word(0xACC1, 0x0460))]
+  assert paired(a, b, [], False) == [Op(word(0xAC81, 0x0440))]
+  assert binary("Float.*", 0, 1, 2) == Op(word(0x6E62, 0xDC20))
+  assert binary("Float.+", 0, 1, 2) == Op(word(0x4E62, 0xD420))
 }
