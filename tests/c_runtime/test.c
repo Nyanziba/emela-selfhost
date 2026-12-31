@@ -1,4 +1,4 @@
-#define EM_CONSTS 6
+#define EM_CONSTS 7
 #define EM_ARGS 2
 #include "runtime.c"
 #include <assert.h>
@@ -130,6 +130,85 @@ static void arrays(Word *sp) {
   SAME(em_field(em_field(b, 3), 0), "kept");
 }
 
+static int quiet_calls;
+static Word quiet(Word *sp) {
+  assert(!sp);
+  ++quiet_calls;
+  return EM_SMALL(8);
+}
+
+static void operations(Word *sp) {
+  const uint32_t least = UINT32_C(1) << 31, minus = UINT32_MAX;
+  const uint64_t lowest = UINT64_C(1) << 63, below = UINT64_MAX;
+  assert(em_div(-7u, 2) == -3u && em_rem(-7u, 2) == minus && em_div(7, minus) == -7u);
+  assert(em_div(least, minus) == least && em_rem(least, minus) == 0);
+  assert(em_udiv(-7u, 2) == 0x7ffffffc && em_urem(-7u, 2) == 1 && em_udiv(5, minus) == 0);
+  assert(em_div64(-7ull, 2) == -3ull && em_rem64(-7ull, 2) == below);
+  assert(em_div64(lowest, below) == lowest && em_rem64(lowest, below) == 0);
+  assert(em_udiv64(below, 2) == lowest - 1 && em_urem64(below, 2) == 1);
+  assert(em_shl(3, 31) == least && em_shl(3, 32) == 0 && em_shl(3, INT32_MAX) == 0);
+  assert(em_shr(least, 31) == minus && em_shr(least, 32) == minus && em_shr(5, 99) == 0);
+  assert(em_ushr(least, 31) == 1 && em_ushr(least, 32) == 0);
+  assert(em_shl64(3, 63) == lowest && em_shl64(3, 64) == 0);
+  assert(em_shr64(lowest, 63) == below && em_shr64(lowest, 64) == below && em_shr64(5, 64) == 0);
+  assert(em_ushr64(lowest, 63) == 1 && em_ushr64(lowest, 64) == 0);
+  assert(em_order_int(minus, 0) == 0 && em_order_int(4, 4) == 1 && em_order_int(0, least) == 2);
+  assert(em_order_long(below, 0) == 0 && em_order_long(0, lowest) == 2);
+  assert(em_order_ulong(below, 0) == 2 && em_order_ulong(7, 7) == 1);
+
+  Word list = em_make2(EM_HEAD(1, 2), EM_SMALL(3), NIL);
+  Word all = em_make4(EM_HEAD(5, 4), list, em_make1(EM_HEAD(1, 1), NIL), em_make3(EM_HEAD(0, 3), NIL, NIL, list), EM_SMALL(6));
+  assert(em_size(all) == 4 && em_tag(all) == 5 && em_field(all, 0) == list && em_field(all, 3) == EM_SMALL(6));
+  assert(em_size(em_field(all, 1)) == 1 && em_field(em_field(all, 2), 2) == list);
+  static const Word fixed[] = { EM_FIXED(1, 2), EM_SMALL(3), NIL };
+  assert(em_marked((Word)fixed) && em_compare((Word)fixed, list) == 0);
+  assert(em_share_if(list, all) == all && !em_marked(all));
+  assert(em_share_if((Word)fixed, all) == all && em_marked(all) && !em_marked(list));
+  sp[0] = em_array_zero(sp, 3);
+  em_put(sp[0], 2, EM_SMALL(4));
+  assert(em_field(sp[0], 1) == NIL && em_field(sp[0], 2) == EM_SMALL(4));
+
+  assert(em_quiet_const(6) == EM_SMALL(8) && em_quiet_const(6) == EM_SMALL(8));
+  assert(quiet_calls == 1 && em_consts[6].state == 2);
+}
+
+/* Counts down in a circle of tail calls. Each lap starts another circle. */
+static size_t least_address;
+static RSmall down(Word *sp, uint32_t n, uint32_t inner);
+static RSmall down_again(Word *sp) {
+  return down(sp, (uint32_t)em_words[0], (uint32_t)em_words[1]);
+}
+static __attribute__((noinline)) RSmall down(Word *sp, uint32_t n, uint32_t inner) {
+  volatile char here = 0;
+  if ((size_t)&here < least_address) least_address = (size_t)&here;
+  if (!n) return (RSmall){ 7, 0 };
+  if (inner) {
+    RSmall r;
+    EM_CIRCLE(r, RSmall, down(sp, inner, 0), sp);
+    assert(r.v == 7 && !r.e);
+  }
+  if (EM_UNLIKELY(--em_turns < 0)) {
+    em_words[0] = em_small(n - 1);
+    em_words[1] = em_small(inner);
+    em_next_call = (RWord (*)(Word *))(void (*)(void))down_again;
+    return (RSmall){ 0, EM_JUMP };
+  }
+  RSmall r = down(sp, n - 1, inner);
+  return here ? (RSmall){ 0, 1 } : r;
+}
+
+static void circles(Word *sp) {
+  char here;
+  least_address = (size_t)&here;
+  RSmall r;
+  EM_CIRCLE(r, RSmall, down(sp, 1000000, 0), sp);
+  assert(r.v == 7 && !r.e);
+  EM_CIRCLE(r, RSmall, down(sp, 3000, 300), sp);
+  assert(r.v == 7 && !r.e);
+  assert((size_t)&here - least_address < 512 * 1024);
+  em_turns = EM_TURNS;
+}
+
 static int calls[6];
 static Word ok(Word *sp) {
   ++calls[0];
@@ -151,7 +230,8 @@ EM_TEXT(name_b, "B");
 static struct EmConst em_consts[EM_CONSTS + 1] = {
   {0, (Word)&name_a, ok, 0}, {0, (Word)&name_b, bad, 0},
   {0, (Word)&name_a, outer, 0}, {0, (Word)&name_a, self, 0},
-  {0, (Word)&name_a, left, 0}, {0, (Word)&name_b, right, 0}, {0}
+  {0, (Word)&name_a, left, 0}, {0, (Word)&name_b, right, 0},
+  {0, (Word)&name_a, quiet, 0}, {0}
 };
 
 static void caught(Word *sp, int i, const char *message) {
@@ -405,6 +485,8 @@ static int em_main(Word *sp) {
     values(sp);
     texts(sp);
     arrays(sp);
+    operations(sp);
+    circles(sp);
     process(sp);
     files(sp);
     defects(sp);
