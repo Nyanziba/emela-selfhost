@@ -93,11 +93,13 @@ Only the lower 16 bits of a tag that is not negative are the tag. Bit 16 is the 
 array that has it is copied before it is changed. A list is `0` for `[]` and an object with the tag 1,
 the head and the tail else.
 
-All of an object is read and written as `uint64_t`, and the bytes of a text as `unsigned char`, so the
-rules of C about aliases hold without `-fno-strict-aliasing`.
+The head and the words of an object are read and written as `uint64_t`, and the bytes of a text only as
+`unsigned char` or with `memcpy` and `memcmp`, so the rules of C about aliases hold without
+`-fno-strict-aliasing`.
 
-Objects that never change (texts, literals, functions without captures) are `static const` arrays. Those
-of arrays and constructors have the mark, so nobody ever writes to them.
+Objects that never change (texts, literals, functions without captures) are `static const`: arrays of
+`uint64_t`, or `struct { uint64_t head; char text[N]; }` for a text. Arrays and constructors among them
+have the mark, so nobody ever writes to them.
 
 ## Functions
 
@@ -122,17 +124,33 @@ the innermost place in the program that catches defects (`Exit.attempt`, a test,
 const), or ends the program with `defect: MESSAGE` on stderr and exit code 101. The code for a program
 without a defect does nothing for this.
 
-A local of C that a handler uses was set before `_setjmp` and is not changed afterwards.
+```c
+struct EmGuard g3;
+em_open(&g3);
+if (_setjmp(g3.at) == 0) {
+  /* the body */
+  em_close(&g3);
+} else {
+  /* the handler, with the message in `em_what` */
+}
+```
+
+`em_close` is on every way out of the body: also where an error leaves it, or a turn of a loop outside.
+`em_panic` closes the guard before it jumps. A local of C that a handler uses was set before `_setjmp` and
+is not changed afterwards.
 
 ### Tail calls
 
 - A tail call of the function itself is a `goto`.
 - One that leads on and never comes back in a circle is a usual call.
-- In a circle, `em_turns` counts such calls. Most of them are usual calls. When too many of them may be on
-  the stack, the function puts the arguments into `em_words`, `em_longs` and `em_reals`, and a C function
-  that makes the call into `em_next_call`, and returns `EM_JUMP`. Whoever called the first function of
-  the circle in another place than the last one makes the call then, and again as long as `EM_JUMP`
-  comes back.
+- In a circle, `em_turns` counts such calls down. Most of them are usual calls. When there are no turns
+  left, the function puts the arguments into `em_words`, `em_longs` and `em_reals`, and a C function that
+  makes the call into `em_next_call`, and returns `EM_JUMP`. Whoever called the first function of the
+  circle in another place than the last one makes the call then, with `EM_TURNS` new turns, and again as
+  long as `EM_JUMP` comes back.
+- That caller also puts `em_turns` back to what it was before its call. So a circle inside of a turn of
+  another one does not give new turns to the outer one, and each of them has at most `EM_TURNS` calls on
+  the stack. A guard puts it back as well.
 
 Recursion in another place than the last one uses the stack of C. The program runs on a stack of 1 GiB,
 of which only what is touched takes memory.
@@ -150,8 +168,10 @@ functions that are waiting for it.
 
 Before a call in which there can be a collection, the function writes the words that it still needs after
 the call to `sp[0] .. sp[k - 1]`, unless they are there already, and calls with `sp + k`. A slot below `sp + k`
-with a word that is not needed any more is set to 0. The arguments of the call are the business of the
-called function. Because no object moves, nothing is read back.
+with a word that is not needed any more is set to 0, and so is one of which the function does not know
+what is in it: after ways with different words come together, or because a call since then began below it.
+The arguments of the call are the business of the called function. Because no object moves, nothing is
+read back.
 
 ### Where collections begin
 
@@ -164,7 +184,13 @@ free words, it takes the next one, or new memory from the system, and sets `em_d
 since the last collection as was alive after it (at least 32 MiB).
 
 So an object can be filled word by word after `em_new`, and its address can be in a local that the
-collector does not know, until the next call that gets an `sp`.
+collector does not know, as long as there is no call that gets an `sp`. All fields of an object are
+evaluated before `em_new`, and the last one is stored before the next such call. This holds in the runtime
+too: a routine that makes more than one object, as `em_read_chunks` does, has those that it has made so
+far in `sp[..]` when it collects.
+
+With `-DEM_GC_STRESS` there is a collection at every place where there can be one, and free memory is
+filled with a pattern. That is for tests.
 
 ## Consts
 
@@ -198,8 +224,8 @@ The same as for every other target:
 
 ## The contract between `CCodegen` and `CRuntime`
 
-The file is: a first line that says who made it, `#define EM_CONSTS n`, `CRuntime.text()`, and then what
-is made for the program. Every name of the runtime begins with `em_`, `EM_`, `Em`, or is `Word`, `RWord`,
+The file is: a first line that says who made it, `#define EM_CONSTS n`, `#define EM_ARGS n` (at least 1),
+`CRuntime.text()`, and then what is made for the program. Every name of the runtime begins with `em_`, `EM_`, `Em`, or is `Word`, `RWord`,
 `RSmall`, `RReal` or `RLong`. The names of the program begin with another letter and a digit follows.
 
 The program gives:
@@ -217,7 +243,7 @@ typedef struct { Word v; Word e; } RWord;
 typedef struct { uint32_t v; Word e; } RSmall;
 typedef struct { double v; Word e; } RReal;
 typedef struct { uint64_t v; Word e; } RLong;
-struct EmGuard { struct EmGuard *before; jmp_buf at; };
+struct EmGuard { struct EmGuard *before; int32_t turns; jmp_buf at; };
 struct EmConst { Word value; Word name; Word (*make)(Word *sp); uint32_t state; };
 ```
 
@@ -226,24 +252,31 @@ these that are inline or macros, and never collect
 ```c
 EM_HEAD(tag, size)              /* the head of an object, for `static const` too */
 EM_SMALL(n)                     /* the word of a small number, for `static const` too */
-EM_LIKELY(x) EM_UNLIKELY(x) EM_JUMP
+EM_LIKELY(x) EM_UNLIKELY(x)
+EM_JUMP                         /* 1 */
+EM_TURNS                        /* some hundred */
 Word em_small(uint32_t)         uint32_t: a cast of the word
 Word em_of_real(double)         double em_real(Word)
 Word em_int64(uint64_t)         Word em_uint64(uint64_t)          /* make an object */
 uint64_t em_long(Word)                                            /* of both of these */
 uint64_t em_bits(double)        double em_from_bits(uint64_t)     /* em_bits of any NaN is one number */
 int em_is_object(Word)          /* for a word that is no Float */
-uint32_t em_tag(Word)           uint32_t em_size(Word)            /* of an object */
+uint32_t em_tag(Word)           /* of an object: the lower 16 bits, so without the mark */
+uint32_t em_size(Word)          /* of an object */
 Word em_field(Word, i)          /* of an object, from 0. Also the element of an array */
 uint32_t em_byte(Word, uint32_t i)
 int em_marked(Word)             /* of an object */
 Word *em_new(size_t words)      /* memory for the head and the fields, not cleared */
+double em_float_min(double, double) em_float_max(double, double)  /* a NaN only if the second one is, or both */
+uint32_t em_order(uint32_t, uint32_t)                             /* 0, 1 or 2, of two UInts */
+void em_open(struct EmGuard *)  /* sets `before` and `turns` and makes it `em_guard` */
+void em_close(struct EmGuard *) /* makes `before` the `em_guard` again */
 ```
 
 these that are functions and never collect
 
 ```c
-Word em_share(Word)             /* sets the mark of an object that is no text or number, gives the word */
+Word em_share(Word)             /* sets the mark of a constructor or array that has none, gives the word */
 int32_t em_compare(Word, Word)  /* -1, 0 or 1, of two values of one type */
 uint32_t em_same_text(Word, Word)
 uint32_t em_array_same(Word, Word)            /* the same size and the same words */
@@ -258,6 +291,7 @@ _Noreturn void em_panic(Word message)
 _Noreturn void em_panic_zero(void)            /* division by zero */
 _Noreturn void em_panic_shift(uint32_t by)    /* negative shift amount: -1 */
 _Noreturn void em_exit(uint32_t code)
+uint32_t em_run(Word args)      /* `Std.Process.run_program` */
 ```
 
 and these that can collect. They keep their own arguments alive.
@@ -277,4 +311,6 @@ Word em_read_chunks(Word *sp, Word path) em_read_dir_chunks(Word *sp, Word path)
 ```
 
 and the variables `em_due`, `em_guard` (the innermost `struct EmGuard`), `em_what` (the message of the
-last defect), `em_turns`, `em_words[]`, `em_longs[]`, `em_reals[]` and `em_next_call`.
+last defect), `em_turns`, `em_words[EM_ARGS]`, `em_longs[EM_ARGS]`, `em_reals[EM_ARGS]` and
+`RWord (*em_next_call)(Word *sp)`, which stands for a function of any of the four kinds of results and is
+converted to the type that it has before it is called.
