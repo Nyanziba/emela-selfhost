@@ -1,0 +1,268 @@
+# NEON prefix of a verified Repeat. Enter once, before the scalar loop
+# label. x16 counts remaining elements, x17 is temporary. Only the induction
+# variable and (for a fold) the accumulator change at the join.
+import Aarch
+import Aarch.{GotoIf, Ins, Mark, Op, SP, rrr, word}
+import ArmPrims.{REAL, WORD}
+import ArmState
+import ArmState.{State, look_up, new_label, put_all}
+import Core.{Core, FloatVal, Local, Num}
+import IrVector
+import IrVector.{Binary, Blend, Constant, Fold, Move, Ordered, Plan, Proof, Read, Row, Shift, Test, Unary, Write, at}
+
+type Registers(ptrs: List[Int], temps: List[Int], fixed: List[Int], mask: Int, extra: Int, acc: Int)
+
+fn reg(r: Registers, i: Int) -> Int {
+  if i < 0 { at(r.fixed, -1 - i) } else { at(r.temps, i) }
+}
+
+fn invert(d: Int) -> Ins {
+  Op(word(0x6E20, 0x5800) + d * 33)
+}
+
+fn binary(op: String, d: Int, n: Int, m: Int) -> Ins {
+  op match {
+    "Float.+" -> Aarch.fadd_2d(d, n, m)
+    "Float.-" -> Aarch.fsub_2d(d, n, m)
+    "Float.*" -> Aarch.fmul_2d(d, n, m)
+    "Float./" -> rrr(word(0x6E60, 0xFC00), d, n, m)
+    "+" -> rrr(word(0x4EA0, 0x8400), d, n, m)
+    "-" -> rrr(word(0x6EA0, 0x8400), d, n, m)
+    "*" -> rrr(word(0x4EA0, 0x9C00), d, n, m)
+    "Int.bit_and" -> rrr(word(0x4E20, 0x1C00), d, n, m)
+    "Int.bit_or" -> rrr(word(0x4EA0, 0x1C00), d, n, m)
+    "Int.bit_xor" -> Aarch.eor_16b(d, n, m)
+    _ -> panic("unknown SIMD binary operation")
+  }
+}
+
+fn test(op: String, d: Int, m: Int, real: Bool) -> List[Ins] {
+  flip = op == "<" || op == "<=" || op == "Float.<" || op == "Float.<="
+  (a, b) = if flip { (m, d) } else { (d, m) }
+  eq = op == "==" || op == "!=" || op == "Float.==" || op == "Float.!="
+  strict = op == "<" || op == ">" || op == "Float.<" || op == "Float.>"
+  compare = if real {
+    if eq { Aarch.fcmeq_2d(d, a, b) } else if strict { Aarch.fcmgt_2d(d, a, b) }
+    else { rrr(word(0x6E60, 0xE400), d, a, b) }
+  } else {
+    bits = if eq { word(0x6EA0, 0x8C00) } else if strict { word(0x4EA0, 0x3400) } else { word(0x4EA0, 0x3C00) }
+    rrr(bits, d, a, b)
+  }
+  # TRN1 duplicates each low 32-bit predicate across the whole word.
+  tail = if real { [] } else { [rrr(word(0x4E80, 0x2800), d, d, d)] }
+  if op == "!=" || op == "Float.!=" { [compare, invert(d), ..tail] } else { [compare, ..tail] }
+}
+
+fn operation(r: Registers, op: IrVector.Op, pair: Int) -> List[Ins] {
+  q = |i| reg(r, i)
+  op match {
+    Read(d, row, real) -> {
+      load = Aarch.ldr_q(q(d), at(r.ptrs, row), pair)
+      if real { [load, Aarch.eor_16b(q(d), q(d), r.mask)] } else { [load] }
+    }
+    Move(d, k) -> [Aarch.mov_v16b(q(d), q(k))]
+    Unary(d, name) -> {
+      if name == "Float.neg" {
+        # As in ArmOps.Opposite, -0.0 - x, including for NaN.
+        [Aarch.fsub_2d(q(d), r.extra, q(d))]
+      } else {
+        bits = if name == "$ir.float_sqrt" { word(0x6EE1, 0xF800) } else { word(0x4EE0, 0xF800) }
+        [Op(bits + q(d) * 33)]
+      }
+    }
+    Shift(d, name, bits) -> {
+      base = name match {
+        "$ir.shl_in_range" -> word(0x4F20 + bits, 0x5400)
+        "$ir.shr_arith_in_range" -> word(0x4F40 - bits, 0x0400)
+        _ -> word(0x6F40 - bits, 0x0400)
+      }
+      if bits == 0 { [] } else { [Op(base + q(d) * 33)] }
+    }
+    Binary(d, name, b) -> [binary(name, q(d), q(d), q(b))]
+    Test(d, name, b, fp) -> test(name, q(d), q(b), fp)
+    Blend(d, a, b) -> [Aarch.bsl_16b(q(d), q(a), q(b))]
+  }
+}
+
+fn turn(r: Registers, p: Plan, pair: Int) -> List[Ins] {
+  d = reg(r, 0)
+  body = List.flat_map(p.ops, |op| operation(r, op, pair))
+  tail = p.result match {
+    Write(real) -> {
+      store = Aarch.str_q(d, at(r.ptrs, 0), pair)
+      if real { [Aarch.eor_16b(d, d, r.mask), store] } else { [store] }
+    }
+    Fold(op, _) -> [binary(op, r.acc, r.acc, d)]
+    Ordered(_) -> [
+      Aarch.fadd_d(r.acc, r.acc, d), Op(word(0x5E18, 0x0400) + d * 33),
+      Aarch.fadd_d(r.acc, r.acc, d),
+    ]
+  }
+  List.append(body, tail)
+}
+
+# Read a word without changing the register allocator. A spill is used
+# only with an open frame, never by making a new slot for a raw vector.
+fn source(s: State, x: Core, tmp: Int) -> (Int, List[Ins]) {
+  x match {
+    Num(n) -> (tmp, Aarch.load_int(tmp, n))
+    FloatVal(h, l) -> (tmp, Aarch.load_bits(tmp, Int.bit_xor(h, -65536), l))
+    Local(id) -> {
+      v = look_up(s, id)
+      if v.word >= 0 { (v.word, []) } else { (tmp, [Aarch.ldr(tmp, SP, ArmState.word_at(v.slot))]) }
+    }
+    _ -> panic("invalid SIMD operand")
+  }
+}
+
+fn broadcast(s: State, d: Int, k: Constant, mask: Int) -> List[Ins] {
+  fp = k.value match {
+    Local(id) -> look_up(s, id)
+    _ -> look_up(s, -2)
+  }
+  k.value match {
+    Local(_) where fp.raw >= 0 && fp.form == REAL -> {
+      dup = Aarch.dup_2d_lane0(d, fp.raw)
+      if k.real { [dup] } else { [dup, Aarch.eor_16b(d, d, mask)] }
+    }
+    _ -> {
+      (n, load) = source(s, k.value, 17)
+      dup = Aarch.dup_q(d, n)
+      List.append(load, if k.real { [dup, Aarch.eor_16b(d, d, mask)] } else { [dup] })
+    }
+  }
+}
+
+fn row_code(s: State, row: Row, d: Int, i: Int, end: Int, base: Int) -> List[Ins] {
+  (array, load) = source(s, Local(row.array), base)
+  index = List.fold(row.terms, from: (i, []), f: |(n, code), term| {
+    (m, get) = source(s, term, 17)
+    (d, List.flatten([code, get, [Aarch.add_w(d, n, m)]]))
+  })
+  (start, index_code) = index
+  # start is a zero-extended word. length - count can be negative.
+  List.flatten([load, index_code, [
+    Aarch.ldr_w(17, array, 1), Aarch.sub(17, 17, 16), Aarch.cmp(start, 17), GotoIf(Aarch.GT, end),
+    rrr(word(0x8B00, 0x0C00), d, array, start), Aarch.add_i(d, d, 8),
+  ]])
+}
+
+fn guard(s: State, p: Plan, r: Registers, i: Int, end: Int, base: Int) -> List[Ins] {
+  (n, read) = source(s, p.limit, 16)
+  size = IrVector.unroll(p) * 2
+  count = [
+    Aarch.cmp_wi(i, 0), GotoIf(Aarch.LT, end), Aarch.cmp_w(n, i), GotoIf(Aarch.LE, end),
+    Aarch.sub_w(16, n, i), Aarch.cmp_wi(16, size), GotoIf(Aarch.LO, end),
+  ]
+  unique = p.rows match {
+    [row, ..] where IrVector.writing(p) -> {
+      (a, load) = source(s, Local(row.array), base)
+      List.append(load, [Aarch.ldrb(17, a, 2), Aarch.IfNotZero(17, end)])
+    }
+    _ -> []
+  }
+  rows = List.flat_map(List.zip(p.rows, r.ptrs), |(row, d)| row_code(s, row, d, i, end, base))
+  # Absolute byte distance >= count * 8. The same window has been
+  # interned as one row and needs no test against itself.
+  separate = if !IrVector.writing(p) { [] } else {
+    List.flat_map(List.drop(r.ptrs, 1), |src| [
+      rrr(word(0xEB00, 0), 17, src, at(r.ptrs, 0)), Op(word(0xDA91, 0x5631)),
+      Op(word(0xEB10, 0x0E3F)), GotoIf(Aarch.LO, end),
+    ])
+  }
+  List.flatten([read, count, unique, rows, separate])
+}
+
+fn kernel(s: State, p: Plan, r: Registers, i: Int, top: Int) -> List[Ins] {
+  constants = List.flat_map(List.zip(p.constants, r.fixed), |(k, d)| broadcast(s, d, k, r.mask))
+  zero = if List.any(p.ops, |op| op match {
+    Unary(_, "Float.neg") -> True
+    _ -> False
+  }) { [Aarch.movz(17, 0x8000, 3), Aarch.dup_q(r.extra, 17)] } else { [] }
+  (start, finish) = p.result match {
+    Fold(op, id) -> {
+      a = look_up(s, id).word
+      combine = op match {
+        "+" -> Aarch.add_w
+        "Int.bit_or" -> Aarch.orr_w
+        "Int.bit_and" -> Aarch.and_w
+        _ -> Aarch.eor_w
+      }
+      init = if op == "Int.bit_and" { [invert(r.acc)] } else { [] }
+      ([Aarch.eor_16b(r.acc, r.acc, r.acc), ..init], [
+        Aarch.umov_x_d0(17, r.acc), combine(a, a, 17), Aarch.umov_x_d1(17, r.acc), combine(a, a, 17),
+      ])
+    }
+    _ -> ([], [])
+  }
+  pairs = IrVector.unroll(p)
+  size = pairs * 2
+  body = List.flat_map(List.range(0, pairs), |j| turn(r, p, j))
+  bump = List.map(r.ptrs, |d| Aarch.add_i(d, d, size * 8))
+  List.flatten([
+    [Aarch.dup_2d_lane0(r.mask, 31)], constants, zero, start, [Mark(top)], body, bump,
+    [Aarch.add_wi(i, i, size), Aarch.sub_wi(16, 16, size), Aarch.cmp_wi(16, size), GotoIf(Aarch.HS, top)],
+    finish,
+  ])
+}
+
+fn mutable_word(s: State, id: Int) -> Bool {
+  v = look_up(s, id)
+  v.word >= 0 && v.raw < 0 && v.slot == ArmState.NONE
+}
+
+fn available(s: State, p: Plan, ids: List[Int]) -> Bool {
+  valid = List.all(ids, |id| {
+    v = look_up(s, id)
+    v.id == id && (v.word >= 0 || (v.raw >= 0 && v.form == REAL) || (v.slot >= 0 && s.frame.is_open))
+  })
+  valid && mutable_word(s, p.counter) && (p.result match {
+    Write(_) -> True
+    Fold(_, id) -> mutable_word(s, id)
+    Ordered(id) -> {
+      v = look_up(s, id)
+      v.raw >= 0 && v.form == REAL && v.word < 0 && v.slot == ArmState.NONE
+    }
+  })
+}
+
+fn emit(s: State, p: Plan) -> State {
+  ids = IrVector.inputs(p)
+  if !available(s, p, ids) { s } else {
+    free = List.filter(List.range(0, 23), |i| ArmState.is_free(s, WORD, i))
+    qs = [29, 30, ..List.filter(List.range(0, 29), |i| ArmState.is_free(s, REAL, i))]
+    n = List.length(p.rows)
+    k = List.length(p.constants)
+    # If an array lives in the frame we need a register for its base too.
+    extra = if List.any(p.rows, |row| look_up(s, row.array).word < 0) { 1 } else { 0 }
+    wanted = n + extra
+    borrow = List.take(List.filter_map(s.near, |v| {
+      if v.word >= 0 && !ArmState.has(ids, v.id) { Some(v.word) } else { None }
+    }), Int.max(0, wanted - List.length(free)))
+    pool = List.append(free, borrow)
+    if List.length(pool) < wanted || List.length(qs) < p.temps + k + 3 + List.length(borrow) { s } else {
+      (top, s) = new_label(s)
+      (end, s) = new_label(s)
+      acc = p.result match {
+        Ordered(id) -> look_up(s, id).raw
+        _ -> at(qs, 2)
+      }
+      r = Registers(List.take(pool, n), List.drop(qs, 3 + k), List.take(List.drop(qs, 3), k),
+        at(qs, 0), at(qs, 1), acc)
+      i = look_up(s, p.counter).word
+      parked = List.zip(borrow, List.drop(qs, 3 + k + p.temps))
+      save = List.map(parked, |(x, d)| Aarch.fmov_d_x(d, x))
+      restore = List.map(parked, |(x, d)| Aarch.fmov_x_d(x, d))
+      base = if extra == 0 { 17 } else { at(pool, n) }
+      checks = guard(s, p, r, i, end, base)
+      put_all(s, List.flatten([save, checks, kernel(s, p, r, i, top), [Mark(end)], restore]))
+    }
+  }
+}
+
+pub fn prefix(s: State, candidate: Option[Proof]) -> State {
+  candidate match {
+    None -> s
+    Some(proof) -> emit(s, IrVector.verified(proof))
+  }
+}
