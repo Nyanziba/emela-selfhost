@@ -67,7 +67,7 @@ Options:
   `<exe_dir>/../lib/emelac`, `<exe_dir>/../lib`, `<exe_dir>/lib`, `./lib`, or `/usr/local/lib/emelac`).
 - `--hex`: legacy hex-on-stdout mode for Stage-0 / `bin/emelac` compatibility.
 - `--opt-profile NAME` selects `speed`, `balanced`, `size`, `low-memory`, or `dev`. The default is
-  `size` on Wasm and `balanced` elsewhere. `dev` skips optional optimizations. All profiles use
+  `balanced` on every target (`size` is available explicitly). `dev` skips optional optimizations. All profiles use
   the same calling conventions and representation of values.
 - `--opt-remarks FILE.jsonl` records optimization decisions and suggestions, one JSON object per
   line. When a callback loop would exceed its budget, `evidence` gives the requested growth and
@@ -101,12 +101,16 @@ them has to find it out again from calls and lists:
 | `Array.fold`, `map`, `each`, `find_index` with a callback that is written in the call | a loop with the callback in it |
 | Supported list and array operations followed by a single traversal | a loop that avoids the intermediate collection when evaluation order permits it |
 | `Array.map`, `Array.repeat`, `Array.set` | one array, without a list of its elements |
+| `Array.append` and two-element `Array.concat([a, b])` on raw-word elements | one bulk array allocation and copy (`$ir.array_append`) with length-overflow check |
 | `String.append`, `Bytes.append`, `String.concat([..])` and `"#{..}"` in one another | one join of all the pieces |
+| `Math.Root.sqrt` (from `x/math`, matching its exact contract) | hardware / target `sqrt` (`fsqrt`, `sqrtsd`, `Math.sqrt`, `f64.sqrt`) |
 | `/`, `%`, and shifts by a number | the operation without its check |
 
 `--lib` can replace the library, so this is done only for functions whose bodies are the ones that
 `src/ir_contract.emel` knows. A change of such a function in `lib/` needs the same change there, and
-`bin/conformance` tells if it is missing. `IrVerify` proves every operation without a check again,
+`bin/conformance` tells if it is missing. `Math.Root.sqrt` is the first contract targeting an
+external library (`x/math`); changing its implementation silently disables the lowering rather than
+failing the build. `IrVerify` proves every operation without a check again,
 from the form of the code around it, and the build fails if it cannot.
 
 `OptPolicy` converts the four costs of a profile (time, memory, binary size and compile time)
@@ -117,7 +121,7 @@ also stays separate in a function that can call itself outside that callback (`I
 
 `IrInline` visits callees before their callers. `IrReduce` can then specialize a call with a
 known callback or constructor and simplify the surrounding code. The per-function growth
-budget is 6,000 for `speed`, 3,000 for `balanced` and `low-memory`, and 1,000 for `size`.
+budget is 6,000 for `speed`, 3,000 for `balanced`, 1,500 for `low-memory`, and 1,000 for `size`.
 `dev` skips this pass. Before accepting a rewrite, `IrProof` checks the safety of unchecked
 operations in their new context. If a required proof fails, the compiler keeps the original
 function. Array ownership is computed on the resulting program.

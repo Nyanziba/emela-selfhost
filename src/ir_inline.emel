@@ -45,7 +45,7 @@ import Core.{
 import IrOrder
 import IrProof
 import IrReduce
-import IrReduce.{Called, Context, Info, Name, Read, Survey, Taken, ToCall, ToOpen, Wish}
+import IrReduce.{Called, Context, Info, Name, Read, Survey, Taken, ToCall, ToCallInLoop, ToOpen, Wish}
 import IrTrees
 import OptPolicy
 import OptPolicy.{Balanced, Limits, Policy, Speed}
@@ -65,7 +65,7 @@ pub fn preserving(program: Program, policy: Policy, target: Target, entry: Strin
 ## The limits in a function that calls itself. The engines that run js and wasm have a small stack,
 ## and a frame has a place for every local: with more of them a recursion gets less far.
 fn in_recursion(limits: Limits) -> Limits {
-  Limits(leaf: limits.small, opened: 0, called: 0, only: 0, ..limits)
+  Limits(leaf: limits.small, opened: 0, called: 0, called_in_loop: 0, only: 0, ..limits)
 }
 
 # ---- The order of the functions ----
@@ -410,7 +410,7 @@ fn info_of(cx: Context, g: Improved, places: Int, is_cyclic: Bool) -> Info {
 fn most_that_moves(cx: Context, f: CoreFn) -> Int {
   limits = cx.limits
   List.fold(
-    [limits.only, limits.called, limits.opened],
+    [limits.only, limits.called, limits.called_in_loop, limits.opened],
     from: limits.leaf + List.length(f.params),
     f: Int.max,
   )
@@ -428,25 +428,54 @@ fn calls_itself(f: CoreFn, s: Survey) -> Bool {
 
 ## What the function does with each of its parameters.
 fn wishes_of(cx: Context, f: CoreFn) -> List[Wish] {
-  found = Core.fold_all(f.body, from: Table.empty(), f: |t, x| {
-    x match {
-      Apply(Local(p), _, _) -> Table.set(t, p, ToCall)
-      Select(p, _)          -> opened(t, p)
-      Part(Local(p), _)     -> opened(t, p)
-      CallFn(name:, args:, ..) -> Table.get(cx.infos, name) match {
-        Some(info) -> List.fold(List.zip(args, info.wishes), from: t, f: |t, pair| {
-          pair match {
-            (Local(p), ToCall) -> Table.set(t, p, ToCall)
-            (Local(p), ToOpen) -> opened(t, p)
-            _                  -> t
+  found = loop go(work: [(f.body, False)], t: Table.empty()) {
+    work match {
+      [] -> t
+      [(x, in_loop), ..rest] -> {
+        t = x match {
+          Apply(Local(p), _, _) -> {
+            want = if in_loop { ToCallInLoop } else { ToCall }
+            called_wish(t, p, want)
           }
-        })
-        None -> t
+          Select(p, _)      -> opened(t, p)
+          Part(Local(p), _) -> opened(t, p)
+          CallFn(name:, args:, ..) -> Table.get(cx.infos, name) match {
+            Some(info) -> List.fold(List.zip(args, info.wishes), from: t, f: |t, pair| {
+              pair match {
+                (Local(p), ToCallInLoop) -> called_wish(t, p, ToCallInLoop)
+                (Local(p), ToCall) -> {
+                  want = if in_loop { ToCallInLoop } else { ToCall }
+                  called_wish(t, p, want)
+                }
+                (Local(p), ToOpen) -> opened(t, p)
+                _                  -> t
+              }
+            })
+            None -> t
+          }
+          _ -> t
+        }
+        next = x match {
+          Repeat(_, inits, body) -> {
+            from_inits = List.fold(inits, from: rest, f: |w, (_, e)| [(e, in_loop), ..w])
+            [(body, True), ..from_inits]
+          }
+          Closure(_, _, body, _) -> [(body, False), ..rest]
+          _ -> Core.fold_parts(x, from: rest, f: |w, part| [(part, in_loop), ..w])
+        }
+        go(next, t)
       }
-      _                     -> t
     }
-  })
+  }
   List.map(f.params, |p| Table.at(found, p) |> Option.or(IrReduce.Nothing))
+}
+
+fn called_wish(t: Table[Int, Wish], p: Int, want: Wish) -> Table[Int, Wish] {
+  if want == ToCallInLoop || Table.at(t, p) != Some(ToCallInLoop) {
+    Table.set(t, p, want)
+  } else {
+    t
+  }
 }
 
 fn opened(t: Table[Int, Wish], p: Int) -> Table[Int, Wish] {
@@ -729,4 +758,44 @@ fn a_const_that_is_an_object_of_constants_is_known() {
     "Main.main",
   )
   assert body_in(after, "Main.main") == Num(7)
+}
+
+@test
+fn a_callback_in_a_loop_gets_the_higher_inline_limit() {
+  pad = List.fold(List.range(0, 70), from: Local(1), f: |acc, _| plus(acc, Local(1)))
+  call_f = Apply(Local(0), [pad], False)
+  in_loop = Repeat(
+    9,
+    [(2, Local(1))],
+    Branch(is_zero(Local(2)), call_f, Again(9, [plus(Local(2), Num(-1))])),
+  )
+  one_call = |name, own, param| {
+    CallFn(name, [], [Closure(own, [param], Local(param), False), Local(0)], False)
+  }
+  caller = |name| function("Main.main", 1, Seq(one_call(name, 5, 6), one_call(name, 7, 8)))
+  after_for = |name, body| {
+    after = inline(
+      program_of([caller(name), function(name, 2, body)]),
+      OptPolicy.derive(Balanced, MacOsArm64),
+      MacOsArm64,
+      "Main.main",
+    )
+    body_in(after, "Main.main")
+  }
+  call_count = |e, name| Core.fold_all(e, from: 0, f: |n, x| {
+    x match {
+      CallFn(c, _, _, _) where c == name -> n + 1
+      _                                   -> n
+    }
+  })
+  has_repeat = |e| !Core.all_in(e, |x| {
+    x match {
+      Repeat(..) -> False
+      _          -> True
+    }
+  })
+  l = after_for("Main.loop_cb", in_loop)
+  p = after_for("Main.plain_cb", call_f)
+  assert call_count(l, "Main.loop_cb") == 0 && has_repeat(l)
+  assert call_count(p, "Main.plain_cb") == 2 && !has_repeat(p)
 }

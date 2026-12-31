@@ -1,0 +1,542 @@
+# Replaces typed `Std.Array.append(a, b)` and 2-element `Std.Array.concat([a, b])`
+# calls whose elements copy as raw words with `$ir.array_append`, after checking
+# logical length overflow in Core IR so defect semantics match on every target.
+import Core
+import Core.{Branch, CallFn, Compare, Core, CoreFn, Let, Local, Make, Num, Prim, Program, Seq, Str, Ty}
+import Holders
+import IrBuffer
+import IrBuffer.{AppendRange, PendingAppendRange}
+import IrBulkFill
+import IrBulkFill.{Binding, Diagnostics}
+import IrContract
+import IrContract.{ArrayAppend, ArrayConcat}
+import IrFacts
+import IrFactRemap
+import IrFacts.{FactTable, Proved}
+import IrFastPath
+import IrFusion
+import IrMeta
+import IrMeta.{Adopted, FastPathAdopted, FastPathPlan, OptRemark, ProgramMeta}
+import IrOpt
+import IrProof
+import IrVerify.{VerifyError}
+import OptPolicy
+import OptPolicy.{Policy}
+import Scope.{INT, cons_shape}
+import Table.{Table}
+import Target.{Js, MacOsArm64, Target, Wasm}
+
+const APPEND = "Std.Array.append"
+const CONCAT = "Std.Array.concat"
+
+## `a`, `b`, `na`, `nb`, `total`.
+const NUMBERS = 5
+
+type KnownAppend(target: Target, allows_concat: Bool)
+
+fn known_append(
+  source: Program, optimized: Program, facts: FactTable, policy: Policy, target: Target,
+) -> Option[KnownAppend] {
+  names = List.map(IrContract.known_bodies(ArrayAppend), |f| f.name)
+  own = List.fold(names, from: Table.empty(), f: |fs, name| Table.get(source.functions, name) match {
+    Some(f) -> Table.insert(fs, name, f)
+    None    -> fs
+  })
+  alone = IrFusion.fuse(Program(own, Table.empty()), policy.optimize, target).program
+  expected = Table.get(IrOpt.optimize(alone, policy).program.functions, APPEND)
+  (Table.get(optimized.functions, APPEND), expected) match {
+    (Some(f), Some(g)) where (
+      List.length(f.params) == 2 && !f.can_fail && f.params == g.params && f.body == g.body
+        && IrFacts.verdict(source, facts, ArrayAppend) == Proved
+    ) -> Some(KnownAppend(target, IrContract.keeps(source, ArrayConcat)))
+    _ -> None
+  }
+}
+
+pub opaque type Proofs(
+  next: Int,
+  ranges: Table[Int, (PendingAppendRange, AppendRange)],
+  callees: Table[String, List[String]],
+  facts: FactTable,
+  diagnostics: Option[Diagnostics],
+  concat_diagnostics: Option[Diagnostics],
+)
+
+pub fn no_appends(facts: FactTable) -> Proofs {
+  Proofs(0, Table.empty(), Table.empty(), facts, None, None)
+}
+
+pub fn facts_of(ps: Proofs) -> FactTable {
+  ps.facts
+}
+
+fn add_callee(callees: Table[String, List[String]], name: String, callee: String) -> Table[String, List[String]] {
+  existing = Table.get(callees, name) |> Option.or([])
+  if List.any(existing, |c| c == callee) {
+    callees
+  } else {
+    Table.insert(callees, name, [callee, ..existing])
+  }
+}
+
+fn with_append(
+  w: KnownAppend, ps: Proofs, is_const: Bool, name: String, callee: String, ty: Ty,
+) -> (Option[Proofs], Option[Diagnostics], Option[Diagnostics]) {
+  id = ps.next
+  pending = PendingAppendRange(id, ty)
+  IrBuffer.materialize_append(pending, w.target) match {
+    Some(r) -> {
+      site = IrFacts.append_site(id)
+      facts = IrFacts.pending_append_with_owner(ps.facts, is_const, name, pending)
+      facts = IrFacts.resolve_append(facts, id, Some(r))
+      facts = IrFacts.adopt_plan(facts, site, IrFastPath.BulkAppend, w.target)
+      facts = IrFacts.record_lowered_op(facts, site, w.target)
+      if IrFacts.append_verdict(facts, id, pending, r) == Proved {
+        callees = add_callee(ps.callees, name, callee)
+        (Some(Proofs(id + 1, Table.set(ps.ranges, id, (pending, r)), callees, facts, ps.diagnostics, ps.concat_diagnostics)), ps.diagnostics, ps.concat_diagnostics)
+      } else if callee == CONCAT {
+        (None, ps.diagnostics, IrBulkFill.withdrawn(ps.concat_diagnostics, name, facts, site))
+      } else {
+        (None, IrBulkFill.withdrawn(ps.diagnostics, name, facts, site), ps.concat_diagnostics)
+      }
+    }
+    None -> (None, ps.diagnostics, ps.concat_diagnostics)
+  }
+}
+
+fn overflow_test(total: Int, target: Target) -> Core {
+  neg = Compare("<", INT, Local(total), Num(0))
+  target match {
+    Js   -> Branch(neg, Num(1), Compare(">", INT, Local(total), Num(134217728)))
+    Wasm -> Branch(neg, Num(1), Compare(">=", INT, Local(total), Num(536870911)))
+    _    -> neg
+  }
+}
+
+fn appended(a_expr: Core, b_expr: Core, next: Int, site: Int, target: Target) -> Core {
+  (a, b, na, nb, total) = (next, next + 1, next + 2, next + 3, next + 4)
+  checked = Branch(
+    overflow_test(total, target),
+    CallFn("Prelude.panic", [], [Str("out of memory")], False),
+    Prim("$ir.array_append", [Local(a), Local(b), Num(site)]),
+  )
+  Let(
+    a, a_expr,
+    Let(
+      b, b_expr,
+      Let(
+        na, Prim("Std.Array.size", [Local(a)]),
+        Let(
+          nb, Prim("Std.Array.size", [Local(b)]),
+          Let(total, Prim("+", [Local(na), Local(nb)]), checked),
+        ),
+      ),
+    ),
+  )
+}
+
+fn pair_of(w: KnownAppend, e: Core) -> Option[(String, Ty, Core, Core)] {
+  e match {
+    CallFn(name, [ty], [a, b], False) where name == APPEND -> Some((APPEND, ty, a, b))
+    CallFn(name, [ty], [Make(s1, [a, Make(s2, [b, Num(0)])])], False) where name == CONCAT && w.allows_concat && s1 == cons_shape() && s2 == cons_shape() -> {
+      Some((CONCAT, ty, a, b))
+    }
+    _ -> None
+  }
+}
+
+fn has_calls(e: Core) -> Bool {
+  !Core.all_in(e, |x| x match {
+    CallFn(name, [_], _, False) where name == APPEND || name == CONCAT -> False
+    _ -> True
+  })
+}
+
+type Room(proofs: Proofs, number: Int, locals: Int)
+
+fn lower_body(w: KnownAppend, f: CoreFn, ps: Proofs, is_const: Bool) -> (Option[Core], Proofs) {
+  if !has_calls(f.body) || IrFusion.needs_a_small_frame(f, w.target) {
+    (None, ps)
+  } else {
+    number = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+    locals = Core.fold_all(f.body, from: List.length(f.params), f: |n, e| n + List.length(Core.locals_made(e)))
+    (body, room) = Core.rewrite(
+      f.body,
+      Room(ps, number, locals),
+      enter: |e, st| pair_of(w, e) match {
+        Some((callee, ty, a, b)) where st.locals + NUMBERS <= OptPolicy.MOST_NUMBERS -> {
+          with_append(w, st.proofs, is_const, f.name, callee, ty) match {
+            (Some(proofs), _, _) -> {
+              e = appended(a, b, st.number, st.proofs.next, w.target)
+              (e, Room(proofs, st.number + NUMBERS, st.locals + NUMBERS))
+            }
+            (None, ds, cds) -> (e, Room(proofs: Proofs(diagnostics: ds, concat_diagnostics: cds, ..st.proofs), ..st))
+          }
+        }
+        _ -> (e, st)
+      },
+      leave: |e, st| (e, st),
+    )
+    if room.proofs.next > ps.next {
+      (Some(body), room.proofs)
+    } else {
+      (None, Proofs(diagnostics: room.proofs.diagnostics, concat_diagnostics: room.proofs.concat_diagnostics, ..ps))
+    }
+  }
+}
+
+type Lowered(fs: Table[String, CoreFn], proofs: Proofs, plans: Table[String, List[FastPathPlan]])
+
+fn lower_all(w: KnownAppend, before: Lowered, is_const: Bool) -> Lowered {
+  List.fold(Table.values(before.fs), from: before, f: |acc, f| lower_body(w, f, acc.proofs, is_const) match {
+    (Some(body), proofs) -> {
+      taken = List.map(List.range(acc.proofs.next, proofs.next), |_| FastPathPlan(ArrayAppend, Adopted))
+      Lowered(Table.insert(acc.fs, f.name, CoreFn(body:, ..f)), proofs, Table.insert(acc.plans, f.name, taken))
+    }
+    (None, proofs) -> Lowered(proofs:, ..acc)
+  })
+}
+
+pub fn lower_with_diagnostics(
+  source: Program, optimized: Program, program: Program, facts: FactTable, policy: Policy, target: Target,
+  emit: Bool,
+) -> (Program, ProgramMeta, Proofs) {
+  ds = if emit { Some(Diagnostics([])) } else { None }
+  empty = Proofs(diagnostics: ds, concat_diagnostics: ds, ..no_appends(facts))
+  none = (program, IrMeta.empty_program_meta(), empty)
+  if !policy.emit_facts || !List.any(bodies_of(program), |f| has_calls(f.body)) {
+    none
+  } else {
+    known_append(source, optimized, facts, policy, target) match {
+      None -> none
+      Some(w) -> {
+        fs = lower_all(w, Lowered(program.functions, empty, Table.empty()), False)
+        cs = lower_all(w, Lowered(program.consts, fs.proofs, fs.plans), True)
+        (Program(fs.fs, cs.fs), ProgramMeta(cs.plans), cs.proofs)
+      }
+    }
+  }
+}
+
+fn bodies_of(program: Program) -> List[CoreFn] {
+  List.append(Table.values(program.functions), Table.values(program.consts))
+}
+
+fn verify_counts(program: Program, facts: FactTable) -> () fails VerifyError {
+  if !IrFacts.consistent(facts, True) {
+    fail VerifyError("unresolved representation proof or inconsistent fact counters")
+  }
+  no_problems(IrFacts.op_count_problems(program, facts, IrFastPath.BulkAppend))
+}
+
+pub fn verify_lowered(program: Program, ps: Proofs, target: Target) -> () fails VerifyError {
+  () = verify_counts(program, ps.facts)
+  List.each(bodies_of(program), |f| {
+    IrProof.append_problems(f.params, f.body, target) match {
+      [first, .._] -> fail VerifyError("#{f.name}: #{first}")
+      []           -> ()
+    }
+  })
+  sites = List.fold(bodies_of(program), from: [], f: |sites, f| {
+    Core.fold_all(f.body, from: sites, f: |sites, e| e match {
+      Prim("$ir.array_append", [_, _, Num(id)]) -> Table.at(ps.ranges, id) match {
+        Some((pending, r)) where r.target == target && IrFacts.append_verdict(ps.facts, id, pending, r) == Proved -> [id, ..sites]
+        _ -> [-1, ..sites]
+      }
+      Prim("$ir.array_append", _) -> [-1, ..sites]
+      _ -> sites
+    })
+  })
+  if List.sort(sites) != List.range(0, ps.next) {
+    fail VerifyError("missing or duplicate array_append site")
+  }
+}
+
+fn no_problems(problems: List[String]) -> () fails VerifyError {
+  problems match {
+    [first, .._] -> fail VerifyError(first)
+    []           -> ()
+  }
+}
+
+fn verify_exit(facts: FactTable, target: Target) -> () fails VerifyError {
+  no_problems(List.flatten([
+    IrFacts.empty_table_problems(facts),
+    IrFacts.post_repr_problems(facts),
+    IrFacts.consumed_plan_problems(facts, target),
+  ]))
+}
+
+fn rebound(w: KnownAppend, old: Proofs, acc: Proofs, is_const: Bool, name: String, site: Int) -> Option[Proofs] {
+  Table.at(old.ranges, site) match {
+    Some((pending, r)) where IrFacts.append_verdict(old.facts, site, pending, r) == Proved -> {
+      (next, _, _) = with_append(w, acc, is_const, name, APPEND, pending.element_type)
+      next
+    }
+    _ -> None
+  }
+}
+
+fn finish_all(
+  fs: Table[String, CoreFn], w: Option[KnownAppend], old: Proofs, start: Proofs, is_const: Bool,
+  target: Target, rows: List[Binding],
+) -> (Table[String, CoreFn], Proofs, List[Binding]) fails VerifyError {
+  List.fold(Table.values(fs), from: (fs, start, rows), f: |(fs, before, rows), f| {
+    if Core.all_in(f.body, |e| e match {
+      Prim("$ir.array_append", _) -> False
+      _ -> True
+    }) {
+      (fs, before, rows)
+    } else {
+      IrProof.append_problems(f.params, f.body, target) match {
+        [first, .._] -> fail VerifyError("#{f.name}: #{first}")
+        []           -> ()
+      }
+      (body, (ok, after, origins)) = Core.rewrite(
+        f.body,
+        (True, before, Table.empty()),
+        enter: |e, (ok, acc, origins)| e match {
+          Prim("$ir.array_append", [a, b, Num(site)]) -> {
+            Option.and_then(w, |w| rebound(w, old, acc, is_const, f.name, site)) match {
+              Some(next) -> {
+                (Prim("$ir.array_append", [a, b, Num(acc.next)]), (ok, next, Table.set(origins, acc.next, site)))
+              }
+              None -> (e, (False, acc, origins))
+            }
+          }
+          Prim("$ir.array_append", _) -> (e, (False, acc, origins))
+          _ -> (e, (ok, acc, origins))
+        },
+        leave: |e, st| (e, st),
+      )
+      if !ok {
+        fail VerifyError("#{f.name}: missing or stale proof of array_append")
+      }
+      (body, rows) = IrBulkFill.collect(
+        body, f.name, is_const, "$ir.array_append", IrFastPath.BulkAppend, origins,
+        |id| Option.map(Table.at(after.ranges, id), |(p, r)| IrFactRemap.Append(p, r)), rows,
+      )
+      (Table.insert(fs, f.name, CoreFn(body:, ..f)), after, rows)
+    }
+  })
+}
+
+pub fn finish_with_bindings(
+  source: Program, optimized: Program, program: Program, facts: FactTable, policy: Policy,
+  target: Target, proofs: Proofs,
+) -> (Program, FactTable, List[Binding]) fails VerifyError {
+  () = verify_exit(proofs.facts, target)
+  () = verify_exit(facts, target)
+  if !IrFacts.reproved(source, facts) {
+    fail VerifyError("invalid fact table at backend boundary")
+  }
+  w = if proofs.next == 0 || !policy.emit_facts { None } else {
+    known_append(source, optimized, facts, policy, target)
+  }
+  (fs, next, rows) = finish_all(program.functions, w, proofs, no_appends(facts), False, target, [])
+  (cs, done, rows) = finish_all(program.consts, w, proofs, next, True, target, rows)
+  out = Program(fs, cs)
+  () = verify_exit(done.facts, target)
+  () = verify_counts(out, done.facts)
+  (out, done.facts, List.reverse(rows))
+}
+
+pub fn remarks(appends: ProgramMeta, ps: Proofs) -> List[OptRemark] {
+  List.reverse(List.fold(Table.keys(appends.plans), from: [], f: |rs, name| {
+    symbol = Holders.original(name)
+    if Scope.is_library(symbol) {
+      rs
+    } else {
+      callees = Table.get(ps.callees, name) |> Option.or([APPEND]) |> List.reverse
+      List.fold(callees, from: rs, f: |acc, callee| {
+        IrMeta.with_remark(acc, OptRemark(
+          IrMeta.Stage2, FastPathAdopted, "IrBulkAppend", symbol, callee, "bulk_append", "", None, None, None,
+        ))
+      })
+    }
+  }))
+}
+
+pub fn withdrawals(ps: Proofs) -> List[OptRemark] {
+  List.append(
+    IrBulkFill.diagnostic_remarks(ps.diagnostics, "IrBulkAppend", APPEND),
+    IrBulkFill.diagnostic_remarks(ps.concat_diagnostics, "IrBulkAppend", CONCAT),
+  )
+}
+
+# ---- Tests ----
+
+fn function(name: String, params: List[Int], body: Core) -> CoreFn {
+  CoreFn(name, [], params, body, False, Table.empty())
+}
+
+fn with_all(fs: List[CoreFn]) -> Program {
+  all = List.append(fs, IrContract.known_bodies(ArrayAppend))
+  Program(List.fold(all, from: Table.empty(), f: |t, f| Table.insert(t, f.name, f)), Table.empty())
+}
+
+fn count(e: Core, op: String) -> Int {
+  Core.fold_all(e, from: 0, f: |n, x| x match {
+    Prim(name, _) where name == op -> n + 1
+    _                              -> n
+  })
+}
+
+fn body_in(p: Program, name: String) -> Core {
+  Table.get(p.functions, name) match {
+    Some(f) -> f.body
+    None    -> panic(name)
+  }
+}
+
+@test
+fn lowers_typed_append_and_pair_concat_but_keeps_held_and_open_on_fallback() {
+  int = Scope.INT
+  nested = Core.Con("Std.Array.Array", [int])
+  app = |ty, a, b| CallFn(APPEND, [ty], [a, b], False)
+  pair = |ty, a, b| CallFn(CONCAT, [ty], [Make(cons_shape(), [a, Make(cons_shape(), [b, Num(0)])])], False)
+  List.each([MacOsArm64, Js, Wasm], |target| {
+    policy = OptPolicy.derive(OptPolicy.Balanced, target)
+    source = with_all([
+      function("Main.ok", [0, 1], app(int, Local(0), Local(1))),
+      function("Main.pair", [0, 1], pair(int, Local(0), Local(1))),
+      function("Main.held", [0, 1], app(nested, Local(0), Local(1))),
+      function("Main.open", [0, 1], app(Core.Open(9), Local(0), Local(1))),
+    ])
+    fused = IrFusion.fuse(source, policy.optimize, target)
+    opt = IrOpt.optimize_for(fused.program, policy, target)
+    facts = IrFacts.harvest(source, IrMeta.both(fused.meta, opt.meta))
+    (low, meta, ps) = lower_with_diagnostics(source, opt.program, opt.program, facts, policy, target, True)
+    assert ps.next == 2
+    assert count(body_in(low, "Main.ok"), "$ir.array_append") == 1
+    assert count(body_in(low, "Main.pair"), "$ir.array_append") == 1
+    assert count(body_in(low, "Main.held"), "$ir.array_append") == 0
+    assert count(body_in(low, "Main.open"), "$ir.array_append") == 0
+    rs = remarks(meta, ps)
+    assert List.any(rs, |r| r.fn_symbol == "Main.ok" && r.callee == APPEND)
+    assert List.any(rs, |r| r.fn_symbol == "Main.pair" && r.callee == CONCAT)
+    verify_lowered(low, ps, target) escape { VerifyError(message:) -> panic(message) }
+    (fin, fin_facts, rows) = finish_with_bindings(source, opt.program, low, facts, policy, target, ps) escape {
+      VerifyError(message:) -> panic(message)
+    }
+    assert List.length(rows) == 2
+    assert count(body_in(fin, "Main.ok"), "$ir.array_append") == 1
+    assert IrFacts.consistent(fin_facts, True)
+    assert IrFacts.reproved(source, fin_facts)
+    assert List.is_empty(IrFacts.op_count_problems(fin, fin_facts, IrFastPath.BulkAppend))
+  })
+}
+
+@test
+fn skips_self_recursive_functions_on_js_and_wasm_only() {
+  int = Scope.INT
+  rec_call = CallFn("Main.walk", [], [Prim("-", [Local(0), Num(1)]), Local(1)], False)
+  rec_body = Branch(
+    Compare("==", INT, Local(0), Num(0)),
+    CallFn(APPEND, [int], [Local(1), Local(1)], False),
+    Seq(rec_call, Local(1)),
+  )
+  source = with_all([function("Main.walk", [0, 1], rec_body)])
+  lower_for = |target| {
+    policy = OptPolicy.derive(OptPolicy.Balanced, target)
+    fused = IrFusion.fuse(source, policy.optimize, target)
+    opt = IrOpt.optimize_for(fused.program, policy, target)
+    facts = IrFacts.harvest(source, IrMeta.both(fused.meta, opt.meta))
+    (low, _, _) = lower_with_diagnostics(source, opt.program, opt.program, facts, policy, target, False)
+    count(body_in(low, "Main.walk"), "$ir.array_append")
+  }
+  assert lower_for(Js) == 0
+  assert lower_for(Wasm) == 0
+  assert lower_for(MacOsArm64) == 1
+}
+
+@test
+fn rejects_mutated_library_forged_sites_and_broken_guards() {
+  int = Scope.INT
+  policy = OptPolicy.derive(OptPolicy.Balanced, MacOsArm64)
+  source = with_all([function("Main.ok", [0, 1], CallFn(APPEND, [int], [Local(0), Local(1)], False))])
+  fused = IrFusion.fuse(source, policy.optimize, MacOsArm64)
+  opt = IrOpt.optimize_for(fused.program, policy, MacOsArm64)
+  facts = IrFacts.harvest(source, IrMeta.both(fused.meta, opt.meta))
+  (low, _, ps) = lower_with_diagnostics(source, opt.program, opt.program, facts, policy, MacOsArm64, False)
+  assert ps.next == 1
+  accepts_low = |prog, target| Option.is_some(Some(verify_lowered(prog, ps, target)) escape { VerifyError(_) -> None })
+  accepts_fin = |prog, target| Option.is_some(Some(finish_with_bindings(source, opt.program, prog, facts, policy, target, ps)) escape { VerifyError(_) -> None })
+  with_body = |b| Program(Table.insert(low.functions, "Main.ok", function("Main.ok", [0, 1], b)), low.consts)
+  panic_call = CallFn("Prelude.panic", [], [Str("out of memory")], False)
+  # Invalid site ID with intact guard (isolates site check from guard check)
+  (forged_body, _) = Core.rewrite(body_in(low, "Main.ok"), (), enter: |e, st| e match {
+    Prim("$ir.array_append", [a, b, Num(0)]) -> (Prim("$ir.array_append", [a, b, Num(7)]), st)
+    _ -> (e, st)
+  }, leave: |e, st| (e, st))
+  forged_id = with_body(forged_body)
+  assert IrProof.append_problems([0, 1], forged_body, MacOsArm64) == []
+  assert !accepts_low(forged_id, MacOsArm64) && !accepts_fin(forged_id, MacOsArm64)
+  # Valid site ID 0, guard removed completely
+  no_guard = with_body(Prim("$ir.array_append", [Local(0), Local(1), Num(0)]))
+  assert !accepts_low(no_guard, MacOsArm64) && !accepts_fin(no_guard, MacOsArm64)
+  assert !List.is_empty(IrProof.append_problems([0, 1], body_in(no_guard, "Main.ok"), MacOsArm64))
+  # Inverted guard condition
+  inverted = with_body(Let(2, Prim("Std.Array.size", [Local(0)]), Let(3, Prim("Std.Array.size", [Local(1)]),
+    Let(4, Prim("+", [Local(2), Local(3)]), Branch(Compare("<", INT, Local(4), Num(0)),
+      Prim("$ir.array_append", [Local(0), Local(1), Num(0)]), panic_call)))))
+  assert !accepts_low(inverted, MacOsArm64) && !accepts_fin(inverted, MacOsArm64)
+  # Guard checks only one operand length (na + na instead of na + nb)
+  one_side = with_body(Let(2, Prim("Std.Array.size", [Local(0)]),
+    Let(4, Prim("+", [Local(2), Local(2)]), Branch(Compare("<", INT, Local(4), Num(0)),
+      panic_call, Prim("$ir.array_append", [Local(0), Local(1), Num(0)])))))
+  assert !accepts_low(one_side, MacOsArm64) && !accepts_fin(one_side, MacOsArm64)
+  # Native guard reused under Js and Wasm (missing target upper limit)
+  assert accepts_low(low, MacOsArm64)
+  assert !accepts_low(low, Js) && !accepts_low(low, Wasm)
+  assert !accepts_fin(low, Js) && !accepts_fin(low, Wasm)
+  # Duplicate local ID shadowing param 0
+  shadowed = with_body(Let(0, Num(0), body_in(low, "Main.ok")))
+  assert !accepts_low(shadowed, MacOsArm64) && !accepts_fin(shadowed, MacOsArm64)
+  # Mutated library function rejected at finish boundary
+  bad_opt = Program(Table.insert(opt.program.functions, APPEND, function(APPEND, [0, 1], Local(0))), opt.program.consts)
+  res2 = Some(finish_with_bindings(source, bad_opt, low, facts, policy, MacOsArm64, ps)) escape { VerifyError(_) -> None }
+  assert Option.is_none(res2)
+  # Positive: constant-sized and real empty-list appends without a branch, and direct inlined sum guard
+  const_pair = Let(2, Prim("$ir.array_zero", [Num(3), Num(0)]), Let(3, Prim("$ir.array_zero", [Num(4), Num(1)]),
+    Prim("$ir.array_append", [Local(2), Local(3), Num(0)])))
+  empty_dyn = Let(2, Prim("Std.Array.from_list", [Num(0)]),
+    Prim("$ir.array_append", [Local(2), Local(1), Num(0)]))
+  direct_sum = Branch(Compare("<", INT, Prim("+", [Prim("Std.Array.size", [Local(0)]), Prim("Std.Array.size", [Local(1)])]), Num(0)),
+    panic_call, Prim("$ir.array_append", [Local(0), Local(1), Num(0)]))
+  List.each([const_pair, empty_dyn, direct_sum], |b| {
+    assert IrProof.append_problems([0, 1], b, MacOsArm64) == []
+  })
+  assert IrProof.append_problems([0, 1], direct_sum, Js) != []
+  # JS target mismatch rejected at verify_lowered and empty-operand upper bound enforced on JS
+  js_policy = OptPolicy.derive(OptPolicy.Balanced, Js)
+  js_fused = IrFusion.fuse(source, js_policy.optimize, Js)
+  js_opt = IrOpt.optimize_for(js_fused.program, js_policy, Js)
+  js_facts = IrFacts.harvest(source, IrMeta.both(js_fused.meta, js_opt.meta))
+  (low_js, _, ps_js) = lower_with_diagnostics(source, js_opt.program, js_opt.program, js_facts, js_policy, Js, False)
+  js_accepts_low = |prog, target| Option.is_some(Some(verify_lowered(prog, ps_js, target)) escape { VerifyError(_) -> None })
+  js_accepts_fin = |prog, target| Option.is_some(Some(finish_with_bindings(source, js_opt.program, prog, js_facts, js_policy, target, ps_js)) escape { VerifyError(_) -> None })
+  js_with_body = |b| Program(Table.insert(low_js.functions, "Main.ok", function("Main.ok", [0, 1], b)), low_js.consts)
+  assert js_accepts_low(low_js, Js)
+  assert !js_accepts_low(low_js, MacOsArm64)
+  empty_js_pair = |bound, a, b, ok_on_true| {
+    app = Prim("$ir.array_append", [a, b, Num(0)])
+    cond = Compare(">", INT, Prim("Std.Array.size", [Local(1)]), Num(bound))
+    branch = if ok_on_true { Branch(cond, app, Local(1)) } else { Branch(cond, Local(1), app) }
+    js_with_body(Let(2, Prim("Std.Array.from_list", [Num(0)]), branch))
+  }
+  List.each([
+    empty_js_pair(134217728, Local(2), Local(1), True),
+    empty_js_pair(134217728, Local(1), Local(2), True),
+    empty_js_pair(134217729, Local(2), Local(1), False),
+    empty_js_pair(134217729, Local(1), Local(2), False),
+  ], |bad| {
+    assert !js_accepts_low(bad, Js) && !js_accepts_fin(bad, Js)
+  })
+  List.each([
+    empty_js_pair(134217728, Local(2), Local(1), False),
+    empty_js_pair(134217728, Local(1), Local(2), False),
+  ], |good| {
+    assert js_accepts_low(good, Js) && js_accepts_fin(good, Js)
+  })
+}
