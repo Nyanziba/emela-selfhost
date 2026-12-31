@@ -69,6 +69,9 @@ Options:
 - `--opt-profile NAME` selects `speed`, `balanced`, `size`, `low-memory`, or `dev`. The default is
   `balanced` on every target (`size` is available explicitly). `dev` skips optional optimizations. All profiles use
   the same calling conventions and representation of values.
+- `--symbols FILE.symbols` writes a line for each routine of a machine code target: where it starts, in
+  bytes from the start of the code (the address 0x100001000), and its name. Profilers need it, because
+  the executable has no names.
 - `--opt-remarks FILE.jsonl` records optimization decisions and suggestions, one JSON object per
   line. When a callback loop would exceed its budget, `evidence` gives the requested growth and
   the limit. The name has to end in `.jsonl`.
