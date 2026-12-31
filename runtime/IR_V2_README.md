@@ -1,8 +1,8 @@
 # IR v2 Stack and C11 Runtime v2
 
-This repository includes the independent, additive Phase 2 IR v2 stack (`src/ir2_*.emel`, 30 modules) alongside the hardened ISO C11 runtime headers (`runtime/emela_rt.h`, `runtime/emela_conc_rt.h`, `runtime/emela_cycle_gc.h`). The default Phase 1 IR pipeline (`src/ir_pipeline.emel`) remains unchanged until an explicit switch-over.
+This repository includes the independent, additive Phase 2 IR v2 stack (`src/ir2_*.emel`, 34 modules) alongside the hardened ISO C11 runtime headers (`runtime/emela_rt.h`, `runtime/emela_conc_rt.h`, `runtime/emela_cycle_gc.h`). The default Phase 1 IR pipeline (`src/ir_pipeline.emel`) remains unchanged until an explicit switch-over.
 
-## Modules (`src/ir2_*.emel`, 30 files)
+## Modules (`src/ir2_*.emel`, 34 files)
 
 | Layer | Modules |
 |---|---|
@@ -10,10 +10,32 @@ This repository includes the independent, additive Phase 2 IR v2 stack (`src/ir2
 | M3 (Layout, Materialize, Resource Verify) | `ir2_layout.emel`, `ir2_materialize.emel`, `ir2_resource_verify.emel`, `ir2_m3_full_tests.emel` |
 | M4 (Machine & FlatArray SIMD) | `ir2_machine.emel`, `ir2_simd.emel`, `ir2_m4_tests.emel` |
 | Live NEON Kernel | `ir2_live_neon.emel`, `ir2_live_neon_tests.emel` |
-| M5 (Core Lowering, Driver, C11 Outline) | `ir2_core_lower.emel`, `ir2_driver.emel`, `ir2_c11_outline.emel`, `ir2_m5_tests.emel` |
+| M5 (Core Lowering, Driver, Exits, C11 Outline) | `ir2_core_lower.emel`, `ir2_driver.emel`, `ir2_js_exit.emel`, `ir2_c11_exit.emel`, `ir2_c11_outline.emel`, `ir2_machine_exit.emel`, `ir2_m5_tests.emel`, `ir2_exit_tests.emel` |
 | Harvest & General C11 | `ir2_harvest.emel`, `ir2_general_lower.emel`, `ir2_general_c11.emel`, `ir2_harvest_tests.emel` |
 | End-to-End | `ir2_complete_e2e_tests.emel` |
 | Cycle GC (Partial Mark-and-Sweep) | `ir2_cycle_gc.emel`, `ir2_cycle_gc_tests.emel` |
+
+## Stages and Exits
+
+`Ir2Driver` holds the stages that are the same whatever is made of a function at the end. What is made at the end is up to an exit, a module of its own, which calls the last stage that it needs and goes on from there. C and machine code never share a way out:
+
+```text
+Core -- value_stage --+--> Ir2JsExit                         types frozen
+                      |
+                      +-- resource_stage --+--> Ir2C11Exit       an outline of C code
+                                           |
+                                           +--> Ir2MachineExit   a machine, for the assemblers or for wasm
+```
+
+| Exit | Requests for fast paths that it takes | Where it adopts them | What it gives |
+|---|---|---|---|
+| `Ir2JsExit` | `Js` | `JsExit` | `Ir2Driver.Function` |
+| `Ir2C11Exit` | `BackendC11` | `MachineOutline` for dense loops, `ResourcePreFreeze` for all others | `Result(function, outline)` |
+| `Ir2MachineExit` | `DirectAsm` or `Wasm`, as its `Target` says | `ResourcePreFreeze` | `Result(function, machine)` |
+
+- `Ir2Driver` knows none of the exits. An exit gives the stages a function, `point`, that says where it adopts the fast path of a request, or `None` if the request is for another exit.
+- Each exit has its own `point`, its own last check (`verify`) and its own way to publish the function. The plan of the vector code (`Ir2Simd`) with its `TargetSpec` and the lifetimes of the buffers (`Ir2Machine`) are only for `Ir2MachineExit`, the outline of the C code (`Ir2C11Outline`) only for `Ir2C11Exit`.
+- An exit imports neither another exit nor a module that is only for another one, directly or through others. `ir2_exit_tests.emel` checks this on the files in `src/`, where the tests can read them.
 
 ## C11 Runtime Headers (`runtime/`)
 

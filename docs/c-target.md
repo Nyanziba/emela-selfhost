@@ -51,10 +51,11 @@ only.
 
 ### The C11 output of IR v2
 
-`Ir2C11` prints single functions of IR v2 and uses `runtime/emela_*.h`. It is there to try out the
-lowering of IR v2. It is no target, it is not part of the compiler's executable file, and nothing of it
-is used by `--target c`, nor the other way round: the runtime of this target is `CRuntime`, which is in
-the C file itself.
+`Ir2C11Exit` with `Ir2C11Outline`, and `Ir2GeneralC11`, print single functions of IR v2 and use
+`runtime/emela_*.h`. They are there to try out the lowering of IR v2. They are no target, they are not
+part of the compiler's executable file, and nothing of them is used by `--target c`, nor the other way
+round: the runtime of this target is `CRuntime`, which is in the C file itself. IR v2 keeps its ways out
+to C and to machine code apart in the same way (`runtime/IR_V2_README.md`).
 
 ## Values
 
