@@ -267,7 +267,7 @@ Word em_field(Word, i)          /* of an object, from 0. Also the element of an 
 uint32_t em_byte(Word, uint32_t i)
 int em_marked(Word)             /* of an object */
 Word *em_new(size_t words)      /* memory for the head and the fields, not cleared */
-double em_float_min(double, double) em_float_max(double, double)  /* a NaN only if the second one is, or both */
+double em_float_min(double, double) em_float_max(double, double)  /* a NaN is greater than all numbers */
 uint32_t em_order(uint32_t, uint32_t)                             /* 0, 1 or 2, of two UInts */
 void em_open(struct EmGuard *)  /* sets `before` and `turns` and makes it `em_guard` */
 void em_close(struct EmGuard *) /* makes `before` the `em_guard` again */
