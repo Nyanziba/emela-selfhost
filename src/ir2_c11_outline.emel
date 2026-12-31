@@ -4,6 +4,7 @@ import Ir2Facts
 import Ir2Cfg
 import Ir2Flatten
 import Ir2Types
+import Ir2Layout
 
 pub type MachineOutline(params: List[Int], expr: Ir2CoreLower.Expr, blocks: List[Ir2Cfg.BlockRow], entry: List[Ir2CoreLower.Check], recovery: List[Ir2CoreLower.Check], graph: Ir2Flatten.Graph, facts: Ir2Facts.Table)
 
@@ -191,4 +192,250 @@ pub fn emit(ms: List[MachineOutline]) -> Option[String] {
   body = String.join(defs, "\n")
   s = String.join([runtime(body), body], "\n")
   if !List.is_empty(ms) && List.length(defs) == List.length(ms) && portable(s) { Some(s) } else { None }
+}
+
+pub type CycleTypeSpec(name: String, layout: Ir2Layout.CycleLayout)
+  derive Eq
+
+pub enum CycleOp {
+  Alloc(Int, Int)
+  Retain(Int)
+  Release(Int)
+  SetEdge(Int, Int, Int)
+  BorrowOn(Int)
+  BorrowOff(Int)
+  BeginAsync
+  PollCommit
+  WaitCommit
+  CollectSync
+}
+  derive Eq
+
+type CycleEmitState(allocated: List[(Int, Int)], owned: List[(Int, Int)], borrows: List[(Int, Int)])
+
+fn is_ascii_alpha(cp: Int) -> Bool {
+  (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn is_ident_cont(cp: Int) -> Bool {
+  is_ascii_alpha(cp) || (cp >= 48 && cp <= 57) || cp == 95
+}
+
+fn c_reserved_words() -> List[String] {
+  [
+    "auto", "break", "case", "char", "const", "continue", "default", "do",
+    "double", "else", "enum", "extern", "float", "for", "goto", "if",
+    "inline", "int", "long", "register", "restrict", "return", "short", "signed",
+    "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void",
+    "volatile", "while", "bool", "true", "false", "size_t", "ssize_t", "ptrdiff_t",
+    "intptr_t", "uintptr_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t",
+    "uint16_t", "uint32_t", "uint64_t", "NULL", "main",
+  ]
+}
+
+fn runtime_reserved_prefixes() -> List[String] {
+  [
+    "em_", "EM_", "Em", "FlatArray_", "Record", "Hdr", "InlineSSO",
+    "RcShape", "Bool", "Enum", "Update", "BytesBorrowSlice", "ShiftKind",
+    "HostTask", "ReadyContext", "ReadyOutcome",
+  ]
+}
+
+fn runtime_and_libc_names() -> List[String] {
+  [
+    "RECORD", "FLAT", "CYCLIC", "Reject", "Fields", "Reuse", "Fresh",
+    "Left", "ArithRight", "LogicalRight", "ExternalFnBody", "EmelaRunning",
+    "InsideOnCancel", "ForeignThread", "TimerCallback", "ReadableCallback",
+    "WritableCallback", "BeforeLaunch", "AfterLaunch", "AbortHostApiViolation",
+    "LegalReenter", "ReturnFalse", "malloc", "calloc", "realloc", "free",
+    "abort", "exit", "memcpy", "memcmp", "memset", "memchr",
+    "clock_gettime", "nanosleep",
+  ]
+}
+
+fn is_reserved_c_name(s: String) -> Bool {
+  has_dunder = String.contains(s, "__")
+  is_kw = List.any(c_reserved_words(), |w| w == s)
+  is_rt = List.any(runtime_reserved_prefixes(), |p| String.starts_with(s, p))
+  is_sym = List.any(runtime_and_libc_names(), |w| w == s)
+  has_dunder || is_kw || is_rt || is_sym
+}
+
+pub fn valid_ident(s: String) -> Bool {
+  String.code_points(s) match {
+    [] -> False
+    [first, ..rest] -> is_ascii_alpha(first) && List.all(rest, is_ident_cont) && !is_reserved_c_name(s)
+  }
+}
+
+fn lookup_pair(xs: List[(Int, Int)], key: Int) -> Option[Int] {
+  List.find(xs, |(k, _)| k == key) match {
+    Some((_, v)) -> Some(v)
+    None -> None
+  }
+}
+
+fn count_of(xs: List[(Int, Int)], key: Int) -> Int {
+  Option.or(lookup_pair(xs, key), 0)
+}
+
+fn set_pair(xs: List[(Int, Int)], key: Int, val: Int) -> List[(Int, Int)] {
+  found = List.any(xs, |(k, _)| k == key)
+  if found {
+    List.map(xs, |(k, v)| if k == key { (k, val) } else { (k, v) })
+  } else {
+    [(key, val), ..xs]
+  }
+}
+
+fn sum_pairs(xs: List[(Int, Int)]) -> Int {
+  List.fold(xs, from: 0, f: |acc, (_, c)| acc + c)
+}
+
+fn step_alloc(specs: List[CycleTypeSpec], st: CycleEmitState, v: Int, ti: Int) -> Option[CycleEmitState] {
+  spec_opt = if ti < 0 { None } else { List.get(specs, ti) }
+  (v >= 0, lookup_pair(st.allocated, v), spec_opt) match {
+    (True, None, Some(sp)) where sp.layout.can_form_cycle -> {
+      Some(CycleEmitState([(v, ti), ..st.allocated], set_pair(st.owned, v, 1), st.borrows))
+    }
+    _ -> None
+  }
+}
+
+fn step_retain(st: CycleEmitState, v: Int) -> Option[CycleEmitState] {
+  cur = count_of(st.owned, v)
+  if cur > 0 {
+    Some(CycleEmitState(st.allocated, set_pair(st.owned, v, cur + 1), st.borrows))
+  } else {
+    None
+  }
+}
+
+fn step_release(st: CycleEmitState, v: Int) -> Option[CycleEmitState] {
+  cur = count_of(st.owned, v)
+  min_keep = if count_of(st.borrows, v) > 0 { 1 } else { 0 }
+  if cur > min_keep {
+    Some(CycleEmitState(st.allocated, set_pair(st.owned, v, cur - 1), st.borrows))
+  } else {
+    None
+  }
+}
+
+fn step_edge(
+  specs: List[CycleTypeSpec],
+  st: CycleEmitState,
+  p: Int,
+  slot: Int,
+  c: Int,
+) -> Option[CycleEmitState] {
+  parent_ok = count_of(st.owned, p) > 0
+  target_ok = c == -1 || count_of(st.owned, c) > 0
+  lookup_pair(st.allocated, p) match {
+    Some(ti) where parent_ok && target_ok -> List.get(specs, ti) match {
+      Some(sp) where slot >= 0 && slot < sp.layout.cyclic_fields -> Some(st)
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+fn step_borrow(st: CycleEmitState, v: Int, inc: Bool) -> Option[CycleEmitState] {
+  if count_of(st.owned, v) <= 0 {
+    None
+  } else {
+    cur = count_of(st.borrows, v)
+    if inc {
+      Some(CycleEmitState(st.allocated, st.owned, set_pair(st.borrows, v, cur + 1)))
+    } else if cur > 0 {
+      Some(CycleEmitState(st.allocated, st.owned, set_pair(st.borrows, v, cur - 1)))
+    } else {
+      None
+    }
+  }
+}
+
+fn step_gc_ctrl(st: CycleEmitState, need_no_borrows: Bool) -> Option[CycleEmitState] {
+  if !need_no_borrows || sum_pairs(st.borrows) == 0 { Some(st) } else { None }
+}
+
+fn step_cycle_op(specs: List[CycleTypeSpec], st: CycleEmitState, op: CycleOp) -> Option[CycleEmitState] {
+  op match {
+    Alloc(v, ti) -> step_alloc(specs, st, v, ti)
+    Retain(v) -> step_retain(st, v)
+    Release(v) -> step_release(st, v)
+    SetEdge(p, slot, c) -> step_edge(specs, st, p, slot, c)
+    BorrowOn(v) -> step_borrow(st, v, True)
+    BorrowOff(v) -> step_borrow(st, v, False)
+    BeginAsync -> step_gc_ctrl(st, False)
+    PollCommit -> step_gc_ctrl(st, True)
+    WaitCommit -> step_gc_ctrl(st, True)
+    CollectSync -> step_gc_ctrl(st, True)
+  }
+}
+
+fn validate_cycle_ops(specs: List[CycleTypeSpec], ops: List[CycleOp]) -> Bool {
+  result = List.fold(ops, from: Some(CycleEmitState([], [], [])), f: |acc, op| {
+    Option.and_then(acc, |st| step_cycle_op(specs, st, op))
+  })
+  result match {
+    Some(st) -> sum_pairs(st.borrows) == 0 && sum_pairs(st.owned) == 0
+    None -> False
+  }
+}
+
+fn format_cycle_desc(pair: (Int, CycleTypeSpec)) -> String {
+  (i, sp) = pair
+  "    { #{i}u, #{sp.layout.cyclic_fields}u, #{sp.layout.acyclic_rc_fields}u },"
+}
+
+fn format_cycle_op(desc_name: String, op: CycleOp) -> String {
+  op match {
+    Alloc(v, ti) -> "    EmCycleNode *n#{v} = em_cyc_alloc_typed(gc, &#{desc_name}[#{ti}], NULL, NULL); (void)n#{v};"
+    Retain(v) -> "    (void)em_cyc_retain(gc, n#{v});"
+    Release(v) -> "    em_cyc_release(gc, n#{v});"
+    SetEdge(p, slot, c) -> {
+      target = if c == -1 { "NULL" } else { "n#{c}" }
+      "    em_cyc_set_edge(gc, n#{p}, #{slot}u, #{target});"
+    }
+    BorrowOn(v) -> "    em_cyc_borrow_begin(n#{v});"
+    BorrowOff(v) -> "    em_cyc_borrow_end(gc, n#{v});"
+    BeginAsync -> "    (void)em_cyc_begin_async(gc);"
+    PollCommit -> "    (void)em_cyc_poll_commit(gc);"
+    WaitCommit -> "    (void)em_cyc_wait_and_commit(gc);"
+    CollectSync -> "    (void)em_cyc_collect_sync(gc);"
+  }
+}
+
+fn emit_cyclic_body(specs: List[CycleTypeSpec], fn_name: String, ops: List[CycleOp]) -> String {
+  c_fn = "em_unit_#{fn_name}"
+  c_desc = "em_desc_unit_#{fn_name}"
+  desc_block = if List.is_empty(specs) {
+    []
+  } else {
+    rows = List.map(List.enumerate(specs), format_cycle_desc)
+    ["static const EmCycleTypeDesc #{c_desc}[] = {", String.join(rows, "\n"), "};"]
+  }
+  use_descs = if List.is_empty(specs) { [] } else { ["    (void)#{c_desc};"] }
+  op_lines = List.map(ops, |op| format_cycle_op(c_desc, op))
+  head = ["#include \"emela_cycle_gc.h\""]
+  sig = ["static size_t #{c_fn}(EmCycleGC *gc) {", "    (void)gc;"]
+  tail = ["    return gc->stats.nodes_collected;", "}"]
+  parts = List.flatten([head, desc_block, sig, use_descs, op_lines, tail])
+  String.concat([String.join(parts, "\n"), "\n"])
+}
+
+pub fn emit_cycle_unit(specs: List[CycleTypeSpec], fn_name: String, ops: List[CycleOp]) -> Option[String] {
+  specs_ok = List.all(specs, |sp| Ir2Layout.cycle_valid(sp.layout))
+  has_cyclic = List.any(specs, |sp| sp.layout.can_form_cycle)
+  acyclic_ops_ok = has_cyclic || List.is_empty(ops)
+  if !valid_ident(fn_name) || !specs_ok || !acyclic_ops_ok || !validate_cycle_ops(specs, ops) {
+    None
+  } else {
+    out = if !has_cyclic {
+      "#include \"emela_rt.h\"\nstatic size_t em_unit_#{fn_name}(void) { return 0; }\n"
+    } else {
+      emit_cyclic_body(specs, fn_name, ops)
+    }
+    if portable(out) { Some(out) } else { None }
+  }
 }

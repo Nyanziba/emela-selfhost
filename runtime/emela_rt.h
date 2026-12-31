@@ -20,7 +20,7 @@ typedef uint8_t Enum;
 static inline _Bool em_export_bool(Bool x) { return (_Bool)x; }
 static inline Bool em_import_bool(_Bool x) { return (Bool)x; }
 
-typedef enum { RECORD, FLAT } RcShape;
+typedef enum { RECORD, FLAT, CYCLIC } RcShape;
 struct Hdr {
     size_t rc, borrows;
     uint8_t alloc_class;
@@ -49,14 +49,14 @@ static inline void *em_alloc(size_t bytes) {
 }
 static inline struct Hdr *em_dup(struct Hdr *p) {
     if (p) {
-        if (p->rc == 0 || p->rc == SIZE_MAX) abort();
+        if (p->shape == CYCLIC || p->rc == 0 || p->rc == SIZE_MAX) abort();
         ++p->rc;
     }
     return p;
 }
 static inline void em_release(struct Hdr **head, struct Hdr *p) {
     if (!p) return;
-    if (p->rc == 0) abort();
+    if (p->shape == CYCLIC || p->rc == 0) abort();
     if (--p->rc == 0) {
         if (p->borrows) abort();
         p->next = *head;
@@ -69,6 +69,7 @@ static inline void em_drop(struct Hdr *p) {
     while (head) {
         struct Hdr *dead = head;
         head = dead->next;
+        if (dead->shape == CYCLIC) abort();
         if (dead->shape == RECORD) {
             Record *r = (Record *)dead;
             em_release(&head, r->field);
@@ -83,6 +84,7 @@ static inline void em_drop(struct Hdr *p) {
 }
 static inline Record *em_record(unsigned layout, uint8_t cls,
                                 struct Hdr *field, struct Hdr *keep) {
+    if ((field && field->shape == CYCLIC) || (keep && keep->shape == CYCLIC)) abort();
     Record *r = em_alloc(sizeof *r);
     *r = (Record){{1, 0, cls, RECORD, NULL}, layout, field, keep};
     return r;
@@ -92,6 +94,7 @@ typedef enum { Reject, Fields, Reuse, Fresh } Update;
 static inline Update em_update(Record *r, unsigned layout, uint8_t cls,
                                struct Hdr *value, Record **out) {
     if (!r || r->h.shape != RECORD) abort();
+    if (value && value->shape == CYCLIC) abort();
     if (r->h.rc == 0) return Reject;
     if (r->h.rc != 1 || r->h.borrows || r->h.alloc_class != cls) {
         *out = em_record(layout, cls, value, em_dup(r->inherited));

@@ -1,26 +1,36 @@
 # IR v2 Stack and C11 Runtime v2
 
-This repository includes the independent, additive Phase 2 IR v2 stack (`src/ir2_*.emel`, 26 modules) alongside the hardened ISO C11 runtime headers (`runtime/emela_rt.h`, `runtime/emela_conc_rt.h`). The default Phase 1 IR pipeline (`src/ir_pipeline.emel`) remains unchanged until an explicit switch-over.
+This repository includes the independent, additive Phase 2 IR v2 stack (`src/ir2_*.emel`, 30 modules) alongside the hardened ISO C11 runtime headers (`runtime/emela_rt.h`, `runtime/emela_conc_rt.h`, `runtime/emela_cycle_gc.h`). The default Phase 1 IR pipeline (`src/ir_pipeline.emel`) remains unchanged until an explicit switch-over.
 
-## Modules (`src/ir2_*.emel`, 26 files)
+## Modules (`src/ir2_*.emel`, 30 files)
 
 | Layer | Modules |
 |---|---|
 | M0–M2 (Core, Effects, Facts, Handlers, RC/Frame, Flatten, Pipeline) | `ir2_arena.emel`, `ir2_types.emel`, `ir2_cfg.emel`, `ir2_effects.emel`, `ir2_facts.emel`, `ir2_handlers.emel`, `ir2_rc_frame.emel`, `ir2_flatten.emel`, `ir2_pipeline.emel`, `ir2_all_tests.emel` |
 | M3 (Layout, Materialize, Resource Verify) | `ir2_layout.emel`, `ir2_materialize.emel`, `ir2_resource_verify.emel`, `ir2_m3_full_tests.emel` |
 | M4 (Machine & FlatArray SIMD) | `ir2_machine.emel`, `ir2_simd.emel`, `ir2_m4_tests.emel` |
+| Live NEON Kernel | `ir2_live_neon.emel`, `ir2_live_neon_tests.emel` |
 | M5 (Core Lowering, Driver, C11 Outline) | `ir2_core_lower.emel`, `ir2_driver.emel`, `ir2_c11_outline.emel`, `ir2_m5_tests.emel` |
 | Harvest & General C11 | `ir2_harvest.emel`, `ir2_general_lower.emel`, `ir2_general_c11.emel`, `ir2_harvest_tests.emel` |
 | End-to-End | `ir2_complete_e2e_tests.emel` |
+| Cycle GC (Partial Mark-and-Sweep) | `ir2_cycle_gc.emel`, `ir2_cycle_gc_tests.emel` |
 
 ## C11 Runtime Headers (`runtime/`)
 
-- `emela_rt.h`: Canonical SSO-24 representation (`0..23` inline, `24` heap `owner + offset`, `25..255` reserved niche aborting on Dup/Drop), 32-byte `Hdr` on 64-bit ABI (`_Static_assert`), `em_update` `shape == RECORD` guard, non-recursive Drop, `#if defined(EMELA_LEAK_CHECK) && EMELA_LEAK_CHECK`, and `#pragma STDC FP_CONTRACT OFF`.
+- `emela_rt.h`: Canonical SSO-24 representation (`0..23` inline, `24` heap `owner + offset`, `25..255` reserved niche aborting on Dup/Drop), `RcShape` (`RECORD`, `FLAT`, `CYCLIC` — `em_dup`, `em_release`, `em_drop`, `em_record`, and `em_update` abort immediately on `CYCLIC` regardless of `rc`), 32-byte `Hdr` on 64-bit ABI (`_Static_assert`), `em_update` `shape == RECORD` guard, non-recursive Drop, `#if defined(EMELA_LEAK_CHECK) && EMELA_LEAK_CHECK`, and `#pragma STDC FP_CONTRACT OFF`.
 - `emela_conc_rt.h`: §3 concurrency primitives (`EmTree` init/destroy, `LaunchState`, unbounded dynamic `OrderedNotes` separate from 10-cap `EmStarvationWaiters`, `HostTask`/`HostPin` with 32-bit/64-bit generation wrap, `Generator` close/natural-end sync, `LinearCont`).
+- `emela_cycle_gc.h`: Clean-room strict C11 + POSIX.1-2008 Partial Mark-and-Sweep cycle collector (`EmCycleTypeDesc`, `em_cyc_alloc_typed`, per-node owning GC `EmCycleNode.owner`, non-reentrant `on_dispose` guard, O(1) `live_table` with backward-shift deletion, purple buffer, checked `mut_epoch`/`next_id`/teardown slot sums, CSR + `in_degree <= rc` snapshot validation, sync and concurrent snapshot-based trial-deletion + WCC partitioning, safepoint `mut_epoch`/`rc`/`borrows` validation). Acyclic-only units compiled via `Ir2C11Outline.emit_cycle_unit` reject GC control ops and omit `emela_cycle_gc.h` completely (zero overhead).
 
 ## Key Boundaries
 
 - RC/borrow operations in `emela_rt.h` are single-thread owned.
+- `emela_cycle_gc.h` requires `-std=c11`, POSIX.1-2008 (`-D_POSIX_C_SOURCE=200809L -pthread`), `<stdatomic.h>`, a 64-bit ABI, and all-bits-zero `NULL` representation. It emits `#error` when `CLOCK_MONOTONIC` is not defined after `<time.h>`.
+- `EmCycleGC` is single-mutator owned and non-reentrant: `on_dispose` callbacks must not invoke any `em_cyc_*` API on the owning `EmCycleGC` (including `em_cyc_gc_init` on the currently disposing GC, across nested disposes or translation units; doing so aborts via `in_dispose` and a cross-TU thread-local `EmCycDisposeFrame` stack — weak definition on GCC/Clang, or `EMELA_CYCLE_GC_MULTI_TU` + single-TU `EMELA_CYCLE_GC_IMPLEMENTATION` on other ISO C11 toolchains). Internal purple helpers check re-entry and `owner == gc`; `em_cyc_purple_push` additionally rejects `dying` nodes, while `em_cyc_purple_remove` unlinks nodes already marked `dying` during teardown. Nodes must only be passed to the `EmCycleGC` instance that allocated them (`node->owner == gc`).
+- `em_cyc_collect_sync` collects only the current purple buffer and does not wait for an in-flight async worker job. `em_cyc_begin_async` returns `false` if the worker is not started, a job is already in flight, or the purple buffer is empty.
+- Collector lifecycle: `em_cyc_gc_init` -> optional `em_cyc_start_worker` -> release all local handles and end all active borrows -> `em_cyc_gc_destroy` (stops worker, commits any in-flight job, drains remaining purple candidates, and aborts if `live_len != 0`).
+- Generated `em_unit_<name>` functions use prefix-disjoint `em_unit_` (function) and `em_desc_unit_` (descriptor) namespaces to avoid C/POSIX/runtime symbol collisions and inter-unit descriptor collisions (so no pair of valid unit names can collide). Cyclic `em_unit_<name>(EmCycleGC *gc)` returns cumulative `gc->stats.nodes_collected`; acyclic `em_unit_<name>(void)` always returns `0`.
+- `EMELA_LEAK_CHECK=1`'s `static _Atomic size_t em_live` counter in `emela_rt.h` is per-translation-unit; for cross-TU allocation/teardown, keep allocation and teardown in the same translation unit or compile with `EMELA_LEAK_CHECK=0`.
+- `Ir2CycleGc.classify` reports pure type-graph `cyclic_fields` (e.g., `List[Mut]` has `can_form_cycle = False, cyclic_fields = 1`), while `Ir2Layout.cycle_valid` rejects lowering acyclic `RECORD` layouts with `cyclic_fields > 0` until a GC-aware wrapper representation is added. `OpaqueHost` back-edges to Emela types must be declared in `fields`.
 - `em_notify_unlock` callbacks must not re-enter `EmHost` APIs; `em_gen_end(0)` cleanup must not self-join or wait on a concurrent natural-end report for the same generator.
 - Production duplicate-complete currently aborts in the standalone header prototype; full `LaunchUnwind` exit `101` handling belongs in runtime integration.
 - `EmPipe` sibling cancellation relies on the caller delivering `EmLaunchStop` (immediately after callback return if waiting in join).
@@ -29,8 +39,9 @@ This repository includes the independent, additive Phase 2 IR v2 stack (`src/ir2
 ## Verification
 
 ```sh
-bin/test asm
-bin/test js
-bin/test wasm
+./build/stage2 test . --lib lib -o build/selftest && ./build/selftest
+./build/stage2 test . --lib lib --target js -o build/selftest.mjs && node build/selftest.mjs
+./build/stage2 test . --lib lib --target wasm -o build/selftest.wasm && wasmtime run --dir=. build/selftest.wasm
+./bin/conformance ./build/stage2 build/no-stage-0
 emela-owl --selfhost . --review --complexity --json
 ```
