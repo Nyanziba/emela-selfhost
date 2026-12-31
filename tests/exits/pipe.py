@@ -1,4 +1,5 @@
 """Run from the project root. With --run, test an already built binary on another OS."""
+import os
 import subprocess as sp
 import sys
 from pathlib import Path
@@ -16,6 +17,14 @@ def check(cmd):
                         'defect': (101, b'defect: first\n')}[mode]
             assert (status, rest) == expected, (cmd, mode, status, rest[:200])
             assert line == (b'' if mode == 'defect' else b'0123456789' * 6 + b'\n')
+    # The diagnostic itself can hit EPIPE. It must not replace the defect.
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        p = sp.run([*cmd, 'defect'], stderr=writer, stdout=sp.PIPE, timeout=20)
+        assert (p.returncode, p.stdout) == (101, b''), (cmd, p.returncode)
+    finally:
+        os.close(writer)
     print('ok pipe', *cmd)
 
 if sys.argv[1] == '--run':

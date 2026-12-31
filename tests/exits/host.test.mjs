@@ -55,7 +55,6 @@ defect(m.byte,'TypeError: あ');
 host.get=()=>{throw 'oops'};
 defect(m.byte,'uncaught exception: oops');
 assert.equal(m.abs(-7),7);
-console.log('ok JS boundary');
 assert.equal(typeof m.main,'function');
 defect(m.main,'must only run as entry');
 assert.equal(m.identity(host),host);
@@ -69,3 +68,4 @@ host.check = callback => {
   return failure[key]();
 };
 assert.equal(m.check(), 'Missing(id: 73)\nfirst\nsecond');
+console.log('ok JS boundary');
