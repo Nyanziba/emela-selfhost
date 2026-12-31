@@ -12,6 +12,40 @@ import Scope.{FLOAT, INT, TEXT}
 import Table
 import Target.{Js, MacOsArm64, Target, Wasm}
 
+## Mandatory extent contract. Test the unsigned capacity before forming
+## either product. A zero length is valid even at the end, and never yields
+## an address. This rule is independent of proof harvesting and layout IDs.
+pub type ExtentCheck(count: Int, offset: Int, bytes: Int, capacity: Int)
+  derive Eq
+
+pub fn checked_extent(index: Int, count: Int, stride: Int, capacity: Int) -> Option[ExtentCheck] {
+  n = Int.max(0, count)
+  if capacity < 0 || index < 0 || stride <= 0 || index > capacity / stride { None } else {
+    offset = index * stride
+    if n > (capacity - offset) / stride { None }
+    else { Some(ExtentCheck(n, offset, n * stride, capacity)) }
+  }
+}
+
+pub fn checked_access(id: Int, mode: AccessMode, e: ExtentCheck) -> Access {
+  if e.bytes == 0 { NoAccess } else { Bytes(id, e.offset, e.bytes, mode) }
+}
+
+## The runtime accepts more elements than can be represented by an Int
+## byte extent. The Wasm header needs another word, JS bounds dense storage,
+## and on native (Int.MAX * 8 + 16) fits in the allocator's 64-bit count.
+pub fn array_limit(target: Target) -> Int {
+  target match {
+    Js -> 134217728
+    Wasm -> 536870910
+    _ -> 2147483647
+  }
+}
+
+pub fn concat_limit(target: Target) -> Int {
+  if target == Wasm { 2147483632 } else { 2147483639 }
+}
+
 ## Native and Wasm need room for the eight-byte header and all payload words.
 ## JS uses the runtime's upper bound on dense arrays.
 pub fn fits_zero_fill(target: Target, count: Int) -> Bool {
@@ -72,18 +106,16 @@ pub fn materialize(
   mode: AccessMode,
   active_guard: Option[Int],
 ) -> Option[BufferRange] {
-  count = Int.max(0, pending.element_count)
   index = Option.or(pending.logical_index, 0)
   IrRepr.layout_by_id(rt, alloc.repr) match {
     Some(l) where l.kind == ReprScalar && !l.is_external && l.repr_id == alloc.repr -> {
       if (!access_allowed(pending, alloc, mode, active_guard)
-        || invalid_extent(alloc, l, index, count)) {
-        None
-      } else {
-        Some(BufferRange(
-          alloc.identity, alloc.capacity, index * l.size, count * l.size, count,
-          l.size, l.align, alloc.repr, l.type_name, rt.target, mode,
-        ))
+          || l.align <= 0 || l.align > 65535 || alloc.alignment <= 0
+          || alloc.alignment % l.align != 0 || l.size % l.align != 0) { None } else {
+        Option.map(checked_extent(index, pending.element_count, l.size, alloc.capacity), |e| {
+          BufferRange(alloc.identity, e.capacity, e.offset, e.bytes, e.count,
+            l.size, l.align, alloc.repr, l.type_name, rt.target, mode)
+        })
       }
     }
     _ -> None
@@ -96,19 +128,9 @@ fn access_allowed(pending: PendingBufferRange, alloc: Allocation, mode: AccessMo
   alloc.live && alloc.origin == pending.logical_alloc_origin && guarded && allowed
 }
 
-fn invalid_extent(alloc: Allocation, l: TypeLayout, index: Int, count: Int) -> Bool {
-  # Bound the factors before multiplying. Checking a sum of byte sizes can wrap.
-  (alloc.capacity < 0 || index < 0 || l.size <= 0 || l.align <= 0
-    || alloc.alignment <= 0 || alloc.alignment % l.align != 0 || l.size % l.align != 0
-    || index > alloc.capacity / l.size || count > (alloc.capacity - index * l.size) / l.size)
-}
-
 pub fn access(r: BufferRange) -> Access {
-  if r.byte_length == 0 {
-    NoAccess
-  } else {
-    Bytes(r.allocation_identity, r.byte_offset, r.byte_length, r.access_mode)
-  }
+  checked_access(r.allocation_identity, r.access_mode,
+    ExtentCheck(r.element_count, r.byte_offset, r.byte_length, r.accessible_capacity))
 }
 
 ## A verifier must replay the proof against the current allocation and the actual operation.
@@ -217,7 +239,9 @@ fn valid_bounds(target: Target, b: CopyBounds) -> Bool {
   most = most_elements(target)
   low = Option.or(b.lo, 0)
   high = Option.or(b.hi, most)
+  stride = if target == Js { 4 } else { 8 }
   b.is_clamped && low >= 0 && low < high && high <= most
+    && Option.is_some(checked_extent(low, high - low, stride, most * stride))
 }
 
 ## A copy to a fresh array that has just the size of the range. None if a bound has no proof, or if
@@ -225,7 +249,7 @@ fn valid_bounds(target: Target, b: CopyBounds) -> Bool {
 pub fn materialize_copy(pending: PendingCopyRange, target: Target) -> Option[CopyRange] {
   site = pending.logical_alloc_origin
   IrRepr.array_slot(target, pending.element_type) match {
-    Some((slot, rt)) where (site >= 0 && valid_bounds(target, pending.bounds) && slot.size > 0
+    Some((slot, rt)) where (site >= 0 && valid_bounds(target, pending.bounds) && slot.size > 0 && slot.align > 0
       && slot.size % slot.align == 0 && IrRepr.trivial_bitwise_copy(rt, slot.repr_id)) -> {
       index = |n, symbol| Option.map(n, Known) |> Option.or(symbol)
       (lo, hi) = (pending.bounds.lo, pending.bounds.hi)
@@ -277,7 +301,7 @@ pub type AppendRange(
 pub fn materialize_append(pending: PendingAppendRange, target: Target) -> Option[AppendRange] {
   site = pending.logical_alloc_origin
   IrRepr.array_slot(target, pending.element_type) match {
-    Some((slot, rt)) where (site >= 0 && slot.size > 0
+    Some((slot, rt)) where (site >= 0 && site <= 1073741823 && slot.size > 0 && slot.align > 0
       && slot.size % slot.align == 0 && IrRepr.trivial_bitwise_copy(rt, slot.repr_id)) -> {
       Some(AppendRange(
         source: IndexRange(-1 - site * 2, Known(0), Length, Read),
@@ -422,7 +446,7 @@ pub type ConcatLayout(header: Int, nul: Int, align: Int, least: Int, most: Int, 
 ## object of the current runtime, and not the `ReprInlineSSO` that `IrRepr` plans for the type: a
 ## target that starts to keep short values inline has to raise `least` or give None. Neither type stores a terminator.
 pub fn concat_layout(kind: FastPathOpKind, target: Target) -> Option[ConcatLayout] {
-  most = if target == Wasm { 2147483632 } else { 2147483639 }
+  most = concat_limit(target)
   of = |name| Some(ConcatLayout(8, 0, 8, 1, most, name))
   if target == Js {
     None
@@ -477,7 +501,10 @@ pub fn exact_payload(lengths: List[Option[Int]], most: Int) -> Option[Int] {
     rest match {
       []                -> if sum <= most { Some(sum) } else { None }
       [None, .._]       -> None
-      [Some(n), ..more] -> if n < 0 || most - sum < n { None } else { go(more, sum + n) }
+      [Some(n), ..more] -> {
+        if n < 0 || Option.is_none(checked_extent(sum, n, 1, most)) { None }
+        else { go(more, sum + n) }
+      }
     }
   }
 }
