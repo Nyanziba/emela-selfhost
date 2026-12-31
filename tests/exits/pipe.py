@@ -1,5 +1,6 @@
 """Run from the project root. With --run, test an already built binary on another OS."""
 import os
+import signal
 import subprocess as sp
 import sys
 from pathlib import Path
@@ -25,7 +26,15 @@ def check(cmd):
         assert (p.returncode, p.stdout) == (101, b''), (cmd, p.returncode)
     finally:
         os.close(writer)
-    print('ok pipe', *cmd)
+    # A normal termination signal retains the OS disposition. Keep stdout
+    # open so this cannot be mistaken for a broken pipe.
+    with sp.Popen([*cmd, 'stdout'], stdout=sp.PIPE, stderr=sp.PIPE) as p:
+        assert p.stdout.readline() == b'0123456789' * 6 + b'\n'
+        p.terminate()
+        status = p.wait(timeout=20)
+        assert status in (-signal.SIGTERM, 128 + signal.SIGTERM), (cmd, status)
+        assert not p.stderr.read()
+    print('ok pipe and SIGTERM', *cmd)
 
 if sys.argv[1] == '--run':
     check(sys.argv[2:])
