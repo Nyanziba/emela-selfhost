@@ -1,0 +1,167 @@
+# A private loop accumulator. A literal has no writable capacity. Every other
+# value arriving on the back edge must be a fresh join, or this accumulator
+# passed straight through. In particular, never accept another local, a field,
+# a call result, a captured accumulator, or a second use in the jump.
+import Core
+import Core.{Again, Branch, Core, Join, Let, Local, Make, Num, Prim, Repeat, Seq, Str}
+import IrOpt
+import IrContract
+import Table
+import Scope.{cons_shape}
+
+type Acc(label: Int, position: Int, id: Int)
+
+fn private_start(e: Core) -> Bool {
+  e match {
+    Str(_) -> True
+    Prim("Std.Bytes.encode_utf8", [Str(_)]) -> True
+    Prim("Std.Bytes.concat", [_]) -> True
+    Prim("String.concat", [_]) -> True
+    _ -> False
+  }
+}
+
+# The length guard can read the accumulator. It cannot keep it.
+fn reads_only(e: Core, a: Acc) -> Bool {
+  e match {
+    Prim(name, [Local(id)]) where id == a.id && (name == "String.byte_size" || name == "Std.Bytes.size") -> True
+    Core.Closure(_, _, _, _) -> !Core.mentions(e, a.id)
+    Local(id) -> id != a.id
+    Core.Select(id, _) where id == a.id -> False
+    Again(label, _) where label == a.label -> False
+    _ -> Core.fold_parts(e, True, |ok, part| ok && reads_only(part, a))
+  }
+}
+
+fn joined(e: Core, a: Acc) -> Option[Core] {
+  e match {
+    Local(n) where n == a.id -> Some(e)
+    Branch(c, yes, no) where reads_only(c, a) -> {
+      Option.and_then(joined(yes, a), |y| Option.map(joined(no, a), |n| Branch(c, y, n)))
+    }
+    # The fallback still does its own length checks and produces a fresh value.
+    Prim(name, [_]) where name == "String.concat" || name == "Std.Bytes.concat" -> {
+      if Core.contains_again(a.label, e) { None } else { Some(e) }
+    }
+    Prim("$ir.concat_parts", [parts]) -> IrOpt.elements(parts) match {
+      Some([Local(n), x, ..xs]) where n == a.id && List.all([x, ..xs], |v| !Core.mentions(v, n)) -> {
+        suffix = if List.is_empty(xs) { x } else { Join([x, ..xs]) }
+        Some(Prim("$ir.grow_text", [Local(n), suffix]))
+      }
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+fn jump(args: List[Core], a: Acc, binding: Option[(Int, Core)]) -> Option[Core] {
+  others = List.filter_map(List.enumerate(args), |(i, e)| if i == a.position { None } else { Some(e) })
+  if !List.all(others, |e| !Core.mentions(e, a.id) && !Core.contains_again(a.label, e)) { None } else {
+    List.get(args, a.position) |> Option.and_then(|arg| {
+      binding match {
+        None -> Option.map(joined(arg, a), |grown| {
+          Again(a.label, List.map(List.enumerate(args), |(i, e)| if i == a.position { grown } else { e }))
+        })
+        Some((n, value)) -> {
+          if arg == Local(n) && List.all(others, |e| !Core.mentions(e, a.id) && !Core.mentions(e, n)) {
+            Option.map(joined(value, a), |grown| Let(n, grown, Again(a.label, args)))
+          } else { None }
+        }
+      }
+    })
+  }
+}
+
+fn path(e: Core, a: Acc) -> Option[Core] {
+  e match {
+    Again(label, args) where label == a.label -> jump(args, a, None)
+    Let(n, value, Again(label, args)) where label == a.label && List.get(args, a.position) == Some(Local(n)) -> {
+      jump(args, a, Some((n, value)))
+    }
+    Let(n, value, body) where reads_only(value, a) -> Option.map(path(body, a), |out| Let(n, value, out))
+    Seq(x, body) where reads_only(x, a) -> Option.map(path(body, a), |out| Seq(x, out))
+    Branch(c, yes, no) where reads_only(c, a) -> {
+      Option.and_then(path(yes, a), |y| Option.map(path(no, a), |n| Branch(c, y, n)))
+    }
+    # The last turn can return the accumulator or let it escape.
+    _ -> if Core.contains_again(a.label, e) { None } else { Some(e) }
+  }
+}
+
+pub fn grow(e: Core) -> Core {
+  e match {
+    Repeat(label, inits, body) -> {
+      body = List.fold(List.enumerate(inits), from: body, f: |body, (i, (n, init))| {
+        if private_start(init) { path(body, Acc(label, i, n)) |> Option.or(body) } else { body }
+      })
+      Repeat(label, inits, body)
+    }
+    _ -> e
+  }
+}
+
+# List nodes have no flat capacity. If the only use between the initial
+# empty list and its return is appending one element per turn, build it in
+# reverse order. The expression that computes the element stays in place.
+fn list_loop(e: Core) -> Core {
+  e match {
+    Repeat(label, inits, Branch(c, Local(id), Again(back, args))) where label == back && !Core.mentions(c, id) -> {
+      List.find_index(inits, |pair| pair == (id, Num(0))) match {
+        Some(i) -> List.get(args, i) match {
+          Some(Core.CallFn("List.append", [], [Local(n), Make(shape, [item, Num(0)])], False)) where n == id && shape == cons_shape() && !Core.mentions(item, id) -> {
+            others = List.enumerate(args)
+            if List.any(others, |(j, arg)| i != j && Core.mentions(arg, id)) { e } else {
+              next = List.map(others, |(j, arg)| if j == i { Make(shape, [item, Local(id)]) } else { arg })
+              result = Core.CallFn("List.reverse", [], [Local(id)], False)
+              Repeat(label, inits, Branch(c, result, Again(label, next)))
+            }
+          }
+          _ -> e
+        }
+        None -> e
+      }
+    }
+    _ -> e
+  }
+}
+
+pub fn lists(p: Core.Program) -> Core.Program {
+  if !IrContract.knows_list_append(p) { p } else {
+    fs = List.fold(Table.values(p.functions), from: p.functions, f: |fs, f| {
+      if Core.all_in(f.body, |e| e match {
+        Core.CallFn("List.append", _, _, _) -> False
+        _ -> True
+      }) { fs } else {
+        (body, _) = Core.rewrite(f.body, 0, |e, n| (e, n), |e, n| (list_loop(e), n))
+        Table.insert(fs, f.name, Core.CoreFn(body:, ..f))
+      }
+    })
+    Core.Program(fs, p.consts)
+  }
+}
+
+@test
+fn a_private_join_cannot_escape_between_turns() {
+  part = |v| Make(cons_shape(), [Local(2), Make(cons_shape(), [v, Num(0)])])
+  append = |v| Prim("$ir.concat_parts", [part(v)])
+  next = Again(0, [append(Local(1))])
+  turn = |body| Repeat(0, [(2, Str(""))], body)
+  assert grow(turn(next)) == turn(Again(0, [Prim("$ir.grow_text", [Local(2), Local(1)])]))
+  read = Prim("String.byte_size", [Local(2)])
+  List.each([
+    Repeat(0, [(2, Local(1))], next),
+    turn(Again(0, [append(Local(2))])),
+    turn(Let(3, Local(2), next)),
+    turn(Let(3, Core.Closure(4, [], read, False), next)),
+    turn(Branch(Local(5), Again(0, [Local(1)]), next)),
+    turn(Let(3, append(Local(1)), Seq(read, Again(0, [Local(3)])))),
+  ], |e| { assert grow(e) == e })
+}
+
+@test
+fn a_list_accumulator_must_be_unobserved() {
+  append = Core.CallFn("List.append", [], [Local(1), Make(cons_shape(), [Num(42), Num(0)])], False)
+  sample = |arg| Repeat(0, [(1, Num(0)), (2, Num(0))], Branch(Local(3), Local(1), Again(0, [append, arg])))
+  assert list_loop(sample(Local(2))) != sample(Local(2))
+  assert list_loop(sample(Local(1))) == sample(Local(1))
+}

@@ -104,8 +104,10 @@ them has to find it out again from calls and lists:
 | `Array.fold`, `map`, `each`, `find_index` with a callback that is written in the call | a loop with the callback in it |
 | Supported list and array operations followed by a single traversal | a loop that avoids the intermediate collection when evaluation order permits it |
 | `Array.map`, `Array.repeat`, `Array.set` | one array, without a list of its elements |
-| `Array.append` and two-element `Array.concat([a, b])` on raw-word elements | one bulk array allocation and copy (`$ir.array_append`) with length-overflow check |
-| `String.append`, `Bytes.append`, `String.concat([..])` and `"#{..}"` in one another | one join of all the pieces |
+| `Array.append` and two-element `Array.concat([a, b])` on raw-word elements | checked bulk append, reusing private capacity on native targets |
+| `String.append`, `Bytes.append`, `String.concat([..])` and `"#{..}"` in one another | one join of all the pieces, with native growth for private loop accumulators |
+| `List.append(xs, [x])` as the only use of an initially empty accumulator until return | prepend each item and reverse once |
+| `String.split`, `contains`, `starts_with`, UTF-8 validation | native byte search, comparison and ASCII scanning in 16-byte blocks |
 | `Math.Root.sqrt` (from `x/math`, matching its exact contract) | hardware / target `sqrt` (`fsqrt`, `sqrtsd`, `Math.sqrt`, `f64.sqrt`) |
 | `/`, `%`, and shifts by a number | the operation without its check |
 
@@ -134,6 +136,12 @@ a uniquely owned array. A shared array is copied. The shared mark sticks, so a l
 copy after the other owner has gone away. This analysis also runs on `dev`. The specification lets JS
 copy on every update. The generated JS writes in place like the other targets.
 
+On AArch64 and x86-64 a growing object has a capacity word before its header. The collector
+copies only the logical contents and clears the capacity flag. The next append can allocate
+again. A length read counts as an observable use for arrays that may grow. For strings and
+bytes, `IrConcatGrowth` checks the initial value and every back edge of a loop. If an old
+value could escape between iterations, the loop keeps its ordinary join.
+
 ## Backends
 
 The AArch64 and x86-64 backends keep values in registers until there is a call. A local that is
@@ -155,6 +163,8 @@ counts the tail calls that can go round in a circle, and leaves the stack when t
 bin/bootstrap --seed                     # bootstrap from seed/emelac.mjs across all 5 targets
 bin/bootstrap --selfhost build/stage2    # pure self-hosted bootstrap on macOS and Linux (Docker)
 bin/conformance --linux build/stage2-linux-arm64 build/stage2
+bin/check-growth build/stage2            # retired instructions on macOS or Linux with perf
+bin/check-growth build/stage2 --page-faults  # Linux without perf access
 ```
 
 GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) bootstraps from
