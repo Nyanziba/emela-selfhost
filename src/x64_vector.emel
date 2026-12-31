@@ -1,0 +1,320 @@
+# SSE2 only. The scalar loop and its live set stay intact. Temporaries
+# (including borrowed GPRs) never go to the collector-visible frame.
+import Amd64
+import Amd64.{CC_B, CC_L, CC_NE, Ins, Jcc, Mark, MOVAPS, MOVQ_IN, MOVQ_OUT, XORPS, pshufd, rr}
+import Core.{Core, FloatVal, Local, Num}
+import IrVector
+import IrVector.{Binary, Blend, Constant, Fold, Move, Ordered, Plan, Proof, Read, Row, Shift, Test, Unary, Write, at}
+import IrFastPath
+import Table
+import X64Low.{REAL, WORD}
+import X64Places
+import X64Places.{Places, St, find, is_saved, kind_in, new_label, puts, register}
+import X64Runtime.{MASK, SPARE}
+
+type Registers(
+  count: Int, tmp: Int, ptrs: List[Int],
+  temps: List[Int], fixed: List[Int], mask: Int, acc: Int,
+)
+
+fn reg(r: Registers, i: Int) -> Int {
+  if i < 0 { at(r.fixed, -1 - i) } else { at(r.temps, i) }
+}
+
+# Amd64's 0x500 prefix is 66 0F. Slots contain zero-extended Ints,
+# so PMULUDQ selects exactly the two low dwords. Discard the upper
+# halves before any further operation or store.
+fn binary(op: String, d: Int, b: Int) -> List[Ins] {
+  op match {
+    "Float.+" -> [rr(0x558, d, b)]
+    "Float.-" -> [rr(0x55C, d, b)]
+    "Float.*" -> [rr(0x559, d, b)]
+    "Float./" -> [rr(0x55E, d, b)]
+    "+" -> [rr(0x5FE, d, b)]
+    "-" -> [rr(0x5FA, d, b)]
+    "*" -> [rr(0x5F4, d, b), Amd64.psllq(d, 32), Amd64.psrlq(d, 32)]
+    "Int.bit_and" -> [rr(0x5DB, d, b)]
+    "Int.bit_or" -> [rr(0x5EB, d, b)]
+    "Int.bit_xor" -> [rr(XORPS, d, b)]
+    _ -> panic("unknown SSE2 binary operation")
+  }
+}
+
+# Test owns both temporaries. Swapping the operands of an ordered
+# comparison preserves the unordered result even for a NaN.
+fn test(op: String, d: Int, b: Int, real: Bool) -> List[Ins] {
+  if real {
+    flip = op == "Float.>" || op == "Float.>="
+    cc = if op == "Float.==" { 0 } else if op == "Float.!=" { 4 }
+      else if op == "Float.>" || op == "Float.<" { 1 } else { 2 }
+    if flip {
+      [Amd64.then(rr(0x5C2, b, d), 1, cc), rr(MOVAPS, d, b)]
+    } else { [Amd64.then(rr(0x5C2, d, b), 1, cc)] }
+  } else {
+    compare = if op == "==" || op == "!=" { [rr(0x576, d, b)] }
+      else if op == "<" || op == ">=" { [rr(0x566, b, d), rr(MOVAPS, d, b)] }
+      else { [rr(0x566, d, b)] }
+    invert = if op == "!=" || op == ">=" || op == "<=" { [rr(0x576, b, b), rr(XORPS, d, b)] } else { [] }
+    List.flatten([compare, invert, [pshufd(d, d, 0xA0)]])
+  }
+}
+
+fn operation(r: Registers, op: IrVector.Op, offset: Int) -> List[Ins] {
+  q = |i| reg(r, i)
+  op match {
+    Read(d, row, real) -> {
+      load = Amd64.rm(Amd64.LOADUPS, q(d), at(r.ptrs, row), offset)
+      if real { [load, rr(XORPS, q(d), r.mask)] } else { [load] }
+    }
+    Move(d, k) -> [rr(MOVAPS, q(d), q(k))]
+    Unary(d, name) -> name match {
+      "Float.neg" -> [rr(XORPS, q(d), SPARE)]
+      "$ir.float_abs" -> [Amd64.psllq(q(d), 1), Amd64.psrlq(q(d), 1)]
+      _ -> [rr(0x551, q(d), q(d))]
+    }
+    Shift(d, name, bits) -> {
+      ext = if name == "$ir.shl_in_range" { 6 } else if name == "$ir.shr_arith_in_range" { 4 } else { 2 }
+      [Amd64.then(rr(0x572, ext, q(d)), 1, bits)]
+    }
+    Binary(d, name, b) -> binary(name, q(d), q(b))
+    Test(d, name, b, fp) -> test(name, q(d), q(b), fp)
+    Blend(d, a, b) -> [
+      rr(0x554, q(a), q(d)), rr(0x555, q(d), q(b)), rr(0x556, q(d), q(a)),
+    ]
+  }
+}
+
+fn turn(r: Registers, p: Plan, pair: Int) -> List[Ins] {
+  d = reg(r, 0)
+  body = List.flat_map(p.ops, |op| operation(r, op, pair * 16))
+  tail = p.result match {
+    Write(real) -> {
+      store = Amd64.rm(Amd64.STOREUPS, d, at(r.ptrs, 0), pair * 16)
+      if real { [rr(XORPS, d, r.mask), store] } else { [store] }
+    }
+    Fold(op, _) -> binary(op, r.acc, d)
+    Ordered(_) -> [rr(Amd64.ADDSD, r.acc, d), pshufd(d, d, 0xEE), rr(Amd64.ADDSD, r.acc, d)]
+  }
+  List.append(body, tail)
+}
+
+fn source(a: Places, x: Core, tmp: Int) -> (Int, List[Ins]) {
+  x match {
+    Num(n) -> (tmp, [Amd64.load_int(tmp, n)])
+    FloatVal(h, l) -> (tmp, [Amd64.mov_imm64(tmp, l, Int.bit_xor(h, -65536))])
+    Local(id) -> {
+      code = find(a, id)
+      if code >= 0 { (register(code), []) }
+      else { (tmp, X64Places.load(X64Places.code_of(WORD, tmp), id)) }
+    }
+    _ -> panic("invalid SSE2 operand")
+  }
+}
+
+fn broadcast(a: Places, d: Int, k: Constant, r: Registers) -> List[Ins] {
+  code = k.value match {
+    Local(id) -> find(a, id)
+    _ -> -1
+  }
+  if code >= 0 && kind_in(code) == REAL {
+    dup = pshufd(d, register(code), 0x44)
+    if k.real { [dup] } else { [dup, rr(XORPS, d, r.mask)] }
+  } else {
+    (n, load) = source(a, k.value, r.tmp)
+    tail = if k.real { [rr(XORPS, d, r.mask)] } else { [] }
+    List.append(load, [rr(MOVQ_IN, d, n), pshufd(d, d, 0x44), ..tail])
+  }
+}
+
+fn row_code(a: Places, row: Row, d: Int, i: Int, end: Int, r: Registers) -> List[Ins] {
+  (array, load) = source(a, Local(row.array), r.tmp)
+  index = List.flat_map(row.terms, |term| {
+    (m, get) = source(a, term, r.tmp)
+    List.append(get, [Amd64.add32_rr(d, m)])
+  })
+  # Load the base after the last term, so one scratch register is
+  # enough even if both addresses and offsets have homes in the frame.
+  # Two nonnegative Ints fit unsigned 32 bits. Compare the exclusive
+  # end against the length in memory, then recover the starting index.
+  List.flatten([[Amd64.mov32_rr(d, i)], index, load, [
+    Amd64.test32_rr(d, d), Jcc(Amd64.CC_S, end), Amd64.add32_rr(d, r.count),
+    Amd64.rm(Amd64.CMP, d, array, 4), Jcc(Amd64.CC_A, end), Amd64.sub32_rr(d, r.count),
+    Amd64.rx(Amd64.LEA, d, array, d, 3, 8),
+  ]])
+}
+
+fn guard(a: Places, p: Plan, r: Registers, i: Int, end: Int) -> List[Ins] {
+  (n, read) = source(a, p.limit, r.count)
+  size = IrVector.unroll(p) * 2
+  # Nonnegative n and i prove the subtraction cannot wrap.
+  copy = if n == r.count { [] } else { [Amd64.mov32_rr(r.count, n)] }
+  count = List.append([
+    Amd64.cmp32_ri(n, size), Jcc(CC_L, end), Amd64.cmp32_ri(i, 0), Jcc(CC_L, end),
+  ], List.append(copy, [
+    Amd64.sub32_rr(r.count, i), Amd64.cmp32_ri(r.count, size), Jcc(CC_L, end),
+  ]))
+  unique = p.rows match {
+    [row, ..] where IrVector.writing(p) -> {
+      (array, load) = source(a, Local(row.array), r.tmp)
+      List.append(load, [Amd64.load8(r.tmp, array, 2), Amd64.test32_rr(r.tmp, r.tmp), Jcc(CC_NE, end)])
+    }
+    _ -> []
+  }
+  rows = List.flat_map(List.zip(p.rows, r.ptrs), |(row, d)| row_code(a, row, d, i, end, r))
+  # Count bytes for the loop as well as for the interval checks.
+  separate = if !IrVector.writing(p) { [] } else {
+    List.flat_map(List.drop(r.ptrs, 1), |src| [
+      Amd64.mov_rr(r.tmp, src), Amd64.sub64_rr(r.tmp, at(r.ptrs, 0)),
+      Amd64.cmp64_rr(r.tmp, r.count), Jcc(CC_B, end),
+      Amd64.neg64(r.tmp), Amd64.cmp64_rr(r.tmp, r.count), Jcc(CC_B, end),
+    ])
+  }
+  List.flatten([read, count, unique, rows, [Amd64.shl64_ri(r.count, 3)], separate])
+}
+
+fn kernel(a: Places, p: Plan, r: Registers, i: Int, top: Int) -> List[Ins] {
+  constants = List.flat_map(List.zip(p.constants, r.fixed), |(k, d)| broadcast(a, d, k, r))
+  sign = if r.mask != SPARE { [rr(0x576, SPARE, SPARE), Amd64.psllq(SPARE, 63)] } else { [] }
+  (start, finish) = p.result match {
+    Fold(op, id) -> {
+      dst = register(find(a, id))
+      combine = op match {
+        "+" -> Amd64.ADD
+        "Int.bit_or" -> Amd64.OR
+        "Int.bit_and" -> Amd64.AND
+        _ -> Amd64.XOR
+      }
+      init = if op == "Int.bit_and" { 0x576 } else { XORPS }
+      ([rr(init, r.acc, r.acc)], [
+        rr(MOVQ_OUT, r.acc, r.tmp), rr(combine, dst, r.tmp), pshufd(r.acc, r.acc, 0xEE),
+        rr(MOVQ_OUT, r.acc, r.tmp), rr(combine, dst, r.tmp),
+      ])
+    }
+    _ -> ([], [])
+  }
+  pairs = IrVector.unroll(p)
+  body = List.flat_map(List.range(0, pairs), |j| turn(r, p, j))
+  bump = List.map(r.ptrs, |d| Amd64.add64_ri(d, pairs * 16))
+  List.flatten([
+    [pshufd(r.mask, MASK, 0x44)], constants, sign, start,
+    # The count is in bytes. Set i to the scalar remainder's start once.
+    [Amd64.mov_rr(r.tmp, r.count), Amd64.shr64_ri(r.tmp, 3), Amd64.and32_ri(r.tmp, 0 - pairs * 2),
+      Amd64.add32_rr(i, r.tmp), Amd64.sub64_ri(r.count, pairs * 16), Mark(top)],
+    body, bump, [Amd64.sub64_ri(r.count, pairs * 16), Jcc(Amd64.CC_AE, top)],
+    finish,
+  ])
+}
+
+fn mutable(a: Places, id: Int, kind: Int) -> Bool {
+  code = find(a, id)
+  code >= 0 && kind_in(code) == kind && !is_saved(a, id)
+}
+
+fn available(a: Places, p: Plan, ids: List[Int]) -> Bool {
+  valid = List.all(ids, |id| {
+    c = find(a, id)
+    if c < 0 { a.has_frame && is_saved(a, id) } else { kind_in(c) <= REAL }
+  })
+  valid && mutable(a, p.counter, WORD) && (p.result match {
+    Write(_) -> True
+    Fold(_, id) -> mutable(a, id, WORD)
+    Ordered(id) -> mutable(a, id, REAL)
+  })
+}
+
+fn emit(st: St, p: Plan) -> St {
+  ids = IrVector.inputs(p)
+  a = st.at
+  if !available(a, p, ids) { st } else {
+    available = Int.bit_and(Int.bit_not(a.busy), 0x7FCF)
+    free = List.filter(List.range(0, 15), |i| Int.bit_and(available, Int.shift_left(1, i)) != 0)
+    qs = List.filter(List.range(0, 14), |i| Int.bit_and(a.busy, Int.shift_left(0x10000, i)) == 0)
+    n = List.length(p.rows)
+    k = List.length(p.constants)
+    wanted = n + 2
+    # Prefer registers whose value already has a home. A borrowed input
+    # is read from that same slot for the duration of the prefix. No
+    # slot, frame or spill is introduced, even on guard failure. Mutable
+    # loop parameters cannot be saved (see available above).
+    homes = if !a.has_frame { [] } else {
+      List.take(List.filter(a.held, |h| kind_in(h.code) == WORD && is_saved(a, h.id)),
+        Int.max(0, wanted - List.length(free)))
+    }
+    released = List.map(homes, |h| register(h.code))
+    pool = List.append(free, released)
+    a = if List.is_empty(homes) { a } else {
+      Places(held: List.filter(a.held, |h| !List.any(homes, |v| v.id == h.id)), ..a)
+    }
+    borrow = List.take(List.filter_map(a.held, |h| {
+      if kind_in(h.code) != REAL && !List.any(ids, |id| id == h.id) { Some(register(h.code)) } else { None }
+    }), Int.max(0, wanted - List.length(pool)))
+    pool = List.append(pool, borrow)
+    # SPARE is free for the mask except when a negation needs its sign.
+    sign = List.any(p.ops, |op| op match {
+      Unary(_, "Float.neg") -> True
+      _ -> False
+    })
+    first = if sign { 1 } else { 0 }
+    reserve = p.result match {
+      Fold(..) -> first + 1
+      _ -> first
+    }
+    if List.length(pool) < wanted || List.length(qs) < p.temps + k + reserve + List.length(borrow) { st } else {
+      (top, st) = new_label(st)
+      (end, st) = new_label(st)
+      acc = p.result match {
+        Ordered(id) -> register(find(a, id))
+        Fold(..) -> at(qs, first)
+        Write(_) -> -1
+      }
+      mask = if sign { at(qs, 0) } else { SPARE }
+      r = Registers(at(pool, 0), at(pool, 1), List.drop(pool, 2),
+        List.drop(qs, reserve + k), List.take(List.drop(qs, reserve), k), mask, acc)
+      i = register(find(a, p.counter))
+      parked = List.zip(borrow, List.drop(qs, reserve + k + p.temps))
+      save = List.map(parked, |(x, d)| rr(MOVQ_IN, d, x))
+      restore = List.map(parked, |(x, d)| rr(MOVQ_OUT, d, x))
+      reload = List.flat_map(homes, |h| X64Places.load(h.code, h.id))
+      puts(st, List.flatten([save, guard(a, p, r, i, end), kernel(a, p, r, i, top), [Mark(end)], restore, reload]))
+    }
+  }
+}
+
+pub fn prefix(st: St, candidate: Option[Proof]) -> St {
+  candidate match {
+    None -> st
+    Some(proof) -> emit(st, IrVector.verified(proof))
+  }
+}
+
+@test
+fn products_use_only_sse2_and_clear_each_high_dword() {
+  assert List.flat_map(binary("*", 0, 1), Amd64.bytes) == [
+    0x66, 0x0F, 0xF4, 0xC1, 0x66, 0x0F, 0x73, 0xF0, 32, 0x66, 0x0F, 0x73, 0xD0, 32,
+  ]
+  assert List.flat_map(binary("Float.*", 0, 1), Amd64.bytes) == [0x66, 0x0F, 0x59, 0xC1]
+  assert List.flat_map(binary("Float.+", 0, 1), Amd64.bytes) == [0x66, 0x0F, 0x58, 0xC1]
+}
+
+@test
+fn register_pressure_only_reuses_existing_word_slots() {
+  # No free GPR. The guards and the constant fill both read their
+  # inputs from the three existing slots. All exits restore the words.
+  homes = [X64Places.Held(8, 0), X64Places.Held(9, 2), X64Places.Held(10, 3)]
+  held = [X64Places.Held(7, 1), ..homes]
+  saved = List.fold(homes, from: Table.empty(), f: |t, h| Table.set(t, h.id, True))
+  a = Places(held, 0x7FCF, 0, saved, [], 0, 0, True, False)
+  st = St([], a, X64Places.Rest(Table.empty(), [], Table.empty(), 0, 0, 0))
+  p = Plan(1, Local(0), [Row(2, [])], [Constant(Local(3), False)], [Move(0, -1)], 1,
+    Write(False), 7, IrFastPath.ResourcePostRC, [])
+  back = List.flat_map(homes, |h| X64Places.load(h.code, h.id))
+  code = emit(st, p)
+  assert List.take(code.out, 3) == List.reverse(back)
+  assert Table.is_empty(code.rest.slots)
+  # No existing frame, a missing home, or a saved mutable counter
+  # must leave the scalar loop untouched.
+  List.each([
+    Places(has_frame: False, ..a), Places(saved: Table.set(saved, 3, False), ..a),
+    Places(saved: Table.set(saved, 1, True), ..a),
+  ], |at| { assert emit(St(at:, ..st), p).out == [] })
+}
