@@ -62,7 +62,9 @@ import IrEffect
 import IrOpt
 import IrTrees
 import IrTrees.{Acts, Free}
+import OptPolicy
 import OptPolicy.{Limits}
+import Target.{Js}
 import Scope.{INT}
 import Table.{Table}
 
@@ -78,7 +80,7 @@ pub type Survey(
   loops: Table[Int, List[(Int, Bool)]],
   ## The functions and consts that it names, the last one first.
   names: List[Name],
-  ## True if it has a loop, a function value, or an `escape`.
+  ## True if it has a loop, a function value, an `escape`, or a slice with tests around it.
   has_more: Bool,
   ## True if it has an operation that needs a proof (`IrProof`).
   has_unchecked: Bool,
@@ -295,7 +297,10 @@ fn look_through(s: Survey, e: Core) -> Survey {
     Global(name, _)        -> Survey(names: [Read(name), ..s.names], ..s)
     Prim(name, args) -> {
       s = if needs_proof(name) {
-        Survey(has_unchecked: True, is_numeric: True, ..s)
+        # The tests around a slice can go if its ends or the size are known. And its locals would make
+        # the frames of a recursion larger, just as those of a loop.
+        has_more = s.has_more || name == "$ir.array_slice"
+        Survey(has_unchecked: True, is_numeric: s.is_numeric || !is_concat(name), has_more:, ..s)
       } else if !s.is_numeric && String.starts_with(name, "Float.") {
         Survey(is_numeric: True, ..s)
       } else {
@@ -329,7 +334,7 @@ fn look_through(s: Survey, e: Core) -> Survey {
 
 ## True for an operation that `IrProof` has to look at.
 pub fn needs_proof(name: String) -> Bool {
-  name == "Std.Array.item_at" || name == "$ir.array_put"
+  is_concat(name) || List.any(["Std.Array.item_at", "$ir.array_put", "$ir.array_zero", "$ir.array_slice", "$ir.array_same", "$ir.array_scan"], |n| n == name)
 }
 
 fn add(uses: Table[Int, Int], id: Int, n: Int) -> Table[Int, Int] {
@@ -1379,6 +1384,10 @@ fn in_range(known: List[Fact], op: String, n: Int) -> Option[Bool] {
       _ -> acc
     }
   })
+  compare_bounds(op, n, low, high)
+}
+
+fn compare_bounds(op: String, n: Int, low: Int, high: Int) -> Option[Bool] {
   op match {
     "<"  -> either(high < n, low >= n)
     "<=" -> either(high <= n, low > n)
@@ -1412,6 +1421,14 @@ fn operation(b: Build, name: String, args: List[Core]) -> (Tree, Build) {
         bind_known(b, Prim(name, args), facts)
       }
     }
+    ("$ir.array_zero", [Num(n), Num(_)]) -> bind_known(b, Prim(name, args), Elements(Num(n)))
+    # Every slice is an array of its own, so this never takes the value of another one.
+    ("$ir.array_slice", [_, Num(lo), Num(hi), _]) where 0 <= lo && lo < hi -> {
+      bind_known(b, Prim(name, args), Elements(Num(hi - lo)))
+    }
+    ("$ir.array_same", _) -> bind(b, Prim(name, args))
+    ("$ir.array_scan", _) -> bind(b, Prim(name, args))
+    ("$ir.array_slice", _) -> bind(b, Prim(name, args))
     ("$ir.array_fill", [_, count]) -> symbol(b.facts, count) match {
       Num(n)     -> bind_known(b, Prim(name, args), Elements(Num(Int.max(n, 0))))
       Prim(_, _) -> bind_known(b, Prim(name, args), Elements(count))
@@ -1603,28 +1620,33 @@ fn given_values(
 ## True if the body of the function goes in the place of a call with `args`.
 fn takes_place(cx: Context, b: Build, is_only: Bool, info: Info, args: List[Core]) -> Bool {
   size = info.size
-  limits = cx.limits
   if !info.can_move || size > b.room || info.survey.has_more && !cx.takes_loops {
     False
   } else if b.is_cold {
     size <= 4
   } else {
-    wishes = List.zip(info.wishes, args)
-    opens = |(w, v)| w == ToOpen && is_object(b.facts, v)
-    runs = |(w, v)| w == ToCall && is_code(b.facts, v)
-    is_rare = cx.is_numeric || size * info.places <= limits.total
-    small = (if info.is_leaf && cx.is_numeric { limits.leaf } else { limits.small })
-      + List.length(args)
-    most = if is_only { Int.max(limits.only, small) } else { small }
-    most = if List.any(wishes, runs) {
-      Int.max(most, limits.called)
-    } else if is_rare && List.any(wishes, opens) {
-      Int.max(most, limits.opened)
-    } else {
-      most
-    }
-    size <= most
+    fits_inline_budget(cx, b, is_only, info, args)
   }
+}
+
+fn fits_inline_budget(cx: Context, b: Build, is_only: Bool, info: Info, args: List[Core]) -> Bool {
+  size = info.size
+  limits = cx.limits
+  wishes = List.zip(info.wishes, args)
+  opens = |(w, v)| w == ToOpen && is_object(b.facts, v)
+  runs = |(w, v)| w == ToCall && is_code(b.facts, v)
+  is_rare = cx.is_numeric || size * info.places <= limits.total
+  small = (if info.is_leaf && cx.is_numeric { limits.leaf } else { limits.small })
+    + List.length(args)
+  most = if is_only { Int.max(limits.only, small) } else { small }
+  most = if List.any(wishes, runs) {
+    Int.max(most, limits.called)
+  } else if is_rare && List.any(wishes, opens) {
+    Int.max(most, limits.opened)
+  } else {
+    most
+  }
+  size <= most
 }
 
 fn is_object(facts: Facts, v: Core) -> Bool {
@@ -2160,19 +2182,7 @@ fn look(facts: Facts, v: Core, p: Pat, acc: Found) -> Option[Found] {
   p match {
     Any      -> Some(acc)
     Bound(n) -> Some(Found(values: Table.set(acc.values, n, v), ..acc))
-    Tagged(shape, parts) -> known_value(facts, v) match {
-      Some(Object(s, fields)) -> {
-        if s.tag == shape.tag { look_at_all(facts, fields, parts, acc) } else { None }
-      }
-      Some(Same(Num(tag))) -> if shape.arity == 0 && tag == shape.tag { Some(acc) } else { None }
-      Some(Same(Make(s, []))) -> if shape.arity == 0 && s.tag == shape.tag {
-        Some(acc)
-      } else {
-        None
-      }
-      Some(Neither(tags)) where List.any(tags, |t| t == shape.tag) -> None
-      _                    -> Some(Found(tests: [(v, p), ..acc.tests], ..acc))
-    }
+    Tagged(shape, parts) -> look_tagged(facts, v, p, acc, shape, parts)
     _ -> known_value(facts, v) match {
       Some(Same(c)) -> is_constant(c, p) match {
         Some(True)  -> Some(acc)
@@ -2181,6 +2191,22 @@ fn look(facts: Facts, v: Core, p: Pat, acc: Found) -> Option[Found] {
       }
       _ -> Some(Found(tests: [(v, p), ..acc.tests], ..acc))
     }
+  }
+}
+
+fn look_tagged(facts: Facts, v: Core, p: Pat, acc: Found, shape: Shape, parts: List[Pat]) -> Option[Found] {
+  known_value(facts, v) match {
+    Some(Object(s, fields)) -> {
+      if s.tag == shape.tag { look_at_all(facts, fields, parts, acc) } else { None }
+    }
+    Some(Same(Num(tag))) -> if shape.arity == 0 && tag == shape.tag { Some(acc) } else { None }
+    Some(Same(Make(s, []))) -> if shape.arity == 0 && s.tag == shape.tag {
+      Some(acc)
+    } else {
+      None
+    }
+    Some(Neither(tags)) where List.any(tags, |t| t == shape.tag) -> None
+    _                    -> Some(Found(tests: [(v, p), ..acc.tests], ..acc))
   }
 }
 
@@ -2589,6 +2615,10 @@ fn function_of(name: String, n: Int, body: Core) -> CoreFn {
 
 ## `body`, in a function with the parameters 0 and 1, where calls of `functions` may be replaced.
 fn reduced(functions: List[CoreFn], most: Int, body: Core) -> Core {
+  reduced_with_growth(functions, most, body, 99)
+}
+
+fn reduced_with_growth(functions: List[CoreFn], most: Int, body: Core, growth: Int) -> Core {
   infos = List.fold(functions, from: Table.empty(), f: |t, f| {
     wishes = List.map(f.params, |_| ToOpen)
     info = Info(f, survey(f.body), Core.size_up_to(f.body, 999), 2, False, True, False, wishes)
@@ -2601,11 +2631,29 @@ fn reduced(functions: List[CoreFn], most: Int, body: Core) -> Core {
     called: most,
     only: most,
     total: 999,
-    growth: 99,
+    growth:,
   )
   cx = Context(infos, Table.empty(), Table.empty(), limits, False, True)
   made = reduce(cx, function_of("Main.f", 2, body), survey(body))
   IrTrees.trees(made.params, made.body)
+}
+
+@test
+fn growth_accepts_an_exact_fit_and_charges_each_call() {
+  body = List.fold(List.range(0, 19), from: Local(0), f: |x, _| plus(x, Local(0)))
+  f = function_of("Main.sum", 1, body)
+  call = call_of("Main.sum", [Local(0)])
+  cost = Core.size_up_to(body, 999)
+  assert reduced_with_growth([f], 40, call, cost) != call
+  assert reduced_with_growth([f], 40, call, cost - 1) == call
+  calls = List.fold(List.range(0, 40), from: call, f: |x, _| plus(x, call))
+  remaining = |preset| {
+    growth = OptPolicy.derive(preset, Js).inline_limits.growth
+    result = reduced_with_growth([f], 40, calls, growth)
+    Core.fold_all(result, from: 0, f: |n, e| if e == call { n + 1 } else { n })
+  }
+  assert remaining(OptPolicy.Balanced) == 0
+  assert remaining(OptPolicy.LowMemory) == 41 - 1500 / cost
 }
 
 fn becomes(body: Core, other: Core) -> Bool {
@@ -2841,4 +2889,56 @@ fn a_function_value_with_several_calls_is_copied_as_long_as_it_is_small() {
     Let(_, Closure(..), _) -> True
     _                      -> False
   }
+}
+
+@test
+fn identical_zero_fills_still_allocate_twice() {
+  zero = Prim("$ir.array_zero", [Num(3), Num(0)])
+  result = reduced([], 20, call_of("Main.keep", [zero, zero]))
+  assert Core.fold_all(result, from: 0, f: |n, e| if e == zero { n + 1 } else { n }) == 2
+}
+
+@test
+fn slices_keep_their_number_and_a_constant_range_gives_the_size() {
+  slice = |lo, hi| Prim("$ir.array_slice", [Local(0), lo, hi, Num(5)])
+  count = |e, of: Core| Core.fold_all(e, from: 0, f: |n, x| if x == of { n + 1 } else { n })
+  constant = slice(Num(2), Num(6))
+  assert count(reduced([], 20, call_of("Main.keep", [constant, constant])), constant) == 2
+  size = |e| Prim("Std.Array.size", [e])
+  sized = |e| reduced([], 20, Let(3, e, call_of("Main.keep", [Local(3), size(Local(3))])))
+  assert count(sized(constant), Num(4)) == 1
+  dynamic = sized(slice(Num(1), Local(1)))
+  assert !Core.all_in(dynamic, |x| x match {
+    Prim("Std.Array.size", _) -> False
+    _ -> True
+  })
+  assert needs_proof("$ir.array_slice")
+}
+
+@test
+fn comparisons_keep_their_site() {
+  assert needs_proof("$ir.array_same")
+  assert needs_proof("$ir.array_scan")
+  scan = Prim("$ir.array_scan", [Local(0), Num(1), Num(5)])
+  assert !Core.all_in(reduced([], 20, scan), |x| x != scan)
+  same = Prim("$ir.array_same", [Local(0), Local(1), Num(5)])
+  assert !Core.all_in(reduced([], 20, same), |x| x != same)
+}
+
+## A join of texts or of Bytes, or the test for one.
+fn is_concat(name: String) -> Bool {
+  List.any(["$ir.concat_fits", "$ir.string_concat", "$ir.bytes_concat"], |n| n == name)
+}
+
+@test
+fn joins_and_their_tests_need_a_proof() {
+  survey_of = |name| survey(Prim(name, [Local(0), Local(1)]))
+  List.each(["$ir.concat_fits", "$ir.string_concat", "$ir.bytes_concat"], |name| {
+    assert needs_proof(name)
+    s = survey_of(name)
+    assert s.has_unchecked && !s.is_numeric
+  })
+  s = survey_of("$ir.array_same")
+  assert s.has_unchecked && s.is_numeric
+  assert !needs_proof("String.concat")
 }

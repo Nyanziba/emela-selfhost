@@ -1,0 +1,2674 @@
+# DenseLoopKernel classification and proof checking (DRAFT 05.6, §2.4).
+#
+# This is a pure analysis pass over lowered array loops: `Repeat(label, inits, Branch(i < size, ...))`
+# whose `size` is bound to `Std.Array.size(array)`. It never rewrites the loop. It classifies it as
+#
+#   Kernel.IndependentMap        fresh output, disjoint buffers, no loop-carried dep beyond the IV
+#   Kernel.OrderedFold           strict left-to-right scalar fold; Float arithmetic is
+#                                StrictBinary64Ordered, every other non-reassociable shape
+#                                CustomOrdered
+#   Kernel.ReassociableReduction strict normal form `acc_next = op(acc, g(...))` where `op` is one
+#                                of WrappingIntAdd | BitAnd | BitOr | BitXor, `g` never mentions
+#                                `acc`, `acc` is used once in the region, and the body is pure
+#   Kernel.OrderedScan           short-circuit first-match shape of `Array.find_index`
+#   Kernel.StructuredFor         reserved kind; under the #155 conservative rule it is ALWAYS
+#                                downgraded
+#   Kernel.InPlaceMap            explicitly UNSUPPORTED in Phase 1: an in-place map shape is
+#                                always downgraded, never adopted
+#
+# Every adopted decision carries one `ProofCheck` per `IrFastPath.required_facts` entry. A loop with
+# missing facts is rejected (kept as the canonical scalar loop), never silently rewritten. Decisions
+# become structured `IrMeta.OptRemark` values: Stage1 for the JS exit (`Js`) and Stage2 for
+# `ResourcePreFreeze`, with pass "IrDenseKernel".
+#
+# `KernelOrigin` is never granted from a bare region id. The one origin that is adopted is
+# `VerifiedStdContract(contract)`, and it is about one loop: the evidence has the `LoopRecord` that the
+# optimizer made when it put this loop in place of a call, bound to `(is_const, fn_name, label)`. The
+# real `ProgramMeta`, `FactTable` and source `Program` have to attest the contract of that record. So
+# the call of a contract in a function says nothing about any other loop of that function. A
+# `SourceLoop` is never adopted in v1: Core has no types for locals, and nothing says where such a loop
+# is from. An absent or unverified origin fails closed. `IndependentMap` additionally requires
+# the explicit fresh-output proof from its matching `$ir.array_fill` binding and complete
+# non-escape of `out`.
+
+import Core
+import Core.{
+  Again,
+  Apply,
+  Branch,
+  CallFn,
+  CallTrait,
+  Closure,
+  Compare,
+  Con,
+  Core,
+  CoreFn,
+  FloatVal,
+  FnValue,
+  Global,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Num64,
+  NumU32,
+  Part,
+  Prim,
+  Program,
+  Raise,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  Shape,
+  ShowOf,
+  Str,
+  Ty,
+}
+import Holders
+import IrContract
+import IrContract.{ArrayFindIndex, ArrayFold, ArrayMap, Contract}
+import IrEffect
+import IrEffect.{Effect, Effects, Loud, Quiet}
+import IrFacts
+import IrFacts.{FactTable}
+import IrFastPath
+import IrFastPath.{DenseLoopKernel, FactKind, Kernel}
+import IrMeta
+import IrMeta.{FastPathAdopted, FastPathDowngraded, OptRemark, ProgramMeta, RemarkStage, Stage1, Stage2}
+import IrOpt
+import IrOpt.{KernelLoop, KernelLoops}
+import OptPolicy
+import Scope
+import Scope.{FLOAT, INT}
+import Table.{Table}
+import Target.{Js, MacOsArm64, Target}
+
+# ---- Result types ----
+
+pub enum LoopOrigin {
+  ## A standard contract (e.g. `Std.Array.map`, `.fold`, `.find_index`). It is only accepted when
+  ## the `LoopRecord` of the evidence names this loop and this contract, `ProgramMeta` has an adopted
+  ## `FastPathPlan` for it under `fn_name`, the `FactTable` holds a re-provable `VerifiedStdContract`
+  ## fact for its declaration against the source `Program`, and the contract matches the loop kind.
+  VerifiedStdContract(contract: Contract)
+  ## Any other loop. The id only names the region in the remark. Never adopted in v1.
+  SourceLoop(region_id: Int)
+  ## No caller-supplied origin proof: fails closed (KernelOrigin is not granted).
+  Unverified
+  ## The reserved `for` expansion. Under #155 its `InterruptPoint`s stay; never adopted.
+  ReservedStructuredFor
+}
+  derive Eq
+
+## What the optimizer noted when it put a loop in place of a call: where the loop is, the label of its
+## `Repeat`, and the contract and the types of that one call. A type that nothing determined is None.
+## The label is unique in its function or const, so the record is about one loop only. A const and a
+## function can have the same name.
+pub type LoopRecord(
+  is_const: Bool,
+  fn_name: String,
+  label: Int,
+  contract: Contract,
+  elem_ty: Option[Ty],
+  acc_ty: Option[Ty],
+)
+
+## Explicit evidence the caller supplies to `classify`: the real source `Program`, the optimizer's
+## `ProgramMeta` and `FactTable`, the home of the loop, and typed `Option[Ty]` evidence for the
+## element and accumulator. `acc_ty` has to be a scalar for any fold, and `Int.Int` for a
+## `ReassociableReduction`; `elem_ty` decides whether `item` is a 32-bit `Int` and whether it is a
+## scalar word at all. `record` is what the optimizer noted about this loop, if anything.
+pub type KernelEvidence(
+  source: Program,
+  meta: ProgramMeta,
+  facts: FactTable,
+  is_const: Bool,
+  fn_name: String,
+  elem_ty: Option[Ty],
+  acc_ty: Option[Ty],
+  record: Option[LoopRecord],
+)
+
+pub fn empty_evidence() -> KernelEvidence {
+  source_evidence(Program(Table.empty(), Table.empty()), "", None, None)
+}
+
+## Evidence for a loop that the optimizer has no record of. It is enough to say what is wrong with
+## the loop, and never to adopt it.
+pub fn source_evidence(
+  source: Program,
+  fn_name: String,
+  elem_ty: Option[Ty],
+  acc_ty: Option[Ty],
+) -> KernelEvidence {
+  KernelEvidence(source, IrMeta.empty_program_meta(), IrFacts.empty(), False, fn_name, elem_ty, acc_ty, None)
+}
+
+## Evidence for the loop that `record` is about, with the home and the types of the record.
+pub fn recorded_evidence(
+  source: Program,
+  meta: ProgramMeta,
+  facts: FactTable,
+  record: LoopRecord,
+) -> KernelEvidence {
+  KernelEvidence(
+    source, meta, facts, record.is_const, record.fn_name, record.elem_ty, record.acc_ty, Some(record),
+  )
+}
+
+## The function or const that the evidence is about, as it is in the source.
+fn home_of(ev: KernelEvidence) -> Option[CoreFn] {
+  Table.get(if ev.is_const { ev.source.consts } else { ev.source.functions }, ev.fn_name)
+}
+
+## The type arguments of every call of the contract in `home`, with its `Open` types put in.
+fn contract_calls(home: CoreFn, contract: Contract) -> List[List[Ty]] {
+  Core.fold_all(home.body, from: [], f: |found, node| {
+    node match {
+      CallFn(name, type_args, _, _) where IrContract.is_about(contract, name) -> {
+        [List.map(type_args, |t| Core.resolve(home.types, t)), ..found]
+      }
+      _ -> found
+    }
+  })
+}
+
+## A claimed type may be absent, but it must not differ from the known one.
+fn claim_agrees(claimed: Option[Ty], known: Option[Ty]) -> Bool {
+  Option.is_none(claimed) || claimed == known
+}
+
+## The label of the array loop `expr`. A loop of the callback is inside of it.
+fn label_of(expr: Core) -> Option[Int] {
+  let_spine(expr, []) match {
+    (_, Repeat(label:, ..)) -> Some(label)
+    _                       -> None
+  }
+}
+
+## The record of the evidence, if it is about `expr` and `contract`: the same home, the same label,
+## and types that the evidence does not contradict. The optimizer takes a new number for each loop
+## that it makes, so a label that the source has already is the one of another loop.
+fn record_for(expr: Core, contract: Contract, home: CoreFn, ev: KernelEvidence) -> Option[LoopRecord] {
+  (ev.record, label_of(expr)) match {
+    (Some(r), Some(label)) where (
+      r.is_const == ev.is_const && r.fn_name == ev.fn_name && r.label == label && r.contract == contract
+        && claim_agrees(ev.elem_ty, r.elem_ty) && claim_agrees(ev.acc_ty, r.acc_ty)
+        && !has_loop(home.body, label)
+    ) -> Some(r)
+    _ -> None
+  }
+}
+
+fn has_loop(e: Core, wanted: Int) -> Bool {
+  !Core.all_in(e, |node| node match {
+    Repeat(label:, ..) -> label != wanted
+    _                  -> True
+  })
+}
+
+## A `VerifiedStdContract(contract)` origin is real only when the record of this very loop says so,
+## the optimizer's plans for `fn_name` adopted the contract, `fn_name` has a call of it with the types
+## of the record, and the fact table holds a `VerifiedStdContract` fact for its declaration that
+## re-proves against the source `Program`. Other calls of the contract may have other types.
+fn std_origin_ok(expr: Core, contract: Contract, ev: KernelEvidence) -> Bool {
+  home_of(ev) match {
+    Some(home) -> record_for(expr, contract, home, ev) match {
+      Some(r) -> {
+        adopted = List.any(IrMeta.plans_of(ev.meta, ev.fn_name), |p| {
+          p.contract == contract && p.state == IrMeta.Adopted
+        })
+        called = List.any(contract_calls(home, contract), |known| {
+          claim_agrees(r.elem_ty, List.get(known, 0)) && claim_agrees(r.acc_ty, List.get(known, 1))
+        })
+        adopted && called && IrFacts.verdict(ev.source, ev.facts, contract) == IrFacts.Proved
+      }
+      None -> False
+    }
+    None -> False
+  }
+}
+
+fn contract_for_kernel(k: Kernel) -> Option[Contract] {
+  k match {
+    Kernel.IndependentMap        -> Some(ArrayMap)
+    Kernel.OrderedFold           -> Some(ArrayFold)
+    Kernel.ReassociableReduction -> Some(ArrayFold)
+    Kernel.OrderedScan           -> Some(ArrayFindIndex)
+    _                            -> None
+  }
+}
+
+## Explicit Phase 1 support table: only portable pure kernels are supported; InPlaceMap and
+## StructuredFor are always unsupported/downgraded.
+pub fn supported_in_phase1(k: Kernel) -> Bool {
+  k match {
+    Kernel.InPlaceMap    -> False
+    Kernel.StructuredFor -> False
+    _                    -> True
+  }
+}
+
+## The explicit Phase 1 downgrade decision for an in-place map shape.
+pub fn in_place_map_decision() -> Decision {
+  Downgraded(
+    Kernel.InPlaceMap,
+    "in_place_map_unsupported_phase1",
+    "Kernel.InPlaceMap is unsupported in Phase 1: keep the canonical scalar loop and never rewrite in place",
+  )
+}
+
+pub enum ReductionOp {
+  WrappingIntAdd
+  BitAnd
+  BitOr
+  BitXor
+}
+  derive Eq
+
+## Identity value of a partial reduction lane for the 32-bit wrapping `Int` operations.
+pub fn unit(op: ReductionOp) -> Int {
+  op match {
+    WrappingIntAdd -> 0
+    BitAnd         -> -1
+    BitOr          -> 0
+    BitXor         -> 0
+  }
+}
+
+pub fn op_name(op: ReductionOp) -> String {
+  op match {
+    WrappingIntAdd -> "WrappingIntAdd"
+    BitAnd         -> "BitAnd"
+    BitOr          -> "BitOr"
+    BitXor         -> "BitXor"
+  }
+}
+
+pub enum ReductionKind {
+  Reassociable(ReductionOp)
+  StrictBinary64Ordered
+  CustomOrdered
+}
+  derive Eq
+
+pub type ReductionShape(
+  kind: ReductionKind,
+  op: Option[ReductionOp],
+  init: Core,
+  acc_phi: Int,
+)
+  derive Eq
+
+pub type ProofCheck(
+  fact: FactKind,
+  holds: Bool,
+  detail: String,
+)
+
+pub type Classification(
+  kernel: Kernel,
+  shape: Option[ReductionShape],
+  checks: List[ProofCheck],
+)
+
+pub enum Decision {
+  Adopted(Classification)
+  ## Reserved Kernel.StructuredFor always takes this path under #155.
+  Downgraded(kernel: Kernel, reason_code: String, suggestion: String)
+  ## No DenseLoopKernel is adopted; the canonical scalar loop stays.
+  Rejected(reason_code: String, suggestion: String)
+}
+
+## True if `fact` was checked and holds for this classification.
+pub fn proven(c: Classification, fact: FactKind) -> Bool {
+  List.any(c.checks, |chk| chk.fact == fact && chk.holds)
+}
+
+pub fn check_detail(c: Classification, fact: FactKind) -> Option[String] {
+  List.fold(c.checks, from: None, f: |found, chk| {
+    if chk.fact == fact && Option.is_none(found) { Some(chk.detail) } else { found }
+  })
+}
+
+# ---- Effect context ----
+
+pub type Context(program: Program, home: CoreFn, effects: Effects)
+
+pub fn context_of(program: Program, home: CoreFn) -> Context {
+  Context(program, home, IrEffect.of_program(program))
+}
+
+fn effect_of(ctx: Context, e: Core) -> Effect {
+  (eff, _) = IrEffect.of_expression(e, ctx.home, ctx.effects)
+  eff
+}
+
+# ---- Binder uniqueness (C2) ----
+
+## Locals and loops are numbered on their own, exactly as `IrVerify.has_a_number_twice` /
+## `IrProof.has_a_number_twice` check them: any duplicate local (including a `Let` rebinding of
+## `out`/`iv`/`item`/`acc`, `item == iv`, `item == acc`, `iv == acc`, `out == iv`, `out == item`,
+## or a collision with a home-function parameter) or duplicate loop label rejects the loop.
+fn has_a_number_twice(params: List[Int], e: Core) -> Bool {
+  (locals, loops) = Core.fold_all(e, from: (params, []), f: |(locals, loops), x| {
+    x match {
+      Repeat(label:, ..) -> (List.append(Core.locals_made(x), locals), [label, ..loops])
+      # A local function, whose number the function value has too.
+      Let(n, Closure(own, _, _, _), _) where own == n -> (locals, loops)
+      _ -> (List.append(Core.locals_made(x), locals), loops)
+    }
+  })
+  has_twice(locals) || has_twice(loops)
+}
+
+## A `SourceLoop` is a part of its home function, so all of that function is checked. The lowered
+## loop of a standard contract is not in the source yet: it is checked with the parameters.
+fn reuses_a_number(expr: Core, origin: LoopOrigin, ev: KernelEvidence) -> Bool {
+  home = home_of(ev)
+  params = home match {
+    Some(f) -> f.params
+    None    -> []
+  }
+  has_a_number_twice(params, expr) || ((origin, home) match {
+    (SourceLoop(_), Some(f)) -> has_a_number_twice(f.params, f.body)
+    _                        -> False
+  })
+}
+
+fn has_twice(numbers: List[Int]) -> Bool {
+  loop go(rest: List.sort(numbers)) {
+    rest match {
+      [a, b, ..more] -> if a == b { True } else { go([b, ..more]) }
+      _              -> False
+    }
+  }
+}
+
+# ---- Public entry points ----
+
+## Classify `expr`, a lowered array loop, against explicit `KernelEvidence`. `target` chooses the
+## `required_facts` table; the DenseLoopKernel entries are identical on every target today, but the
+## table is still consulted.
+pub fn classify(expr: Core, origin: LoopOrigin, ev: KernelEvidence, target: Target) -> Decision {
+  classify_in(expr, origin, ev, IrEffect.of_program_for(ev.source, target), target)
+}
+
+## The same with the effects of `ev.source`, which are the same for all of its loops.
+fn classify_in(
+  expr: Core,
+  origin: LoopOrigin,
+  ev: KernelEvidence,
+  effects: Effects,
+  target: Target,
+) -> Decision {
+  origin match {
+    ReservedStructuredFor -> Downgraded(
+      Kernel.StructuredFor,
+      "structured_for_interrupt_points",
+      "Keep the structured Loop: #155 conservative lowering retains n+1 InterruptPoints; Kernel.StructuredFor is reserved",
+    )
+    _ -> {
+      if reuses_a_number(expr, origin, ev) {
+        Rejected(
+          "duplicate_binder_id",
+          "Give every local and loop of the home function its own number: a reused binder can alias out, iv, item or acc",
+        )
+      } else {
+        home = CoreFn("DenseLoop.home", [], [], expr, False, Table.empty())
+        ctx = Context(ev.source, home, effects)
+        (binds, inner) = let_spine(expr, [])
+        parse_loop(binds, inner) match {
+          None -> Rejected(
+            "not_a_lowered_array_loop",
+            "Keep the loop as it is: only lowered Repeat + Branch(i < size, ...) array loops are classified",
+          )
+          Some(parts) -> decide(parts, origin, ctx, target, expr, ev)
+        }
+      }
+    }
+  }
+}
+
+## The remarks about the array loops in `optimized`, which `IrOpt` made from `source` with the plans
+## `meta`. `facts` are the ones that `IrVerify` checked, and `loops` says which call a loop is from.
+## Nobody can change a loop in the library, and a copy has the same loops as the original.
+pub fn remarks(
+  source: Program,
+  optimized: Program,
+  meta: ProgramMeta,
+  facts: FactTable,
+  loops: KernelLoops,
+  target: Target,
+) -> List[OptRemark] {
+  effects = IrEffect.of_program_for(source, target)
+  of_homes = |is_const, fs| List.flat_map(Table.values(fs), |f: CoreFn| {
+    if Scope.is_library(f.name) || Holders.original(f.name) != f.name {
+      []
+    } else {
+      List.reverse(List.fold(array_loops(f.body), from: [], f: |found, (label, expr)| {
+        (origin, callee, ev) = IrOpt.kernel_loop(loops, is_const, f.name, label) match {
+          Some(KernelLoop(contract, elem_ty, acc_ty)) -> {
+            record = LoopRecord(is_const, f.name, label, contract, elem_ty, acc_ty)
+            (VerifiedStdContract(contract), IrContract.declaration(contract), recorded_evidence(source, meta, facts, record))
+          }
+          None -> (SourceLoop(label), "SourceLoop", source_evidence(source, f.name, None, None))
+        }
+        d = classify_in(expr, origin, ev, effects, target)
+        if is_worth_a_remark(origin, d) {
+          IrMeta.with_remark(found, decision_remark_for(target, f.name, callee, d))
+        } else {
+          found
+        }
+      }))
+    }
+  })
+  List.append(of_homes(False, optimized.functions), of_homes(True, optimized.consts))
+}
+
+## A loop of another form is no candidate. One that is not in the source comes from `IrFusion`, and
+## its author can do nothing about that.
+fn is_worth_a_remark(origin: LoopOrigin, d: Decision) -> Bool {
+  (origin, d) match {
+    (_, Rejected("not_a_lowered_array_loop", _))           -> False
+    (SourceLoop(_), Rejected("kernel_origin_unproven", _)) -> False
+    _                                                      -> True
+  }
+}
+
+## The loops over an array in the form that `IrKernel` gives them, by their labels: the size, the new
+## array of a map, and the loop. What is around them is left out, so each one comes up once.
+fn array_loops(body: Core) -> List[(Int, Core)] {
+  List.reverse(Core.fold_all(body, from: [], f: |found, e| {
+    e match {
+      Let(_, Prim("Std.Array.size", [Local(_)]), Repeat(label:, ..)) -> [(label, e), ..found]
+      Let(_, Prim("Std.Array.size", [Local(_)]), Let(_, out, Repeat(label:, ..))) -> out match {
+        Prim("Std.Array.size", _) -> found
+        _                         -> [(label, e), ..found]
+      }
+      _ -> found
+    }
+  }))
+}
+
+## `Stage1` for the JS exit (`Js`), `Stage2` for `ResourcePreFreeze` (every other target).
+pub fn stage_for_target(target: Target) -> RemarkStage {
+  if target == Js { Stage1 } else { Stage2 }
+}
+
+## One structured OptRemark for a decision. `callee` is the contract declaration or "SourceLoop".
+pub fn decision_remark(stage: RemarkStage, fn_symbol: String, callee: String, d: Decision) -> OptRemark {
+  (kind, code, suggestion) = d match {
+    Adopted(c) -> (FastPathAdopted, kernel_code(c.kernel), adopt_hint(c))
+    Downgraded(_, why, hint) -> (FastPathDowngraded, why, hint)
+    Rejected(why, hint) -> (IrMeta.KernelRejected, why, hint)
+  }
+  OptRemark(stage, kind, "IrDenseKernel", fn_symbol, callee, code, suggestion, None, None, None)
+}
+
+pub fn decision_remark_for(target: Target, fn_symbol: String, callee: String, d: Decision) -> OptRemark {
+  decision_remark(stage_for_target(target), fn_symbol, callee, d)
+}
+
+pub fn decision_remarks(stage: RemarkStage, fn_symbol: String, callee: String, ds: List[Decision]) -> List[OptRemark] {
+  List.map(ds, |d| decision_remark(stage, fn_symbol, callee, d))
+}
+
+pub fn remarks_jsonl(stage: RemarkStage, entries: List[(String, String, Decision)]) -> String {
+  IrMeta.remarks_to_jsonl(List.map(entries, |(fn_symbol, callee, d)| decision_remark(stage, fn_symbol, callee, d)))
+}
+
+pub fn kernel_code(k: Kernel) -> String {
+  k match {
+    Kernel.IndependentMap        -> "independent_map"
+    Kernel.InPlaceMap            -> "in_place_map"
+    Kernel.OrderedFold           -> "ordered_fold"
+    Kernel.ReassociableReduction -> "reassociable_reduction"
+    Kernel.OrderedScan           -> "ordered_scan"
+    Kernel.StructuredFor         -> "structured_for"
+  }
+}
+
+pub fn decision_code(d: Decision) -> String {
+  d match {
+    Adopted(c) -> kernel_code(c.kernel)
+    Downgraded(_, why, _) -> why
+    Rejected(why, _) -> why
+  }
+}
+
+fn adopt_hint(c: Classification) -> String {
+  c.kernel match {
+    Kernel.IndependentMap -> "Keep the fresh output disjoint from every source; vectorize or outline the closed Kernel.IndependentMap loop"
+    Kernel.ReassociableReduction -> "Reassociate lanes starting from the unit identity, combine lanes, then apply init once"
+    Kernel.OrderedFold -> c.shape match {
+      Some(ReductionShape(StrictBinary64Ordered, ..)) -> "Keep strict left-to-right IEEE-754 binary64 scalar order; never reassociate"
+      _ -> "Keep strict left-to-right scalar fold order; never reassociate"
+    }
+    Kernel.OrderedScan -> "Keep the short-circuit first-match order; never speculate elements after the match"
+    Kernel.StructuredFor -> "Reserved; always downgraded under #155"
+    Kernel.InPlaceMap -> "Kernel.InPlaceMap is unsupported in Phase 1: keep the canonical scalar loop; never rewrite in place"
+  }
+}
+
+# ---- Lowered loop shape ----
+
+type LoopParts(
+  label: Int,
+  iv: Int,
+  size: Int,
+  array: Int,
+  inits: List[(Int, Core)],
+  go: Core,
+  done: Core,
+  binds: List[(Int, Core)],
+)
+
+fn let_spine(e: Core, acc: List[(Int, Core)]) -> (List[(Int, Core)], Core) {
+  loop go(rest: e, binds: acc) {
+    rest match {
+      Let(n, bound, body) -> go(body, [(n, bound), ..binds])
+      _ -> (List.reverse(binds), rest)
+    }
+  }
+}
+
+fn bound_of(binds: List[(Int, Core)], id: Int) -> Option[Core] {
+  List.fold(binds, from: None, f: |found, (n, e)| {
+    if n == id && Option.is_none(found) { Some(e) } else { found }
+  })
+}
+
+fn parse_loop(binds: List[(Int, Core)], inner: Core) -> Option[LoopParts] {
+  inner match {
+    Repeat(label, inits, Branch(Compare("<", ty, Local(iv), Local(size)), go, done)) where ty == INT -> {
+      size_defs = List.filter(binds, |(n, _)| n == size)
+      size_defs match {
+        [(_, Prim("Std.Array.size", [Local(array)]))] -> {
+          if iv == array || size == array || iv == size {
+            None
+          } else {
+            Some(LoopParts(label, iv, size, array, inits, go, done, binds))
+          }
+        }
+        _ -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+fn match_item_let(go: Core, array: Int, iv: Int) -> Option[(Int, Core)] {
+  go match {
+    Let(item, Prim("Std.Array.item_at", [Local(a), Local(i)]), rest) where a == array && i == iv -> {
+      Some((item, rest))
+    }
+    _ -> None
+  }
+}
+
+## A fold has exactly two carried locals in exact positional order:
+## `inits == [(iv, Num(0)), (acc, init)]`. `Again` args are matched positionally, so a swapped
+## init order such as `[(acc, init), (iv, 0)]` is rejected (C1).
+fn fold_state(inits: List[(Int, Core)], iv: Int) -> Option[(Int, Core)] {
+  inits match {
+    [(a, Num(0)), (b, init)] where a == iv && b != iv -> Some((b, init))
+    _ -> None
+  }
+}
+
+fn is_step_expr(e: Core, iv: Int) -> Bool {
+  e match {
+    Prim("+", [Local(n), Num(1)]) where n == iv -> True
+    _ -> False
+  }
+}
+
+fn is_step(e: Core, label: Int, iv: Int) -> Bool {
+  e match {
+    Again(l, [Prim("+", [Local(n), Num(1)])]) where l == label && n == iv -> True
+    _ -> False
+  }
+}
+
+fn count_local(e: Core, id: Int) -> Int {
+  Core.fold_all(e, from: 0, f: |n, node| {
+    node match {
+      Local(i) where i == id -> n + 1
+      _ -> n
+    }
+  })
+}
+
+## Counts both `Local(id)` reads and `Select(id, ...)` scrutinees.
+fn count_ref(e: Core, id: Int) -> Int {
+  Core.fold_all(e, from: 0, f: |n, node| {
+    node match {
+      Local(i) where i == id -> n + 1
+      Select(i, _) where i == id -> n + 1
+      _ -> n
+    }
+  })
+}
+
+fn reassoc_op(name: String) -> Option[ReductionOp] {
+  name match {
+    "+"           -> Some(WrappingIntAdd)
+    "Int.bit_and" -> Some(BitAnd)
+    "Int.bit_or"  -> Some(BitOr)
+    "Int.bit_xor" -> Some(BitXor)
+    _             -> None
+  }
+}
+
+# ---- M1: structural purity / interrupt-boundary checks ----
+
+fn forbidden_region_node(node: Core) -> Bool {
+  node match {
+    Again(_, _) -> True
+    Raise(_) -> True
+    Rescue(_, _, _) -> True
+    RescueDefect(_, _, _) -> True
+    Apply(_, _, _) -> True
+    CallTrait(_, _, _, _, _, _) -> True
+    _ -> False
+  }
+}
+
+## True only if every `CallFn` in `e` resolves to a program function whose body is Quiet and is
+## itself structurally clean (no back-edges, raises, rescues, Apply, or unverified call). Recursion
+## and unknown/missing callees fail closed.
+fn region_clean(ctx: Context, e: Core, seen: List[String]) -> Bool {
+  Core.all_in(e, |node| {
+    if forbidden_region_node(node) {
+      False
+    } else {
+      node match {
+        CallFn(name, _, _, _) -> callee_clean(ctx, name, seen)
+        _ -> True
+      }
+    }
+  })
+}
+
+fn callee_clean(ctx: Context, name: String, seen: List[String]) -> Bool {
+  if List.any(seen, |s| s == name) {
+    False
+  } else {
+    Table.get(ctx.program.functions, name) match {
+      Some(f) -> {
+        (eff, _) = IrEffect.of_expression(f.body, f, ctx.effects)
+        eff == Quiet && region_clean(ctx, f.body, [name, ..seen])
+      }
+      None -> False
+    }
+  }
+}
+
+fn region_pure(ctx: Context, e: Core) -> Bool {
+  effect_of(ctx, e) == Quiet && region_clean(ctx, e, [])
+}
+
+# ---- M2 / C3: non-allocating pure scalar callback bodies ----
+
+## Exact finite allowlist of non-allocating, non-trapping pure scalar primitives. No `Int.*` /
+## `Float.*` / `UInt*` prefix matching, no string/size/compare helpers, and no `Str`, `Make`,
+## closures, indexes or calls.
+fn scalar_prim(name: String) -> Bool {
+  List.any([
+    "+", "-", "*", "neg", "not",
+    "Int.bit_and", "Int.bit_or", "Int.bit_xor", "Int.bit_not",
+    "Int.shift_left", "Int.shift_right", "Int.shift_right_unsigned",
+    "Float.+", "Float.-", "Float.*", "Float.neg",
+  ], |n| n == name)
+}
+
+## The scalar word types on which `Compare` is a non-allocating word comparison.
+fn scalar_ty(ty: Ty) -> Bool {
+  names = ["Int.Int", "UInt8.UInt8", "Bool.Bool", "Float.Float", "UInt.UInt"]
+  List.any(names, |name| ty == Con(name, []))
+}
+
+fn scalar_ty_option(ty: Option[Ty]) -> Bool {
+  ty match {
+    Some(t) -> scalar_ty(t)
+    None    -> False
+  }
+}
+
+## Locals that may be read by a scalar callback: the induction variable, a proved scalar `acc`,
+## a proved scalar `item` (from `elem_ty`), and `Let`-bound locals whose RHS is itself in the
+## strict scalar allowlist.
+type ScalarScope(iv: Int, acc: Option[Int], item: Option[Int], bounds: List[Int])
+
+fn scalar_local_ok(scope: ScalarScope, id: Int) -> Bool {
+  proved = id == scope.iv || scope.acc == Some(id) || scope.item == Some(id)
+  proved || List.any(scope.bounds, |b| b == id)
+}
+
+## Fail-closed structural check for callback bodies: literals, scalar locals from the scope, pure
+## allowlisted primitives, and pure control-flow structure only. `Str(_)` (heap/SSO), `Num64`
+## (`Int64`/`UInt64` are not in `scalar_ty`), `Make`,
+## allocations (`Std.Array.from_list`, `String.concat`, ...), closures/captures, arbitrary outer
+## `Local(id)`, indexes (`item_at`, `byte_at`), non-scalar `Compare` and arbitrary `CallFn` are
+## rejected.
+fn scalar_expr_ok(scope: ScalarScope, e: Core) -> Bool {
+  e match {
+    Num(_) -> True
+    NumU32(_) -> True
+    FloatVal(_, _) -> True
+    Local(id) -> scalar_local_ok(scope, id)
+    Prim(name, args) -> scalar_prim(name) && List.all(args, |a| scalar_expr_ok(scope, a))
+    Let(n, bound, body) -> {
+      scalar_expr_ok(scope, bound)
+        && scalar_expr_ok(ScalarScope(bounds: [n, ..scope.bounds], ..scope), body)
+    }
+    Seq(first, after) -> scalar_expr_ok(scope, first) && scalar_expr_ok(scope, after)
+    Branch(cond, yes, no) -> {
+      scalar_expr_ok(scope, cond) && scalar_expr_ok(scope, yes) && scalar_expr_ok(scope, no)
+    }
+    Compare(_, ty, left, right) -> {
+      scalar_ty(ty) && scalar_expr_ok(scope, left) && scalar_expr_ok(scope, right)
+    }
+    _ -> False
+  }
+}
+
+## True if the init of a fold is a scalar word that nothing is allocated for: a scalar expression as in
+## a callback, over locals that hold no other kind of value. `binds` are the ones around the loop. The
+## type of a local from further out is the one of the accumulator, which the caller has to prove.
+fn scalar_init_ok(parts: LoopParts, init: Core) -> Bool {
+  others = List.fold(parts.binds, from: [parts.array], f: |others, (n, bound)| {
+    if n == parts.size || is_scalar_over(others, bound) { others } else { [n, ..others] }
+  })
+  is_scalar_over(others, init)
+}
+
+fn is_scalar_over(others: List[Int], e: Core) -> Bool {
+  known = Core.fold_all(e, from: [], f: |known, node| {
+    node match {
+      Local(n) where !List.any(others, |x| x == n) -> [n, ..known]
+      _ -> known
+    }
+  })
+  scalar_expr_ok(ScalarScope(-1, None, None, known), e)
+}
+
+# ---- Same-width 32-bit Int proof (M3 / M4) ----
+
+type WidthEnv(ints: List[Int], floats: List[Int])
+
+## Exact finite allowlist of 32-bit `Int`-returning primitives for the width proof.
+fn int_prim(name: String) -> Bool {
+  List.any([
+    "+", "-", "*", "neg", "/", "%",
+    "Int.bit_and", "Int.bit_or", "Int.bit_xor", "Int.bit_not",
+    "Int.shift_left", "Int.shift_right", "Int.shift_right_unsigned",
+  ], |n| n == name)
+}
+
+## Only a `Num` literal or a `Local` bound to a proven 32-bit `Int` in `env` may be a reassociable
+## `init`: `NumU32`, `Num64`, `FloatVal`, `Str`, and unknown `Local`s are rejected.
+fn is_proved_int_atom(init: Core, env: WidthEnv) -> Bool {
+  init match {
+    Num(_)   -> True
+    Local(n) -> List.any(env.ints, |x| x == n)
+    _        -> False
+  }
+}
+
+fn is_int_expr(ints: List[Int], root: Core) -> Bool {
+  loop go(work: [root]) {
+    work match {
+      [] -> True
+      [e, ..rest] -> e match {
+        Num(_) -> go(rest)
+        Local(n) -> if List.any(ints, |x| x == n) { go(rest) } else { False }
+        Prim(name, args) -> if int_prim(name) { go(List.append(args, rest)) } else { False }
+        _ -> False
+      }
+    }
+  }
+}
+
+## True if a float may be in `e`. A name that is taken for a float by its prefix only keeps a fold in
+## its order, so this one may guess: it never allows anything.
+fn has_float(env: WidthEnv, e: Core) -> Bool {
+  !Core.all_in(e, |node| {
+    node match {
+      FloatVal(_, _) -> False
+      Local(n) -> !List.any(env.floats, |x| x == n)
+      Prim(name, _) -> !String.starts_with(name, "Float.")
+      _ -> True
+    }
+  })
+}
+
+fn widths_of_binds(binds: List[(Int, Core)]) -> WidthEnv {
+  List.fold(binds, from: WidthEnv([], []), f: |env, (id, bound)| {
+    if is_int_expr(env.ints, bound) {
+      WidthEnv([id, ..env.ints], env.floats)
+    } else if has_float(env, bound) {
+      WidthEnv(env.ints, [id, ..env.floats])
+    } else {
+      env
+    }
+  })
+}
+
+## Strict normal form `acc_next = op(acc, g(...))`, allowing pure outer `Let`s that do not mention
+## `acc` and whose bound value is explicitly proven same-width 32-bit `Int`. `g` must not mention
+## `acc`, must itself be Int-proven, and the caller already proved `acc` occurs exactly once.
+fn reassociable_form(e: Core, acc: Int, ints: List[Int]) -> Option[ReductionOp] {
+  e match {
+    Let(n, bound, body) where (
+      n != acc && !Core.mentions(bound, acc) && is_int_expr(ints, bound)
+    ) -> reassociable_form(body, acc, [n, ..ints])
+    Prim(name, [Local(a), right]) where (
+      a == acc && !Core.mentions(right, acc) && int_prim(name) && is_int_expr(ints, right)
+    ) -> reassoc_op(name)
+    _ -> None
+  }
+}
+
+# ---- Candidates ----
+
+type Candidate(
+  kernel: Kernel,
+  shape: Option[ReductionShape],
+  checks: List[ProofCheck],
+)
+
+fn decide(
+  parts: LoopParts,
+  origin: LoopOrigin,
+  ctx: Context,
+  target: Target,
+  expr: Core,
+  ev: KernelEvidence,
+) -> Decision {
+  if match_in_place_map(parts) {
+    in_place_map_decision()
+  } else {
+    candidate_of(parts, origin, ctx, expr, ev) match {
+      None -> Rejected(
+        "not_a_lowered_array_loop",
+        "Keep the loop as it is: only lowered Repeat + Branch(i < size, ...) array loops are classified",
+      )
+      Some(candidate) -> {
+        required = IrFastPath.required_facts(DenseLoopKernel(candidate.kernel), target)
+        missing = List.filter(required, |f| !List.any(candidate.checks, |chk| chk.fact == f && chk.holds))
+        missing match {
+          [] -> Adopted(Classification(candidate.kernel, candidate.shape, candidate.checks))
+          [f, ..] -> {
+            (code, hint) = reason_for(f)
+            Rejected(code, hint)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn candidate_of(
+  parts: LoopParts,
+  origin: LoopOrigin,
+  ctx: Context,
+  expr: Core,
+  ev: KernelEvidence,
+) -> Option[Candidate] {
+  match_map(parts, origin, ctx, expr, ev) match {
+    Some(map_candidate) -> Some(map_candidate)
+    None -> match_fold(parts, origin, ctx, expr, ev) match {
+      Some(fold_candidate) -> Some(fold_candidate)
+      None -> match_scan(parts, origin, ctx, expr, ev)
+    }
+  }
+}
+
+## M6 / M5: the real `KernelOrigin` check, evaluated per candidate kernel. A
+## `VerifiedStdContract(contract)` needs a matching loop kind and all of `std_origin_ok`. A
+## `SourceLoop` has no proof of where it is from, whatever else the evidence has. Anything else fails
+## closed too.
+fn kernel_origin_check(expr: Core, origin: LoopOrigin, kernel: Kernel, ev: KernelEvidence) -> ProofCheck {
+  (ok, detail) = origin match {
+    VerifiedStdContract(contract) -> {
+      expected = contract_for_kernel(kernel)
+      kind_ok = expected match {
+        Some(c) -> c == contract
+        None    -> False
+      }
+      decl = IrContract.declaration(contract)
+      if !kind_ok {
+        (False, "VerifiedStdContract(#{decl}) does not match loop kind #{kernel_code(kernel)}")
+      } else if std_origin_ok(expr, contract, ev) {
+        (True, "verified VerifiedStdContract(#{decl}): the record of this loop in #{ev.fn_name}, an adopted FastPathPlan and a re-proved fact")
+      } else {
+        (False, "VerifiedStdContract(#{decl}) needs the record of this very loop in #{ev.fn_name}, an adopted FastPathPlan and a re-proved VerifiedStdContract fact")
+      }
+    }
+    SourceLoop(region_id) -> (False, "source loop at region #{region_id} has no verified contract that it is from, so v1 never adopts it")
+    Unverified -> (False, "no caller-supplied verified origin: VerifiedStdContract(contract) with the record of the loop, meta and facts is required")
+    ReservedStructuredFor -> (False, "ReservedStructuredFor is never adopted")
+  }
+  ProofCheck(FactKind.KernelOrigin, ok, detail)
+}
+
+fn base_checks(
+  expr: Core,
+  origin: LoopOrigin,
+  kernel: Kernel,
+  ev: KernelEvidence,
+  pure: Bool,
+  no_mem: Bool,
+  pure_detail: String,
+  mem_detail: String,
+) -> List[ProofCheck] {
+  [
+    kernel_origin_check(expr, origin, kernel, ev),
+    ProofCheck(FactKind.PureNoInterruptRegion, pure, pure_detail),
+    ProofCheck(FactKind.AffineTripCount, True, "iv starts at 0, steps iv + 1, guard is iv < Std.Array.size(array)"),
+    ProofCheck(FactKind.InBoundsAccess, True, "item_at(array, iv) and the loop write use 0 <= iv < size(array)"),
+    ProofCheck(FactKind.NoLoopCarriedMemoryDep, no_mem, mem_detail),
+  ]
+}
+
+fn valid_single_init(inits: List[(Int, Core)], iv: Int) -> Bool {
+  inits match {
+    [(a, Num(0))] where a == iv -> True
+    _ -> False
+  }
+}
+
+## Explicit fresh-output proof: `out` is bound exactly once to `$ir.array_fill(0, size)` after the
+## `size` binding, and no other outer binding mentions or aliases `out`.
+fn fresh_out_bind(binds: List[(Int, Core)], out: Int, size: Int, array: Int) -> Bool {
+  if out == array || out == size { False } else {
+    defs = List.filter(binds, |(n, _)| n == out)
+    size_at = List.find_index(binds, |(n, _)| n == size)
+    out_at = List.find_index(binds, |(n, _)| n == out)
+    (size_at, out_at) match {
+      (Some(sa), Some(oa)) where sa < oa -> defs match {
+        [(_, Prim("$ir.array_fill", [Num(0), Local(s)]))] where s == size -> {
+          List.all(binds, |(n, e)| n == out || !Core.mentions(e, out))
+        }
+        _ -> False
+      }
+      _ -> False
+    }
+  }
+}
+
+## C2: the only uses of `out` are the single `$ir.array_put(Local(out), Local(iv), value)` and the
+## final exit `Local(out)`; no init mentions it.
+fn map_out_uses_ok(parts: LoopParts, out: Int) -> Bool {
+  init_clean = List.all(parts.inits, |(_, e)| !Core.mentions(e, out))
+  init_clean && count_ref(parts.go, out) == 1 && count_ref(parts.done, out) == 1
+}
+
+# ---- Kernel.InPlaceMap (unsupported in Phase 1, always downgraded) ----
+
+fn match_in_place_map(parts: LoopParts) -> Bool {
+  if !valid_single_init(parts.inits, parts.iv) {
+    False
+  } else {
+    parts.done match {
+      Local(out) -> {
+        if !in_place_alias_ok(parts, out) {
+          False
+        } else {
+          in_place_body_ok(parts, out)
+        }
+      }
+      _ -> False
+    }
+  }
+}
+
+fn in_place_alias_ok(parts: LoopParts, out: Int) -> Bool {
+  bound_of(parts.binds, out) match {
+    Some(Local(a)) where (
+      a == parts.array && out != parts.array && out != parts.iv && out != parts.size
+    ) -> {
+      defs = List.filter(parts.binds, |(n, _)| n == out)
+      List.length(defs) == 1
+        && List.all(parts.binds, |(n, e)| n == out || !Core.mentions(e, out))
+        && List.all(parts.inits, |(_, e)| !Core.mentions(e, out))
+    }
+    _ -> False
+  }
+}
+
+fn in_place_bindings_ok(parts: LoopParts, item: Int, made: Int, out: Int, value: Core) -> Bool {
+  item != out && item != parts.array && item != parts.size
+  && made != out && made != item && made != parts.iv
+  && !Core.mentions(value, made) && !Core.mentions(value, out)
+}
+
+fn in_place_body_ok(parts: LoopParts, out: Int) -> Bool {
+  match_item_let(parts.go, parts.array, parts.iv) match {
+    Some((item, inner)) -> inner match {
+      Let(made, value, Seq(Prim("$ir.array_put", [Local(o), Local(i), Local(m)]), next)) where (
+        map_step_matches(parts, out, made, o, i, m, next)
+          && in_place_bindings_ok(parts, item, made, out, value)
+      ) -> True
+      _ -> False
+    }
+    None -> False
+  }
+}
+
+# ---- Kernel.IndependentMap ----
+
+fn match_map(
+  parts: LoopParts,
+  origin: LoopOrigin,
+  ctx: Context,
+  expr: Core,
+  ev: KernelEvidence,
+) -> Option[Candidate] {
+  if !valid_single_init(parts.inits, parts.iv) {
+    None
+  } else {
+    parts.done match {
+      Local(out) -> {
+        match_item_let(parts.go, parts.array, parts.iv) match {
+          Some((item, inner)) -> inner match {
+            Let(made, value, Seq(Prim("$ir.array_put", [Local(o), Local(i), Local(m)]), next)) where (
+              map_step_matches(parts, out, made, o, i, m, next)
+                && map_bindings_ok(parts, item, made, out, value)
+            ) -> {
+              build_map(parts, origin, ctx, expr, ev, out, item, value)
+            }
+            _ -> None
+          }
+          None -> None
+        }
+      }
+      _ -> None
+    }
+  }
+}
+
+fn map_step_matches(parts: LoopParts, out: Int, made: Int, o: Int, i: Int, m: Int, next: Core) -> Bool {
+  o == out && i == parts.iv && m == made && is_step(next, parts.label, parts.iv)
+}
+
+fn map_bindings_ok(parts: LoopParts, item: Int, made: Int, out: Int, value: Core) -> Bool {
+  item != out && item != parts.iv && item != parts.array && item != parts.size
+  && made != out && made != parts.iv && made != parts.array && made != parts.size
+  && made != item && !Core.mentions(value, made)
+}
+
+fn build_map(
+  parts: LoopParts,
+  origin: LoopOrigin,
+  ctx: Context,
+  expr: Core,
+  ev: KernelEvidence,
+  out: Int, item: Int, value: Core,
+) -> Option[Candidate] {
+  fresh_bind = fresh_out_bind(parts.binds, out, parts.size, parts.array)
+  fresh_ok = fresh_bind && out != parts.iv && map_out_uses_ok(parts, out)
+  reads_out = Core.mentions(value, out)
+  pure = region_pure(ctx, value)
+  item_ok = if scalar_ty_option(ev.elem_ty) { Some(item) } else { None }
+  scalar_ok = scalar_expr_ok(ScalarScope(parts.iv, None, item_ok, []), value)
+  no_mem = pure && scalar_ok && !reads_out
+  base = base_checks(
+    expr,
+    origin,
+    Kernel.IndependentMap,
+    ev,
+    pure,
+    no_mem,
+    if pure { "callback body is Quiet and has no interrupt, raise, rescue, Apply or back-edge" } else { "callback body has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue" },
+    if !reads_out {
+      if scalar_ok { "writes go only to the fresh output at iv; callback is a non-allocating pure scalar body over the immutable input" } else { "callback has allocation, a non-scalar or captured local, a closure, an index read, or a call" }
+    } else { "callback reads or aliases the output buffer mutated by earlier iterations" },
+  )
+  checks = List.append(base, [
+    ProofCheck(FactKind.FreshOutputAlloc, fresh_ok, "explicit fresh-output proof: out is bound once to $ir.array_fill(0, size(array)), distinct from source/size/iv, and never escapes or aliases"),
+    ProofCheck(FactKind.DisjointBuffers, fresh_ok, "out is a dominating fresh allocation distinct from the source array and has no other uses"),
+    ProofCheck(FactKind.NoLoopCarriedSsaDep, True, "loop state is only (iv, 0), stepped only by iv + 1"),
+  ])
+  Some(Candidate(Kernel.IndependentMap, None, checks))
+}
+
+# ---- Kernel.OrderedFold / Kernel.ReassociableReduction ----
+
+fn match_fold(
+  parts: LoopParts,
+  origin: LoopOrigin,
+  ctx: Context,
+  expr: Core,
+  ev: KernelEvidence,
+) -> Option[Candidate] {
+  fold_state(parts.inits, parts.iv) match {
+    Some((acc, init)) -> {
+      parts.done match {
+        Local(d) where d == acc -> {
+          match_item_let(parts.go, parts.array, parts.iv) match {
+            Some((item, inner)) -> {
+              inner match {
+                Again(l, [step, acc_next]) where l == parts.label && is_step_expr(step, parts.iv) -> {
+                  build_fold(parts, origin, ctx, expr, ev, acc, init, acc_next, item)
+                }
+                _ -> None
+              }
+            }
+            None -> None
+          }
+        }
+        _ -> None
+      }
+    }
+    None -> None
+  }
+}
+
+fn build_fold(
+  parts: LoopParts,
+  origin: LoopOrigin,
+  ctx: Context,
+  expr: Core,
+  ev: KernelEvidence,
+  acc: Int,
+  init: Core,
+  acc_next: Core,
+  item: Int,
+) -> Option[Candidate] {
+  widths = widths_of_binds(parts.binds)
+  pure = region_pure(ctx, acc_next)
+  acc_uses = count_local(acc_next, acc)
+  float_side = ev.acc_ty == Some(FLOAT) || has_float(widths, init) || has_float(widths, acc_next)
+  reassoc = fold_reassociation(parts, ev, init, widths, item, pure, acc_uses, float_side, acc_next, acc)
+  init_ok = !Core.mentions(init, acc) && !Core.mentions(init, parts.iv) && !Core.mentions(init, item)
+  ssa_ok = init_ok && !Core.mentions(parts.done, parts.iv)
+  kind = if float_side { StrictBinary64Ordered } else { CustomOrdered }
+  (acc_ok, scalar_ok, no_mem) = fold_memory(parts, ev, init, acc, item, acc_next, pure)
+  (kernel, shape) = reassoc match {
+    Some(op) -> (
+      Kernel.ReassociableReduction,
+      ReductionShape(Reassociable(op), Some(op), init, acc),
+    )
+    None -> (Kernel.OrderedFold, ReductionShape(kind, None, init, acc))
+  }
+  base = base_checks(
+    expr,
+    origin,
+    kernel,
+    ev,
+    pure,
+    no_mem,
+    if pure { "fold callback body is Quiet and has no interrupt, raise, rescue, Apply or back-edge" } else { "fold callback body has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue" },
+    fold_memory_reason(pure, acc_ok, scalar_ok),
+  )
+  checks = List.append(base, [
+    ProofCheck(
+      FactKind.ReductionShape,
+      True,
+      if Option.is_some(reassoc) {
+        "strict normal form acc_next = op(acc, g(...)) with one allowed wrapping same-width 32-bit Int op; g does not mention acc and is Int-proven; acc used once; acc_ty is Int.Int and init is a proved Int atom (Local/Num); unit(#{op_name(op_of(reassoc))}) starts partial lanes and init applies once"
+      } else {
+        "ordered fold only: strict left-to-right scalar order; never reassociate"
+      },
+    ),
+    ProofCheck(
+      FactKind.NoLoopCarriedSsaDep,
+      ssa_ok,
+      "loop carrier is exactly (iv, 0) and (acc, init) in that positional order; Again args are (iv + 1, acc_next); acc is the single allowed accumulator phi",
+    ),
+  ])
+  Some(Candidate(kernel, Some(shape), checks))
+}
+
+fn fold_reassociation(
+  parts: LoopParts, ev: KernelEvidence, init: Core, widths: WidthEnv, item: Int,
+  pure: Bool, acc_uses: Int, float_side: Bool, acc_next: Core, acc: Int,
+) -> Option[ReductionOp] {
+  # M3: `Num` and `+` do not tell the type, so the accumulator needs a typed proof of its own.
+  int_acc = ev.acc_ty == Some(INT) && is_proved_int_atom(init, widths)
+  ints = if ev.elem_ty == Some(INT) { [parts.iv, item] } else { [parts.iv] }
+  if pure && acc_uses == 1 && !float_side && int_acc {
+    reassociable_form(acc_next, acc, ints)
+  } else {
+    None
+  }
+}
+
+fn fold_memory(
+  parts: LoopParts, ev: KernelEvidence, init: Core, acc: Int, item: Int, acc_next: Core, pure: Bool,
+) -> (Bool, Bool, Bool) {
+  # M2: both the type of the accumulator and the init have to be scalars, also if the callback never
+  # reads the accumulator. An unknown type is no proof, whatever `acc_next` looks like.
+  acc_ok = scalar_ty_option(ev.acc_ty) && scalar_init_ok(parts, init)
+  acc_local = if acc_ok { Some(acc) } else { None }
+  item_local = if scalar_ty_option(ev.elem_ty) { Some(item) } else { None }
+  scalar_ok = scalar_expr_ok(ScalarScope(parts.iv, acc_local, item_local, []), acc_next)
+  no_mem = pure && acc_ok && scalar_ok
+  (acc_ok, scalar_ok, no_mem)
+}
+
+fn fold_memory_reason(pure: Bool, acc_ok: Bool, scalar_ok: Bool) -> String {
+  if pure {
+    if !acc_ok { "the accumulator is not proved to be a non-allocating scalar: both acc_ty and init have to be one" } else if scalar_ok { "fold reads only the immutable input at iv and carries acc as a non-allocating pure scalar value" } else { "fold callback has allocation, a non-scalar or captured local, a closure, an index read, or a call" }
+  } else { "effectful body may read or write memory across iterations" }
+}
+
+fn op_of(o: Option[ReductionOp]) -> ReductionOp {
+  o match {
+    Some(op) -> op
+    None -> WrappingIntAdd
+  }
+}
+
+# ---- Kernel.OrderedScan ----
+
+fn match_scan(
+  parts: LoopParts,
+  origin: LoopOrigin,
+  ctx: Context,
+  expr: Core,
+  ev: KernelEvidence,
+) -> Option[Candidate] {
+  if !valid_single_init(parts.inits, parts.iv) {
+    None
+  } else {
+    parts.done match {
+      Num(0) -> {
+        match_item_let(parts.go, parts.array, parts.iv) match {
+          Some((item, inner)) -> inner match {
+            Branch(pred, Make(shape, [Local(found_at)]), step) where (
+              shape == IrContract.some_shape() && found_at == parts.iv && is_step(step, parts.label, parts.iv)
+                && distinct_scan_item(parts, item)
+            ) -> {
+              scan_candidate(parts, origin, ctx, expr, ev, item, pred)
+            }
+            _ -> None
+          }
+          None -> None
+        }
+      }
+      _ -> None
+    }
+  }
+}
+
+fn distinct_scan_item(parts: LoopParts, item: Int) -> Bool {
+  item != parts.iv && item != parts.array && item != parts.size
+}
+
+fn scan_candidate(
+  parts: LoopParts,
+  origin: LoopOrigin,
+  ctx: Context,
+  expr: Core,
+  ev: KernelEvidence,
+  item: Int,
+  pred: Core,
+) -> Option[Candidate] {
+  pure = region_pure(ctx, pred)
+  item_ok = if scalar_ty_option(ev.elem_ty) { Some(item) } else { None }
+  scalar_ok = scalar_expr_ok(ScalarScope(parts.iv, None, item_ok, []), pred)
+  no_mem = pure && scalar_ok
+  base = base_checks(
+    expr,
+    origin,
+    Kernel.OrderedScan,
+    ev,
+    pure,
+    no_mem,
+    if pure { "predicate is Quiet and has no interrupt, raise, rescue, Apply or back-edge" } else { "predicate has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue" },
+    if pure {
+      if scalar_ok { "predicate reads only immutable inputs as a non-allocating pure scalar body; no loop-carried memory write" } else { "predicate has allocation, a non-scalar or captured local, a closure, an index read, or a call" }
+    } else { "effectful predicate may write memory across iterations" },
+  )
+  checks = List.append(base, [
+    ProofCheck(
+      FactKind.ShortCircuitOrder,
+      True,
+      "Branch(pred, Some(iv), Again(iv + 1)) with IrContract.some_shape(): the first true predicate returns Some(iv) and later elements are never evaluated",
+    ),
+    ProofCheck(
+      FactKind.NoLoopCarriedSsaDep,
+      True,
+      "loop state is only (iv, 0), stepped only by iv + 1; no other carried SSA value",
+    ),
+  ])
+  Some(Candidate(Kernel.OrderedScan, None, checks))
+}
+
+# ---- Reasons ----
+
+## `decide` reports the first missing fact. Four codes cannot come up today, and are here so that a
+## weaker matcher would still give a reason: `trip_count_not_affine`, `access_not_in_bounds` and
+## `short_circuit_order_unproven` hold by the shapes that `parse_loop` and `match_*` accept, and
+## `output_not_disjoint` comes from the same proof as `output_not_fresh`, which is reported first.
+fn reason_for(f: FactKind) -> (String, String) {
+  f match {
+    FactKind.PureNoInterruptRegion -> (
+      "body_has_effects",
+      "Use a pure Quiet callback body with no calls, interrupts, raises or observable effects inside the loop",
+    )
+    FactKind.FreshOutputAlloc -> (
+      "output_not_fresh",
+      "Build the output with a dominating fresh Array allocation; do not alias or reuse an input",
+    )
+    FactKind.DisjointBuffers -> (
+      "output_not_disjoint",
+      "Write only into a fresh output buffer disjoint from every source array",
+    )
+    FactKind.NoLoopCarriedMemoryDep -> (
+      "loop_carried_memory_dep",
+      "Do not read or write loop-mutated memory besides the fresh output element at the induction index",
+    )
+    FactKind.NoLoopCarriedSsaDep -> (
+      "loop_carried_ssa_dep",
+      "Carry only the affine induction variable and, for folds, the single accumulator",
+    )
+    FactKind.ShortCircuitOrder -> (
+      "short_circuit_order_unproven",
+      "Keep the predicate and the first-match return in short-circuit order",
+    )
+    FactKind.AffineTripCount -> (
+      "trip_count_not_affine",
+      "Lower the loop to Repeat with iv from 0, step iv + 1 and guard iv < size(array)",
+    )
+    FactKind.InBoundsAccess -> (
+      "access_not_in_bounds",
+      "Prove item_at(array, iv) and array_put(out, iv, ...) under 0 <= iv < size(array)",
+    )
+    FactKind.KernelOrigin -> (
+      "kernel_origin_unproven",
+      "Use a function of Std.Array whose call the optimizer replaced by this loop: only such a loop has a verified contract",
+    )
+    _ -> ("dense_loop_unproven", "Keep the canonical scalar loop")
+  }
+}
+
+# ---- Tests ----
+
+fn some_shape() -> Shape {
+  IrContract.some_shape()
+}
+
+fn cond_less(iv: Int, size: Int) -> Core {
+  Compare("<", INT, Local(iv), Local(size))
+}
+
+fn step_expr(iv: Int) -> Core {
+  Prim("+", [Local(iv), Num(1)])
+}
+
+## The lowered `Array.map` loop from `IrKernel.map_loop`. Locals: array=0, size=1, out=2, iv=3,
+## item=4, made=5, label=10. `out_expr` is the bound value of the output local 2.
+fn map_loop_with_out(out_expr: Core, value: Core) -> Core {
+  Let(
+    1,
+    Prim("Std.Array.size", [Local(0)]),
+    Let(
+      2,
+      out_expr,
+      Repeat(
+        10,
+        [(3, Num(0))],
+        Branch(
+          cond_less(3, 1),
+          Let(
+            4,
+            Prim("Std.Array.item_at", [Local(0), Local(3)]),
+            Let(
+              5,
+              value,
+              Seq(
+                Prim("$ir.array_put", [Local(2), Local(3), Local(5)]),
+                Again(10, [step_expr(3)]),
+              ),
+            ),
+          ),
+          Local(2),
+        ),
+      ),
+    ),
+  )
+}
+
+fn map_loop(value: Core) -> Core {
+  map_loop_with_out(Prim("$ir.array_fill", [Num(0), Local(1)]), value)
+}
+
+## Same map loop, but an extra outer Let aliases/escapes `out` (local 2) to local 9.
+fn map_loop_escaped(value: Core) -> Core {
+  Let(
+    1,
+    Prim("Std.Array.size", [Local(0)]),
+    Let(
+      2,
+      Prim("$ir.array_fill", [Num(0), Local(1)]),
+      Let(
+        9,
+        Local(2),
+        Repeat(
+          10,
+          [(3, Num(0))],
+          Branch(
+            cond_less(3, 1),
+            Let(
+              4,
+              Prim("Std.Array.item_at", [Local(0), Local(3)]),
+              Let(
+                5,
+                value,
+                Seq(
+                  Prim("$ir.array_put", [Local(2), Local(3), Local(5)]),
+                  Again(10, [step_expr(3)]),
+                ),
+              ),
+            ),
+            Local(2),
+          ),
+        ),
+      ),
+    ),
+  )
+}
+
+## The lowered `Array.fold` loop from `IrKernel.walk` + `step`. Locals: array=0, size=1, iv=3,
+## item=4, acc=6, label=10. `inits` is matched positionally with `Again([iv+1, acc_next])`.
+fn fold_loop_with_inits(inits: List[(Int, Core)], acc_next: Core) -> Core {
+  Let(
+    1,
+    Prim("Std.Array.size", [Local(0)]),
+    Repeat(
+      10,
+      inits,
+      Branch(
+        cond_less(3, 1),
+        Let(
+          4,
+          Prim("Std.Array.item_at", [Local(0), Local(3)]),
+          Again(10, [step_expr(3), acc_next]),
+        ),
+        Local(6),
+      ),
+    ),
+  )
+}
+
+fn fold_loop(init: Core, acc_next: Core) -> Core {
+  fold_loop_with_inits([(3, Num(0)), (6, init)], acc_next)
+}
+
+## The lowered `Array.find_index` loop from `IrKernel.in_place`.
+fn scan_loop_make(found_shape: Shape, found: Core, pred: Core) -> Core {
+  Let(
+    1,
+    Prim("Std.Array.size", [Local(0)]),
+    Repeat(
+      10,
+      [(3, Num(0))],
+      Branch(
+        cond_less(3, 1),
+        Let(
+          4,
+          Prim("Std.Array.item_at", [Local(0), Local(3)]),
+          Branch(pred, Make(found_shape, [found]), Again(10, [step_expr(3)])),
+        ),
+        Num(0),
+      ),
+    ),
+  )
+}
+
+fn scan_loop(pred: Core) -> Core {
+  scan_loop_make(IrContract.some_shape(), Local(3), pred)
+}
+
+## A program whose `Main.f` has the array as its parameter and `body` as its body.
+fn program_of(body: Core, others: List[CoreFn]) -> Program {
+  f = CoreFn("Main.f", [], [0], body, False, Table.empty())
+  fs = List.fold([f, ..others], from: Table.empty(), f: |t, g| Table.insert(t, g.name, g))
+  Program(fs, Table.empty())
+}
+
+## The contract that the loop `e` of these tests is for: a fold carries more than the index.
+fn contract_of(e: Core) -> Contract {
+  is_fold = !Core.all_in(e, |node| node match {
+    Repeat(_, [_, _, ..], _) -> False
+    _                        -> True
+  })
+  if is_fold { ArrayFold } else { ArrayMap }
+}
+
+## `e` as the loop of a call with these types, in a program that also has `others`.
+fn classify_with(e: Core, others: List[CoreFn], elem_ty: Option[Ty], acc_ty: Option[Ty]) -> Decision {
+  c = contract_of(e)
+  call = call_of(c, [elem_ty |> Option.or(Ty.Open(1)), acc_ty |> Option.or(Ty.Open(2))])
+  source = program_of(call, List.append(IrContract.known_bodies(c), others))
+  classify(e, VerifiedStdContract(c), evidence_in(source, record_of(c, 10, elem_ty, acc_ty)), MacOsArm64)
+}
+
+## A loop over an array of `Int`, with an `Int` accumulator.
+fn classify_loop(e: Core) -> Decision {
+  classify_with(e, [], Some(INT), Some(INT))
+}
+
+fn classify_float(e: Core) -> Decision {
+  classify_with(e, [], Some(FLOAT), Some(FLOAT))
+}
+
+## A loop that is in the source program, and that no record is about.
+fn classify_source(e: Core, origin: LoopOrigin) -> Decision {
+  classify(e, origin, source_evidence(program_of(e, []), "Main.f", Some(INT), Some(INT)), MacOsArm64)
+}
+
+fn call_of(c: Contract, type_args: List[Ty]) -> Core {
+  CallFn(IrContract.declaration(c), type_args, [Local(0)], False)
+}
+
+fn plan_for(c: Contract) -> ProgramMeta {
+  ProgramMeta(Table.insert(Table.empty(), "Main.f", [IrMeta.FastPathPlan(c, IrMeta.Adopted)]))
+}
+
+## What the optimizer notes about the loop with this label in `Main.f`.
+fn record_of(c: Contract, label: Int, elem_ty: Option[Ty], acc_ty: Option[Ty]) -> LoopRecord {
+  LoopRecord(False, "Main.f", label, c, elem_ty, acc_ty)
+}
+
+## The evidence that the optimizer has once it took the contract of `record` for the calls in `source`.
+fn evidence_in(source: Program, record: LoopRecord) -> KernelEvidence {
+  meta = plan_for(record.contract)
+  recorded_evidence(source, meta, IrFacts.harvest(source, meta), record)
+}
+
+## The evidence for the loop with the label 10, from a call with these types.
+fn std_evidence(c: Contract, type_args: List[Ty]) -> KernelEvidence {
+  source = program_of(call_of(c, type_args), IrContract.known_bodies(c))
+  evidence_in(source, record_of(c, 10, List.get(type_args, 0), List.get(type_args, 1)))
+}
+
+fn classify_std(e: Core, c: Contract, type_args: List[Ty]) -> Decision {
+  classify(e, VerifiedStdContract(c), std_evidence(c, type_args), MacOsArm64)
+}
+
+fn classify_scan(pred: Core) -> Decision {
+  classify_std(scan_loop(pred), ArrayFindIndex, [INT])
+}
+
+## The loop `e` of these tests with another label.
+fn labelled(e: Core, label: Int) -> Core {
+  (e, _) = Core.rewrite(e, (), enter: |x, st| (x, st), leave: |x, st| {
+    x match {
+      Repeat(10, inits, body) -> (Repeat(label, inits, body), st)
+      Again(10, args)         -> (Again(label, args), st)
+      _                       -> (x, st)
+    }
+  })
+  e
+}
+
+fn adopted_as(d: Decision, k: Kernel) -> Bool {
+  d match {
+    Adopted(c) -> c.kernel == k
+    _ -> False
+  }
+}
+
+fn shape_of(d: Decision) -> Option[ReductionShape] {
+  d match {
+    Adopted(c) -> c.shape
+    _ -> None
+  }
+}
+
+fn rejected_with(d: Decision, code: String) -> Bool {
+  d match {
+    Rejected(why, _) -> why == code
+    _ -> False
+  }
+}
+
+fn downgraded_as(d: Decision, k: Kernel, code: String) -> Bool {
+  d match {
+    Downgraded(kk, why, _) -> kk == k && why == code
+    _ -> False
+  }
+}
+
+fn classification_of(d: Decision) -> Option[Classification] {
+  d match {
+    Adopted(c) -> Some(c)
+    _ -> None
+  }
+}
+
+@test
+fn independent_map_is_adopted_with_exact_facts() {
+  d = classify_loop(map_loop(Prim("+", [Local(4), Num(1)])))
+  d match {
+    Adopted(c) -> {
+      assert c.kernel == Kernel.IndependentMap
+      assert Option.is_none(c.shape)
+      required = IrFastPath.required_facts(DenseLoopKernel(Kernel.IndependentMap), MacOsArm64)
+      assert List.all(required, |f| proven(c, f))
+      assert List.length(c.checks) == List.length(required)
+      assert proven(c, FactKind.FreshOutputAlloc)
+      assert proven(c, FactKind.DisjointBuffers)
+      assert proven(c, FactKind.NoLoopCarriedSsaDep)
+      assert proven(c, FactKind.KernelOrigin)
+    }
+    _ -> panic("expected Kernel.IndependentMap adoption")
+  }
+  # The callback may use the induction variable and the element.
+  indexed = classify_loop(
+    map_loop(Prim("+", [Prim("*", [Local(3), Num(10)]), Local(4)])),
+  )
+  assert adopted_as(indexed, Kernel.IndependentMap)
+  # Explicit caller-supplied VerifiedStdContract origin is accepted.
+  verified = classify_std(map_loop(Prim("+", [Local(4), Num(1)])), ArrayMap, [INT, INT])
+  assert adopted_as(verified, Kernel.IndependentMap)
+  r = decision_remark(Stage2, "Main.map", "Std.Array.map", d)
+  json = IrMeta.remark_to_json(r)
+  assert String.contains(json, "\"stage\":\"Stage2\"")
+  assert String.contains(json, "\"pass\":\"IrDenseKernel\"")
+  assert String.contains(json, "\"kind\":\"FastPathAdopted\"")
+  assert String.contains(json, "\"reason_code\":\"independent_map\"")
+  assert String.contains(json, "\"callee\":\"Std.Array.map\"")
+}
+
+@test
+fn wrapping_int_add_is_reassociable_and_keeps_init() {
+  d = classify_loop(fold_loop(Num(0), Prim("+", [Local(6), Local(4)])))
+  d match {
+    Adopted(c) -> {
+      assert c.kernel == Kernel.ReassociableReduction
+      c.shape match {
+        Some(s) -> {
+          assert s.kind == Reassociable(WrappingIntAdd)
+          assert s.op == Some(WrappingIntAdd)
+          assert s.init == Num(0)
+          assert s.acc_phi == 6
+        }
+        None -> panic("expected ReductionShape")
+      }
+      assert proven(c, FactKind.ReductionShape)
+      assert proven(c, FactKind.NoLoopCarriedSsaDep)
+      assert proven(c, FactKind.NoLoopCarriedMemoryDep)
+    }
+    _ -> panic("expected Kernel.ReassociableReduction adoption")
+  }
+  # The canonical name is `+`. `Int.+` is not in the allowlist, so it is not guessed at.
+  assert rejected_with(
+    classify_loop(fold_loop(Num(0), Prim("Int.+", [Local(6), Local(4)]))),
+    "loop_carried_memory_dep",
+  )
+  # A non-identity init is allowed: init is applied once, never as the lane identity.
+  shifted = classify_loop(fold_loop(Num(7), Prim("+", [Local(6), Local(4)])))
+  shifted match {
+    Adopted(c) -> c.shape match {
+      Some(s) -> {
+        assert s.kind == Reassociable(WrappingIntAdd)
+        assert s.init == Num(7)
+      }
+      None -> panic("expected shape")
+    }
+    _ -> panic("non-identity init must still be reassociable")
+  }
+  # M4: a pure pre-evaluated Local atom init is Int-proven by its outer binding and allowed.
+  local_init = Let(9, Num(0), fold_loop(Local(9), Prim("+", [Local(6), Local(4)])))
+  local_d = classify_loop(local_init)
+  assert adopted_as(local_d, Kernel.ReassociableReduction)
+  shape_of(local_d) match {
+    Some(s) -> {
+      assert s.kind == Reassociable(WrappingIntAdd)
+      assert s.init == Local(9)
+    }
+    None -> panic("expected shape")
+  }
+  # A pure outer Let that does not mention acc can wrap the normal form.
+  wrapped = classify_loop(
+    fold_loop(Num(0), Let(8, Prim("+", [Local(4), Num(1)]), Prim("+", [Local(6), Local(8)]))),
+  )
+  assert adopted_as(wrapped, Kernel.ReassociableReduction)
+}
+
+@test
+fn bitwise_reductions_use_the_allowed_ops_and_units() {
+  cases = [
+    (BitAnd, "Int.bit_and", -1),
+    (BitOr, "Int.bit_or", 0),
+    (BitXor, "Int.bit_xor", 0),
+  ]
+  List.each(cases, |(op, name, unit_value)| {
+    d = classify_loop(fold_loop(Num(unit_value), Prim(name, [Local(6), Local(4)])))
+    d match {
+      Adopted(c) -> {
+        assert c.kernel == Kernel.ReassociableReduction
+        c.shape match {
+          Some(s) -> {
+            assert s.kind == Reassociable(op)
+            assert s.op == Some(op)
+            assert s.init == Num(unit_value)
+            assert s.acc_phi == 6
+          }
+          None -> panic("expected bitwise ReductionShape")
+        }
+        assert proven(c, FactKind.ReductionShape)
+      }
+      _ -> panic("expected bitwise reduction adoption")
+    }
+    assert unit(op) == unit_value
+  })
+  assert unit(WrappingIntAdd) == 0 && unit(BitAnd) == -1 && unit(BitOr) == 0 && unit(BitXor) == 0
+  assert op_name(BitAnd) == "BitAnd" && op_name(WrappingIntAdd) == "WrappingIntAdd"
+  # Non-identity init is fine: partial lanes start at ~0, then init applies once.
+  keep = classify_loop(fold_loop(Num(240), Prim("Int.bit_and", [Local(6), Local(4)])))
+  keep match {
+    Adopted(c) -> c.shape match {
+      Some(s) -> {
+        assert s.kind == Reassociable(BitAnd)
+        assert s.init == Num(240)
+      }
+      None -> panic("expected shape")
+    }
+    _ -> panic("expected bitand adoption")
+  }
+}
+
+@test
+fn float_folds_stay_strict_binary64_ordered() {
+  add = classify_float(fold_loop(FloatVal(0, 0), Prim("Float.+", [Local(6), Local(4)])))
+  add match {
+    Adopted(c) -> {
+      assert c.kernel == Kernel.OrderedFold
+      c.shape match {
+        Some(s) -> {
+          assert s.kind == StrictBinary64Ordered
+          assert Option.is_none(s.op)
+          assert s.acc_phi == 6
+        }
+        None -> panic("expected ordered shape")
+      }
+      assert proven(c, FactKind.ReductionShape)
+    }
+    _ -> panic("Float.+ must be demoted to Kernel.OrderedFold")
+  }
+  mul = classify_float(fold_loop(FloatVal(0, 0), Prim("Float.*", [Local(6), Local(4)])))
+  mul match {
+    Adopted(c) -> {
+      assert c.kernel == Kernel.OrderedFold
+      c.shape match {
+        Some(s) -> assert s.kind == StrictBinary64Ordered
+        None -> panic("expected ordered shape")
+      }
+    }
+    _ -> panic("Float.* must be demoted to Kernel.OrderedFold")
+  }
+  minus = classify_float(fold_loop(FloatVal(0, 0), Prim("Float.-", [Local(6), Local(4)])))
+  minus match {
+    Adopted(c) -> c.shape match {
+      Some(s) -> assert s.kind == StrictBinary64Ordered
+      None -> panic("expected shape")
+    }
+    _ -> panic("Float.- must be Kernel.OrderedFold")
+  }
+  check_unqualified_float_folds()
+  r = decision_remark(Stage2, "Main.float_fold", "Std.Array.fold", mul)
+  json = IrMeta.remark_to_json(r)
+  assert String.contains(json, "\"reason_code\":\"ordered_fold\"")
+  assert String.contains(json, "strict left-to-right")
+}
+
+fn check_unqualified_float_folds() -> () {
+  # M3: a FloatVal init with an unqualified `+` MUST NOT be ReassociableReduction.
+  plus = classify_loop(fold_loop(FloatVal(0, 0), Prim("+", [Local(6), Local(4)])))
+  plus match {
+    Adopted(c) -> {
+      assert c.kernel == Kernel.OrderedFold
+      c.shape match {
+        Some(s) -> {
+          assert s.kind == StrictBinary64Ordered
+          assert Option.is_none(s.op)
+        }
+        None -> panic("expected strict ordered shape")
+      }
+    }
+    _ -> panic("FloatVal init with Prim(+) must stay OrderedFold(StrictBinary64Ordered)")
+  }
+  # M3: a Float local init bound outside the loop is recognized via the width environment.
+  float_local = Let(9, FloatVal(0, 0), fold_loop(Local(9), Prim("+", [Local(6), Local(4)])))
+  float_local_d = classify_loop(float_local)
+  float_local_d match {
+    Adopted(c) -> {
+      assert c.kernel == Kernel.OrderedFold
+      c.shape match {
+        Some(s) -> assert s.kind == StrictBinary64Ordered
+        None -> panic("expected strict ordered shape")
+      }
+    }
+    _ -> panic("float Local init must stay OrderedFold(StrictBinary64Ordered)")
+  }
+}
+
+@test
+fn int_multiply_custom_ops_and_acc_dependent_g_demote_to_ordered_fold() {
+  mul = classify_loop(fold_loop(Num(1), Prim("*", [Local(6), Local(4)])))
+  assert adopted_as(mul, Kernel.OrderedFold)
+  shape_of(mul) match {
+    Some(s) -> {
+      assert s.kind == CustomOrdered
+      assert Option.is_none(s.op)
+    }
+    None -> panic("expected shape")
+  }
+  assert adopted_as(classify_loop(fold_loop(Num(0), Prim("-", [Local(6), Local(4)]))), Kernel.OrderedFold)
+  # g mentions acc (acc used twice): not reassociable.
+  dependent = classify_loop(
+    fold_loop(Num(0), Prim("+", [Local(6), Prim("*", [Local(6), Local(4)])])),
+  )
+  assert adopted_as(dependent, Kernel.OrderedFold)
+  shape_of(dependent) match {
+    Some(s) -> assert s.kind == CustomOrdered
+    None -> panic("expected shape")
+  }
+  # acc on the right is not the strict normal form.
+  right = classify_loop(fold_loop(Num(0), Prim("+", [Local(4), Local(6)])))
+  assert adopted_as(right, Kernel.OrderedFold)
+  shape_of(right) match {
+    Some(s) -> assert s.kind == CustomOrdered
+    None -> panic("expected shape")
+  }
+  # Mixed top-level ops: (acc + x) ^ 1 is not `op(acc, g)`.
+  mixed = classify_loop(
+    fold_loop(Num(0), Prim("Int.bit_xor", [Prim("+", [Local(6), Local(4)]), Num(1)])),
+  )
+  assert adopted_as(mixed, Kernel.OrderedFold)
+  shape_of(mixed) match {
+    Some(s) -> assert s.kind == CustomOrdered
+    None -> panic("expected shape")
+  }
+  # A pure element-wise transform g may contain other pure operations; the top-level op is single.
+  elementwise = classify_loop(
+    fold_loop(Num(0), Prim("+", [Local(6), Prim("Int.bit_or", [Local(4), Num(3)])])),
+  )
+  assert adopted_as(elementwise, Kernel.ReassociableReduction)
+  # M4: a non-atom init (e.g. Prim("+", [1, 2])) demotes to OrderedFold.
+  non_atom = classify_loop(
+    fold_loop(Prim("+", [Num(1), Num(2)]), Prim("+", [Local(6), Local(4)])),
+  )
+  assert adopted_as(non_atom, Kernel.OrderedFold)
+  shape_of(non_atom) match {
+    Some(s) -> {
+      assert s.kind == CustomOrdered
+      assert Option.is_none(s.op)
+    }
+    None -> panic("expected shape")
+  }
+  # M4: a call as init is no proved scalar, so not even its order is adopted.
+  loud_init = classify_loop(
+    fold_loop(
+      Let(9, CallFn("Main.say", [], [], False), Local(9)),
+      Prim("+", [Local(6), Local(4)]),
+    ),
+  )
+  assert rejected_with(loud_init, "loop_carried_memory_dep")
+  # Ordered fold remark names strict scalar order.
+  r = decision_remark(Stage2, "Main.int_mul", "Std.Array.fold", mul)
+  json = IrMeta.remark_to_json(r)
+  assert String.contains(json, "\"reason_code\":\"ordered_fold\"")
+  assert String.contains(json, "scalar")
+}
+
+@test
+fn side_effecting_bodies_are_rejected_but_pure_calls_are_quiet() {
+  call = CallFn("Main.say", [], [Local(4)], False)
+  m = classify_loop(map_loop(Let(8, call, Local(4))))
+  assert rejected_with(m, "body_has_effects")
+  f = classify_loop(fold_loop(Num(0), Let(8, call, Prim("+", [Local(6), Local(4)]))))
+  assert rejected_with(f, "body_has_effects")
+  s = classify_scan(Let(8, call, Compare("==", INT, Local(4), Num(2))))
+  assert rejected_with(s, "body_has_effects")
+  # A verified Quiet helper call passes PureNoInterruptRegion but M2 rejects arbitrary CallFn
+  # in the memory-dependency proof; without the definition it is Loud.
+  inc = CoreFn("Main.inc", [], [4], Prim("+", [Local(4), Num(1)]), False, Table.empty())
+  pure_call = CallFn("Main.inc", [], [Local(4)], False)
+  ok = classify_with(map_loop(pure_call), [inc], Some(INT), None)
+  assert rejected_with(ok, "loop_carried_memory_dep")
+  unknown = classify_loop(map_loop(pure_call))
+  assert rejected_with(unknown, "body_has_effects")
+}
+
+@test
+fn reading_or_reusing_the_output_is_rejected() {
+  read_out = classify_loop(map_loop(Prim("+", [Local(2), Local(4)])))
+  assert rejected_with(read_out, "loop_carried_memory_dep")
+  # M7: output aliases the input array directly: recognized as InPlaceMap and downgraded.
+  in_place = map_loop_with_out(Local(0), Prim("+", [Local(4), Num(1)]))
+  assert downgraded_as(
+    classify_loop(in_place),
+    Kernel.InPlaceMap,
+    "in_place_map_unsupported_phase1",
+  )
+  # Minor: output bound to another non-fresh local is output_not_fresh, not access_not_in_bounds.
+  aliased_other = map_loop_with_out(Local(9), Prim("+", [Local(4), Num(1)]))
+  assert rejected_with(classify_loop(aliased_other), "output_not_fresh")
+  # C2: an outer alias/escape of `out` invalidates the fresh-output proof.
+  escaped = map_loop_escaped(Prim("+", [Local(4), Num(1)]))
+  assert rejected_with(classify_loop(escaped), "output_not_fresh")
+  # C2: `Let(alias, Local(out), ...)` inside the loop body is rejected (not adopted).
+  alias_inside = Let(
+    1,
+    Prim("Std.Array.size", [Local(0)]),
+    Let(
+      2,
+      Prim("$ir.array_fill", [Num(0), Local(1)]),
+      Repeat(
+        10,
+        [(3, Num(0))],
+        Branch(
+          cond_less(3, 1),
+          Let(
+            4,
+            Prim("Std.Array.item_at", [Local(0), Local(3)]),
+            Let(
+              9,
+              Local(2),
+              Let(
+                5,
+                Prim("+", [Local(4), Num(1)]),
+                Seq(
+                  Prim("$ir.array_put", [Local(2), Local(3), Local(5)]),
+                  Again(10, [step_expr(3)]),
+                ),
+              ),
+            ),
+          ),
+          Local(2),
+        ),
+      ),
+    ),
+  )
+  assert rejected_with(classify_loop(alias_inside), "not_a_lowered_array_loop")
+}
+
+@test
+fn callback_extra_indexing_is_rejected() {
+  # C31: an extra proved-looking item_at(Local(array), Local(iv)) inside the callback body.
+  extra_same = classify_loop(
+    map_loop(Let(8, Prim("Std.Array.item_at", [Local(0), Local(3)]), Prim("+", [Local(4), Local(8)]))),
+  )
+  assert rejected_with(extra_same, "loop_carried_memory_dep")
+  # C3: fail closed on an unproved item_at(other, iv).
+  extra_other = classify_loop(
+    map_loop(Let(8, Prim("Std.Array.item_at", [Local(7), Local(3)]), Prim("+", [Local(4), Local(8)]))),
+  )
+  assert rejected_with(extra_other, "loop_carried_memory_dep")
+  # C3: extra Std.Bytes.byte_at in a callback body.
+  extra_bytes = classify_loop(
+    map_loop(Let(8, Prim("Std.Bytes.byte_at", [Local(0), Local(3)]), Prim("+", [Local(4), Local(8)]))),
+  )
+  assert rejected_with(extra_bytes, "loop_carried_memory_dep")
+  # C3 in a fold body too.
+  fold_extra = classify_loop(
+    fold_loop(
+      Num(0),
+      Let(8, Prim("Std.Array.item_at", [Local(0), Local(3)]), Prim("+", [Local(6), Local(8)])),
+    ),
+  )
+  assert rejected_with(fold_extra, "loop_carried_memory_dep")
+}
+
+@test
+fn interrupt_boundaries_and_unverified_calls_in_callback_are_rejected() {
+  again = classify_loop(map_loop(Let(8, Again(99, [Num(0)]), Local(4))))
+  assert rejected_with(again, "body_has_effects")
+  raised = classify_loop(map_loop(Raise(Num(0))))
+  assert rejected_with(raised, "body_has_effects")
+  rescued = classify_loop(map_loop(Rescue(Local(4), 8, [])))
+  assert rejected_with(rescued, "body_has_effects")
+  defect = classify_loop(map_loop(RescueDefect(Local(4), 8, Num(0))))
+  assert rejected_with(defect, "body_has_effects")
+  applied = classify_loop(map_loop(Apply(Local(4), [Local(4)], False)))
+  assert rejected_with(applied, "body_has_effects")
+  missing = classify_loop(map_loop(CallFn("Main.missing", [], [Local(4)], False)))
+  assert rejected_with(missing, "body_has_effects")
+  # M1: a Quiet callee whose body contains an outer-label back-edge is unverified -> fail closed.
+  bad = CoreFn("Main.bad", [], [4], Again(99, [Local(4)]), False, Table.empty())
+  unverified = classify_with(map_loop(CallFn("Main.bad", [], [Local(4)], False)), [bad], Some(INT), None)
+  assert rejected_with(unverified, "body_has_effects")
+  # M1 in fold and scan callback bodies.
+  fold_again = classify_loop(
+    fold_loop(Num(0), Let(8, Again(99, [Num(0)]), Prim("+", [Local(6), Local(4)]))),
+  )
+  assert rejected_with(fold_again, "body_has_effects")
+  scan_raise = classify_scan(Let(8, Raise(Num(0)), Compare("==", INT, Local(4), Num(2))))
+  assert rejected_with(scan_raise, "body_has_effects")
+  trait_call = CallTrait("Show", "show", INT, [], [Local(4)], False)
+  assert rejected_with(classify_loop(map_loop(trait_call)), "body_has_effects")
+  assert rejected_with(
+    classify_loop(fold_loop(Num(0), Prim("+", [Local(6), trait_call]))),
+    "body_has_effects",
+  )
+  # A function that calls itself, directly or through another one.
+  calls = |name| CallFn(name, [], [Local(4)], False)
+  itself = CoreFn("Main.again", [], [4], calls("Main.again"), False, Table.empty())
+  assert rejected_with(
+    classify_with(map_loop(calls("Main.again")), [itself], Some(INT), None),
+    "body_has_effects",
+  )
+  ping = CoreFn("Main.ping", [], [4], calls("Main.pong"), False, Table.empty())
+  pong = CoreFn("Main.pong", [], [4], calls("Main.ping"), False, Table.empty())
+  assert rejected_with(
+    classify_with(map_loop(calls("Main.ping")), [ping, pong], Some(INT), None),
+    "body_has_effects",
+  )
+}
+
+@test
+fn non_scalar_allocating_and_call_callback_bodies_are_rejected() {
+  # Native concat can stop. Quiet allocations still fail the memory proof.
+  from_list = classify_loop(map_loop(Prim("Std.Array.from_list", [Local(4)])))
+  assert rejected_with(from_list, "loop_carried_memory_dep")
+  concat = classify_loop(map_loop(Prim("String.concat", [Local(4)])))
+  assert rejected_with(concat, "body_has_effects")
+  closure = classify_loop(
+    map_loop(Closure(20, [21], Prim("+", [Local(21), Num(1)]), False)),
+  )
+  assert rejected_with(closure, "loop_carried_memory_dep")
+  fold_alloc = classify_loop(
+    fold_loop(
+      Num(0),
+      Let(8, Prim("Std.Array.from_list", [Local(4)]), Prim("+", [Local(6), Local(4)])),
+    ),
+  )
+  assert rejected_with(fold_alloc, "loop_carried_memory_dep")
+  scan_concat = classify_scan(Compare("==", INT, Prim("String.concat", [Local(4)]), Num(2)))
+  assert rejected_with(scan_concat, "body_has_effects")
+}
+
+fn refused_as_scalar(value: Core) {
+  assert rejected_with(classify_loop(map_loop(value)), "loop_carried_memory_dep")
+}
+
+@test
+fn only_the_finite_scalar_allowlist_is_free_of_memory() {
+  refused_as_scalar(Make(some_shape(), [Local(4)]))
+  refused_as_scalar(Str("a long text that does not fit in a word"))
+  refused_as_scalar(Str(""))
+  refused_as_scalar(Num64(0, 1, False))
+  refused_as_scalar(FnValue("Main.f", []))
+  # A local from outside may be a closure or an array.
+  refused_as_scalar(Local(9))
+  refused_as_scalar(Local(0))
+  refused_as_scalar(Let(8, Local(9), Local(8)))
+  refused_as_scalar(Let(8, Str("x"), Num(1)))
+  refused_as_scalar(Compare("==", INT, Local(4), Local(9)))
+  refused_as_scalar(Compare("==", Con("String.String", []), Local(4), Local(4)))
+  # The prefix of a name proves nothing.
+  refused_as_scalar(Prim("Float.to_bits", [Local(4)]))
+  refused_as_scalar(Prim("Int64.from_int", [Local(4)]))
+  assert !scalar_prim("Int.unheard_of") && !scalar_prim("Int.+")
+  # An unknown const or operation does not even get here.
+  List.each([Global("Main.table", []), Prim("Int.unheard_of", [Local(4)])], |value| {
+    assert rejected_with(classify_loop(map_loop(value)), "body_has_effects")
+  })
+  assert !scalar_prim("Int.to_string") && !scalar_prim("Float.from_int") && !scalar_prim("")
+  fold_capture = fold_loop(Num(0), Prim("+", [Local(6), Local(9)]))
+  assert rejected_with(classify_loop(fold_capture), "loop_carried_memory_dep")
+  assert rejected_with(
+    classify_loop(fold_loop(Num(0), Str("x"))),
+    "loop_carried_memory_dep",
+  )
+  assert rejected_with(classify_scan(Local(9)), "loop_carried_memory_dep")
+  # An element without a scalar type is not read, but the index and what is made of it are.
+  string = Con("String.String", [])
+  List.each([None, Some(string), Some(Con("Std.Array.Array", [INT]))], |elem_ty| {
+    d = classify_with(map_loop(Local(4)), [], elem_ty, None)
+    assert rejected_with(d, "loop_carried_memory_dep")
+    assert adopted_as(classify_with(map_loop(Local(3)), [], elem_ty, None), Kernel.IndependentMap)
+  })
+  scalars = [INT, FLOAT, Con("UInt8.UInt8", []), Con("Bool.Bool", []), Con("UInt.UInt", [])]
+  List.each(scalars, |ty| {
+    value = Let(8, Compare("<", ty, Local(4), Local(4)), Branch(Local(8), Local(4), Local(4)))
+    assert adopted_as(classify_with(map_loop(value), [], Some(ty), None), Kernel.IndependentMap)
+  })
+  # An accumulator that is no scalar.
+  kept = classify_with(fold_loop(Num(0), Local(6)), [], Some(INT), Some(string))
+  assert rejected_with(kept, "loop_carried_memory_dep")
+  unknown = classify_with(fold_loop(Num(0), Local(6)), [], Some(INT), None)
+  assert rejected_with(unknown, "loop_carried_memory_dep")
+}
+
+fn is_custom_fold(d: Decision) -> Bool {
+  adopted_as(d, Kernel.OrderedFold) && Option.map(shape_of(d), |s| s.kind) == Some(CustomOrdered)
+}
+
+@test
+fn a_reduction_needs_a_proof_that_its_accumulator_is_int() {
+  sum = Prim("+", [Local(6), Local(4)])
+  # With every type claimed to be `Int`, the init itself has to be one.
+  assert is_custom_fold(classify_loop(Let(9, NumU32(1), fold_loop(Local(9), sum))))
+  assert is_custom_fold(classify_loop(fold_loop(Local(9), sum)))
+  assert is_custom_fold(classify_loop(fold_loop(NumU32(1), sum)))
+  # An init that looks like `Int` proves nothing without the type of the accumulator.
+  List.each([Some(Con("UInt.UInt", [])), Some(Con("UInt8.UInt8", []))], |acc_ty| {
+    assert is_custom_fold(classify_with(fold_loop(Num(0), sum), [], Some(INT), acc_ty))
+  })
+  # An element that is not known to be `Int` cannot be added in lanes.
+  other = classify_with(fold_loop(Num(0), sum), [], Some(Con("UInt.UInt", [])), Some(INT))
+  assert is_custom_fold(other)
+  indexes = fold_loop(Num(0), Prim("+", [Local(6), Local(3)]))
+  assert adopted_as(classify_with(indexes, [], None, Some(INT)), Kernel.ReassociableReduction)
+  # A float accumulator keeps its order, whatever the init looks like.
+  floats = classify_with(fold_loop(Local(9), Local(4)), [], Some(FLOAT), Some(FLOAT))
+  assert Option.map(shape_of(floats), |s| s.kind) == Some(StrictBinary64Ordered)
+  # The types come from the call in the source program.
+  assert adopted_as(classify_std(fold_loop(Num(0), sum), ArrayFold, [INT, INT]), Kernel.ReassociableReduction)
+  assert is_custom_fold(classify_std(fold_loop(Num(0), sum), ArrayFold, [INT, Con("UInt.UInt", [])]))
+  # The init may not read what the loop itself makes.
+  assert rejected_with(classify_loop(fold_loop(Local(6), sum)), "loop_carried_ssa_dep")
+}
+
+@test
+fn loops_of_one_function_are_checked_against_their_own_calls() {
+  uint = Con("UInt.UInt", [])
+  # A fold of `Int` and one of `Float` in the same function, as in `Main.main` of the E2E program.
+  calls = Seq(call_of(ArrayFold, [INT, INT]), call_of(ArrayFold, [FLOAT, FLOAT]))
+  source = program_of(calls, IrContract.known_bodies(ArrayFold))
+  ints = record_of(ArrayFold, 10, Some(INT), Some(INT))
+  floats = record_of(ArrayFold, 20, Some(FLOAT), Some(FLOAT))
+  int_loop = fold_loop(Num(9), Prim("+", [Local(6), Local(4)]))
+  float_loop = labelled(fold_loop(FloatVal(0, 0), Prim("Float.+", [Local(6), Local(4)])), 20)
+  check = |e, record| classify(e, VerifiedStdContract(ArrayFold), evidence_in(source, record), MacOsArm64)
+  sum = check(int_loop, ints)
+  assert adopted_as(sum, Kernel.ReassociableReduction)
+  assert Option.map(shape_of(sum), |s| s.kind) == Some(Reassociable(WrappingIntAdd))
+  ordered = check(float_loop, floats)
+  assert adopted_as(ordered, Kernel.OrderedFold)
+  assert Option.map(shape_of(ordered), |s| s.kind) == Some(StrictBinary64Ordered)
+  # The record of one is no proof for the other one.
+  assert rejected_with(check(int_loop, floats), "kernel_origin_unproven")
+  assert rejected_with(check(float_loop, ints), "kernel_origin_unproven")
+  # Both types have to be from the same call.
+  List.each([(FLOAT, INT), (INT, FLOAT), (INT, uint), (uint, uint)], |(elem, acc)| {
+    mixed = record_of(ArrayFold, 10, Some(elem), Some(acc))
+    assert rejected_with(check(int_loop, mixed), "kernel_origin_unproven")
+  })
+  # The evidence may not claim what the record does not say.
+  claimed = KernelEvidence(elem_ty: Some(INT), acc_ty: Some(INT), ..evidence_in(source, floats))
+  assert rejected_with(
+    classify(float_loop, VerifiedStdContract(ArrayFold), claimed, MacOsArm64),
+    "kernel_origin_unproven",
+  )
+  # A call that the inference found the types of.
+  open = CoreFn("Main.f", [], [0], call_of(ArrayFold, [Ty.Open(1), INT]), False, Table.set(Table.empty(), 1, INT))
+  fs = List.fold([open, ..IrContract.known_bodies(ArrayFold)], from: Table.empty(), f: |t, g| Table.insert(t, g.name, g))
+  resolved = evidence_in(Program(fs, Table.empty()), ints)
+  assert adopted_as(
+    classify(int_loop, VerifiedStdContract(ArrayFold), resolved, MacOsArm64),
+    Kernel.ReassociableReduction,
+  )
+}
+
+@test
+fn a_contract_call_proves_nothing_about_another_loop() {
+  # `Main.f` has a call of `Array.find_index`, and a loop of its own that gives `OtherNone` or
+  # `OtherSome(Int)`, whose shape is the one of `Option`.
+  pred = Compare("==", INT, Local(4), Num(2))
+  taken = scan_loop(pred)
+  others = [
+    (taken, ArrayFindIndex, Kernel.OrderedScan),
+    (map_loop(Prim("+", [Local(4), Num(1)])), ArrayMap, Kernel.IndependentMap),
+    (fold_loop(Num(0), Prim("+", [Local(6), Local(4)])), ArrayFold, Kernel.ReassociableReduction),
+  ]
+  List.each(others, |(e, c, kernel)| {
+    custom = labelled(e, 20)
+    source = program_of(Seq(call_of(c, [INT, INT]), custom), IrContract.known_bodies(c))
+    own = record_of(c, 10, Some(INT), Some(INT))
+    ev = evidence_in(source, own)
+    origin = VerifiedStdContract(c)
+    assert adopted_as(classify(e, origin, ev, MacOsArm64), kernel)
+    assert rejected_with(classify(custom, origin, ev, MacOsArm64), "kernel_origin_unproven")
+    assert rejected_with(classify(custom, SourceLoop(20), ev, MacOsArm64), "kernel_origin_unproven")
+    # Even a record with its label is wrong: the loop is in the source, so no call became it.
+    forged = evidence_in(source, LoopRecord(label: 20, ..own))
+    assert rejected_with(classify(custom, origin, forged, MacOsArm64), "kernel_origin_unproven")
+  })
+}
+
+@test
+fn a_lowered_library_loop_is_no_source_loop() {
+  loops = [
+    (map_loop(Prim("+", [Local(4), Num(1)])), ArrayMap),
+    (fold_loop(Num(0), Prim("+", [Local(6), Local(4)])), ArrayFold),
+    (scan_loop(Compare("==", INT, Local(4), Num(2))), ArrayFindIndex),
+  ]
+  List.each(loops, |(e, c)| {
+    # The program after the lowering has the loop, but no plans and facts come with it.
+    List.each([SourceLoop(0), SourceLoop(10), VerifiedStdContract(c)], |origin| {
+      assert rejected_with(classify_source(e, origin), "kernel_origin_unproven")
+    })
+    # With all the evidence for the contract, it is still not what the origin says.
+    ev = std_evidence(c, [INT, INT])
+    assert Option.is_some(classification_of(classify(e, VerifiedStdContract(c), ev, MacOsArm64)))
+    assert rejected_with(classify(e, SourceLoop(10), ev, MacOsArm64), "kernel_origin_unproven")
+  })
+}
+
+@test
+fn an_accumulator_that_is_no_scalar_is_rejected() {
+  refused = |init, next, acc_ty| {
+    d = classify_with(fold_loop(init, next), [], Some(INT), acc_ty)
+    assert rejected_with(d, "loop_carried_memory_dep")
+  }
+  sum = Prim("+", [Local(6), Local(4)])
+  option = Con("Option.Option", [INT])
+  made = Make(IrContract.some_shape(), [Num(1)])
+  # An unknown type stays unknown: `+` does not make a scalar of the init.
+  refused(Str("heap object"), sum, None)
+  refused(Num(0), sum, None)
+  # The callback never reads the accumulator, and an empty array gives the init.
+  refused(made, Num(0), Some(option))
+  refused(made, Num(0), None)
+  # Each of the two has to be a scalar on its own.
+  refused(Num(0), Num(0), Some(option))
+  refused(Num(0), Num(0), Some(Con("Int64.Int64", [])))
+  heap = [
+    made, Str("heap object"), Num64(0, 1, False), FnValue("Main.f", []), Closure(20, [21], Local(21), False),
+    Prim("Std.Array.from_list", [Num(0)]), Global("Main.n", []), Local(0), Branch(Num(1), Num(0), made),
+    CallFn("Main.say", [], [], False),
+  ]
+  List.each(heap, |init| {
+    refused(init, Num(0), Some(INT))
+    refused(init, sum, Some(INT))
+    if init != Local(0) {
+      # The same through locals around the loop.
+      bound = Let(8, init, Let(9, Local(8), fold_loop(Local(9), Num(0))))
+      assert rejected_with(classify_loop(bound), "loop_carried_memory_dep")
+    }
+  })
+  # The type of a local from further out is the one of the accumulator.
+  assert adopted_as(classify_loop(fold_loop(Local(9), sum)), Kernel.OrderedFold)
+  assert adopted_as(classify_loop(Let(9, Num(3), fold_loop(Local(9), sum))), Kernel.ReassociableReduction)
+}
+
+@test
+fn kernel_origin_is_checked_against_the_program_the_plans_and_the_facts() {
+  unproven = |e, origin, ev| rejected_with(classify(e, origin, ev, MacOsArm64), "kernel_origin_unproven")
+  map_expr = map_loop(Prim("+", [Local(4), Num(1)]))
+  sum = fold_loop(Num(0), Prim("+", [Local(6), Local(4)]))
+  scan = scan_loop(Compare("==", INT, Local(4), Num(2)))
+  blank = KernelEvidence(elem_ty: Some(INT), acc_ty: Some(INT), ..empty_evidence())
+  # Nothing to check against: no id and no contract is enough.
+  List.each([map_expr, sum, scan], |e| {
+    List.each([SourceLoop(0), SourceLoop(1), SourceLoop(12345), SourceLoop(-1), Unverified], |origin| {
+      assert unproven(e, origin, blank)
+    })
+    List.each([ArrayMap, ArrayFold, ArrayFindIndex], |c| {
+      assert unproven(e, VerifiedStdContract(c), blank)
+    })
+  })
+  # A source loop is never adopted, though it is in the function.
+  here = source_evidence(program_of(Let(7, map_expr, Local(7)), []), "Main.f", Some(INT), None)
+  List.each([SourceLoop(3), SourceLoop(10), SourceLoop(-1), Unverified, VerifiedStdContract(ArrayMap)], |origin| {
+    assert unproven(map_expr, origin, here)
+  })
+  # A contract needs its plan, its fact, its call and the body that it is about.
+  taken = [
+    (map_expr, ArrayMap, Kernel.IndependentMap),
+    (sum, ArrayFold, Kernel.ReassociableReduction),
+    (fold_loop(Num(0), Prim("-", [Local(6), Local(4)])), ArrayFold, Kernel.OrderedFold),
+    (scan, ArrayFindIndex, Kernel.OrderedScan),
+  ]
+  List.each(taken, |(e, c, kernel)| {
+    ev = std_evidence(c, [INT, INT])
+    origin = VerifiedStdContract(c)
+    assert adopted_as(classify(e, origin, ev, MacOsArm64), kernel)
+    assert unproven(e, origin, KernelEvidence(meta: IrMeta.empty_program_meta(), ..ev))
+    assert unproven(e, origin, KernelEvidence(facts: IrFacts.empty(), ..ev))
+    assert unproven(e, origin, KernelEvidence(facts: IrFacts.invalidate(ev.facts, IrContract.declaration(c)), ..ev))
+    assert unproven(e, origin, KernelEvidence(source: program_of(call_of(c, [INT, INT]), []), ..ev))
+    uncalled = program_of(Num(0), IrContract.known_bodies(c))
+    assert unproven(e, origin, KernelEvidence(source: uncalled, elem_ty: None, acc_ty: None, ..ev))
+    assert unproven(e, origin, KernelEvidence(fn_name: "Main.g", ..ev))
+    # The record has to be about this home, this label and this contract.
+    assert unproven(e, origin, KernelEvidence(record: None, ..ev))
+    assert unproven(labelled(e, 11), origin, ev)
+    own = record_of(c, 10, Some(INT), Some(INT))
+    other_contract = if c == ArrayMap { ArrayFold } else { ArrayMap }
+    wrong = [
+      LoopRecord(is_const: True, ..own),
+      LoopRecord(fn_name: "Main.g", ..own),
+      LoopRecord(label: 11, ..own),
+      LoopRecord(contract: other_contract, ..own),
+      LoopRecord(elem_ty: Some(FLOAT), ..own),
+      LoopRecord(elem_ty: None, ..own),
+      LoopRecord(acc_ty: Some(FLOAT), ..own),
+      LoopRecord(acc_ty: None, ..own),
+    ]
+    List.each(wrong, |record| {
+      assert unproven(e, origin, KernelEvidence(record: Some(record), ..ev))
+    })
+    # A const with the name of the function is another home, and it can have loops of its own.
+    in_const = LoopRecord(is_const: True, ..own)
+    assert unproven(e, origin, evidence_in(ev.source, in_const))
+    const_home = CoreFn("Main.f", [], [], call_of(c, [INT, INT]), False, Table.empty())
+    with_const = Program(consts: Table.insert(Table.empty(), "Main.f", const_home), ..ev.source)
+    assert adopted_as(classify(e, origin, evidence_in(with_const, in_const), MacOsArm64), kernel)
+    refused = IrMeta.FastPathPlan(c, IrMeta.Downgraded(IrMeta.TooLarge))
+    plans = ProgramMeta(Table.insert(Table.empty(), "Main.f", [refused]))
+    assert unproven(e, origin, KernelEvidence(meta: plans, ..ev))
+    # The same evidence for a loop of another kind.
+    List.each([ArrayMap, ArrayFold, ArrayFindIndex], |other| {
+      if other != c {
+        assert unproven(e, VerifiedStdContract(other), std_evidence(other, [INT, INT]))
+      }
+    })
+  })
+  # The library has another body for the function.
+  changed = CoreFn("Std.Array.map", [], [0, 1], Local(0), True, Table.empty())
+  others = [changed, ..List.filter(IrContract.known_bodies(ArrayMap), |f| f.name != changed.name)]
+  ev = std_evidence(ArrayMap, [INT, INT])
+  assert unproven(
+    map_expr,
+    VerifiedStdContract(ArrayMap),
+    KernelEvidence(source: program_of(call_of(ArrayMap, [INT, INT]), others), ..ev),
+  )
+  # The origin says nothing about the output.
+  non_fresh = map_loop_with_out(Local(9), Prim("+", [Local(4), Num(1)]))
+  assert rejected_with(classify_std(non_fresh, ArrayMap, [INT, INT]), "output_not_fresh")
+}
+
+fn is_reused(e: Core) -> Bool {
+  rejected_with(classify_loop(e), "duplicate_binder_id")
+}
+
+## A map loop with the given numbers, over array 0 of size 1.
+fn numbered_map(out: Int, iv: Int, item: Int, made: Int) -> Core {
+  put = Prim("$ir.array_put", [Local(out), Local(iv), Local(made)])
+  go = Let(made, Local(item), Seq(put, Again(10, [step_expr(iv)])))
+  read = Let(item, Prim("Std.Array.item_at", [Local(0), Local(iv)]), go)
+  walk = Repeat(10, [(iv, Num(0))], Branch(cond_less(iv, 1), read, Local(out)))
+  Let(1, Prim("Std.Array.size", [Local(0)]), Let(out, Prim("$ir.array_fill", [Num(0), Local(1)]), walk))
+}
+
+fn numbered_fold(iv: Int, item: Int, acc: Int) -> Core {
+  go = Again(10, [step_expr(iv), Prim("+", [Local(acc), Local(item)])])
+  read = Let(item, Prim("Std.Array.item_at", [Local(0), Local(iv)]), go)
+  walk = Repeat(10, [(iv, Num(0)), (acc, Num(0))], Branch(cond_less(iv, 1), read, Local(acc)))
+  Let(1, Prim("Std.Array.size", [Local(0)]), walk)
+}
+
+@test
+fn a_number_that_is_used_twice_is_rejected() {
+  assert adopted_as(classify_loop(numbered_map(2, 3, 4, 5)), Kernel.IndependentMap)
+  assert adopted_as(classify_loop(numbered_fold(3, 4, 6)), Kernel.ReassociableReduction)
+  # The callback binds `out`, `iv`, `item` or `made` again.
+  List.each([2, 3, 4, 5], |n| {
+    assert is_reused(map_loop(Let(n, Num(1), Local(4))))
+  })
+  assert is_reused(fold_loop(Num(0), Let(6, Num(1), Prim("+", [Local(6), Local(4)]))))
+  assert is_reused(numbered_map(2, 3, 3, 5)) # item == iv
+  assert is_reused(numbered_map(3, 3, 4, 5)) # out == iv
+  assert is_reused(numbered_map(4, 3, 4, 5)) # out == item
+  assert is_reused(numbered_map(1, 3, 4, 5)) # out == size
+  assert is_reused(numbered_fold(3, 3, 6)) # item == iv
+  assert is_reused(numbered_fold(3, 4, 4)) # item == acc
+  assert is_reused(numbered_fold(3, 4, 3)) # iv == acc
+  # The parameter of the function is 0.
+  assert is_reused(numbered_map(0, 3, 4, 5))
+  assert is_reused(numbered_map(2, 0, 4, 5))
+  assert is_reused(numbered_fold(3, 0, 6))
+  # A second loop with the label of the first one.
+  assert is_reused(map_loop(Repeat(10, [(8, Num(0))], Local(8))))
+  # The rest of the home function counts for a source loop.
+  e = numbered_map(2, 3, 4, 5)
+  ev = source_evidence(program_of(Let(4, Num(1), e), []), "Main.f", Some(INT), None)
+  assert rejected_with(classify(e, SourceLoop(0), ev, MacOsArm64), "duplicate_binder_id")
+  # A standard contract gets the same check, with the parameters of the function.
+  assert rejected_with(classify_std(numbered_map(2, 3, 3, 5), ArrayMap, [INT, INT]), "duplicate_binder_id")
+  assert rejected_with(classify_std(numbered_map(2, 0, 4, 5), ArrayMap, [INT, INT]), "duplicate_binder_id")
+}
+
+@test
+fn in_place_map_is_explicitly_downgraded_in_phase1() {
+  d = classify_loop(map_loop_with_out(Local(0), Prim("+", [Local(4), Num(1)])))
+  assert downgraded_as(d, Kernel.InPlaceMap, "in_place_map_unsupported_phase1")
+  assert !supported_in_phase1(Kernel.InPlaceMap)
+  assert !supported_in_phase1(Kernel.StructuredFor)
+  assert supported_in_phase1(Kernel.IndependentMap)
+  assert supported_in_phase1(Kernel.ReassociableReduction)
+  assert downgraded_as(in_place_map_decision(), Kernel.InPlaceMap, "in_place_map_unsupported_phase1")
+}
+
+@test
+fn swapped_fold_inits_are_rejected() {
+  # C1: swapped inits=[(acc, 10), (iv, 0)] with Again([iv+1, acc+x]) must be rejected.
+  swapped = fold_loop_with_inits([(6, Num(10)), (3, Num(0))], Prim("+", [Local(6), Local(4)]))
+  assert rejected_with(classify_loop(swapped), "not_a_lowered_array_loop")
+  # Also swapped `Again` argument order is not the positional (iv+1, acc_next) shape.
+  reversed_again = Let(
+    1,
+    Prim("Std.Array.size", [Local(0)]),
+    Repeat(
+      10,
+      [(3, Num(0)), (6, Num(0))],
+      Branch(
+        cond_less(3, 1),
+        Let(
+          4,
+          Prim("Std.Array.item_at", [Local(0), Local(3)]),
+          Again(10, [Prim("+", [Local(6), Local(4)]), step_expr(3)]),
+        ),
+        Local(6),
+      ),
+    ),
+  )
+  assert rejected_with(classify_loop(reversed_again), "not_a_lowered_array_loop")
+}
+
+@test
+fn find_index_shape_is_accepted_as_ordered_scan() {
+  d = classify_scan(Compare("==", INT, Local(4), Num(2)))
+  d match {
+    Adopted(c) -> {
+      assert c.kernel == Kernel.OrderedScan
+      assert Option.is_none(c.shape)
+      assert proven(c, FactKind.ShortCircuitOrder)
+      assert proven(c, FactKind.NoLoopCarriedSsaDep)
+      required = IrFastPath.required_facts(DenseLoopKernel(Kernel.OrderedScan), MacOsArm64)
+      assert List.all(required, |f| proven(c, f))
+      assert List.length(c.checks) == List.length(required)
+    }
+    _ -> panic("expected Kernel.OrderedScan adoption")
+  }
+  # A found arm that does not wrap the induction index is not the find_index shape.
+  weird = scan_loop_make(IrContract.some_shape(), Num(7), Compare("==", INT, Local(4), Num(2)))
+  assert rejected_with(classify_std(weird, ArrayFindIndex, [INT]), "not_a_lowered_array_loop")
+  # M5: an arbitrary 1-arg constructor `Other(iv)` is NOT Some(iv) and must be rejected.
+  wrong_shape = scan_loop_make(
+    Shape(9, 1, [(0, 0), (1, 1)]),
+    Local(3),
+    Compare("==", INT, Local(4), Num(2)),
+  )
+  assert rejected_with(classify_std(wrong_shape, ArrayFindIndex, [INT]), "not_a_lowered_array_loop")
+  # M5: `type Other { OtherNone OtherSome(Int) }` has the shape of `Option`. The same loop that is
+  # taken above is refused as a source loop.
+  same_shape = scan_loop_make(
+    Shape(1, 1, [(0, 0), (1, 1)]),
+    Local(3),
+    Compare("==", INT, Local(4), Num(2)),
+  )
+  assert same_shape == scan_loop(Compare("==", INT, Local(4), Num(2)))
+  assert rejected_with(classify_source(same_shape, SourceLoop(22)), "kernel_origin_unproven")
+}
+
+@test
+fn structured_for_is_always_downgraded_under_155() {
+  valid_map = map_loop(Prim("+", [Local(4), Num(1)]))
+  d = classify_source(valid_map, ReservedStructuredFor)
+  assert downgraded_as(d, Kernel.StructuredFor, "structured_for_interrupt_points")
+  f = classify_source(fold_loop(Num(0), Prim("+", [Local(6), Local(4)])), ReservedStructuredFor)
+  assert downgraded_as(f, Kernel.StructuredFor, "structured_for_interrupt_points")
+  r = decision_remark(Stage2, "Main.for_loop", "Std.Array.map", d)
+  json = IrMeta.remark_to_json(r)
+  assert String.contains(json, "\"stage\":\"Stage2\"")
+  assert String.contains(json, "\"kind\":\"FastPathDowngraded\"")
+  assert String.contains(json, "\"reason_code\":\"structured_for_interrupt_points\"")
+  assert String.contains(json, "#155")
+}
+
+@test
+fn loops_that_are_not_lowered_array_shapes_are_rejected() {
+  plain = Repeat(
+    1,
+    [(2, Num(0))],
+    Branch(
+      Compare("<", INT, Local(2), Num(5)),
+      Again(1, [Prim("+", [Local(2), Num(1)])]),
+      Num(0),
+    ),
+  )
+  assert rejected_with(classify_loop(plain), "not_a_lowered_array_loop")
+  # Missing the `size = Std.Array.size(array)` binding.
+  forgot_size = Repeat(
+    10,
+    [(3, Num(0))],
+    Branch(
+      cond_less(3, 1),
+      Let(
+        4,
+        Prim("Std.Array.item_at", [Local(0), Local(3)]),
+        Branch(
+          Compare("==", INT, Local(4), Num(2)),
+          Make(some_shape(), [Local(3)]),
+          Again(10, [step_expr(3)]),
+        ),
+      ),
+      Num(0),
+    ),
+  )
+  assert rejected_with(classify_loop(forgot_size), "not_a_lowered_array_loop")
+  # A fold with an extra carried state is not the single-accumulator shape.
+  extra = Let(
+    1,
+    Prim("Std.Array.size", [Local(0)]),
+    Repeat(
+      10,
+      [(3, Num(0)), (6, Num(0)), (7, Num(0))],
+      Branch(
+        cond_less(3, 1),
+        Let(
+          4,
+          Prim("Std.Array.item_at", [Local(0), Local(3)]),
+          Again(10, [step_expr(3), Prim("+", [Local(6), Local(4)]), Local(7)]),
+        ),
+        Local(6),
+      ),
+    ),
+  )
+  assert rejected_with(classify_loop(extra), "not_a_lowered_array_loop")
+}
+
+@test
+fn remarks_are_structured_with_stage_pass_and_reason() {
+  map_d = classify_loop(map_loop(Prim("+", [Local(4), Num(1)])))
+  fold_d = classify_loop(fold_loop(Num(0), Prim("+", [Local(6), Local(4)])))
+  float_d = classify_float(fold_loop(FloatVal(0, 0), Prim("Float.+", [Local(6), Local(4)])))
+  scan_d = classify_scan(Compare("==", INT, Local(4), Num(2)))
+  loud_d = classify_loop(
+    map_loop(Let(8, CallFn("Main.say", [], [Local(4)], False), Local(4))),
+  )
+  jsonl = remarks_jsonl(Stage2, [
+    ("Main.fold", "Std.Array.fold", fold_d),
+    ("Main.map", "Std.Array.map", map_d),
+    ("Main.float_fold", "Std.Array.fold", float_d),
+    ("Main.scan", "Std.Array.find_index", scan_d),
+    ("Main.loud", "Std.Array.map", loud_d),
+  ])
+  assert String.contains(jsonl, "\"fn_symbol\":\"Main.map\"")
+  assert String.contains(jsonl, "\"fn_symbol\":\"Main.fold\"")
+  assert String.contains(jsonl, "\"pass\":\"IrDenseKernel\"")
+  assert String.contains(jsonl, "\"reason_code\":\"independent_map\"")
+  assert String.contains(jsonl, "\"reason_code\":\"reassociable_reduction\"")
+  assert String.contains(jsonl, "\"reason_code\":\"ordered_fold\"")
+  assert String.contains(jsonl, "\"reason_code\":\"ordered_scan\"")
+  assert String.contains(jsonl, "\"reason_code\":\"body_has_effects\"")
+  assert String.contains(jsonl, "\"kind\":\"FastPathAdopted\"")
+  assert String.contains(jsonl, "\"kind\":\"KernelRejected\"")
+  assert String.contains(jsonl, "\"action_hint\":{\"kind\":\"CurrentSpec\"")
+  assert String.contains(jsonl, "strict left-to-right")
+  assert String.ends_with(jsonl, "\n")
+  assert decision_code(map_d) == "independent_map"
+  assert decision_code(fold_d) == "reassociable_reduction"
+  assert decision_code(float_d) == "ordered_fold"
+  assert decision_code(scan_d) == "ordered_scan"
+  assert decision_code(loud_d) == "body_has_effects"
+  assert Option.is_some(classification_of(map_d))
+  assert Option.is_none(classification_of(loud_d))
+}
+
+@test
+fn remarks_are_stage_parameterized_for_js_exit_and_resource_prefreeze() {
+  d = classify_loop(map_loop(Prim("+", [Local(4), Num(1)])))
+  assert stage_for_target(Js) == Stage1
+  assert stage_for_target(MacOsArm64) == Stage2
+  js = decision_remark_for(Js, "Main.map", "Std.Array.map", d)
+  assert String.contains(IrMeta.remark_to_json(js), "\"stage\":\"Stage1\"")
+  arm = decision_remark_for(MacOsArm64, "Main.map", "Std.Array.map", d)
+  assert String.contains(IrMeta.remark_to_json(arm), "\"stage\":\"Stage2\"")
+  explicit = decision_remark(Stage1, "Main.map", "Std.Array.map", d)
+  assert String.contains(IrMeta.remark_to_json(explicit), "\"stage\":\"Stage1\"")
+}
+
+@test
+fn remarks_name_the_call_that_a_loop_is_from() {
+  closure = |n, params, body| Closure(n, params, body, False)
+  call = |c, types, args| CallFn(IrContract.declaration(c), types, [Local(0), ..args], True)
+  map = |n| call(ArrayMap, [INT, INT], [closure(n, [n + 1], Prim("+", [Local(n + 1), Num(1)]))])
+  fold = |n, ty, init, op| {
+    call(ArrayFold, [ty, ty], [init, closure(n, [n + 1, n + 2], Prim(op, [Local(n + 1), Local(n + 2)]))])
+  }
+  find = |n, types| call(ArrayFindIndex, types, [closure(n, [n + 1], Compare("==", INT, Local(n + 1), Num(2)))])
+  loud = call(ArrayMap, [INT, INT], [closure(60, [61], CallFn("Prelude.panic", [], [Str("no")], False))])
+  body = List.fold(
+    [loud, find(50, []), find(40, [INT]), fold(30, FLOAT, FloatVal(0, 0), "Float.+"), fold(20, INT, Num(9), "+"), map(10)],
+    from: Num(0),
+    f: |after, e| Seq(e, after),
+  )
+  home = |name| CoreFn(name, [], [0], body, True, Table.empty())
+  const_body = Let(0, Prim("Std.Array.from_list", [Num(0)]), map(10))
+  const_home = CoreFn("Main.TABLE", [], [], const_body, False, Table.empty())
+  library = List.flat_map([ArrayMap, ArrayFold, ArrayFindIndex], IrContract.known_bodies)
+  names = ["Main.f", "Main.f$held|_", "Std.Other.f"]
+  fs = List.fold(List.append(List.map(names, home), library), from: Table.empty(), f: |t, g| Table.insert(t, g.name, g))
+  source = Program(fs, Table.insert(Table.empty(), "Main.TABLE", const_home))
+  List.each(["macos-arm64", "linux-arm64", "linux-x86_64", "js", "wasm"], |platform| {
+    target = Target.from_name(platform) match {
+      Some(t) -> t
+      None    -> panic(platform)
+    }
+    optimized = IrOpt.optimize(source, OptPolicy.derive(OptPolicy.Balanced, target))
+    facts = IrFacts.harvest(source, optimized.meta)
+    rs = remarks(source, optimized.program, optimized.meta, facts, optimized.loops, target)
+    assert List.map(rs, |r| (r.fn_symbol, r.callee, r.reason_code)) == [
+      ("Main.f", "Std.Array.map", "independent_map"),
+      ("Main.f", "Std.Array.fold", "reassociable_reduction"),
+      ("Main.f", "Std.Array.fold", "ordered_fold"),
+      ("Main.f", "Std.Array.find_index", "ordered_scan"),
+      ("Main.f", "Std.Array.find_index", "loop_carried_memory_dep"),
+      ("Main.f", "Std.Array.map", "body_has_effects"),
+      ("Main.TABLE", "Std.Array.map", "independent_map"),
+    ]
+    stage = if target == Js { Stage1 } else { Stage2 }
+    assert List.all(rs, |r| r.stage == stage && r.pass == "IrDenseKernel" && Option.is_none(r.loop_budget))
+    # Without the record of a loop, or without the facts, nothing is adopted.
+    adopted = |rs| List.any(rs, |r: OptRemark| r.kind == FastPathAdopted)
+    assert !adopted(remarks(source, optimized.program, optimized.meta, facts, IrOpt.no_loops(), target))
+    assert !adopted(remarks(source, optimized.program, optimized.meta, IrFacts.empty(), optimized.loops, target))
+  })
+}

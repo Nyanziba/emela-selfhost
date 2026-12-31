@@ -1,0 +1,891 @@
+# The pass runs after `IrVerify` has accepted the value-level program (which already refuses any
+# `$ir.array_same` in the input). It claims one site for each
+# `Compare("==" | "!=", Con("Std.Array.Array", [elem]), left, right)` where
+#   - the target is native (`MacOsArm64`, `LinuxArm64`, `linux-x86_64`), never `Js` or `Wasm`;
+#   - `globals` says nobody wrote a custom `impl Eq` for `Std.Array.Array` or for `elem`, and both
+#     carry the compiler's derived `Eq` (see `verified_builtin_array_eq`);
+#   - `IrRepr.eq_safe_array_slot` proves that one element of `Array[elem]` is a single target word
+#     whose equality as a word is the equality of the values (`ReprPropertyProof(BitwiseEqSafe)`).
+#
+# Element types:
+#   Int.Int, UInt8.UInt8, Bool.Bool -> left-to-right `Let(a, left, Let(b, right, ...))` with
+#     `Prim("$ir.array_same", [Local(a), Local(b), Num(site)])` (or `Prim("not", [...])` for `!=`).
+#     Both operands run exactly once, left then right.
+#   Con("()", []) (Unit, zero-sized)  -> `Compare("=="|"!=", INT, size(a), size(b))`: every unit is
+#     the same value, so only the lengths are compared. No payload is read and no `$ir.array_same`
+#     is emitted, so no `FactTable` site is opened for it (the remark still records the function).
+# Everything else (`Float.Float`, `Int64.Int64`, `UInt64.UInt64`, `UInt.UInt`, `String.String`,
+# `Std.Bytes.Bytes`, arrays, records, enums, tuples, type variables, `Open`) stays as it is.
+#
+# `IrInline` may move, clone or drop a comparison afterwards. The number in the third operand only
+# leads to the claim that was made for it; `finish_with_facts` replays each surviving site with a
+# fresh claim and removes the number only when the replay is `Proved` (three-valued: `Refuted` and
+# `Unknown` both fail with `VerifyError`).
+import Core
+import Core.{CallFn, Compare, Con, Core, CoreFn, Let, Local, Num, Open, Prim, Program, Seq, Ty}
+import Holders
+import IrFacts
+import IrFactRemap
+import IrBulkFill
+import IrBulkFill.{Binding, Diagnostics}
+import IrFacts.{CompareClaim, FactTable, Proved, Unknown}
+import IrFastPath
+import IrMeta
+import IrMeta.{FastPathAdopted, OptRemark}
+import IrProof
+import IrRepr
+import IrRepr.{ModuleReprTable}
+import IrVerify.{VerifyError}
+import OptPolicy
+import OptPolicy.{Policy}
+import Scope
+import Scope.{
+  BOOL, FLOAT, Globals, INT, INT64, ImplInfo, TEXT, TypeInfo, UINT, UINT64, UINT8, UNIT, impl_key,
+}
+import Syntax.{EnumKind, RecordKind}
+import Table.{Table}
+import Target.{Js, MacOsArm64, Target, Wasm}
+
+## The locals that one lowered comparison needs: the two operands, each in one place.
+const NUMBERS = 2
+
+## What the remark names as the source of the comparison: the `Eq.eq` that the compiler derived for
+## `Std.Array.Array`.
+const ARRAY_EQ = "Eq.eq"
+
+# ---- What may be compared this way ----
+
+## True on the backends that have `$ir.array_same`. JS has its own equality and Wasm has its own
+## element-wise comparison; neither reads the words of an array as it is.
+pub fn is_native(target: Target) -> Bool {
+  target != Js && target != Wasm
+}
+
+## The element types whose arrays compare word for word.
+pub fn word_elem(elem: Ty) -> Option[String] {
+  elem match {
+    Con("Int.Int", [])     -> Some("Int.Int")
+    Con("UInt8.UInt8", []) -> Some("UInt8.UInt8")
+    Con("Bool.Bool", [])   -> Some("Bool.Bool")
+    _                      -> None
+  }
+}
+
+## The zero-sized element type whose arrays only compare their lengths.
+pub fn unit_elem(elem: Ty) -> Bool {
+  elem match {
+    Con("()", []) -> True
+    _             -> False
+  }
+}
+
+fn no_custom_eq(globals: Globals, name: String) -> Bool {
+  !Table.contains(globals.impls, impl_key(name, "Eq.Eq"))
+}
+
+fn derived_eq(globals: Globals, name: String) -> Bool {
+  known = Table.get(globals.types, name) match {
+    Some(info) -> {
+      shape = if name == "Bool.Bool" {
+        info.kind == EnumKind && List.length(info.constructors) == 2
+          && List.all(info.constructors, |c| List.is_empty(c.fields))
+      } else {
+        info.kind == RecordKind && List.is_empty(info.constructors)
+      }
+      shape && List.is_empty(info.params) && List.any(info.derives, |d| d == "Eq")
+    }
+    None       -> False
+  }
+  known && no_custom_eq(globals, name)
+}
+
+## True if the program compares arrays of `elem` with the equality that the compiler derives:
+## `Std.Array.Array` is the library array with a derived `Eq`, nobody wrote another `impl Eq` for
+## it, and `elem` is one of the four built-in element types with its own derived `Eq` and no
+## custom implementation. `Scope.no_globals()` proves nothing, so `IrPipeline.run` keeps the
+## program as it is.
+pub fn verified_builtin_array_eq(globals: Globals, elem: Ty) -> Bool {
+  array_ok = Table.get(globals.types, "Std.Array.Array") match {
+    Some(info) where (
+      info.kind == RecordKind && List.is_empty(info.constructors)
+        && List.length(info.params) == 1 && List.any(info.derives, |d| d == "Eq")
+        && no_custom_eq(globals, "Std.Array.Array")
+    ) -> True
+    _ -> False
+  }
+  elem_ok = elem match {
+    Con("Int.Int", [])     -> derived_eq(globals, "Int.Int")
+    Con("UInt8.UInt8", []) -> derived_eq(globals, "UInt8.UInt8")
+    Con("Bool.Bool", [])   -> derived_eq(globals, "Bool.Bool")
+    Con("()", [])          -> no_custom_eq(globals, "()")
+    _                      -> False
+  }
+  array_ok && elem_ok
+}
+
+fn array_compare_of(ty: Ty) -> Option[Ty] {
+  ty match {
+    Con("Std.Array.Array", [elem]) -> Some(elem)
+    _                              -> None
+  }
+}
+
+fn array_compare(op: String, ty: Ty) -> Option[Ty] {
+  if op != "==" && op != "!=" {
+    None
+  } else {
+    array_compare_of(ty)
+  }
+}
+
+# This witness is private to the pass and was made for these declarations and this target.
+type KnownCompare(globals: Globals, layouts: ModuleReprTable, target: Target)
+
+fn known_compare(globals: Globals, target: Target) -> Option[KnownCompare] {
+  if !is_native(target) {
+    None
+  } else {
+    Some(KnownCompare(globals, IrRepr.analyze_module(Scope.no_globals(), target), target))
+  }
+}
+
+## The claim of one comparison of `Array[elem]` at `site`: the element name, the target and the
+## word that holds one element. None if the element is not one of the three built-in word types,
+## the program wrote its own `Eq`, or the element slot is not bitwise-eq-safe on this target.
+fn claim_for(w: KnownCompare, ty: Ty, site: Int) -> Option[CompareClaim] {
+  array_compare_of(ty) match {
+    Some(elem) where verified_builtin_array_eq(w.globals, elem) -> word_elem(elem) match {
+      Some(name) -> IrRepr.eq_safe_array_slot(w.globals, w.layouts, w.target, elem) match {
+        Some(pair) -> {
+          (slot, _) = pair
+          if slot.size == 8 && slot.align == 8 {
+            Some(CompareClaim(site, name, w.target, slot.size, slot.align, slot.repr_id))
+          } else {
+            None
+          }
+        }
+        None -> None
+      }
+      None -> None
+    }
+    _ -> None
+  }
+}
+
+# ---- The rewritten expressions ----
+
+## The operands once each and from left to right, then the comparison of their words.
+fn lowered_words(op: String, left: Core, right: Core, a: Int, b: Int, site: Int) -> Core {
+  same = Prim("$ir.array_same", [Local(a), Local(b), Num(site)])
+  result = if op == "==" { same } else { Prim("not", [same]) }
+  Let(a, left, Let(b, right, result))
+}
+
+## Every `()` is the same value, so arrays of them only compare their lengths. No word is read.
+fn lowered_units(op: String, left: Core, right: Core, a: Int, b: Int) -> Core {
+  Let(a, left, Let(b, right, Compare(
+    op, INT, Prim("Std.Array.size", [Local(a)]), Prim("Std.Array.size", [Local(b)]),
+  )))
+}
+
+# ---- Proofs across inlining ----
+
+## The claims about the `$ir.array_same` operations, by the numbers of their sites. The inliner can
+## move, clone or drop one; the number stays with it. `adopted` counts every lowered comparison,
+## also the ones of `()` that leave no operation and no site.
+pub opaque type Proofs(next: Int, claims: Table[Int, CompareClaim], adopted: Int, facts: FactTable, diagnostics: Option[Diagnostics])
+
+## The functions that got at least one comparison and how many each. A remark names the function
+## once, however many sites it has.
+pub type ComparePlans(adopted: Table[String, Int])
+
+pub fn no_compares(facts: FactTable) -> Proofs {
+  Proofs(0, Table.empty(), 0, facts, None)
+}
+
+pub fn empty_plans() -> ComparePlans {
+  ComparePlans(Table.empty())
+}
+
+pub fn facts_of(ps: Proofs) -> FactTable {
+  ps.facts
+}
+
+## With the site of one word comparison, if every fact of it holds. Nothing is kept on failure.
+fn with_word(w: KnownCompare, ps: Proofs, is_const: Bool, name: String, claim: CompareClaim) -> (Option[Proofs], Option[Diagnostics]) {
+  id = claim.site
+  site = IrFacts.compare_site(id)
+  t = IrFacts.record_pending_compare_with_owner(ps.facts, is_const, name, claim)
+  t = IrFacts.resolve_compare(t, id, Some(claim))
+  t = IrFacts.adopt_plan(t, site, IrFastPath.BulkByteCompare, w.target)
+  t = IrFacts.record_lowered_op(t, site, w.target)
+  if IrFacts.compare_verdict(t, id, claim) == Proved {
+    (Some(Proofs(id + 1, Table.set(ps.claims, id, claim), ps.adopted + 1, t, ps.diagnostics)), ps.diagnostics)
+  } else {
+    (None, IrBulkFill.withdrawn(ps.diagnostics, name, t, site))
+  }
+}
+
+## What is left to give out while a function is rewritten.
+type Room(proofs: Proofs, number: Int, locals: Int)
+
+fn has_compare(e: Core) -> Bool {
+  !Core.all_in(e, |x| x match {
+    Compare(op:, ty:, ..) -> Option.is_none(array_compare(op, ty))
+    _                     -> True
+  })
+}
+
+fn lower_body(w: KnownCompare, f: CoreFn, ps: Proofs, is_const: Bool) -> (Option[Core], Proofs) {
+  if !has_compare(f.body) {
+    (None, ps)
+  } else {
+    number = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+    locals = Core.fold_all(f.body, from: List.length(f.params), f: |n, e| n + List.length(Core.locals_made(e)))
+    (body, room) = Core.rewrite(
+      f.body,
+      Room(ps, number, locals),
+      enter: |e, st| e match {
+        Compare(op, ty, left, right) where (
+          (op == "==" || op == "!=") && st.locals + NUMBERS <= OptPolicy.MOST_NUMBERS
+        ) -> {
+          lower_array_compare(w, f, is_const, e, st, op, ty, left, right)
+        }
+        _ -> (e, st)
+      },
+      leave: |e, st| (e, st),
+    )
+    # A body whose numbers are not unique proves nothing, and keeps its comparisons.
+    if room.proofs.adopted > ps.adopted && List.is_empty(IrProof.compare_problems(f.params, body)) {
+      (Some(body), room.proofs)
+    } else if Option.is_none(room.proofs.diagnostics) {
+      (None, ps)
+    } else {
+      ds = IrBulkFill.rollback(room.proofs.diagnostics, f.name, room.proofs.facts,
+        ps.next, room.proofs.next, IrFacts.compare_site)
+      (None, Proofs(diagnostics: ds, ..ps))
+    }
+  }
+}
+
+fn lower_array_compare(
+  w: KnownCompare,
+  f: CoreFn,
+  is_const: Bool,
+  e: Core,
+  st: Room,
+  op: String,
+  ty: Ty,
+  left: Core,
+  right: Core,
+) -> (Core, Room) {
+  array_compare_of(ty) match {
+    Some(elem) where verified_builtin_array_eq(w.globals, elem) -> {
+      if unit_elem(elem) {
+        next = Proofs(adopted: st.proofs.adopted + 1, ..st.proofs)
+        (lowered_units(op, left, right, st.number, st.number + 1),
+          Room(next, st.number + NUMBERS, st.locals + NUMBERS))
+      } else {
+        claim_for(w, ty, st.proofs.next) match {
+          Some(claim) -> with_word(w, st.proofs, is_const, f.name, claim) match {
+            (Some(proofs), _) -> {
+              (lowered_words(op, left, right, st.number, st.number + 1, claim.site),
+                Room(proofs, st.number + NUMBERS, st.locals + NUMBERS))
+            }
+            (None, None) -> (e, st)
+            (None, ds) -> (e, Room(proofs: Proofs(diagnostics: ds, ..st.proofs), ..st))
+          }
+          None -> (e, st)
+        }
+      }
+    }
+    _ -> (e, st)
+  }
+}
+
+type Lowered(fs: Table[String, CoreFn], proofs: Proofs, plans: Table[String, Int])
+
+fn lower_all(w: KnownCompare, before: Lowered, is_const: Bool) -> Lowered {
+  List.fold(Table.values(before.fs), from: before, f: |acc, f| lower_body(w, f, acc.proofs, is_const) match {
+    (Some(body), proofs) -> {
+      added = proofs.adopted - acc.proofs.adopted
+      Lowered(
+        Table.insert(acc.fs, f.name, CoreFn(body:, ..f)),
+        proofs,
+        if added == 0 { acc.plans } else { Table.insert(acc.plans, f.name, added) },
+      )
+    }
+    (None, proofs) -> Lowered(proofs:, ..acc)
+  })
+}
+
+fn bodies_of(program: Program) -> List[CoreFn] {
+  List.append(Table.values(program.functions), Table.values(program.consts))
+}
+
+fn has_any_compare(program: Program) -> Bool {
+  List.any(bodies_of(program), |f| has_compare(f.body))
+}
+
+## `facts` can have the fills and copies of `IrBulkFill` and `IrBulkCopy` in it. Value verification
+## has already rejected any `$ir.array_same` in the input.
+pub fn lower(
+  program: Program, facts: FactTable, globals: Globals, policy: Policy, target: Target,
+) -> (Program, ComparePlans, Proofs) {
+  lower_with_diagnostics(program, facts, globals, policy, target, False)
+}
+
+pub fn withdrawals(ps: Proofs) -> List[OptRemark] {
+  IrBulkFill.diagnostic_remarks(ps.diagnostics, "IrBulkCompare", ARRAY_EQ)
+}
+
+pub fn lower_with_diagnostics(
+  program: Program, facts: FactTable, globals: Globals, policy: Policy, target: Target,
+  emit: Bool,
+) -> (Program, ComparePlans, Proofs) {
+  empty = Proofs(diagnostics: if emit { Some(Diagnostics([])) } else { None }, ..no_compares(facts))
+  if !policy.emit_facts || !is_native(target) || !has_any_compare(program) {
+    (program, empty_plans(), empty)
+  } else {
+    known_compare(globals, target) match {
+      None -> (program, empty_plans(), empty)
+      Some(w) -> {
+        fs = lower_all(w, Lowered(program.functions, empty, Table.empty()), False)
+        cs = lower_all(w, Lowered(program.consts, fs.proofs, fs.plans), True)
+        (Program(fs.fs, cs.fs), ComparePlans(cs.plans), cs.proofs)
+      }
+    }
+  }
+}
+
+# ---- Verification after lowering and after inlining ----
+
+fn no_problems(problems: List[String]) -> () fails VerifyError {
+  problems match {
+    [first, .._] -> fail VerifyError(first)
+    []           -> ()
+  }
+}
+
+## Every `$ir.array_same` in the lowered program is one of the sites that were proved, and every
+## proved site is there with its number. A forged operation, with or without a number, is refused.
+pub fn verify_lowered(program: Program, ps: Proofs) -> () fails VerifyError {
+  if !IrFacts.consistent(ps.facts, True) { fail VerifyError("inconsistent comparison facts") }
+  () = no_problems(IrFacts.op_count_problems(program, ps.facts, IrFastPath.BulkByteCompare))
+  sites = List.fold(bodies_of(program), from: [], f: |sites, f| {
+    Core.fold_all(f.body, from: sites, f: |sites, e| e match {
+      Prim("$ir.array_same", [_, _, Num(id)]) -> Table.at(ps.claims, id) match {
+        Some(claim) where IrFacts.compare_verdict(ps.facts, id, claim) == Proved -> [id, ..sites]
+        _ -> [-1, ..sites]
+      }
+      Prim("$ir.array_same", _) -> [-1, ..sites]
+      _ -> sites
+    })
+  })
+  if List.sort(sites) != List.range(0, ps.next) {
+    fail VerifyError("missing or duplicate array_same site")
+  }
+}
+
+fn verify_exit(facts: FactTable, target: Target) -> () fails VerifyError {
+  no_problems(List.flatten([
+    IrFacts.empty_table_problems(facts),
+    IrFacts.post_repr_problems(facts),
+    IrFacts.consumed_plan_problems(facts, target),
+  ]))
+}
+
+## The claim of a surviving site, made again from the declarations of the program and given the
+## next free number. None if the facts no longer hold for it.
+fn rebound(w: KnownCompare, old: Proofs, acc: Proofs, is_const: Bool, name: String, site: Int) -> Option[Proofs] {
+  Table.at(old.claims, site) match {
+    Some(claim) where IrFacts.compare_verdict(old.facts, site, claim) == Proved -> {
+      fresh = claim_for(w, Con("Std.Array.Array", [Con(claim.element_type, [])]), acc.next)
+      Option.and_then(fresh, |next| {
+        (result, _) = with_word(w, acc, is_const, name, next)
+        result
+      })
+    }
+    _ -> None
+  }
+}
+
+fn finish_all(
+  fs: Table[String, CoreFn], w: Option[KnownCompare], old: Proofs, start: Proofs, is_const: Bool, rows: List[Binding],
+) -> (Table[String, CoreFn], Proofs, List[Binding]) fails VerifyError {
+  List.fold(Table.values(fs), from: (fs, start, rows), f: |(fs, before, rows), f| {
+    if Core.all_in(f.body, |e| e match {
+      Prim("$ir.array_same", _) -> False
+      _ -> True
+    }) {
+      (fs, before, rows)
+    } else {
+      IrProof.compare_problems(f.params, f.body) match {
+        [first, .._] -> fail VerifyError("#{f.name}: #{first}")
+        []           -> ()
+      }
+      (body, (ok, after, origins)) = Core.rewrite(
+        f.body,
+        (True, before, Table.empty()),
+        enter: |e, (ok, acc, origins)| e match {
+          Prim("$ir.array_same", [a, b, Num(site)]) -> {
+            Option.and_then(w, |w| rebound(w, old, acc, is_const, f.name, site)) match {
+              Some(next) -> (Prim("$ir.array_same", [a, b, Num(acc.next)]), (ok, next, Table.set(origins, acc.next, site)))
+              None       -> (e, (False, acc, origins))
+            }
+          }
+          Prim("$ir.array_same", _) -> (e, (False, acc, origins))
+          _                         -> (e, (ok, acc, origins))
+        },
+        leave: |e, st| (e, st),
+      )
+      if !ok {
+        fail VerifyError("#{f.name}: missing or stale proof of array_same")
+      }
+      (body, rows) = IrBulkFill.collect(
+        body, f.name, is_const, "$ir.array_same", IrFastPath.BulkByteCompare, origins,
+        |id| Option.map(Table.at(after.claims, id), IrFactRemap.Same), rows,
+      )
+      (Table.insert(fs, f.name, CoreFn(body:, ..f)), after, rows)
+    }
+  })
+}
+
+## `facts` are those that `IrBulkCopy.finish_with_facts` gave, with the fills and copies that are
+## left in them. The three-valued replay only accepts `Proved`: `Refuted` and `Unknown` both fail.
+pub fn finish_with_facts(
+  source: Program, program: Program, facts: FactTable, globals: Globals, policy: Policy,
+  target: Target, proofs: Proofs,
+) -> (Program, FactTable) fails VerifyError {
+  (out, facts, _) = finish_with_bindings(source, program, facts, globals, policy, target, proofs)
+  (out, facts)
+}
+
+pub fn finish_with_bindings(
+  source: Program, program: Program, facts: FactTable, globals: Globals, policy: Policy,
+  target: Target, proofs: Proofs,
+) -> (Program, FactTable, List[Binding]) fails VerifyError {
+  () = verify_exit(proofs.facts, target)
+  () = verify_exit(facts, target)
+  if !IrFacts.reproved(source, facts) {
+    fail VerifyError("invalid fact table at backend boundary")
+  }
+  w = if proofs.next == 0 || !policy.emit_facts || !is_native(target) {
+    None
+  } else {
+    known_compare(globals, target)
+  }
+  start = no_compares(facts)
+  (fs, next, rows) = finish_all(program.functions, w, proofs, start, False, [])
+  (cs, done, rows) = finish_all(program.consts, w, proofs, next, True, rows)
+  out = Program(fs, cs)
+  () = verify_exit(done.facts, target)
+  if !IrFacts.consistent(done.facts, True) { fail VerifyError("inconsistent comparison facts") }
+  () = no_problems(IrFacts.op_count_problems(out, done.facts, IrFastPath.BulkByteCompare))
+  (out, done.facts, List.reverse(rows))
+}
+
+pub fn finish(
+  source: Program, program: Program, facts: FactTable, globals: Globals, policy: Policy,
+  target: Target, proofs: Proofs,
+) -> Program fails VerifyError {
+  (out, _) = finish_with_facts(source, program, facts, globals, policy, target, proofs)
+  out
+}
+
+## A copy of a generic function has the sites of the original, and nobody can change the library.
+## Array[()] emits bulk_compare for a length comparison with zero array_same ops and zero facts.
+pub fn remarks(plans: ComparePlans) -> List[OptRemark] {
+  List.reverse(List.fold(Table.keys(plans.adopted), from: [], f: |rs, name| {
+    symbol = Holders.original(name)
+    if Scope.is_library(symbol) {
+      rs
+    } else {
+      IrMeta.with_remark(rs, OptRemark(
+        stage: IrMeta.Stage2,
+        kind: FastPathAdopted,
+        pass: "IrBulkCompare",
+        fn_symbol: symbol,
+        callee: ARRAY_EQ,
+        reason_code: "bulk_compare",
+        suggestion: "",
+        loop_budget: None, policy_preset: None, cause_binding: None,
+      ))
+    }
+  }))
+}
+
+# ---- Tests ----
+
+fn type_info(name: String, params: List[String], derives: List[String]) -> (String, TypeInfo) {
+  if name == "Bool.Bool" {
+    (name, bool_info([]))
+  } else {
+    (name, TypeInfo(name, "Main", RecordKind, params, derives, [], True, False))
+  }
+}
+
+fn bool_info(fields: List[(String, Ty)]) -> TypeInfo {
+  n = List.length(fields)
+  shapes = [(0, 0), (1, n)]
+  a = Scope.CtorInfo("Bool.False", "Bool.Bool", [], [], [], None, Core.Shape(0, 0, shapes))
+  b = Scope.CtorInfo("Bool.True", "Bool.Bool", [], fields, [], None, Core.Shape(1, n, shapes))
+  TypeInfo("Bool.Bool", "Bool", EnumKind, [], ["Eq"], [a, b], True, False)
+}
+
+## The declarations of a program that has the standard library, and maybe custom `Eq` impls.
+fn std_globals(custom_eq: List[String]) -> Globals {
+  types = List.fold(
+    [
+      type_info("Std.Array.Array", ["A"], ["Eq"]),
+      type_info("Int.Int", [], ["Eq"]),
+      type_info("UInt8.UInt8", [], ["Eq"]),
+      type_info("Bool.Bool", [], ["Eq"]),
+      type_info("Float.Float", [], ["Eq"]),
+      type_info("Int64.Int64", [], ["Eq"]),
+      type_info("UInt64.UInt64", [], ["Eq"]),
+      type_info("UInt.UInt", [], ["Eq"]),
+      type_info("String.String", [], ["Eq"]),
+      type_info("Std.Bytes.Bytes", [], []),
+      type_info("Main.Parity", [], []),
+    ],
+    from: Table.empty(),
+    f: |t, pair| {
+      (name, info) = pair
+      Table.insert(t, name, info)
+    },
+  )
+  impls = List.fold(custom_eq, from: Table.empty(), f: |t, name| {
+    info = ImplInfo("Eq.Eq", name, "Main", [], Table.empty(), 0)
+    Table.insert(t, impl_key(name, "Eq.Eq"), info)
+  })
+  Globals(
+    types: types,
+    constructors: Table.empty(),
+    functions: Table.empty(),
+    consts: Table.empty(),
+    traits: Table.empty(),
+    impls: impls,
+  )
+}
+
+const ENTRY = "Main.f"
+
+fn program_with(body: Core) -> Program {
+  f = CoreFn(ENTRY, [], [0, 1], body, False, Table.empty())
+  Program(Table.insert(Table.empty(), ENTRY, f), Table.empty())
+}
+
+fn lower_body_for(globals: Globals, policy: Policy, target: Target, body: Core) -> (Program, ComparePlans, Proofs) {
+  lower(program_with(body), IrFacts.empty(), globals, policy, target)
+}
+
+fn body_in(program: Program, name: String) -> Core {
+  Table.get(program.functions, name) match {
+    Some(f) -> f.body
+    None    -> panic(name)
+  }
+}
+
+fn is_accepted(program: Program, ps: Proofs) -> Bool {
+  Option.is_some(Some(verify_lowered(program, ps)) escape { VerifyError(_) -> None })
+}
+
+fn finish_or_none(
+  source: Program, program: Program, facts: FactTable, globals: Globals, policy: Policy,
+  target: Target, ps: Proofs,
+) -> Option[(Program, FactTable)] {
+  Some(finish_with_facts(source, program, facts, globals, policy, target, ps)) escape {
+    VerifyError(_) -> None
+  }
+}
+
+fn array_eq(elem: Ty, left: Core, right: Core) -> Core {
+  Compare("==", Con("Std.Array.Array", [elem]), left, right)
+}
+
+fn array_ne(elem: Ty, left: Core, right: Core) -> Core {
+  Compare("!=", Con("Std.Array.Array", [elem]), left, right)
+}
+
+fn expected_lowered(elem: Ty, op: String) -> Core {
+  if elem == UNIT {
+    lowered_units(op, Local(0), Local(1), 2, 3)
+  } else {
+    lowered_words(op, Local(0), Local(1), 2, 3, 0)
+  }
+}
+
+fn expected_stripped(elem: Ty, op: String) -> Core {
+  if elem == UNIT {
+    lowered_units(op, Local(0), Local(1), 2, 3)
+  } else {
+    same = Prim("$ir.array_same", [Local(2), Local(3)])
+    Let(2, Local(0), Let(3, Local(1), if op == "==" { same } else { Prim("not", [same]) }))
+  }
+}
+
+@test
+fn all_four_eligible_element_types_lower_and_are_stripped_at_the_end() {
+  g = std_globals([])
+  target = MacOsArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  List.each([INT, UINT8, BOOL, UNIT], |elem| List.each(["==", "!="], |op| {
+    input = if op == "==" { array_eq(elem, Local(0), Local(1)) } else { array_ne(elem, Local(0), Local(1)) }
+    (program, plans, ps) = lower_body_for(g, policy, target, input)
+    assert body_in(program, ENTRY) == expected_lowered(elem, op)
+    assert Table.get(plans.adopted, ENTRY) == Some(1)
+    assert ps.next == (if elem == UNIT { 0 } else { 1 })
+    assert is_accepted(program, ps)
+    if elem != UNIT {
+      assert IrFacts.counters(facts_of(ps), ENTRY) == IrFacts.FuncFactCounters(0, 1, 1, 1)
+      assert IrFacts.consistent(facts_of(ps), True)
+    }
+    (out, facts) = finish_or_none(program_with(input), program, IrFacts.empty(), g, policy, target, ps) match {
+      Some(pair) -> pair
+      None       -> panic("no proof")
+    }
+    assert body_in(out, ENTRY) == expected_stripped(elem, op)
+    assert IrFacts.count_problems(out, facts) == []
+    assert IrFacts.consistent(facts, True)
+    if elem == UNIT {
+      assert IrFacts.live_count(facts) == 0
+      assert Core.all_in(body_in(out, ENTRY), |e| e match {
+        Prim("$ir.array_same", _) -> False
+        _                         -> True
+      })
+    } else {
+      assert IrFacts.live_count(facts) == 4
+      assert IrFacts.counters(facts, ENTRY) == IrFacts.FuncFactCounters(0, 1, 1, 1)
+      assert Core.all_in(body_in(out, ENTRY), |e| e match {
+        Prim("$ir.array_same", [_, _]) -> True
+        Prim("$ir.array_same", _)      -> False
+        _                              -> True
+      })
+    }
+  }))
+}
+
+@test
+fn no_other_element_type_or_custom_eq_is_lowered() {
+  g = std_globals([])
+  target = MacOsArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  others = [
+    FLOAT, INT64, UINT64, UINT, TEXT, Con("Std.Bytes.Bytes", []), Con("Main.Parity", []),
+    Con("Std.Array.Array", [INT]), Con("Option.Option", [INT]), Con("()", [INT, INT]),
+    Con("'A", []), Open(0), Con("Int.Int", [INT]),
+  ]
+  List.each(others, |elem| {
+    input = array_eq(elem, Local(0), Local(1))
+    (program, plans, ps) = lower_body_for(g, policy, target, input)
+    assert body_in(program, ENTRY) == input
+    assert ps.next == 0 && IrFacts.live_count(facts_of(ps)) == 0 && Table.is_empty(plans.adopted)
+  })
+  for_globals = |globals, elem| {
+    (program, plans, ps) = lower_body_for(globals, policy, target, array_eq(elem, Local(0), Local(1)))
+    ps.next == 0 && Table.is_empty(plans.adopted) && IrFacts.live_count(facts_of(ps)) == 0
+  }
+  # Nobody wrote `impl Eq` for these, but the element is not a built-in word, or the program's own
+  # `Eq` is the one that comparison would call.
+  assert for_globals(std_globals(["Std.Array.Array"]), INT)
+  assert for_globals(std_globals(["()"]), UNIT)
+  assert for_globals(std_globals(["Int.Int"]), INT)
+  assert for_globals(std_globals(["UInt8.UInt8"]), UINT8)
+  assert for_globals(std_globals(["Bool.Bool"]), BOOL)
+  assert for_globals(std_globals(["Main.Parity"]), Con("Main.Parity", []))
+  # Without the declarations nothing can be proven.
+  assert for_globals(Scope.no_globals(), INT)
+}
+
+@test
+fn js_wasm_dev_and_programs_without_declarations_never_adopt() {
+  g = std_globals([])
+  List.each([Js, Wasm], |target| {
+    policy = OptPolicy.derive(OptPolicy.Balanced, target)
+    List.each([INT, UNIT], |elem| {
+      input = array_eq(elem, Local(0), Local(1))
+      (program, plans, ps) = lower_body_for(g, policy, target, input)
+      assert body_in(program, ENTRY) == input && ps.next == 0
+      assert Table.is_empty(plans.adopted) && IrFacts.live_count(facts_of(ps)) == 0
+      assert List.is_empty(remarks(plans))
+    })
+  })
+  dev = OptPolicy.derive(OptPolicy.Dev, MacOsArm64)
+  input = array_eq(INT, Local(0), Local(1))
+  (dev_program, dev_plans, dev_ps) = lower_body_for(g, dev, MacOsArm64, input)
+  assert body_in(dev_program, ENTRY) == input && dev_ps.next == 0 && Table.is_empty(dev_plans.adopted)
+  assert List.is_empty(remarks(dev_plans))
+  # `IrPipeline.run` keeps no declarations, so it cannot tell what `Eq` an array of `elem` uses.
+  policy = OptPolicy.derive(OptPolicy.Balanced, MacOsArm64)
+  (plain, plain_plans, plain_ps) = lower_body_for(Scope.no_globals(), policy, MacOsArm64, input)
+  assert body_in(plain, ENTRY) == input && plain_ps.next == 0 && Table.is_empty(plain_plans.adopted)
+}
+
+@test
+fn both_operands_run_once_and_from_left_to_right() {
+  g = std_globals([])
+  target = MacOsArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  call = |name| CallFn(name, [], [], False)
+  (program, _, ps) = lower_body_for(g, policy, target, array_eq(INT, call("Main.left"), call("Main.right")))
+  assert body_in(program, ENTRY) == lowered_words("==", call("Main.left"), call("Main.right"), 2, 3, 0)
+  assert is_accepted(program, ps)
+  # A comparison in the right operand is lowered with numbers and a site of its own.
+  pick = |arg| CallFn("Main.pick", [], [arg], False)
+  inner = lowered_words("==", Local(0), Local(1), 4, 5, 1)
+  nested_input = array_eq(INT, call("Main.left"), pick(array_eq(INT, Local(0), Local(1))))
+  (nested, _, nested_ps) = lower_body_for(g, policy, target, nested_input)
+  assert body_in(nested, ENTRY) == lowered_words("==", call("Main.left"), pick(inner), 2, 3, 0)
+  assert nested_ps.next == 2 && is_accepted(nested, nested_ps)
+  (out, _) = finish_or_none(program_with(nested_input), nested, IrFacts.empty(), g, policy, target, nested_ps) match {
+    Some(pair) -> pair
+    None       -> panic("no proof")
+  }
+  names = Core.fold_all(body_in(out, ENTRY), from: [], f: |names, e| e match {
+    CallFn(name:, ..) -> [name, ..names]
+    _                 -> names
+  })
+  assert List.reverse(names) == ["Main.left", "Main.pick"]
+}
+
+@test
+fn a_forged_or_stale_array_same_is_refused() {
+  g = std_globals([])
+  target = MacOsArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  source = program_with(Num(0))
+  empty = no_compares(IrFacts.empty())
+  assert !is_accepted(program_with(Prim("$ir.array_same", [Local(0), Local(1)])), empty)
+  forged3 = program_with(Prim("$ir.array_same", [Local(0), Local(1), Num(0)]))
+  assert !is_accepted(forged3, empty)
+  (same, _, ps) = lower(forged3, IrFacts.empty(), g, policy, target)
+  assert ps.next == 0 && !is_accepted(same, ps)
+  # A real site with another number, no number, or next to a forged operation is refused.
+  (_, _, real) = lower_body_for(g, policy, target, array_eq(INT, Local(0), Local(1)))
+  accepts = |body| Option.is_some(finish_or_none(source, program_with(body), IrFacts.empty(), g, policy, target, real))
+  assert accepts(Let(2, Local(0), Let(3, Local(1), Prim("$ir.array_same", [Local(2), Local(3), Num(0)]))))
+  assert !accepts(Let(2, Local(0), Let(3, Local(1), Prim("$ir.array_same", [Local(2), Local(3), Num(1)]))))
+  assert !accepts(Let(2, Local(0), Let(3, Local(1), Prim("$ir.array_same", [Local(2), Local(3), Num(-1)]))))
+  assert !accepts(Let(2, Local(0), Let(3, Local(1), Prim("$ir.array_same", [Local(2), Local(3)]))))
+  assert !accepts(Seq(
+    Let(2, Local(0), Let(3, Local(1), Prim("$ir.array_same", [Local(2), Local(3), Num(0)]))),
+    Prim("$ir.array_same", [Local(0), Local(1)]),
+  ))
+  assert accepts(Num(0))
+  site = Prim("$ir.array_same", [Local(0), Local(1), Num(0)])
+  assert !accepts(Let(0, Local(1), site))
+  assert !accepts(Let(2, Local(0), Let(2, Local(1), site)))
+  changed = std_globals(["Int.Int"])
+  assert Option.is_none(finish_or_none(source, program_with(site), IrFacts.empty(), changed, policy, target, real))
+  assert !is_accepted(program_with(array_eq(INT, Local(0), Local(1))), real)
+}
+
+@test
+fn clones_have_sites_of_their_own_and_dropped_sites_leave_nothing() {
+  g = std_globals([])
+  target = MacOsArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  source = program_with(Num(0))
+  (program, _, ps) = lower_body_for(g, policy, target, array_eq(INT, Local(0), Local(1)))
+  assert ps.next == 1 && is_accepted(program, ps)
+  clone = |base, site| Let(
+    base, Local(0), Let(base + 1, Local(1), Prim("$ir.array_same", [Local(base), Local(base + 1), Num(site)])),
+  )
+  twice = program_with(Seq(clone(2, 0), clone(4, 0)))
+  assert !is_accepted(twice, ps)
+  counted = |body, proofs| finish_or_none(source, program_with(body), IrFacts.empty(), g, policy, target, proofs) match {
+    Some((out, facts)) -> {
+      assert IrFacts.count_problems(out, facts) == []
+      assert IrFacts.consistent(facts, True)
+      IrFacts.counters(facts, ENTRY).proof_required_lowered_op
+    }
+    None -> panic("no proof")
+  }
+  assert counted(Seq(clone(2, 0), clone(4, 0)), ps) == 2
+  assert counted(clone(2, 0), ps) == 1
+  assert counted(Num(0), ps) == 0
+  # A dropped site leaves no built-in declaration behind either.
+  dropped = finish_or_none(source, program_with(Num(0)), IrFacts.empty(), g, policy, target, ps) match {
+    Some(pair) -> pair
+    None       -> panic("no proof")
+  }
+  (out, facts) = dropped
+  assert IrFacts.live_count(facts) == 0 && IrFacts.count_problems(out, facts) == []
+}
+
+@test
+fn a_function_has_room_for_so_many_comparisons() {
+  g = std_globals([])
+  target = MacOsArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  many = |n| List.fold(List.range(1, n), from: array_eq(INT, Local(0), Local(1)), f: |e, _| {
+    Seq(array_eq(INT, Local(0), Local(1)), e)
+  })
+  count_for = |n| {
+    (_, plans, _) = lower_body_for(g, policy, target, many(n))
+    Table.get(plans.adopted, ENTRY)
+  }
+  assert count_for(10) == Some(10)
+  most = (OptPolicy.MOST_NUMBERS - 2) / NUMBERS
+  assert count_for(most) == Some(most) && count_for(most + 2) == Some(most)
+}
+
+@test
+fn a_compare_site_and_its_builtin_declaration_retire_together() {
+  g = std_globals([])
+  target = MacOsArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  (_, _, ps) = lower_body_for(g, policy, target, array_eq(INT, Local(0), Local(1)))
+  claim = Table.at(ps.claims, 0) match {
+    Some(c) -> c
+    None    -> panic("no claim")
+  }
+  t = facts_of(ps)
+  assert IrFacts.compare_verdict(t, 0, claim) == Proved
+  assert IrFacts.reproved(program_with(Num(0)), t)
+  assert IrFacts.compare_verdict(t, 0, CompareClaim(stride: 4, ..claim)) != Proved
+  assert IrFacts.compare_verdict(t, 0, CompareClaim(target: Js, ..claim)) != Proved
+  gone = IrFacts.invalidate_dep(t, IrFacts.ARRAY_EQ_STD)
+  assert IrFacts.consistent(gone, True) && IrFacts.live_count(gone) == 0
+  assert IrFacts.empty_table_problems(gone) == []
+  assert IrFacts.compare_verdict(gone, 0, claim) == Unknown
+}
+
+@test
+fn a_remark_names_the_function_of_the_author_once() {
+  names = ["Main.f$held|Std.Array.Array[_]", "Main.f", "Main.f$held|_|x", "Std.Map.empty", "Main.g"]
+  adopted = List.fold(names, from: Table.empty(), f: |t, name| Table.insert(t, name, 1))
+  rs = remarks(ComparePlans(adopted))
+  assert List.sort(List.map(rs, |r| r.fn_symbol)) == ["Main.f", "Main.g"]
+  assert List.all(rs, |r| {
+    r.stage == IrMeta.Stage2 && r.kind == FastPathAdopted && r.pass == "IrBulkCompare"
+      && r.reason_code == "bulk_compare" && r.callee == ARRAY_EQ
+  })
+}
+
+@test
+fn replacement_declarations_do_not_prove_builtin_equality() {
+  g = std_globals([])
+  accepts = |info: TypeInfo, elem| {
+    changed = Globals(types: Table.insert(g.types, info.name, info), ..g)
+    verified_builtin_array_eq(changed, elem)
+  }
+  array = TypeInfo("Std.Array.Array", "Std.Array", RecordKind, ["A"], ["Eq"], [], True, False)
+  ctor = Scope.CtorInfo("Std.Array.Array", array.name, ["A"], [], [], None, Core.Shape(0, 0, [(0, 0)]))
+  assert !accepts(TypeInfo(constructors: [ctor], ..array), INT)
+  assert !accepts(TypeInfo(kind: EnumKind, ..array), INT)
+  assert !accepts(bool_info([("value", INT)]), BOOL)
+}
+
+@test
+fn rejected_body_reports_only_its_tentative_word_plan() {
+  target = MacOsArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  word = array_eq(INT, Local(0), Local(1))
+  unit = array_eq(UNIT, Local(0), Local(1))
+  body = Let(0, Num(1), Seq(unit, word))
+  (program, _, ps) = lower_with_diagnostics(program_with(body), IrFacts.empty(), std_globals([]), policy, target, True)
+  assert body_in(program, ENTRY) == body && ps.next == 0 && IrFacts.live_count(ps.facts) == 0
+  assert List.map(withdrawals(ps), |r| r.reason_code) == ["proof_refuted"]
+}

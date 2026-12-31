@@ -1,0 +1,1182 @@
+# Puts one join in the place of a tree of `String.append` or `Std.Bytes.append`, or of a `concat` of a
+# list that is written out.
+#
+# Each call in such a tree can stop at its own length check, before what comes after it runs. A join
+# has one test for all, after the last piece. So a tree is taken only if nobody can tell the two
+# apart: a check that comes before a piece with an effect must be one that cannot stop, by the sizes
+# that are known here. All other trees stay as they are.
+#
+#   Let(x0, piece0, Let(x1, piece1, ...
+#     Branch($ir.concat_fits(most, x0, x1, ...),
+#       $ir.string_concat(x0, x1, ..., site),
+#       the same tree of checked calls on x0, x1, ...)))
+#
+# The pieces run once each and from left to right, also in `IrReduce`, which binds the operands of an
+# operation before it. If the test does not hold, the checked calls decide what happens, so `most` may be
+# lower than what a runtime allows, but never higher.
+import Core
+import Core.{Branch, CallFn, Con, Core, CoreFn, Let, Local, Make, Num, Prim, Program, Raise, Seq, Str, Ty}
+import Holders
+import IrBuffer
+import IrBuffer.{ConcatRange, PendingConcatRange}
+import IrConcatLower
+import IrContract
+import IrContract.{BytesAppend, Contract, StringAppend}
+import IrBulkFill.{Binding}
+import IrFactRemap
+import IrFactRemap.{Owner, Withdrawal}
+import IrFacts
+import IrFacts.{FactTable, Proved, Refuted, Unknown, Verdict}
+import IrFastPath.{BytesConcatN, FastPathOpKind, StringConcatN}
+import IrMeta
+import IrMeta.{FastPathAdopted, FastPathDowngraded, OptRemark}
+import IrOpt
+import IrProof
+import IrReduce
+import IrVerify.{VerifyError}
+import OptPolicy
+import OptPolicy.{Policy}
+import Scope
+import Scope.{FnInfo, Globals, TEXT, cons_shape}
+import Syntax.{ExternalAttr, RecordKind}
+import Table.{Table}
+import Target.{Js, MacOsArm64, Target, Wasm}
+
+## Larger trees stay, and their subtrees are looked at on their own.
+const MOST_PIECES = 64
+
+const SMALL_JOIN = 4
+
+const MOST_LEVELS = 64
+
+const KINDS: List[FastPathOpKind] = [StringConcatN, BytesConcatN]
+
+# ---- What the operations rest on ----
+
+pub fn intrinsic_of(kind: FastPathOpKind) -> String {
+  if kind == StringConcatN { "String.concat" } else { "Std.Bytes.concat" }
+}
+
+fn operation_of(kind: FastPathOpKind) -> String {
+  if kind == StringConcatN { "$ir.string_concat" } else { "$ir.bytes_concat" }
+}
+
+fn value_type(kind: FastPathOpKind) -> Ty {
+  if kind == StringConcatN { TEXT } else { Con("Std.Bytes.Bytes", []) }
+}
+
+fn is_plain(f: FnInfo) -> Bool {
+  f.io_param_count == 0 && f.fail_param_count == 0
+    && List.is_empty(f.declared_io_vars) && List.is_empty(f.declared_fail_vars)
+    && List.is_empty(f.effects) && List.is_empty(f.fails) && List.is_empty(f.externals)
+}
+
+## Whether the intrinsic is the one that the operation was made for, by its own declaration in this
+## program. A usage in the right form says nothing about that. Unknown without the declarations.
+pub fn concat_intrinsic_verdict(globals: Globals, source: Program, kind: FastPathOpKind) -> Verdict {
+  name = intrinsic_of(kind)
+  value = value_type(kind)
+  type_name = if kind == StringConcatN { "String.String" } else { "Std.Bytes.Bytes" }
+  (Table.get(globals.functions, name), Table.contains(globals.types, type_name)) match {
+    (Some(f), True) -> {
+      params = List.map(f.params, |(_, ty)| ty)
+      is_known = f.is_intrinsic && f.name == name && List.is_empty(f.type_params) && params == [Scope.list_of(value)]
+        && f.returns == value && is_plain(f)
+      # A function with a body would run in its place.
+      if is_known && !Table.contains(source.functions, name) { Proved } else { Refuted }
+    }
+    _ -> Unknown
+  }
+}
+
+# This witness is private to the pass and was made for this program, its declarations and the target.
+# `appends` has the functions whose contract is proved. `most` has the kinds with a proved intrinsic,
+# and the largest payload that the test lets through.
+type Known(appends: Table[String, Contract], most: List[(FastPathOpKind, Int)], target: Target, limit: Int)
+
+fn known_concat(source: Program, facts: FactTable, globals: Globals, target: Target) -> Known {
+  most = List.filter_map(KINDS, |kind| {
+    IrBuffer.concat_layout(kind, target) |> Option.and_then(|l| {
+      if concat_intrinsic_verdict(globals, source, kind) == Proved { Some((kind, l.most)) } else { None }
+    })
+  })
+  appends = List.fold(most, from: Table.empty(), f: |t, (kind, _)| {
+    c = IrFacts.contract_of(kind)
+    if IrFacts.verdict(source, facts, c) == Proved { Table.insert(t, IrContract.declaration(c), c) } else { t }
+  })
+  Known(appends, most, target, MOST_PIECES)
+}
+
+# ---- Trees ----
+
+## The checked calls of a candidate. A leaf is the number of its piece, and a node has as many parts as
+## its list. So an empty piece, an empty list and the place of each check stay what they are: nothing
+## is folded, and there are no places to compute again.
+pub enum Tree {
+  Leaf(Int)
+  Node(List[Tree])
+}
+  derive Eq
+
+## `site` is given out with the candidate, and stays with it.
+pub type ConcatCandidate(site: Int, kind: FastPathOpKind, tree: Tree, pieces: List[Core], has_append: Bool)
+
+type Grown(rev: List[Core], count: Int, has_append: Bool)
+
+## The operands of one checked call, and whether it is one of `append`.
+fn parts_of(w: Known, kind: FastPathOpKind, e: Core) -> Option[(List[Core], Bool)] {
+  e match {
+    CallFn(name, _, [a, b], False) where (
+      name == IrContract.declaration(IrFacts.contract_of(kind)) && Table.contains(w.appends, name)
+    ) -> Some(([a, b], True))
+    Prim(name, [list]) where name == intrinsic_of(kind) -> {
+      IrOpt.elements(list) |> Option.map(|parts| (parts, False))
+    }
+    _ -> None
+  }
+}
+
+fn grow(w: Known, kind: FastPathOpKind, e: Core, level: Int, g: Grown) -> (Tree, Grown) {
+  parts = if level > MOST_LEVELS || g.count > MOST_PIECES { None } else { parts_of(w, kind, e) }
+  parts match {
+    Some((parts, is_append)) -> {
+      g = Grown(has_append: g.has_append || is_append, ..g)
+      (rev, g) = List.fold(parts, from: ([], g), f: |(rev, g), part| {
+        (tree, g) = grow(w, kind, part, level + 1, g)
+        ([tree, ..rev], g)
+      })
+      (Node(List.reverse(rev)), g)
+    }
+    None -> (Leaf(g.count), Grown([e, ..g.rev], g.count + 1, g.has_append))
+  }
+}
+
+fn candidate(w: Known, e: Core, site: Int) -> Option[ConcatCandidate] {
+  List.fold(w.most, from: None, f: |found, (kind, _)| {
+    if Option.is_some(found) || Option.is_none(parts_of(w, kind, e)) {
+      found
+    } else {
+      (tree, g) = grow(w, kind, e, 1, Grown([], 0, False))
+      if g.count < 2 || g.count > MOST_PIECES {
+        None
+      } else {
+        Some(ConcatCandidate(site, kind, tree, List.reverse(g.rev), g.has_append))
+      }
+    }
+  })
+}
+
+fn exact_length(piece: Core) -> Option[Int] {
+  piece match {
+    Str(s) -> Some(String.byte_size(s))
+    _      -> None
+  }
+}
+
+## True for a piece that cannot stop and that nobody can see run.
+fn is_silent(piece: Core) -> Bool {
+  piece match {
+    Str(_)   -> True
+    Local(_) -> True
+    _        -> False
+  }
+}
+
+## The pieces of a subtree end before `next`. `length` is None if its check could stop.
+type Checked(next: Int, length: Option[Int], is_kept: Bool)
+
+fn checked_order(t: Tree, lengths: List[Option[Int]], loud: Int, most: Int, at: Int) -> Checked {
+  t match {
+    Leaf(i) -> Checked(at + 1, List.get(lengths, i) |> Option.or(None), True)
+    Node(parts) -> {
+      (rev, next, is_kept) = List.fold(parts, from: ([], at, True), f: |(rev, at, is_kept), part| {
+        c = checked_order(part, lengths, loud, most, at)
+        ([c.length, ..rev], c.next, is_kept && c.is_kept)
+      })
+      length = IrBuffer.exact_payload(List.reverse(rev), most)
+      Checked(next, length, is_kept && (Option.is_some(length) || next >= loud))
+    }
+  }
+}
+
+## True if one test after all the pieces stops the program where the checks of the tree would. Each
+## check runs after the last piece of its own subtree. If it could stop, only silent pieces may come
+## after it. Sizes are never below 0, so where one of the checks stops, the whole is too large too.
+pub fn keeps_order(tree: Tree, pieces: List[Core], most: Int) -> Bool {
+  loud = List.fold(List.enumerate(pieces), from: 0, f: |last, (i, p)| if is_silent(p) { last } else { i + 1 })
+  checked_order(tree, List.map(pieces, exact_length), loud, most, 0).is_kept
+}
+
+## The checks in the order in which they run, each with its pieces as a range without its end. It runs
+## after that end.
+pub fn checkpoints(tree: Tree) -> List[(Int, Int)] {
+  go = |t, at| spans(t, at, [])
+  (_, rev) = go(tree, 0)
+  List.reverse(rev)
+}
+
+fn spans(t: Tree, at: Int, rev: List[(Int, Int)]) -> (Int, List[(Int, Int)]) {
+  t match {
+    Leaf(_) -> (at + 1, rev)
+    Node(parts) -> {
+      (next, rev) = List.fold(parts, from: (at, rev), f: |(at, rev), part| spans(part, at, rev))
+      (next, [(at, next), ..rev])
+    }
+  }
+}
+
+## The tree with a check for each node, on pieces that have run. By its contract, `append` is a
+## `concat` of its two operands.
+fn checked_calls(kind: FastPathOpKind, tree: Tree, pieces: List[Core]) -> Core {
+  tree match {
+    Leaf(i) -> List.get(pieces, i) match {
+      Some(piece) -> piece
+      None        -> panic("a piece that is not there")
+    }
+    Node(parts) -> {
+      list = List.fold(List.reverse(parts), from: Num(0), f: |rest, part| {
+        Make(cons_shape(), [checked_calls(kind, part, pieces), rest])
+      })
+      Prim(intrinsic_of(kind), [list])
+    }
+  }
+}
+
+fn guarded_join(c: ConcatCandidate, atoms: List[Core], most: Int) -> Core {
+  Branch(
+    Prim("$ir.concat_fits", [Num(most), ..atoms]),
+    Prim(operation_of(c.kind), List.append(atoms, [Num(c.site)])),
+    checked_calls(c.kind, c.tree, atoms),
+  )
+}
+
+# ---- Proofs across inlining ----
+
+## What was claimed at a site. The shape of the tree is here, so that the checked calls can be made
+## again from the pieces that are left.
+type Claim(pending: PendingConcatRange, range: ConcatRange, tree: Tree, has_append: Bool)
+
+## `next` is above every site that was given out, also to a candidate that was not taken.
+pub opaque type Proofs(next: Int, claims: Table[Int, Claim], facts: FactTable)
+
+pub fn no_joins(facts: FactTable) -> Proofs {
+  Proofs(0, Table.empty(), facts)
+}
+
+pub fn facts_of(ps: Proofs) -> FactTable {
+  ps.facts
+}
+
+## With the claim of one site, if every fact of it holds. `active_guard` is what `IrProof` found around
+## the operation, and never what the claim says.
+fn with_site(
+  w: Known, ps: Proofs, is_const: Bool, name: String, c: ConcatCandidate, active_guard: Option[Int],
+) -> Option[Proofs] {
+  pending = PendingConcatRange(c.site, c.kind, List.map(c.pieces, exact_length), Some(c.site))
+  range = IrBuffer.materialize_concat(pending, w.target, active_guard)
+  range |> Option.and_then(|r| {
+    site = IrFacts.concat_site(c.site)
+    t = IrFacts.record_pending_concat_with_owner(ps.facts, is_const, name, pending, c.has_append)
+    t = IrFacts.resolve_concat(t, c.site, Some(r))
+    t = IrFacts.adopt_plan(t, site, c.kind, w.target)
+    t = IrFacts.record_lowered_op(t, site, w.target)
+    if IrFacts.concat_verdict(t, c.site, pending, r) == Proved {
+      claims = Table.set(ps.claims, c.site, Claim(pending, r, c.tree, c.has_append))
+      Some(Proofs(Int.max(ps.next, c.site + 1), claims, t))
+    } else {
+      None
+    }
+  })
+}
+
+# ---- Lowering ----
+
+## The functions with a join, and those with a tree that had to stay for the order of its checks.
+pub type ConcatPlans(adopted: Table[String, List[FastPathOpKind]], kept: Table[String, List[FastPathOpKind]],
+  over: Table[String, Table[String, Int]])
+
+fn no_plans() -> ConcatPlans {
+  ConcatPlans(Table.empty(), Table.empty(), Table.empty())
+}
+
+fn noted(t: Table[String, List[FastPathOpKind]], name: String, kind: FastPathOpKind) -> Table[String, List[FastPathOpKind]] {
+  prior = Table.get(t, name) |> Option.or([])
+  if List.any(prior, |k| k == kind) { t } else { Table.insert(t, name, [kind, ..prior]) }
+}
+
+## What is left to give out while a function is rewritten. The locals from `first` on are of this pass.
+type Room(proofs: Proofs, plans: ConcatPlans, number: Int, locals: Int, first: Int)
+
+## True for the checked calls that the pass itself wrote. They are the way out of a test, and stay.
+fn is_own(c: ConcatCandidate, first: Int) -> Bool {
+  List.any(c.pieces, |p| p match {
+    Local(n) -> n >= first
+    _        -> False
+  })
+}
+
+# Record only the largest rejected tree per function and operation. The rewrite
+# still visits its children, including short joins that fit the budget.
+fn over_budget(st: Room, name: String, kind: FastPathOpKind, count: Int) -> Room {
+  key = intrinsic_of(kind)
+  symbol = Holders.original(name)
+  costs = Table.get(st.plans.over, symbol) |> Option.or(Table.empty())
+  largest = Int.max(count, Table.get(costs, key) |> Option.or(0))
+  over = Table.insert(st.plans.over, symbol, Table.insert(costs, key, largest))
+  Room(plans: ConcatPlans(over:, ..st.plans), ..st)
+}
+
+fn lower_at(w: Known, is_const: Bool, name: String, e: Core, st: Room) -> (Core, Room) {
+  candidate(w, e, st.proofs.next) match {
+    Some(c) where !is_own(c, st.first) -> {
+      # The site is taken from here on, whatever comes of the candidate.
+      st = Room(proofs: Proofs(next: c.site + 1, ..st.proofs), ..st)
+      count = List.length(c.pieces)
+      # N operand bindings plus the initial budget and two bindings per subtraction.
+      reserved = st.locals + count * 3 + 1
+      most = List.find(w.most, |(kind, _)| kind == c.kind) |> Option.map(|(_, most)| most) |> Option.or(0)
+      if !keeps_order(c.tree, c.pieces, most) {
+        plans = ConcatPlans(kept: noted(st.plans.kept, name, c.kind), ..st.plans)
+        (e, Room(plans:, ..st))
+      } else if count > w.limit {
+        (e, over_budget(st, name, c.kind, count))
+      } else if reserved > OptPolicy.MOST_NUMBERS {
+        (e, st)
+      } else {
+        ids = List.range(st.number, st.number + count)
+        join = guarded_join(c, List.map(ids, Local), most)
+        active = if List.is_empty(IrProof.concat_problems([], join, w.target)) { Some(c.site) } else { None }
+        with_site(w, st.proofs, is_const, name, c, active) match {
+          Some(proofs) -> {
+            body = List.fold(List.reverse(List.zip(ids, c.pieces)), from: join, f: |body, (id, piece)| Let(id, piece, body))
+            plans = ConcatPlans(adopted: noted(st.plans.adopted, name, c.kind), ..st.plans)
+            (body, Room(proofs, plans, st.number + count, reserved, st.first))
+          }
+          None -> (e, st)
+        }
+      }
+    }
+    _ -> (e, st)
+  }
+}
+
+fn lower_body(w: Known, is_const: Bool, f: CoreFn, ps: Proofs, plans: ConcatPlans) -> (CoreFn, Proofs, ConcatPlans) {
+  number = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+  locals = Core.fold_all(f.body, from: List.length(f.params), f: |n, e| n + List.length(Core.locals_made(e)))
+  (body, st) = Core.rewrite(
+    f.body,
+    Room(ps, plans, number, locals, number),
+    enter: |e, st| lower_at(w, is_const, f.name, e, st),
+    leave: |e, st| (e, st),
+  )
+  # A body whose numbers are not unique proves nothing, and keeps its calls. Its sites stay taken.
+  if List.is_empty(IrProof.concat_problems(f.params, body, w.target)) {
+    (CoreFn(body:, ..f), st.proofs, st.plans)
+  } else {
+    (f, Proofs(next: st.proofs.next, ..ps), plans)
+  }
+}
+
+## `append` itself stays what its contract says. A caller that gets its body has no tree there.
+fn is_foundation(name: String) -> Bool {
+  IrContract.is_about(StringAppend, name) || IrContract.is_about(BytesAppend, name)
+}
+
+type Lowered(fs: Table[String, CoreFn], proofs: Proofs, plans: ConcatPlans)
+
+fn lower_all(w: Known, is_const: Bool, before: Lowered) -> Lowered {
+  List.fold(Table.values(before.fs), from: before, f: |acc, f| {
+    if is_foundation(f.name) {
+      acc
+    } else {
+      (f, proofs, plans) = lower_body(w, is_const, f, acc.proofs, acc.plans)
+      Lowered(Table.insert(acc.fs, f.name, f), proofs, plans)
+    }
+  })
+}
+
+fn lower_with(w: Known, program: Program, facts: FactTable) -> (Program, ConcatPlans, Proofs) {
+  fs = lower_all(w, False, Lowered(program.functions, no_joins(facts), no_plans()))
+  cs = lower_all(w, True, Lowered(program.consts, fs.proofs, fs.plans))
+  (Program(fs.fs, cs.fs), cs.plans, cs.proofs)
+}
+
+## `facts` can have the sites of the passes before in it. Value verification has already rejected any
+## join in the input.
+pub fn lower(
+  source: Program, program: Program, facts: FactTable, globals: Globals, policy: Policy, target: Target,
+) -> (Program, ConcatPlans, Proofs) {
+  w = known_concat(source, facts, globals, target)
+  if !policy.emit_facts || List.is_empty(w.most) {
+    (program, no_plans(), no_joins(facts))
+  } else {
+    # The guard expands even for literals. Four is the largest direct Wasm join.
+    tight = policy.preset == Some(OptPolicy.Size)
+    lower_with(Known(limit: if tight { SMALL_JOIN } else { MOST_PIECES }, ..w), program, facts)
+  }
+}
+
+# ---- Verification after lowering and after inlining ----
+
+fn no_problems(problems: List[String]) -> () fails VerifyError {
+  problems match {
+    [first, .._] -> fail VerifyError(first)
+    []           -> ()
+  }
+}
+
+fn bodies_of(program: Program) -> List[CoreFn] {
+  List.append(Table.values(program.functions), Table.values(program.consts))
+}
+
+fn is_join(e: Core) -> Bool {
+  e match {
+    Prim(name, _) -> Option.is_some(IrProof.concat_kind(name))
+    _             -> False
+  }
+}
+
+## The claim of the join `e`, if the table still proves it and `e` has as many pieces of the same kind.
+fn claim_at(ps: Proofs, e: Core) -> Option[(Claim, List[Core], Int)] {
+  e match {
+    Prim(name, args) -> IrProof.concat_parts(args) |> Option.and_then(|(pieces, site)| {
+      Table.at(ps.claims, site) |> Option.and_then(|c: Claim| {
+        is_same = IrProof.concat_kind(name) == Some(c.pending.kind)
+          && List.length(pieces) == List.length(c.pending.lengths)
+          && IrFacts.concat_verdict(ps.facts, site, c.pending, c.range) == Proved
+        if is_same { Some((c, pieces, site)) } else { None }
+      })
+    })
+    _ -> None
+  }
+}
+
+## Every join is one of the claimed sites and has its test, and every claimed site is there once. This
+## is the last pass, so the operations of all passes are counted here.
+pub fn verify_lowered(program: Program, ps: Proofs, target: Target) -> () fails VerifyError {
+  () = no_problems(IrFacts.count_problems(program, ps.facts))
+  fs = List.map(Table.values(program.functions), |f| (False, f))
+  cs = List.map(Table.values(program.consts), |f| (True, f))
+  sites = List.fold(List.append(fs, cs), from: [], f: |sites, (is_const, f)| {
+    Core.fold_all(f.body, from: sites, f: |sites, e| {
+      if !is_join(e) { sites } else {
+        claim_at(ps, e) match {
+          Some((_, _, site)) where IrFacts.site_owner(ps.facts, IrFacts.concat_site(site)) == Some((is_const, f.name)) -> [site, ..sites]
+          _ -> [-1, ..sites]
+        }
+      }
+    })
+  })
+  if List.sort(sites) != List.sort(Table.keys(ps.claims)) {
+    fail VerifyError("missing or duplicate concat site")
+  }
+  no_problems(List.flat_map(bodies_of(program), |f| IrProof.concat_problems(f.params, f.body, target)))
+}
+
+fn verify_exit(facts: FactTable, target: Target) -> () fails VerifyError {
+  no_problems(List.flatten([
+    IrFacts.empty_table_problems(facts),
+    IrFacts.post_repr_problems(facts),
+    IrFacts.consumed_plan_problems(facts, target),
+  ]))
+}
+
+## The first join that is left of a site keeps its number. Only another copy of it gets a new one.
+fn number_for(acc: Proofs, site: Int) -> Int {
+  if Option.is_some(Table.at(acc.claims, site)) { acc.next } else { site }
+}
+
+## A join that lost its proof, until its checked calls are put in its place. No other join has a
+## negative site, and `claim_at` refuses one in the input.
+fn taken_back(kind: FastPathOpKind, pieces: List[Core], site: Int) -> Core {
+  Prim(operation_of(kind), List.append(pieces, [Num(-1 - site)]))
+}
+
+fn taken_back_parts(e: Core) -> Option[(List[Core], Int)] {
+  e match {
+    Prim(_, args) where is_join(e) -> List.reverse(args) match {
+      [Num(n), ..rev] where n < 0 -> Some((List.reverse(rev), -1 - n))
+      _                           -> None
+    }
+    _ -> None
+  }
+}
+
+## A test goes only with its own join: the join is all of the branch where the test holds, and was taken
+## back. Then the test counts as failed, which is always allowed, and the checked calls decide. Every
+## other test stays, and `concat_problems` refuses it if no join rests on it.
+fn without_own_test(e: Core) -> Core {
+  e match {
+    Branch(c, yes, no) where IrProof.is_concat_test(c) && Option.is_some(taken_back_parts(yes)) -> no
+    _ -> e
+  }
+}
+
+## The pieces are atoms that have run, so the checked calls can take the place of a join.
+fn with_checked_calls(e: Core, old: Proofs) -> Core {
+  (e, ()) = Core.rewrite(e, (), enter: |e, st| (e, st), leave: |e, _| {
+    e = taken_back_parts(e) match {
+      Some((pieces, site)) -> Table.at(old.claims, site) match {
+        Some(claim) -> checked_calls(claim.pending.kind, claim.tree, pieces)
+        None        -> panic("a join that was never claimed")
+      }
+      None -> e
+    }
+    (e, ())
+  })
+  e
+}
+
+type Finished(proofs: Proofs, rows: List[Binding], withdrawals: List[Withdrawal])
+type Recheck(proofs: Proofs, origins: Table[Int, Int], guards: List[Bool], ok: Bool)
+
+fn recheck(w: Known, old: Proofs, name: String, is_const: Bool, e: Core, st: Recheck) -> (Core, Recheck) {
+  if !is_join(e) { (e, st) } else {
+    (claim_at(old, e), st.guards) match {
+      (Some((claim, pieces, site)), [guard, ..guards]) -> {
+        kind = claim.pending.kind
+        has_library = List.any(w.most, |(k, _)| k == kind)
+          && (!claim.has_append || Table.contains(w.appends, IrContract.declaration(IrFacts.contract_of(kind))))
+        c = ConcatCandidate(number_for(st.proofs, site), kind, claim.tree, pieces, claim.has_append)
+        next = Recheck(guards:, ok: st.ok && has_library, ..st)
+        if !guard { (taken_back(kind, pieces, site), next) } else {
+          with_site(w, st.proofs, is_const, name, c, Some(c.site)) match {
+            Some(proofs) -> {
+              origins = Table.set(st.origins, c.site, site)
+              (Prim(operation_of(kind), List.append(pieces, [Num(c.site)])), Recheck(proofs:, origins:, ..next))
+            }
+            None -> (e, Recheck(ok: False, ..next))
+          }
+        }
+      }
+      _ -> (e, Recheck(ok: False, ..st))
+    }
+  }
+}
+
+# Read the numbered tree in the same forward order as the independent snapshot.
+fn collect(body: Core, owner: Owner, st: Recheck, prior: Finished) -> Finished fails VerifyError {
+  init = Finished(st.proofs, prior.rows, prior.withdrawals)
+  List.fold(KINDS, from: init, f: |acc, kind| {
+    (_, _, out) = Core.fold_all(body, from: (0, 0, acc), f: |state, e| e match {
+      Prim(name, args) where name == operation_of(kind) -> {
+        (old_ord, ord, done) = state
+        List.last(args) match {
+          Some(Num(id)) where id < 0 -> {
+            w = Withdrawal(kind, owner, old_ord, -1 - id)
+            (old_ord + 1, ord, Finished(withdrawals: [w, ..done.withdrawals], ..done))
+          }
+          Some(Num(id)) -> (Table.at(st.origins, id), Table.at(st.proofs.claims, id)) match {
+            (Some(old), Some(c)) -> {
+              row = Binding(kind, owner, ord, old, id, IrFactRemap.Concat(c.pending, c.range))
+              (old_ord + 1, ord + 1, Finished(rows: [row, ..done.rows], ..done))
+            }
+            _ -> fail VerifyError("unbound concat site")
+          }
+          _ -> fail VerifyError("missing concat site")
+        }
+      }
+      _ -> state
+    })
+    out
+  })
+}
+
+fn finish_all(
+  fs: Table[String, CoreFn], is_const: Bool, w: Known, old: Proofs, start: Finished,
+) -> (Table[String, CoreFn], Finished) fails VerifyError {
+  List.fold(Table.values(fs), from: (fs, start), f: |(fs, before), f| {
+    if Core.all_in(f.body, |e| !is_join(e)) {
+      () = no_problems(IrProof.concat_problems(f.params, f.body, w.target))
+      (fs, before)
+    } else {
+      () = no_problems(IrProof.malformed_tests(f.body))
+      guards = IrProof.join_guards(f.body, w.target)
+      start = Recheck(before.proofs, Table.empty(), guards, True)
+      (numbered, st) = Core.rewrite(f.body, start,
+        enter: |e, st| recheck(w, old, f.name, is_const, e, st), leave: |e, st| (e, st))
+      if !st.ok || !List.is_empty(st.guards) { fail VerifyError("#{f.name}: missing or stale proof of a join") }
+      owner = if is_const { IrFactRemap.Constant(f.name) } else { IrFactRemap.Function(f.name) }
+      after = collect(numbered, owner, st, before)
+      (body, _) = Core.rewrite(numbered, (), enter: |e, st| (e, st), leave: |e, st| (without_own_test(e), st))
+      body = with_checked_calls(body, old)
+      () = no_problems(IrProof.concat_problems(f.params, body, w.target))
+      (body, _) = Core.rewrite(body, (), enter: |e, st| (e, st), leave: |e, st| (without_site(e), st))
+      (Table.insert(fs, f.name, CoreFn(body:, ..f)), after)
+    }
+  })
+}
+
+fn without_site(e: Core) -> Core {
+  e match {
+    Prim(name, args) where is_join(e) -> IrProof.concat_parts(args) match {
+      Some((pieces, _)) -> Prim(name, pieces)
+      None              -> e
+    }
+    _ -> e
+  }
+}
+
+## `facts` are those that `IrBulkCompare.finish_with_bindings` gave. Without a site that is left, nothing
+## of this pass gets into them.
+pub fn finish_with_facts(
+  source: Program, program: Program, facts: FactTable, globals: Globals, policy: Policy,
+  target: Target, proofs: Proofs,
+) -> (Program, FactTable, List[Binding], List[Withdrawal]) fails VerifyError {
+  () = verify_exit(proofs.facts, target)
+  () = verify_exit(facts, target)
+  if !IrFacts.reproved(source, facts) {
+    fail VerifyError("invalid fact table at backend boundary")
+  }
+  w = if policy.emit_facts { known_concat(source, facts, globals, target) } else {
+    Known(Table.empty(), [], target, MOST_PIECES)
+  }
+  # Numbers for copies start above all that were given out before.
+  start = Proofs(next: proofs.next, ..no_joins(facts))
+  (fs, next) = finish_all(program.functions, False, w, proofs, Finished(start, [], []))
+  (cs, done) = finish_all(program.consts, True, w, proofs, next)
+  out = Program(fs, cs)
+  () = verify_exit(done.proofs.facts, target)
+  () = no_problems(IrFacts.count_problems(out, done.proofs.facts))
+  (out, done.proofs.facts, List.reverse(done.rows), List.reverse(done.withdrawals))
+}
+
+fn reason_of(kind: FastPathOpKind) -> String {
+  if kind == StringConcatN { "string_concat" } else { "bytes_concat" }
+}
+
+## Nobody can change the library, and a copy of a function has the calls of the original.
+pub fn remarks(plans: ConcatPlans) -> List[OptRemark] {
+  said = |found, make: fn(FastPathOpKind, String) -> OptRemark| {
+    List.fold(Table.keys(found), from: [], f: |rs, name| {
+      symbol = Holders.original(name)
+      if Scope.is_library(symbol) { rs } else {
+        List.fold(Table.get(found, name) |> Option.or([]), from: rs, f: |rs, kind| {
+          IrMeta.with_remark(rs, make(kind, symbol))
+        })
+      }
+    })
+  }
+  adopted = said(plans.adopted, |kind, symbol| OptRemark(
+    IrMeta.Stage2, FastPathAdopted, "IrConcat", symbol, intrinsic_of(kind), reason_of(kind), "", None, None, None,
+  ))
+  kept = said(plans.kept, |kind, symbol| OptRemark(
+    IrMeta.Stage2, FastPathDowngraded, "IrConcat", symbol, intrinsic_of(kind), "concat_order",
+    "Give the operands that have an effect a name before the text or Bytes is joined", None, None, None,
+  ))
+  over = List.fold(List.sort(Table.keys(plans.over)), from: [], f: |rs, symbol| {
+    costs = Table.get(plans.over, symbol) |> Option.or(Table.empty())
+    if Scope.is_library(symbol) { rs } else {
+      List.fold(KINDS, from: rs, f: |acc, kind| {
+        key = intrinsic_of(kind)
+        Table.get(costs, key) match {
+          None -> acc
+          Some(n) -> IrMeta.with_remark(acc, OptRemark(
+            IrMeta.Stage2, FastPathDowngraded, "IrConcat", symbol, key, "concat_piece_budget",
+            "Use balanced or speed for larger guarded joins", Some((n, SMALL_JOIN)), None, None,
+          ))
+        }
+      })
+    }
+  })
+  List.flatten([List.reverse(adopted), List.reverse(kept), List.reverse(over)])
+}
+
+# ---- Tests ----
+
+## As `Scope` has it for an `@intrinsic` of the library, so `is_pure` is False.
+fn info(name: String, value: Ty) -> FnInfo {
+  FnInfo(name, Scope.module_of(name), [], [("parts", Scope.list_of(value))], value, 0, [], [], 0, [], [], [], [], [],
+    True, False, [], True, [], True, False, [], [])
+}
+
+fn declared(fs: List[FnInfo]) -> Globals {
+  type_of = |name| Scope.TypeInfo(name, Scope.module_of(name), RecordKind, [], [], [], True, False)
+  types = List.fold(["String.String", "Std.Bytes.Bytes"], from: Table.empty(), f: |t, name| {
+    Table.insert(t, name, type_of(name))
+  })
+  functions = List.fold(fs, from: Table.empty(), f: |t, f| Table.insert(t, f.name, f))
+  Globals(types:, functions:, ..Scope.no_globals())
+}
+
+fn library() -> Globals {
+  declared([info("String.concat", TEXT), info("Std.Bytes.concat", Con("Std.Bytes.Bytes", []))])
+}
+
+fn append(a: Core, b: Core) -> Core {
+  CallFn("String.append", [], [a, b], False)
+}
+
+fn append_bytes(a: Core, b: Core) -> Core {
+  CallFn("Std.Bytes.append", [], [a, b], False)
+}
+
+fn listed(parts: List[Core]) -> Core {
+  Prim("String.concat", [List.fold(List.reverse(parts), from: Num(0), f: |rest, x| Make(cons_shape(), [x, rest]))])
+}
+
+fn side(label: String, value: String) -> Core {
+  CallFn("Main.side", [], [Str(label), Str(value)], False)
+}
+
+fn function(name: String, body: Core) -> CoreFn {
+  CoreFn(name, [], [0, 1], body, False, Table.empty())
+}
+
+## `fs` with the two `append` functions of the library, whose bodies the contracts go by.
+fn program_of(fs: List[CoreFn]) -> Program {
+  all = List.append(fs, List.flat_map([StringAppend, BytesAppend], IrContract.known_bodies))
+  Program(List.fold(all, from: Table.empty(), f: |t, f| Table.insert(t, f.name, f)), Table.empty())
+}
+
+fn policy_for(target: Target) -> Policy {
+  OptPolicy.derive(OptPolicy.Balanced, target)
+}
+
+type Fixture(source: Program, program: Program, facts: FactTable, plans: ConcatPlans, proofs: Proofs, target: Target)
+
+fn lowered_for(fs: List[CoreFn], globals: Globals, target: Target) -> Fixture {
+  source = program_of(fs)
+  optimized = IrOpt.optimize_for(source, policy_for(target), target)
+  facts = IrFacts.harvest(source, optimized.meta)
+  (program, plans, proofs) = lower(source, optimized.program, facts, globals, policy_for(target), target)
+  Fixture(source, program, facts, plans, proofs, target)
+}
+
+fn body_in(program: Program, name: String) -> Core {
+  Table.get(program.functions, name) match {
+    Some(f) -> f.body
+    None    -> panic(name)
+  }
+}
+
+fn with_body(x: Fixture, body: Core) -> Program {
+  Program(Table.insert(x.program.functions, "Main.f", function("Main.f", body)), x.program.consts)
+}
+
+fn accepts(x: Fixture, program: Program) -> Bool {
+  Option.is_some(Some(verify_lowered(program, x.proofs, x.target)) escape { VerifyError(_) -> None })
+}
+
+fn finished(x: Fixture, program: Program, globals: Globals) -> Option[(Program, FactTable)] {
+  {
+    (p, t, _, _) = finish_with_facts(x.source, program, x.facts, globals, policy_for(x.target), x.target, x.proofs)
+    Some((p, t))
+  } escape {
+    VerifyError(_) -> None
+  }
+}
+
+fn joins_in(e: Core) -> Int {
+  Core.fold_all(e, from: 0, f: |n, x| if is_join(x) { n + 1 } else { n })
+}
+
+@test
+fn only_size_limits_large_trees() {
+  body = List.fold(List.range(0, 4), from: Local(0), f: |e, _| append(e, Local(0)))
+  source = program_of([function("Main.f", body)])
+  List.each([OptPolicy.Size, OptPolicy.LowMemory], |preset| {
+    policy = OptPolicy.derive(preset, Wasm)
+    optimized = IrOpt.optimize_for(source, policy, Wasm)
+    facts = IrFacts.harvest(source, optimized.meta)
+    (_, plans, _) = lower(source, optimized.program, facts, library(), policy, Wasm)
+    assert Table.keys(plans.adopted) == ["Main.f"]
+    limited = List.any(remarks(plans), |r| r.reason_code == "concat_piece_budget" && r.loop_budget == Some((5, 4)))
+    assert limited == (preset == OptPolicy.Size)
+  })
+}
+
+@test
+fn a_tree_becomes_one_guarded_join() {
+  body = append(append(side("a", "x"), Str("")), side("b", "y"))
+  # The first check comes before the second call, and the size of what the first gives is not known.
+  kept = lowered_for([function("Main.f", body)], library(), MacOsArm64)
+  assert joins_in(body_in(kept.program, "Main.f")) == 1
+  assert Table.keys(kept.plans.kept) == ["Main.f"]
+  # So only the inner call was taken, with the next site.
+  assert Table.keys(kept.proofs.claims) == [1] && accepts(kept, kept.program)
+
+  body = append(side("a", "x"), append(Local(0), side("b", "y")))
+  List.each([MacOsArm64, Wasm], |target| {
+    x = lowered_for([function("Main.f", body)], library(), target)
+    atoms = [Local(2), Local(3), Local(4)]
+    join = Branch(
+      Prim("$ir.concat_fits", [Num(if target == Wasm { 2147483632 } else { 2147483639 }), ..atoms]),
+      Prim("$ir.string_concat", [Local(2), Local(3), Local(4), Num(0)]),
+      listed([Local(2), listed([Local(3), Local(4)])]),
+    )
+    assert body_in(x.program, "Main.f") == Let(2, side("a", "x"), Let(3, Local(0), Let(4, side("b", "y"), join)))
+    assert accepts(x, x.program) && Table.is_empty(x.plans.kept)
+    assert IrFacts.counters(facts_of(x.proofs), "Main.f") == IrFacts.FuncFactCounters(0, 3, 1, 1)
+    assert List.map(remarks(x.plans), |r| (r.kind, r.reason_code)) == [(FastPathAdopted, "string_concat")]
+    finished(x, x.program, library()) match {
+      Some((out, facts)) -> {
+        assert Core.all_in(body_in(out, "Main.f"), |e| !is_join(e) || e == Prim("$ir.string_concat", atoms))
+        assert IrFacts.count_problems(out, facts) == [] && IrFacts.live_count(facts) == 4
+      }
+      None -> panic("no proof")
+    }
+  })
+}
+
+@test
+fn trees_without_a_proof_stay() {
+  body = append(Local(0), append(Str("a"), Local(1)))
+  same = |globals, target| {
+    x = lowered_for([function("Main.f", body)], globals, target)
+    body_in(x.program, "Main.f") == body && Table.is_empty(x.proofs.claims)
+  }
+  js = lowered_for([function("Main.f", body)], library(), Js)
+  assert body_in(js.program, "Main.f") == Core.Join([Local(0), Str("a"), Local(1)])
+  assert Table.is_empty(js.proofs.claims) && same(Scope.no_globals(), Wasm)
+  assert !same(library(), Wasm)
+  text = info("String.concat", TEXT)
+  others = [
+    FnInfo(is_intrinsic: False, ..text), FnInfo(params: [("parts", TEXT)], ..text), FnInfo(fails: ["Main.Stop"], ..text),
+    FnInfo(returns: Con("Std.Bytes.Bytes", []), ..text), FnInfo(effects: ["Main.Log"], ..text),
+    FnInfo(fail_param_count: 1, declared_fail_vars: [0], ..text),
+    # Each field on its own.
+    FnInfo(fail_param_count: 1, ..text), FnInfo(declared_fail_vars: [0], ..text),
+    FnInfo(io_param_count: 1, ..text), FnInfo(declared_io_vars: [0], ..text),
+    FnInfo(externals: [ExternalAttr("js", ["m", "f"])], ..text),
+  ]
+  source = program_of([])
+  assert !text.is_pure && concat_intrinsic_verdict(declared([text]), source, StringConcatN) == Proved
+  assert concat_intrinsic_verdict(library(), source, BytesConcatN) == Proved
+  assert concat_intrinsic_verdict(declared([text]), source, BytesConcatN) == Unknown
+  assert concat_intrinsic_verdict(Scope.no_globals(), source, StringConcatN) == Unknown
+  List.each(others, |other| {
+    assert concat_intrinsic_verdict(declared([other]), source, StringConcatN) == Refuted
+    assert same(declared([other]), Wasm)
+  })
+  hidden = program_of([function("String.concat", Str(""))])
+  assert concat_intrinsic_verdict(library(), hidden, StringConcatN) == Refuted
+}
+
+@test
+fn a_list_that_is_written_out_needs_no_append() {
+  body = listed([side("a", "x"), Str(""), side("b", "y"), Local(0)])
+  source = Program(Table.insert(Table.empty(), "Main.f", function("Main.f", body)), Table.empty())
+  (program, plans, ps) = lower(source, source, IrFacts.empty(), library(), policy_for(Wasm), Wasm)
+  assert joins_in(body_in(program, "Main.f")) == 1 && Table.is_empty(plans.kept)
+  assert IrFacts.live_count(facts_of(ps)) == 3 && IrFacts.reproved(source, facts_of(ps))
+  x = Fixture(source, program, IrFacts.empty(), plans, ps, Wasm)
+  assert accepts(x, program) && Option.is_some(finished(x, program, library()))
+  # An `append` without a proof is a piece like any other.
+  body = listed([append(Local(0), Local(1)), Str("x")])
+  source = Program(Table.insert(Table.empty(), "Main.f", function("Main.f", body)), Table.empty())
+  (program, _, _) = lower(source, source, IrFacts.empty(), library(), policy_for(Wasm), Wasm)
+  body_in(program, "Main.f") match {
+    Let(2, piece, Let(3, Str("x"), _)) -> assert piece == append(Local(0), Local(1))
+    _                                  -> assert False
+  }
+}
+
+@test
+fn sites_are_given_out_once_in_the_whole_program() {
+  body = append(Local(0), Local(1))
+  loud = append(append(Local(0), side("a", "x")), side("b", "y"))
+  x = lowered_for([function("Main.f", body), function("Main.g", loud), function("Main.h", append_bytes(Local(0), Local(1)))],
+    library(), Wasm)
+  # The tree in `Main.g` was given a number too, which nothing else gets.
+  assert List.length(Table.keys(x.proofs.claims)) == 3 && x.proofs.next == 4 && accepts(x, x.program)
+  assert List.sort(List.map(remarks(x.plans), |r| "#{r.fn_symbol} #{r.reason_code}"))
+    == ["Main.f string_concat", "Main.g concat_order", "Main.g string_concat", "Main.h bytes_concat"]
+}
+
+@test
+fn the_first_join_keeps_its_site_and_a_copy_gets_a_new_one() {
+  x = lowered_for([function("Main.f", append(Local(0), Local(1))), function("Main.g", append(Local(1), Local(0)))],
+    library(), Wasm)
+  assert x.proofs.next == 2
+  join = |a, b, site| Branch(
+    Prim("$ir.concat_fits", [Num(100), Local(a), Local(b)]),
+    Prim("$ir.string_concat", [Local(a), Local(b), Num(site)]),
+    listed([Local(a), Local(b)]),
+  )
+  finished(x, with_body(x, Seq(join(0, 1, 0), join(1, 0, 0))), library()) match {
+    Some((out, facts)) -> {
+      assert IrFacts.counters(facts, "Main.f").proof_required_lowered_op == 2
+      assert IrFacts.count_problems(out, facts) == []
+      has = |id| IrFacts.satisfies_required(facts, IrFacts.concat_site(id), StringConcatN, Wasm)
+      assert has(0) && has(1) && has(2) && !has(3)
+    }
+    None -> panic("no proof")
+  }
+  # A site that is gone leaves no proof, and its number is not given to another one.
+  finished(x, with_body(x, Num(0)), library()) match {
+    Some((_, facts)) -> {
+      assert IrFacts.satisfies_required(facts, "$concat:1", StringConcatN, Wasm)
+      assert !IrFacts.satisfies_required(facts, "$concat:0", StringConcatN, Wasm)
+    }
+    None -> panic("no proof")
+  }
+}
+
+@test
+fn a_join_without_its_test_becomes_checked_calls_again() {
+  body = append(Local(0), append(Str("a"), Local(1)))
+  x = lowered_for([function("Main.f", body)], library(), Wasm)
+  join = Prim("$ir.string_concat", [Local(0), Str("a"), Local(1), Num(0)])
+  calls = listed([Local(0), listed([Str("a"), Local(1)])])
+  test = |most, pieces| Prim("$ir.concat_fits", [Num(most), ..pieces])
+  pieces = [Local(0), Str("a"), Local(1)]
+  after = |body| finished(x, with_body(x, body), library()) |> Option.map(|(out, facts)| {
+    (body_in(out, "Main.f"), IrFacts.counters(facts, "Main.f").proof_required_lowered_op)
+  })
+  done = Prim("$ir.string_concat", pieces)
+  assert after(Branch(test(100, pieces), join, calls)) == Some((Branch(test(100, pieces), done, calls), 1))
+  # A local can have the value of the test.
+  named = |join| Let(2, test(100, pieces), Branch(Local(2), join, calls))
+  assert after(named(join)) == Some((named(done), 1))
+  bad = [
+    |e| e,
+    |e| Branch(test(100, [Local(1), Str("a"), Local(0)]), e, calls),
+    |e| Branch(test(100, [Local(0), Str("a")]), e, calls),
+    |e| Branch(test(2147483647, pieces), e, calls),
+    |e| Branch(test(0, pieces), e, calls),
+    |e| Branch(Local(1), e, calls),
+  ]
+  # The test goes with the join, and only the calls are left.
+  is_clean = |e| Core.all_in(e, |e| !is_join(e) && !IrProof.is_concat_test(e))
+  List.each(bad, |around| {
+    assert !accepts(x, with_body(x, around(join)))
+    (body, count) = after(around(join)) |> Option.or((join, -1))
+    assert count == 0 && is_clean(body) && (body == calls || body == Branch(Local(1), calls, calls))
+  })
+  # These tests are not the condition right around the join, so they are not taken away.
+  zero = Prim("$ir.array_zero", [Num(9)])
+  apart = [
+    Branch(test(100, pieces), calls, join),
+    Let(2, test(100, [Local(1), Str("a"), Local(0)]), Branch(Local(2), join, calls)),
+    Branch(test(0, pieces), Seq(zero, join), calls),
+    Branch(test(0, pieces), Branch(test(0, pieces), join, calls), calls),
+  ]
+  List.each(apart, |body| {
+    assert !accepts(x, with_body(x, body)) && after(body) == None
+  })
+  # What nobody claimed is no join that could be taken back.
+  forged = [
+    Prim("$ir.string_concat", [Local(0), Local(1)]), Prim("$ir.string_concat", [Local(0), Str("a"), Local(1), Num(7)]),
+    Prim("$ir.string_concat", [Local(0), Local(1), Num(0)]), Prim("$ir.bytes_concat", [Local(0), Str("a"), Local(1), Num(0)]),
+    Prim("$ir.string_concat", [Local(0), side("a", "a"), Local(1), Num(0)]),
+  ]
+  assert List.all(forged, |e| after(Branch(test(100, pieces), e, calls)) == None)
+  assert Option.is_none(finished(x, x.program, Scope.no_globals()))
+}
+
+@test
+fn a_test_without_a_join_is_refused() {
+  x = lowered_for([function("Main.f", append(Local(0), Local(1)))], library(), Wasm)
+  none = lowered_for([function("Main.f", Local(0))], library(), Wasm)
+  assert Table.is_empty(none.proofs.claims) && accepts(none, none.program)
+  good = Prim("$ir.concat_fits", [Num(100), Local(0), Local(1)])
+  bad = Prim("$ir.concat_fits", [Num(10), Num(1), Num(2)])
+  join = Prim("$ir.string_concat", [Local(0), Local(1), Num(0)])
+  calls = listed([Local(0), Local(1)])
+  # No function of `none` has a join, and no site was given out.
+  List.each([bad, good, Seq(bad, Local(0)), Branch(bad, Local(0), Local(1)), Branch(good, Local(0), Local(1)),
+    Let(2, good, Branch(Local(2), Local(0), Local(1)))], |body| {
+    assert !accepts(none, with_body(none, body)) && Option.is_none(finished(none, with_body(none, body), library()))
+  })
+  # A test with a wrong form does not get past a join that is good, and not past one that is taken back.
+  List.each([Branch(good, join, calls), join], |e| {
+    body = Seq(bad, e)
+    assert !accepts(x, with_body(x, body)) && Option.is_none(finished(x, with_body(x, body), library()))
+  })
+  assert Option.is_none(finished(x, with_body(x, Branch(bad, join, calls)), library()))
+  # Neither does one that is no condition.
+  assert Option.is_none(finished(x, with_body(x, Seq(good, join)), library()))
+}
+
+@test
+fn an_unrelated_test_next_to_a_join_is_refused() {
+  x = lowered_for([function("Main.f", append(Local(0), Local(1)))], library(), Wasm)
+  fits = |pieces| Prim("$ir.concat_fits", [Num(100), ..pieces])
+  join = Prim("$ir.string_concat", [Local(0), Local(1), Num(0)])
+  calls = listed([Local(0), Local(1)])
+  valid = Branch(fits([Local(0), Local(1)]), join, calls)
+  lost = Branch(fits([Local(1), Local(0)]), join, calls)
+  result = |body| finished(x, with_body(x, body), library()) |> Option.map(|(out, _)| body_in(out, "Main.f"))
+  # On their own, one stays and the other becomes calls again.
+  assert Option.map(result(valid), joins_in) == Some(1) && result(lost) == Some(calls)
+  assert result(Seq(lost, side("effect", "x"))) == Some(Seq(calls, side("effect", "x")))
+  List.each([[Local(0), Local(1)], [Local(1), Local(0)]], |pieces| {
+    unrelated = Branch(fits(pieces), side("effect", "x"), Str("no"))
+    # The calls that a join would give are no join either.
+    List.each([unrelated, Branch(fits(pieces), calls, calls), Let(2, fits(pieces), Branch(Local(2), Str("x"), Str("no")))], |e| {
+      List.each([valid, lost, join], |own| {
+        List.each([Seq(own, e), Seq(e, own), Branch(Local(0), own, e)], |body| {
+          assert !accepts(x, with_body(x, body)) && result(body) == None
+        })
+      })
+    })
+  })
+}
+
+@test
+fn a_check_belongs_to_the_pieces_of_its_own_call() {
+  w = Known(Table.insert(Table.empty(), "String.append", StringAppend), [(StringConcatN, 100)], Wasm, MOST_PIECES)
+  tree_of = |e| candidate(w, e, 0) match {
+    Some(c) -> c.tree
+    None    -> panic("no candidate")
+  }
+  (a, b, c, d) = (Local(0), Str(""), Local(1), Str("d"))
+  left = tree_of(append(append(append(a, b), c), d))
+  assert left == Node([Node([Node([Leaf(0), Leaf(1)]), Leaf(2)]), Leaf(3)])
+  assert checkpoints(left) == [(0, 2), (0, 3), (0, 4)]
+  assert checkpoints(tree_of(append(a, append(b, append(c, d))))) == [(2, 4), (1, 4), (0, 4)]
+  assert checkpoints(tree_of(append(append(a, b), append(c, d)))) == [(0, 2), (2, 4), (0, 4)]
+  # A list has one check for all of its parts, and an empty one has its own at one place.
+  assert tree_of(listed([a, b, c])) == Node([Leaf(0), Leaf(1), Leaf(2)])
+  assert checkpoints(tree_of(listed([a, listed([]), append(b, c), d]))) == [(1, 1), (1, 3), (0, 4)]
+  assert Option.is_none(candidate(w, listed([a]), 0)) && Option.is_none(candidate(w, listed([listed([]), listed([])]), 0))
+}
+
+# A small machine that runs such code with a runtime whose values have at most `limit` bytes.
+type Machine(locals: Table[Int, String], rev: List[String], limit: Int)
+
+fn said(m: Machine, line: String) -> Machine {
+  Machine(rev: [line, ..m.rev], ..m)
+}
+
+## What `parts` give, or None if one of them does not come back. Then the ones after it do not run.
+fn texts(parts: List[Core], m: Machine) -> (Option[List[String]], Machine) {
+  parts match {
+    [] -> (Some([]), m)
+    [first, ..rest] -> text(first, m) match {
+      (None, m) -> (None, m)
+      (Some(s), m) -> {
+        (others, m) = texts(rest, m)
+        (Option.map(others, |others| [s, ..others]), m)
+      }
+    }
+  }
+}
+
+fn joined_in(parts: List[Core], m: Machine) -> (Option[String], Machine) {
+  (parts, m) = texts(parts, m)
+  parts match {
+    None -> (None, m)
+    Some(parts) -> {
+      s = String.concat(parts)
+      if String.byte_size(s) > m.limit { (None, said(m, "too long")) } else { (Some(s), m) }
+    }
+  }
+}
+
+fn text(e: Core, m: Machine) -> (Option[String], Machine) {
+  e match {
+    Str(s)   -> (Some(s), m)
+    Local(n) -> (Table.at(m.locals, n), m)
+    Raise(_) -> (None, said(m, "raised"))
+    Let(n, bound, body) -> text(bound, m) match {
+      (None, m)    -> (None, m)
+      (Some(s), m) -> text(body, Machine(locals: Table.set(m.locals, n, s), ..m))
+    }
+    CallFn("Main.side", _, [Str(label), Str(s)], _) -> (Some(s), said(m, label))
+    CallFn("String.append", _, parts, _) -> joined_in(parts, m)
+    Prim("String.concat", [list]) -> joined_in(IrOpt.elements(list) |> Option.or([]), m)
+    Prim("$ir.string_concat", args) -> {
+      (pieces, _) = IrProof.concat_parts(args) |> Option.or(([], 0))
+      (s, m) = joined_in(pieces, m)
+      if s == None { panic("a join without a check does not fit") }
+      (s, m)
+    }
+    Branch(Prim("$ir.concat_fits", [Num(most), ..pieces]), yes, no) -> texts(pieces, m) match {
+      (Some(pieces), m) -> {
+        sizes = List.map(pieces, |s| Some(String.byte_size(s)))
+        fits = (IrBuffer.exact_payload(sizes, most) |> Option.or(0)) >= 1
+        text(if fits { yes } else { no }, m)
+      }
+      (None, m) -> (None, m)
+    }
+    _ -> panic("the machine does not know this")
+  }
+}
+
+fn outcome(e: Core, limit: Int) -> (Option[String], List[String]) {
+  locals = Table.set(Table.set(Table.empty(), 0, "xyz"), 1, "")
+  (s, m) = text(e, Machine(locals, [], limit))
+  (s, List.reverse(m.rev))
+}
+
+## `e` after the pass, for a target whose joins take at most `most` bytes.
+fn lowered_at(e: Core, most: Int) -> Core {
+  source = program_of([function("Main.f", e)])
+  facts = IrFacts.harvest(source, IrOpt.optimize(source, policy_for(Wasm)).meta)
+  appends = Table.insert(Table.empty(), "String.append", StringAppend)
+  (program, _, _) = lower_with(Known(appends, [(StringConcatN, most)], Wasm, MOST_PIECES), source, facts)
+  body_in(program, "Main.f")
+}
+
+@test
+fn a_check_that_can_stop_runs_before_the_next_call() {
+  # 3 bytes and 2 bytes are too many for 4, and `late` never runs.
+  big = append(Local(0), Str("ab"))
+  left = append(big, side("late", "c"))
+  assert outcome(left, 4) == (None, ["too long"])
+  assert outcome(lowered_at(left, 4), 4) == (None, ["too long"])
+  # One list of all three would have called it first.
+  assert outcome(listed([Local(0), Str("ab"), side("late", "c")]), 4) == (None, ["late", "too long"])
+  # On the right, both checks come after the call, so the tree can be one join.
+  right = append(Local(0), append(Str("ab"), side("late", "c")))
+  assert joins_in(lowered_at(right, 4)) == 1
+  assert outcome(right, 4) == (None, ["late", "too long"])
+  assert outcome(lowered_at(right, 4), 4) == (None, ["late", "too long"])
+  # A check of known sizes cannot stop, so what comes after it may be a call.
+  known = append(append(Str("a"), Str("b")), side("late", "c"))
+  assert keeps_order(Node([Node([Leaf(0), Leaf(1)]), Leaf(2)]), [Str("a"), Str("b"), side("late", "c")], 2)
+  assert !keeps_order(Node([Node([Leaf(0), Leaf(1)]), Leaf(2)]), [Str("a"), Str("b"), side("late", "c")], 1)
+  assert joins_in(lowered_at(known, 4)) == 1 && outcome(lowered_at(known, 2), 2) == (None, ["late", "too long"])
+  # The operand on the right that does not come back leaves the checks undone.
+  raised = append(side("a", "a"), append(side("b", "b"), Raise(Num(0))))
+  assert outcome(raised, 9) == (None, ["a", "b", "raised"]) && outcome(lowered_at(raised, 9), 9) == outcome(raised, 9)
+}
+
+@test
+fn every_small_tree_does_what_it_did() {
+  pieces = |i| [Local(0), Local(1), Str(""), Str("ab"), side("s#{i}", "cd"), Raise(Num(i))]
+  shapes = [
+    |a, b, c, d| append(append(append(a, b), c), d),
+    |a, b, c, d| append(a, append(b, append(c, d))),
+    |a, b, c, d| append(append(a, b), append(c, d)),
+    |a, b, c, d| append(append(a, append(b, c)), d),
+    |a, b, c, d| listed([a, append(b, c), listed([]), d]),
+  ]
+  taken = List.fold(shapes, from: 0, f: |n, shape| {
+    List.fold(pieces(0), from: n, f: |n, a| List.fold(pieces(1), from: n, f: |n, b| {
+      List.fold(pieces(2), from: n, f: |n, c| List.fold(pieces(3), from: n, f: |n, d| {
+        e = shape(a, b, c, d)
+        List.fold([1, 4, 6], from: n, f: |n, most| {
+          other = lowered_at(e, most)
+          # The runtime may allow more than the test does.
+          assert outcome(other, most) == outcome(e, most)
+          assert outcome(other, most + 2) == outcome(e, most + 2)
+          if joins_in(other) > 0 { n + 1 } else { n }
+        })
+      }))
+    }))
+  })
+  assert taken > 1000
+}
+
+@test
+fn number_budget_includes_each_guard_and_its_pieces() {
+  List.each([2, 64], |n| {
+    value = listed(List.map(List.range(0, n), |_| Str("x")))
+    total = n + 2 * n + 1
+    List.each([0, 1], |extra| {
+      params = List.range(0, OptPolicy.MOST_NUMBERS - total + extra)
+      f = CoreFn(params:, ..function("Main.f", value))
+      p = Program(Table.insert(Table.empty(), f.name, f), Table.empty())
+      (out, _, ps) = lower(p, p, IrFacts.empty(), library(), policy_for(Wasm), Wasm)
+      assert joins_in(body_in(out, f.name)) == 1 - extra
+      (verified, _, _, _) = finish_with_facts(p, out, IrFacts.empty(), library(), policy_for(Wasm), Wasm, ps)
+        escape { VerifyError(msg) -> panic(msg) }
+      final = IrConcatLower.lower(verified, Wasm) escape { VerifyError(msg) -> panic(msg) }
+      count = Core.fold_all(body_in(final, f.name), from: List.length(params), f: |i, x| i + List.length(Core.locals_made(x)))
+      assert count == (if extra == 0 { OptPolicy.MOST_NUMBERS } else { List.length(params) })
+    })
+  })
+}

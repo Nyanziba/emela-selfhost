@@ -1,0 +1,671 @@
+# Puts one copy of a whole range in the place of a call of `Std.Array.slice`.
+#
+# The ends of the range are only known when the program runs. So the code around the copy brings them
+# into the array first, just as the library does, and `IrProof` shows that it does. That proof is made
+# again at the end, on what `IrInline` and `IrShare` have left: the number of a site only leads to what
+# was claimed about the copy, and never says that its range is right.
+import Core
+import Core.{Branch, CallFn, Compare, Con, Core, CoreFn, Let, Local, Num, Prim, Program, Seq, Ty}
+import Holders
+import IrBuffer
+import IrBuffer.{CopyBounds, CopyRange, PendingCopyRange}
+import IrContract
+import IrContract.{ArraySlice}
+import IrFacts
+import IrFactRemap
+import IrBulkFill
+import IrBulkFill.{Binding, Diagnostics}
+import IrFacts.{FactTable, Proved}
+import IrFastPath
+import IrFusion
+import IrMeta
+import IrMeta.{Adopted, FastPathAdopted, FastPathPlan, OptRemark, ProgramMeta}
+import IrOpt
+import IrProof
+import IrRepr
+import IrVerify.{VerifyError}
+import Mono
+import OptPolicy
+import OptPolicy.{Policy}
+import Scope
+import Scope.{BOOL, FLOAT, INT, UINT}
+import Table.{Table}
+import Target.{Js, MacOsArm64, Target, Wasm}
+
+const SLICE = "Std.Array.slice"
+
+## The locals that one copy needs.
+const NUMBERS = 8
+
+# This witness is private to the pass and cannot survive a change of program.
+type KnownSlice(target: Target)
+
+## None if `Std.Array.slice` is not the one of the library, or if the optimizer made something else of
+## it than it makes of the library alone.
+fn known_slice(
+  source: Program, optimized: Program, facts: FactTable, policy: Policy, target: Target,
+) -> Option[KnownSlice] {
+  names = List.map(IrContract.known_bodies(ArraySlice), |f| f.name)
+  own = List.fold(names, from: Table.empty(), f: |fs, name| Table.get(source.functions, name) match {
+    Some(f) -> Table.insert(fs, name, f)
+    None    -> fs
+  })
+  alone = IrFusion.fuse(Program(own, Table.empty()), policy.optimize, target).program
+  expected = Table.get(IrOpt.optimize(alone, policy).program.functions, SLICE)
+  (Table.get(optimized.functions, SLICE), expected) match {
+    (Some(f), Some(g)) where (
+      List.length(f.params) == 3 && !f.can_fail && f.params == g.params && f.body == g.body
+        && IrFacts.verdict(source, facts, ArraySlice) == Proved
+    ) -> Some(KnownSlice(target))
+    _ -> None
+  }
+}
+
+## The claims about the copies, by the numbers of their sites. The inliner can move, clone or drop a
+## copy, and the number stays with it.
+pub opaque type Proofs(next: Int, ranges: Table[Int, (PendingCopyRange, CopyRange)], facts: FactTable, diagnostics: Option[Diagnostics])
+
+pub fn no_copies(facts: FactTable) -> Proofs {
+  Proofs(0, Table.empty(), facts, None)
+}
+
+pub fn facts_of(ps: Proofs) -> FactTable {
+  ps.facts
+}
+
+## With one more site. None if the elements cannot be copied as they are, or a fact is missing.
+fn with_copy(w: KnownSlice, ps: Proofs, is_const: Bool, name: String, ty: Ty, bounds: CopyBounds) -> (Option[Proofs], Option[Diagnostics]) {
+  id = ps.next
+  pending = PendingCopyRange(id, ty, bounds)
+  IrBuffer.materialize_copy(pending, w.target) match {
+    Some(r) -> {
+      site = IrFacts.copy_site(id)
+      facts = IrFacts.pending_copy_with_owner(ps.facts, is_const, name, pending)
+      facts = IrFacts.resolve_copy(facts, id, Some(r))
+      facts = IrFacts.adopt_plan(facts, site, IrFastPath.BulkCopy, w.target)
+      facts = IrFacts.record_lowered_op(facts, site, w.target)
+      if IrFacts.copy_verdict(facts, id, pending, r) == Proved {
+        (Some(Proofs(id + 1, Table.set(ps.ranges, id, (pending, r)), facts, ps.diagnostics)), ps.diagnostics)
+      } else {
+        (None, IrBulkFill.withdrawn(ps.diagnostics, name, facts, site))
+      }
+    }
+    None -> (None, ps.diagnostics)
+  }
+}
+
+fn less(a: Core, b: Core) -> Core {
+  Compare("<", INT, a, b)
+}
+
+## The arguments once each and from left to right, the range as the library takes it, and the copy.
+fn copied(a_expr: Core, from_expr: Core, to_expr: Core, next: Int, site: Int) -> Core {
+  (a, f, t, n) = (next, next + 1, next + 2, next + 3)
+  (f0, lo, t0, hi) = (next + 4, next + 5, next + 6, next + 7)
+  not_below = |x| Branch(less(Local(x), Num(0)), Num(0), Local(x))
+  not_above = |x| Branch(less(Local(n), Local(x)), Local(n), Local(x))
+  copy = Branch(
+    Compare(">=", INT, Local(lo), Local(hi)),
+    Prim("$ir.array_fill", [Num(0), Num(0)]),
+    Prim("$ir.array_slice", [Local(a), Local(lo), Local(hi), Num(site)]),
+  )
+  ends = Let(f0, not_below(f), Let(lo, not_above(f0), Let(t0, not_below(t), Let(hi, not_above(t0), copy))))
+  sized = Let(n, Prim("Std.Array.size", [Local(a)]), ends)
+  Let(a, a_expr, Let(f, from_expr, Let(t, to_expr, sized)))
+}
+
+## What is left to give out while a function is rewritten.
+type Room(proofs: Proofs, number: Int, locals: Int)
+
+fn lower_body(w: KnownSlice, f: CoreFn, ps: Proofs, is_const: Bool) -> (Option[Core], Proofs) {
+  if !has_calls(f.body) || IrFusion.needs_a_small_frame(f, w.target) {
+    (None, ps)
+  } else {
+    number = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+    locals = Core.fold_all(f.body, from: List.length(f.params), f: |n, e| n + List.length(Core.locals_made(e)))
+    (body, room) = Core.rewrite(
+      f.body,
+      Room(ps, number, locals),
+      enter: |e, st| e match {
+        CallFn("Std.Array.slice", [ty], [a, from, to], False) where st.locals + NUMBERS <= OptPolicy.MOST_NUMBERS -> {
+          with_copy(w, st.proofs, is_const, f.name, ty, CopyBounds(None, None, True)) match {
+            (Some(proofs), _) -> {
+              e = copied(a, from, to, st.number, st.proofs.next)
+              (e, Room(proofs, st.number + NUMBERS, st.locals + NUMBERS))
+            }
+            (None, None) -> (e, st)
+            (None, ds) -> (e, Room(proofs: Proofs(diagnostics: ds, ..st.proofs), ..st))
+          }
+        }
+        _ -> (e, st)
+      },
+      leave: |e, st| (e, st),
+    )
+    # A body whose numbers are not unique proves nothing, and keeps its calls.
+    if room.proofs.next > ps.next && List.is_empty(IrProof.slice_problems(f.params, body)) {
+      (Some(body), room.proofs)
+    } else if Option.is_none(room.proofs.diagnostics) {
+      (None, ps)
+    } else {
+      ds = IrBulkFill.rollback(room.proofs.diagnostics, f.name, room.proofs.facts,
+        ps.next, room.proofs.next, IrFacts.copy_site)
+      (None, Proofs(diagnostics: ds, ..ps))
+    }
+  }
+}
+
+fn has_calls(e: Core) -> Bool {
+  !Core.all_in(e, |x| x match {
+    CallFn("Std.Array.slice", [_], _, _) -> False
+    _                                    -> True
+  })
+}
+
+type Lowered(fs: Table[String, CoreFn], proofs: Proofs, plans: Table[String, List[FastPathPlan]])
+
+fn lower_all(w: KnownSlice, before: Lowered, is_const: Bool) -> Lowered {
+  List.fold(Table.values(before.fs), from: before, f: |acc, f| lower_body(w, f, acc.proofs, is_const) match {
+    (Some(body), proofs) -> {
+      taken = List.map(List.range(acc.proofs.next, proofs.next), |_| FastPathPlan(ArraySlice, Adopted))
+      Lowered(Table.insert(acc.fs, f.name, CoreFn(body:, ..f)), proofs, Table.insert(acc.plans, f.name, taken))
+    }
+    (None, proofs) -> Lowered(proofs:, ..acc)
+  })
+}
+
+## `facts` can have the fills of `IrBulkFill` in it. Value verification has already rejected any
+## array_slice in the input.
+pub fn lower(
+  source: Program, optimized: Program, program: Program, facts: FactTable, policy: Policy, target: Target,
+) -> (Program, ProgramMeta, Proofs) {
+  lower_with_diagnostics(source, optimized, program, facts, policy, target, False)
+}
+
+pub fn withdrawals(ps: Proofs) -> List[OptRemark] {
+  IrBulkFill.diagnostic_remarks(ps.diagnostics, "IrBulkCopy", SLICE)
+}
+
+pub fn lower_with_diagnostics(
+  source: Program, optimized: Program, program: Program, facts: FactTable, policy: Policy, target: Target,
+  emit: Bool,
+) -> (Program, ProgramMeta, Proofs) {
+  empty = Proofs(diagnostics: if emit { Some(Diagnostics([])) } else { None }, ..no_copies(facts))
+  none = (program, IrMeta.empty_program_meta(), empty)
+  if !policy.emit_facts || !List.any(bodies_of(program), |f| has_calls(f.body)) {
+    none
+  } else {
+    known_slice(source, optimized, facts, policy, target) match {
+      None -> none
+      Some(w) -> {
+        fs = lower_all(w, Lowered(program.functions, empty, Table.empty()), False)
+        cs = lower_all(w, Lowered(program.consts, fs.proofs, fs.plans), True)
+        (Program(fs.fs, cs.fs), ProgramMeta(cs.plans), cs.proofs)
+      }
+    }
+  }
+}
+
+fn bodies_of(program: Program) -> List[CoreFn] {
+  List.append(Table.values(program.functions), Table.values(program.consts))
+}
+
+# Comparisons still carry their own sites until the next pass.
+fn verify_counts(program: Program, facts: FactTable) -> () fails VerifyError {
+  if !IrFacts.consistent(facts, True) {
+    fail VerifyError("unresolved representation proof or inconsistent fact counters")
+  }
+  no_problems(IrFacts.op_count_problems(program, facts, IrFastPath.BulkCopy))
+}
+
+pub fn verify_lowered(program: Program, ps: Proofs) -> () fails VerifyError {
+  () = verify_counts(program, ps.facts)
+  sites = List.fold(bodies_of(program), from: [], f: |sites, f| {
+    Core.fold_all(f.body, from: sites, f: |sites, e| e match {
+      Prim("$ir.array_slice", [_, _, _, Num(id)]) -> Table.at(ps.ranges, id) match {
+        Some((pending, r)) where IrFacts.copy_verdict(ps.facts, id, pending, r) == Proved -> [id, ..sites]
+        _ -> [-1, ..sites]
+      }
+      Prim("$ir.array_slice", _) -> [-1, ..sites]
+      _ -> sites
+    })
+  })
+  if List.sort(sites) != List.range(0, ps.next) {
+    fail VerifyError("missing or duplicate array_slice site")
+  }
+}
+
+fn no_problems(problems: List[String]) -> () fails VerifyError {
+  problems match {
+    [first, .._] -> fail VerifyError(first)
+    []           -> ()
+  }
+}
+
+fn verify_exit(facts: FactTable, target: Target) -> () fails VerifyError {
+  no_problems(List.flatten([
+    IrFacts.empty_table_problems(facts),
+    IrFacts.post_repr_problems(facts),
+    IrFacts.consumed_plan_problems(facts, target),
+  ]))
+}
+
+fn number_of(e: Core) -> Option[Int] {
+  e match {
+    Num(n) -> Some(n)
+    _      -> None
+  }
+}
+
+## The site of a copy that is left, with the ends that are known by now. Ends that no array of the
+## target can have are in code that never runs, and stay unknown.
+fn rebound(w: KnownSlice, old: Proofs, acc: Proofs, is_const: Bool, name: String, site: Int, lo: Core, hi: Core) -> Option[Proofs] {
+  Table.at(old.ranges, site) match {
+    Some((pending, r)) where IrFacts.copy_verdict(old.facts, site, pending, r) == Proved -> {
+      ty = pending.element_type
+      with_copy(w, acc, is_const, name, ty, CopyBounds(number_of(lo), number_of(hi), True)) match {
+        (Some(next), _) -> Some(next)
+        (None, _) -> {
+          (fallback, _) = with_copy(w, acc, is_const, name, ty, CopyBounds(None, None, True))
+          fallback
+        }
+      }
+    }
+    _ -> None
+  }
+}
+
+fn finish_all(
+  fs: Table[String, CoreFn], w: Option[KnownSlice], old: Proofs, start: Proofs, is_const: Bool, rows: List[Binding],
+) -> (Table[String, CoreFn], Proofs, List[Binding]) fails VerifyError {
+  List.fold(Table.values(fs), from: (fs, start, rows), f: |(fs, before, rows), f| {
+    if Core.all_in(f.body, |e| e match {
+      Prim("$ir.array_slice", _) -> False
+      _ -> True
+    }) {
+      (fs, before, rows)
+    } else {
+      # The claims about the sites say nothing if the code does not keep to the range.
+      IrProof.slice_problems(f.params, f.body) match {
+        [first, .._] -> fail VerifyError("#{f.name}: #{first}")
+        []           -> ()
+      }
+      (body, (ok, after, origins)) = Core.rewrite(
+        f.body,
+        (True, before, Table.empty()),
+        enter: |e, (ok, acc, origins)| e match {
+          Prim("$ir.array_slice", [a, lo, hi, Num(site)]) -> {
+            Option.and_then(w, |w| rebound(w, old, acc, is_const, f.name, site, lo, hi)) match {
+              Some(next) -> (Prim("$ir.array_slice", [a, lo, hi, Num(acc.next)]), (ok, next, Table.set(origins, acc.next, site)))
+              None       -> (e, (False, acc, origins))
+            }
+          }
+          Prim("$ir.array_slice", _) -> (e, (False, acc, origins))
+          _ -> (e, (ok, acc, origins))
+        },
+        leave: |e, st| (e, st),
+      )
+      if !ok {
+        fail VerifyError("#{f.name}: missing or stale proof of array_slice")
+      }
+      (body, rows) = IrBulkFill.collect(
+        body, f.name, is_const, "$ir.array_slice", IrFastPath.BulkCopy, origins,
+        |id| Option.map(Table.at(after.ranges, id), |(p, r)| IrFactRemap.Copy(p, r)), rows,
+      )
+      (Table.insert(fs, f.name, CoreFn(body:, ..f)), after, rows)
+    }
+  })
+}
+
+## `facts` are those that `IrBulkFill.finish_with_facts` gave, with the fills that are left in them.
+pub fn finish_with_facts(
+  source: Program, optimized: Program, program: Program, facts: FactTable, policy: Policy,
+  target: Target, proofs: Proofs,
+) -> (Program, FactTable) fails VerifyError {
+  (out, facts, _) = finish_with_bindings(source, optimized, program, facts, policy, target, proofs)
+  (out, facts)
+}
+
+pub fn finish_with_bindings(
+  source: Program, optimized: Program, program: Program, facts: FactTable, policy: Policy,
+  target: Target, proofs: Proofs,
+) -> (Program, FactTable, List[Binding]) fails VerifyError {
+  () = verify_exit(proofs.facts, target)
+  () = verify_exit(facts, target)
+  if !IrFacts.reproved(source, facts) {
+    fail VerifyError("invalid fact table at backend boundary")
+  }
+  w = if proofs.next == 0 || !policy.emit_facts { None } else {
+    known_slice(source, optimized, facts, policy, target)
+  }
+  (fs, next, rows) = finish_all(program.functions, w, proofs, no_copies(facts), False, [])
+  (cs, done, rows) = finish_all(program.consts, w, proofs, next, True, rows)
+  out = Program(fs, cs)
+  () = verify_exit(done.facts, target)
+  () = verify_counts(out, done.facts)
+  (out, done.facts, List.reverse(rows))
+}
+
+## A copy of a generic function has the sites of the original, and nobody can change the library.
+pub fn remarks(copies: ProgramMeta) -> List[OptRemark] {
+  List.reverse(List.fold(Table.keys(copies.plans), from: [], f: |rs, name| {
+    symbol = Holders.original(name)
+    if Scope.is_library(symbol) {
+      rs
+    } else {
+      IrMeta.with_remark(rs, OptRemark(
+        IrMeta.Stage2, FastPathAdopted, "IrBulkCopy", symbol, SLICE, "bulk_copy", "", None, None, None,
+      ))
+    }
+  }))
+}
+
+# ---- Tests ----
+
+fn slice_of(ty: Ty, array: Core, from: Core, to: Core) -> Core {
+  CallFn(SLICE, [ty], [array, from, to], False)
+}
+
+fn function(name: String, params: List[Int], body: Core) -> CoreFn {
+  CoreFn(name, [], params, body, False, Table.empty())
+}
+
+fn with_all(fs: List[CoreFn]) -> Program {
+  all = List.append(fs, IrContract.known_bodies(ArraySlice))
+  Program(List.fold(all, from: Table.empty(), f: |t, f| Table.insert(t, f.name, f)), Table.empty())
+}
+
+type Fixture(source: Program, optimized: Program, facts: FactTable, policy: Policy, target: Target)
+
+fn fixture(fs: List[CoreFn], target: Target) -> Fixture {
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  source = with_all(fs)
+  fused = IrFusion.fuse(source, policy.optimize, target)
+  optimized = IrOpt.optimize(fused.program, policy)
+  facts = IrFacts.harvest(source, IrMeta.both(fused.meta, optimized.meta))
+  Fixture(source, optimized.program, facts, policy, target)
+}
+
+fn lowered(x: Fixture) -> (Program, ProgramMeta, Proofs) {
+  lower(x.source, x.optimized, x.optimized, x.facts, x.policy, x.target)
+}
+
+fn finished(x: Fixture, program: Program, ps: Proofs) -> Option[(Program, FactTable)] {
+  Some(finish_with_facts(x.source, x.optimized, program, x.facts, x.policy, x.target, ps)) escape {
+    VerifyError(_) -> None
+  }
+}
+
+fn body_in(program: Program, name: String) -> Core {
+  Table.get(program.functions, name) match {
+    Some(f) -> f.body
+    None    -> panic(name)
+  }
+}
+
+fn count(e: Core, operation: String) -> Int {
+  Core.fold_all(e, from: 0, f: |n, x| x match {
+    Prim(name, _) where name == operation -> n + 1
+    _                                     -> n
+  })
+}
+
+fn copies(e: Core) -> Int {
+  count(e, "$ir.array_slice")
+}
+
+## The body of `Main.f` with the array, the start and the end as its parameters.
+fn example(body: Core, target: Target) -> Fixture {
+  fixture([function("Main.f", [0, 1, 2], body)], target)
+}
+
+fn whole(ty: Ty) -> Core {
+  slice_of(ty, Local(0), Local(1), Local(2))
+}
+
+@test
+fn a_call_becomes_a_clamped_copy_and_loses_its_site() {
+  List.each([MacOsArm64, Js, Wasm], |target| {
+    x = example(whole(INT), target)
+    (program, meta, ps) = lowered(x)
+    body = body_in(program, "Main.f")
+    assert body == copied(Local(0), Local(1), Local(2), 3, 0)
+    assert IrMeta.plans_of(meta, "Main.f") == [FastPathPlan(ArraySlice, Adopted)]
+    assert IrFacts.counters(facts_of(ps), "Main.f") == IrFacts.FuncFactCounters(0, 1, 1, 1)
+    assert is_accepted(program, ps)
+    finished(x, program, ps) match {
+      Some((out, facts)) -> {
+        left = Core.fold_all(body_in(out, "Main.f"), from: [], f: |found, e| e match {
+          Prim("$ir.array_slice", args) -> [args, ..found]
+          _                             -> found
+        })
+        assert left == [[Local(3), Local(8), Local(10)]]
+        assert IrFacts.counters(facts, "Main.f") == IrFacts.FuncFactCounters(0, 1, 1, 1)
+      }
+      None -> panic("no proof")
+    }
+  })
+}
+
+fn is_accepted(program: Program, ps: Proofs) -> Bool {
+  Option.is_some(Some(verify_lowered(program, ps)) escape { VerifyError(_) -> None })
+}
+
+@test
+fn only_elements_without_a_reference_are_copied() {
+  con = |name| Con(name, [])
+  copied_for = |ty, target| {
+    (program, _, ps) = lowered(example(whole(ty), target))
+    copies(body_in(program, "Main.f")) == 1 && ps.next == 1
+  }
+  yes = [INT, UINT, con("UInt8.UInt8"), BOOL, con("()"), FLOAT]
+  no = [
+    con("Int64.Int64"), con("UInt64.UInt64"), con("String.String"), con("Std.Bytes.Bytes"), Holders.HELD, Holders.PLAIN,
+    Con("Std.Array.Array", [INT]), Con("Std.Array.Array", [Con("Std.Array.Array", [INT])]), Con("Option.Option", [INT]),
+    con("Main.Row"), Core.Open(0),
+  ]
+  List.each([MacOsArm64, Js, Wasm], |target| {
+    assert List.all(yes, |ty| copied_for(ty, target))
+    assert !List.any(no, |ty| copied_for(ty, target))
+  })
+}
+
+@test
+fn a_type_that_the_checker_left_open_is_not_the_one_of_unit() {
+  a = Scope.ResolvedTypeParam("A", [])
+  array = Con("Std.Array.Array", [Con("'A", [])])
+  info = Scope.FnInfo(
+    SLICE, "Std.Array", [a], [("x", array), ("from", INT), ("to", INT)], array, 0, [], [], 0, [], [], [], [], [], True,
+    False, [], False, [], True, True, [], [],
+  )
+  globals = Scope.Globals(functions: Table.insert(Table.empty(), SLICE, info), ..Scope.no_globals())
+  has_slot = |ty| {
+    program = Program(Table.insert(Table.empty(), "Main.f", function("Main.f", [0, 1, 2], whole(ty))), Table.empty())
+    done = Some(Mono.specialize(globals, program)) escape { Mono.MonoError(_) -> None }
+    Option.map(done, |p| body_in(p, "Main.f")) match {
+      Some(CallFn(_, [kept], _, _)) -> List.map([MacOsArm64, Js, Wasm], |t| Option.is_some(IrRepr.array_slot(t, kept)))
+      _ -> panic("another call")
+    }
+  }
+  assert has_slot(Core.Open(7)) == [False, False, False]
+  assert has_slot(Con("()", [])) == [True, True, True]
+}
+
+@test
+fn a_changed_library_has_no_copies() {
+  x = example(whole(INT), MacOsArm64)
+  other = |name, params| {
+    f = function(name, params, Num(0))
+    source = Program(Table.insert(x.source.functions, name, f), Table.empty())
+    (source, Program(Table.insert(x.optimized.functions, name, f), Table.empty()))
+  }
+  attempt = |source, optimized, facts| {
+    (_, _, ps) = lower(source, optimized, optimized, facts, x.policy, x.target)
+    ps.next
+  }
+  assert attempt(x.source, x.optimized, x.facts) == 1
+  names = [(SLICE, [0, 1, 2]), ("Int.max", [0, 1]), ("Int.min", [0, 1]), ("Std.Array.empty", [])]
+  List.each(names, |(name, params)| {
+    (source, optimized) = other(name, params)
+    assert attempt(source, optimized, x.facts) == 0
+    assert attempt(source, x.optimized, x.facts) == 0
+    assert attempt(x.source, x.optimized, IrFacts.invalidate(x.facts, name)) == 0
+  })
+  # Only the optimized one is another.
+  (_, optimized) = other(SLICE, [0, 1, 2])
+  assert attempt(x.source, optimized, x.facts) == 0
+  assert attempt(x.source, x.optimized, IrFacts.empty()) == 0
+}
+
+@test
+fn without_facts_there_is_nothing_to_do() {
+  x = example(whole(INT), Js)
+  dev = OptPolicy.derive(OptPolicy.Dev, Js)
+  (program, meta, ps) = lower(x.source, x.optimized, x.optimized, x.facts, dev, Js)
+  assert copies(body_in(program, "Main.f")) == 0 && Table.is_empty(meta.plans) && ps.next == 0
+  assert List.is_empty(remarks(meta))
+}
+
+@test
+fn arguments_run_once_and_in_order_even_with_a_slice_in_them() {
+  call = |name| CallFn(name, [], [], False)
+  inner = slice_of(INT, call("Main.a"), call("Main.b"), call("Main.c"))
+  (program, _, ps) = lowered(example(slice_of(INT, inner, call("Main.d"), call("Main.e")), MacOsArm64))
+  body = body_in(program, "Main.f")
+  assert ps.next == 2 && copies(body) == 2
+  names = Core.fold_all(body, from: [], f: |names, e| e match {
+    CallFn(name:, ..) -> [name, ..names]
+    _                 -> names
+  })
+  assert List.sort(names) == ["Main.a", "Main.b", "Main.c", "Main.d", "Main.e"]
+  body match {
+    Let(_, Let(_, a, Let(_, b, Let(_, c, _))), Let(_, d, Let(_, e, _))) -> {
+      assert [a, b, c, d, e] == List.map(["Main.a", "Main.b", "Main.c", "Main.d", "Main.e"], call)
+    }
+    _ -> panic("another order")
+  }
+}
+
+@test
+fn a_function_has_room_for_so_many_copies() {
+  many = |n| List.fold(List.range(1, n), from: whole(INT), f: |e, _| Seq(whole(INT), e))
+  count_for = |n| {
+    (_, _, ps) = lowered(example(many(n), MacOsArm64))
+    ps.next
+  }
+  assert count_for(20) == 20
+  most = (OptPolicy.MOST_NUMBERS - 3) / NUMBERS
+  assert count_for(most) == most && count_for(most + 3) == most
+}
+
+@test
+fn a_recursion_on_a_small_stack_keeps_its_frame() {
+  # It calls itself and waits for the result.
+  again = CallFn("Main.f", [], [Local(0), Local(1), Local(2)], False)
+  body = Branch(Local(1), Let(3, again, Seq(whole(INT), Local(3))), Local(0))
+  count_for = |target| {
+    (_, _, ps) = lowered(example(body, target))
+    ps.next
+  }
+  assert count_for(MacOsArm64) == 1 && count_for(Js) == 0 && count_for(Wasm) == 0
+}
+
+@test
+fn a_body_with_a_number_twice_keeps_its_calls() {
+  x = example(whole(INT), MacOsArm64)
+  body = Seq(Let(5, Num(1), Local(5)), Seq(Let(5, Num(2), Local(5)), whole(INT)))
+  f = function("Main.f", [0, 1, 2], body)
+  program = Program(Table.insert(x.optimized.functions, f.name, f), Table.empty())
+  (after, _, ps) = lower(x.source, x.optimized, program, x.facts, x.policy, x.target)
+  assert body_in(after, "Main.f") == body && ps.next == 0
+  (_, _, diagnosed) = lower_with_diagnostics(x.source, x.optimized, program, x.facts, x.policy, x.target, True)
+  assert List.map(withdrawals(diagnosed), |r| r.reason_code) == ["proof_refuted"]
+  assert IrFacts.site_reason(diagnosed.facts, IrFacts.copy_site(0)) == None
+  # The number of a parameter is taken too.
+  shadowed = Let(2, Num(1), whole(INT))
+  program = changed(x.optimized, "Main.f", shadowed)
+  (after, _, none) = lower(x.source, x.optimized, program, x.facts, x.policy, x.target)
+  assert body_in(after, "Main.f") == shadowed && none.next == 0
+  assert IrFacts.live_count(facts_of(ps)) == IrFacts.live_count(x.facts)
+}
+
+fn changed(program: Program, name: String, body: Core) -> Program {
+  Program(Table.insert(program.functions, name, function(name, [0, 1, 2], body)), program.consts)
+}
+
+@test
+fn a_copy_that_is_left_needs_its_site_its_range_and_the_library() {
+  x = example(whole(INT), MacOsArm64)
+  (program, _, ps) = lowered(x)
+  body = copied(Local(0), Local(1), Local(2), 3, 0)
+  accepts = |body| Option.is_some(finished(x, changed(program, "Main.f", body), ps))
+  assert accepts(body) && !accepts(Let(2, Num(1), body))
+  assert !accepts(copied(Local(0), Local(1), Local(2), 3, 1))
+  assert !accepts(copied(Local(0), Local(1), Local(2), 3, -1))
+  slice = |args| Prim("$ir.array_slice", args)
+  assert !accepts(slice([Local(0), Local(1), Local(2), Num(0)]))
+  assert !accepts(slice([Local(0), Num(0), Num(1)]))
+  assert !accepts(Seq(body, slice([Local(0), Num(0), Num(1), Num(0)])))
+  made = Prim("$ir.array_fill", [Num(0), Num(4)])
+  assert accepts(slice([made, Num(1), Num(4), Num(0)])) && !accepts(slice([made, Num(1), Num(5), Num(0)]))
+  assert !accepts(slice([made, Num(1), Num(4)]))
+  # The library, the facts and the target have to be the ones of the claim.
+  fails_with = |y: Fixture| Option.is_none(finished(y, program, ps))
+  assert !fails_with(x)
+  assert fails_with(Fixture(facts: IrFacts.empty(), ..x))
+  List.each([SLICE, "Int.max", "Int.min", "Std.Array.empty"], |name| {
+    assert fails_with(Fixture(facts: IrFacts.invalidate(x.facts, name), ..x))
+  })
+  assert fails_with(Fixture(target: Js, ..x))
+  assert fails_with(Fixture(policy: OptPolicy.derive(OptPolicy.Dev, MacOsArm64), ..x))
+  bad = function(SLICE, [0, 1, 2], Local(0))
+  assert fails_with(Fixture(optimized: Program(Table.insert(x.optimized.functions, SLICE, bad), Table.empty()), ..x))
+  assert Option.is_none(finished(x, program, no_copies(x.facts)))
+}
+
+@test
+fn clones_have_sites_of_their_own_and_dead_sites_go() {
+  x = example(Seq(whole(INT), whole(FLOAT)), MacOsArm64)
+  (program, _, ps) = lowered(x)
+  assert ps.next == 2 && is_accepted(program, ps)
+  at = |next, site| copied(Local(0), Local(1), Local(2), next, site)
+  twice = changed(program, "Main.f", Seq(at(3, 1), at(11, 1)))
+  assert !is_accepted(twice, ps)
+  assert !is_accepted(changed(program, "Main.f", at(3, 0)), ps)
+  counted = |program| finished(x, program, ps) match {
+    Some((out, facts)) -> {
+      assert List.is_empty(IrFacts.count_problems(out, facts))
+      IrFacts.counters(facts, "Main.f").proof_required_lowered_op
+    }
+    None -> panic("no proof")
+  }
+  assert counted(twice) == 2
+  assert counted(changed(program, "Main.f", at(3, 0))) == 1
+  assert counted(changed(program, "Main.f", Num(0))) == 0
+  # A clone in another function belongs to that one.
+  finished(x, changed(program, "Main.g", at(3, 0)), ps) match {
+    Some((_, facts)) -> {
+      assert IrFacts.counters(facts, "Main.g") == IrFacts.FuncFactCounters(0, 1, 1, 1)
+    }
+    None -> panic("no proof")
+  }
+}
+
+@test
+fn ends_that_no_array_has_stay_unknown() {
+  x = example(whole(INT), Js)
+  (program, _, ps) = lowered(x)
+  most = Compare("<", INT, Num(1999999999), Prim("Std.Array.size", [Local(0)]))
+  slice = Prim("$ir.array_slice", [Local(0), Num(1900000000), Num(2000000000), Num(0)])
+  assert Option.is_some(finished(x, changed(program, "Main.f", Branch(most, slice, Num(0))), ps))
+}
+
+@test
+fn a_remark_names_the_function_of_the_author_once() {
+  plan = [FastPathPlan(ArraySlice, Adopted)]
+  names = ["Main.f$held|Std.Array.Array[_]", "Main.f", "Main.f$held|_|x", "Std.Map.empty", "Main.g"]
+  rs = remarks(ProgramMeta(List.fold(names, from: Table.empty(), f: |t, name| Table.insert(t, name, plan))))
+  assert List.sort(List.map(rs, |r| r.fn_symbol)) == ["Main.f", "Main.g"]
+  assert List.all(rs, |r| {
+    r.stage == IrMeta.Stage2 && r.kind == FastPathAdopted && r.pass == "IrBulkCopy" && r.reason_code == "bulk_copy"
+  })
+}

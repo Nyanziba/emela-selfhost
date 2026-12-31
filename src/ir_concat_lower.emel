@@ -1,0 +1,220 @@
+# After verification and site removal, before WideCalls.pack.
+import Core
+import Core.{Branch, Closure, Core, CoreFn, Join, Let, Local, Make, Num, Prim, Program, Seq, Str}
+import IrVerify.{VerifyError}
+import Scope.{cons_shape}
+import Table.{Table}
+import Target
+import Target.{Target}
+
+const FITS = "$ir.concat_fits"
+const TEXT_JOIN = "$ir.string_concat"
+const BYTE_JOIN = "$ir.bytes_concat"
+const PARTS = "$ir.concat_parts"
+
+fn atom(e: Core) -> Bool {
+  e match {
+    Local(_) -> True
+    Str(_) -> True
+    _ -> False
+  }
+}
+
+fn valid(xs: List[Core]) -> Bool {
+  n = List.length(xs)
+  n >= 2 && n <= 64 && List.all(xs, atom)
+}
+
+# The shared +4 load reads the byte length of either verified representation.
+fn budget(xs: List[Core], r: Int, most: Int) -> (Core, Int) {
+  xs match {
+    [] -> (Prim("UInt.<", [Local(r), Num(most)]), r + 1)
+    [x, ..rest] -> {
+      n = r + 1
+      (body, next) = budget(rest, r + 2, most)
+      test = Prim("UInt.<", [Local(r), Local(n)])
+      sub = Prim("UInt.-", [Local(r), Local(n)])
+      (Let(n, Prim("String.byte_size", [x]), Branch(test, Num(0), Let(r + 2, sub, body))), next)
+    }
+  }
+}
+
+fn join(xs: List[Core], target: Target) -> Core {
+  if target == Target.Wasm && List.length(xs) <= 4 {
+    # gen_join supplies the missing empty slots of FN_JOIN.
+    Join(xs)
+  } else {
+    parts = List.fold(List.reverse(xs), from: Num(0), f: |tail, x| Make(cons_shape(), [x, tail]))
+    Prim(PARTS, [parts])
+  }
+}
+
+# Leave malformed inputs intact for the independent exit check.
+fn expand(e: Core, id: Int, target: Target) -> (Core, Int) {
+  limit = if target == Target.Wasm { 2147483632 } else { 2147483639 }
+  e match {
+    Prim(name, [Num(most), ..xs]) where name == FITS && most > 0 && most <= limit && valid(xs) -> {
+      (body, next) = budget(xs, id, most)
+      (Let(id, Num(most), body), next)
+    }
+    Prim(name, xs) where (name == TEXT_JOIN || name == BYTE_JOIN) && valid(xs) -> (join(xs, target), id)
+    _ -> (e, id)
+  }
+}
+
+fn check_exit(e: Core) -> () fails VerifyError {
+  if !Core.all_in(e, |x| x match {
+    Prim(name, _) -> name != FITS && name != TEXT_JOIN && name != BYTE_JOIN
+    _ -> True
+  }) {
+    fail VerifyError("invalid or residual concat primitive")
+  }
+}
+
+fn lower_body(f: CoreFn, target: Target) -> Core {
+  if target == Target.Js {
+    f.body
+  } else {
+    first = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+    (body, _) = Core.rewrite(f.body, first, |x, n| (x, n), |x, n| expand(x, n, target))
+    body
+  }
+}
+
+fn lower_set(fs: Table[String, CoreFn], target: Target) -> Table[String, CoreFn] fails VerifyError {
+  List.fold(Table.values(fs), from: fs, f: |out, f| {
+    body = lower_body(f, target)
+    () = check_exit(body)
+    Table.insert(out, f.name, CoreFn(body:, ..f))
+  })
+}
+
+pub fn lower(p: Program, target: Target) -> Program fails VerifyError {
+  Program(lower_set(p.functions, target), lower_set(p.consts, target))
+}
+
+fn sample(e: Core) -> CoreFn {
+  CoreFn("Main.f", [], [0, 1], e, False, Table.empty())
+}
+
+fn result(e: Core, target: Target) -> Option[Core] {
+  fs = Table.insert(Table.empty(), "Main.f", sample(e))
+  {
+    out = lower(Program(fs, Table.empty()), target)
+    Option.map(Table.get(out.functions, "Main.f"), |f| f.body)
+  } escape { VerifyError(_) -> None }
+}
+
+fn pieces(n: Int) -> List[Core] {
+  List.map(List.range(0, n), |i| Str("#{i}"))
+}
+
+fn unpack(e: Core) -> List[Core] {
+  e match {
+    Num(0) -> []
+    Make(s, [x, tail]) where s == cons_shape() -> [x, ..unpack(tail)]
+    _ -> panic("bad list")
+  }
+}
+
+fn expect_parts(e: Option[Core], xs: List[Core]) -> Bool {
+  e match {
+    Some(Prim(name, [parts])) where name == PARTS -> unpack(parts) == xs
+    _ -> False
+  }
+}
+
+@test
+fn only_short_wasm_joins_skip_the_list() {
+  x64 = Target.from_name("linux-x86_64") match {
+    Some(t) -> t
+    None -> panic("missing x64")
+  }
+  List.each([2, 3, 4, 5, 8, 64], |n| {
+    xs = pieces(n)
+    List.each([TEXT_JOIN, BYTE_JOIN], |name| {
+      op = Prim(name, xs)
+      wasm = result(op, Target.Wasm)
+      assert if n <= 4 { wasm == Some(Join(xs)) } else { expect_parts(wasm, xs) }
+      List.each([Target.MacOsArm64, Target.LinuxArm64, x64], |t| {
+        assert expect_parts(result(op, t), xs)
+      })
+    })
+  })
+}
+
+fn ops(n: Int) -> List[Core] {
+  xs = pieces(n)
+  [Prim(FITS, [Num(8), ..xs]), Prim(TEXT_JOIN, xs), Prim(BYTE_JOIN, xs)]
+}
+
+@test
+fn reject_invalid_calls_and_residuals() {
+  List.each([1, 65], |n| List.each(ops(n), |e| {
+    assert result(e, Target.Wasm) == None && result(e, Target.LinuxArm64) == None
+  }))
+  List.each(ops(2), |e| {
+    assert result(e, Target.Js) == None
+    assert (Some(check_exit(Closure(7, [], e, False))) escape { VerifyError(_) -> None }) == None
+  })
+  assert result(Prim(FITS, [Num(2147483633), ..pieces(2)]), Target.Wasm) == None
+  assert result(Prim(TEXT_JOIN, [Local(0), Prim("effect", [])]), Target.Wasm) == None
+  assert result(Join(pieces(2)), Target.Js) == Some(Join(pieces(2)))
+}
+
+# Interpret the generated subset. Every subtraction must be dominated by its check.
+fn eval(e: Core, env: Table[Int, Int]) -> Int {
+  e match {
+    Num(n) -> n
+    Local(i) -> Table.at(env, i) match {
+      Some(v) -> v
+      None -> panic("unbound")
+    }
+    Let(i, value, body) -> eval(body, Table.set(env, i, eval(value, env)))
+    Branch(c, a, b) -> eval(if eval(c, env) == 1 { a } else { b }, env)
+    Prim("String.byte_size", [Str(s)]) -> String.byte_size(s)
+    Prim("UInt.<", [a, b]) -> if eval(a, env) < eval(b, env) { 1 } else { 0 }
+    Prim("UInt.-", [a, b]) -> {
+      left = eval(a, env)
+      right = eval(b, env)
+      if left < right { panic("underflow") }
+      left - right
+    }
+    _ -> panic("unexpected budget instruction")
+  }
+}
+
+@test
+fn budget_boundaries_and_wide_guards() {
+  List.each([("", "", 0), ("", "x", 1), ("abc", "1234", 1), ("abcd", "1234", 1), ("abcde", "1234", 0)], |(a, b, want)| {
+    op = Prim(FITS, [Num(8), Str(a), Str(b)])
+    assert Option.map(result(op, Target.Wasm), |e| eval(e, Table.empty())) == Some(want)
+  })
+  List.each([2, 4, 5, 8, 64], |n| {
+    xs = List.map(List.range(0, n), |_| Str("x"))
+    op = Prim(FITS, [Num(n), ..xs])
+    assert Option.map(result(op, Target.LinuxArm64), |e| eval(e, Table.empty())) == Some(1)
+  })
+}
+
+@test
+fn nested_constant_and_closure() {
+  xs = [Local(9), Str("b")]
+  wrap = |x| Closure(8, [9], Seq(Num(0), x), False)
+  f = CoreFn(params: [], ..sample(wrap(Prim(BYTE_JOIN, xs))))
+  p = Program(Table.empty(), Table.insert(Table.empty(), f.name, f))
+  out = lower(p, Target.Wasm) escape { VerifyError(_) -> panic("constant rejected") }
+  assert Option.map(Table.get(out.consts, f.name), |g| g.body) == Some(wrap(Join(xs)))
+}
+
+@test
+fn multiple_guards_preserve_unused_parameters_and_each_other() {
+  guard = Prim(FITS, [Num(8), Local(0), Str("x")])
+  f = CoreFn(params: [0, 42], ..sample(Seq(guard, guard)))
+  body = lower_body(f, Target.Wasm)
+  ids = Core.fold_all(body, from: [], f: |ids, x| List.append(Core.locals_made(x), ids))
+  assert List.length(ids) == 10
+  List.each(List.range(43, 53), |i| {
+    assert List.filter(ids, |id| id == i) == [i]
+  })
+}

@@ -31,16 +31,19 @@ import Core.{
   Num64,
   NumU32,
   Part,
+  Open,
   Prim,
   Program,
   Raise,
+  Repeat,
   Select,
   Seq,
   Shape,
   Str,
+  Ty,
 }
 import IrContract
-import IrContract.{ArrayFold, BytesAppend, Contract, StringAppend}
+import IrContract.{ArrayFindIndex, ArrayFold, ArrayMap, BytesAppend, Contract, StringAppend}
 import IrDepth
 import IrKernel
 import IrMeta
@@ -59,13 +62,43 @@ import OptPolicy
 import OptPolicy.{Balanced, MOST_NUMBERS, Policy, Size}
 import Scope.{cons_shape}
 import Table.{Table}
-import Target.{LinuxArm64}
+import Target.{LinuxArm64, Target}
 
-pub type Optimized(program: Program, meta: ProgramMeta)
+pub type ScanLoop(call: Core, generated: Core)
+  derive Eq
+
+pub fn scan_key(is_const: Bool, name: String, label: Int) -> String {
+  "#{is_const}:#{label}:#{name}"
+}
+
+pub type Optimized(program: Program, meta: ProgramMeta, loops: KernelLoops, scans: Table[String, ScanLoop])
+
+## A loop that `IrKernel` put in place of a call, and what the call said about it: the function of the
+## library, the type of the elements, and the second type argument, which is the one of the
+## accumulator of a fold. A type that nothing determined is None.
+pub type KernelLoop(contract: Contract, elem_ty: Option[Ty], acc_ty: Option[Ty])
+  derive Eq
+
+## The loops by `loop_home` and then by the label of their `Repeat`, which is unique in its function.
+pub type KernelLoops(of_homes: Table[String, Table[Int, KernelLoop]])
+
+pub fn no_loops() -> KernelLoops {
+  KernelLoops(Table.empty())
+}
+
+## A const and a function are not the same home, whatever their names are.
+fn loop_home(is_const: Bool, name: String) -> String {
+  if is_const { "C:#{name}" } else { "F:#{name}" }
+}
+
+pub fn kernel_loop(loops: KernelLoops, is_const: Bool, name: String, label: Int) -> Option[KernelLoop] {
+  Table.get(loops.of_homes, loop_home(is_const, name)) |> Option.and_then(|own| Table.at(own, label))
+}
 
 ## What the rules rest on: the contracts that the library keeps, those that it does not keep, and how
 ## large a function can get with a callback in it (`IrDepth`).
 type Rules(
+  target: Target,
   known: Table[String, Contract],
   broken: Table[String, Contract],
   limits: Table[String, Table[Int, Int]],
@@ -74,50 +107,71 @@ type Rules(
 
 ## `uses` has the locals whose values may be left out, with how often they are used in what is
 ## rewritten already. `room` is None as long as nobody needed it.
-type State(room: Option[Room], uses: Table[Int, Int], plans: List[FastPathPlan])
+type State(room: Option[Room], uses: Table[Int, Int], plans: List[FastPathPlan], loops: Table[Int, KernelLoop], scans: Table[Int, ScanLoop])
 
 ## `next` is a number that no local or loop of a function has yet, and `count` how many there are.
 type Room(next: Int, count: Int, added: Int)
 
 pub fn optimize(program: Program, policy: Policy) -> Optimized {
+  optimize_for(program, policy, LinuxArm64)
+}
+
+pub fn optimize_for(program: Program, policy: Policy, target: Target) -> Optimized {
   if policy.optimize {
     known = IrContract.kept_by(program)
     broken = List.fold(IrContract.broken_by(program), from: Table.empty(), f: |t, c| {
       Table.insert(t, IrContract.declaration(c), c)
     })
     limits = if policy.small_stack { IrDepth.limits(program, known) } else { Table.empty() }
-    rules = Rules(known, broken, limits, policy.loop_growth)
-    (functions, plans) = optimize_all(rules, program.functions, Table.empty())
-    (consts, plans) = optimize_all(rules, program.consts, plans)
-    Optimized(Program(functions, consts), ProgramMeta(plans))
+    rules = Rules(target, known, broken, limits, policy.loop_growth)
+    (functions, plans, loops, scans) = optimize_all(rules, False, program.functions, Table.empty(), no_loops(), Table.empty())
+    (consts, plans, loops, scans) = optimize_all(rules, True, program.consts, plans, loops, scans)
+    Optimized(Program(functions, consts), ProgramMeta(plans), loops, scans)
   } else {
-    Optimized(program, empty_program_meta())
+    Optimized(program, empty_program_meta(), no_loops(), Table.empty())
   }
 }
 
 fn optimize_all(
   rules: Rules,
+  is_const: Bool,
   fs: Table[String, CoreFn],
   plans: Table[String, List[FastPathPlan]],
-) -> (Table[String, CoreFn], Table[String, List[FastPathPlan]]) {
-  List.fold(Table.values(fs), from: (fs, plans), f: |(fs, plans), f| {
+  loops: KernelLoops, scans: Table[String, ScanLoop],
+) -> (Table[String, CoreFn], Table[String, List[FastPathPlan]], KernelLoops, Table[String, ScanLoop]) {
+  List.fold(Table.values(fs), from: (fs, plans, loops, scans), f: |(fs, plans, loops, scans), f| {
     (f, own) = with_faster_body(rules, f)
-    (body, calls) = optimize_body(rules, f)
-    all = List.append(own, calls)
+    (body, st) = rewritten(rules, f)
+    all = List.append(own, st.plans)
+    loops = if Table.is_empty(st.loops) {
+      loops
+    } else {
+      KernelLoops(Table.insert(loops.of_homes, loop_home(is_const, f.name), st.loops))
+    }
+    scans = List.fold(Table.keys(st.scans), from: scans, f: |acc, label| {
+      Table.at(st.scans, label) match {
+        Some(trace) -> Table.insert(acc, scan_key(is_const, f.name, label), trace)
+        None -> acc
+      }
+    })
     plans = if List.is_empty(all) { plans } else { Table.insert(plans, f.name, all) }
-    (Table.insert(fs, f.name, CoreFn(body:, ..f)), plans)
+    (Table.insert(fs, f.name, CoreFn(body:, ..f)), plans, loops, scans)
   })
 }
 
 ## The body of `f` after all the rules, and the plans for the calls in it.
 fn optimize_body(rules: Rules, f: CoreFn) -> (Core, List[FastPathPlan]) {
-  (body, st) = Core.rewrite(
+  (body, st) = rewritten(rules, f)
+  (body, st.plans)
+}
+
+fn rewritten(rules: Rules, f: CoreFn) -> (Core, State) {
+  Core.rewrite(
     f.body,
-    State(None, Table.empty(), []),
+    State(None, Table.empty(), [], Table.empty(), Table.empty()),
     enter: |e, st| expand(rules, f, e, st),
     leave: simplify,
   )
-  (body, st.plans)
 }
 
 fn with_faster_body(rules: Rules, f: CoreFn) -> (CoreFn, List[FastPathPlan]) {
@@ -135,18 +189,17 @@ fn expand(rules: Rules, home: CoreFn, e: Core, st: State) -> (Core, State) {
   e match {
     CallFn(name, _, args, _) -> Table.get(rules.known, name) match {
       Some(c) where IrContract.takes_callback(c) -> with_loop(rules, home, c, args, e, st)
-      _                                          -> flatten(rules.known, e, st)
+      _                                          -> dispatch(rules, e, st)
     }
     Let(n, bound, _) where only_gives_a_value(bound) -> {
       (e, State(uses: Table.set(st.uses, n, 0), ..st))
     }
-    _ -> flatten(rules.known, e, st)
+    _ -> dispatch(rules, e, st)
   }
 }
 
 ## A text or a `Bytes` that is joined from others becomes one join of all the pieces. They are
-## evaluated in the same order as before. Only the sizes in between are gone, and no runtime
-## checks those.
+## evaluated in the same order as before. This legacy flattening is restricted to JS.
 fn flatten(known: Table[String, Contract], e: Core, st: State) -> (Core, State) {
   pieces_of_text(known, e) match {
     Some(_) -> {
@@ -206,7 +259,7 @@ fn pieces_of_bytes(known: Table[String, Contract], e: Core) -> Option[List[Core]
 }
 
 ## The elements of a list that is written out.
-fn elements(list: Core) -> Option[List[Core]] {
+pub fn elements(list: Core) -> Option[List[Core]] {
   loop go(list: list, rev: []) {
     list match {
       Num(0)                                              -> Some(List.reverse(rev))
@@ -216,14 +269,14 @@ fn elements(list: Core) -> Option[List[Core]] {
   }
 }
 
-## The call `e` of the function of `c` with `args` as a loop, if the callback is there and the function
+## The call `call` of the function of `c` with `args` as a loop, if the callback is there and the function
 ## `home` has room for it.
 fn with_loop(
   rules: Rules,
   home: CoreFn,
   c: Contract,
   args: List[Core],
-  e: Core,
+  call: Core,
   st: State,
 ) -> (Core, State) {
   room = st.room match {
@@ -238,14 +291,49 @@ fn with_loop(
       count = room.count + next - room.next
       added = room.added + next - room.next
       if count > most_numbers(rules, home.name, args) {
-        after(e, room, Downgraded(TooLarge))
+        after(call, room, Downgraded(TooLarge))
       } else if added > rules.loop_growth {
-        after(e, room, Downgraded(LoopBudget(added, rules.loop_growth)))
+        after(call, room, Downgraded(LoopBudget(added, rules.loop_growth)))
       } else {
-        after(loops, Room(next, count, added), Adopted)
+        (e, st) = after(loops, Room(next, count, added), Adopted)
+        scans = label_of(loops) match {
+          Some(label) where c == ArrayFindIndex -> Table.set(st.scans, label, ScanLoop(call, loops))
+          _ -> st.scans
+        }
+        (e, State(loops: with_origin(st.loops, home, c, call, loops), scans:, ..st))
       }
     }
-    None -> after(e, room, Downgraded(CallbackElsewhere))
+    None -> after(call, room, Downgraded(CallbackElsewhere))
+  }
+}
+
+## `known` with the loop that took the place of `call`, if it is of a kind that `IrDenseKernel` knows.
+fn with_origin(
+  known: Table[Int, KernelLoop],
+  home: CoreFn,
+  c: Contract,
+  call: Core,
+  loops: Core,
+) -> Table[Int, KernelLoop] {
+  is_kernel = c == ArrayMap || c == ArrayFold || c == ArrayFindIndex
+  (call, label_of(loops)) match {
+    (CallFn(_, type_args, _, _), Some(label)) where is_kernel -> {
+      ty = |i| List.get(type_args, i) |> Option.and_then(|t| Core.resolve(home.types, t) match {
+        Open(_) -> None
+        t       -> Some(t)
+      })
+      Table.set(known, label, KernelLoop(c, ty(0), ty(1)))
+    }
+    _ -> known
+  }
+}
+
+## The label of the loop that `IrKernel.in_place` made. A loop of the callback is inside of it.
+fn label_of(loops: Core) -> Option[Int] {
+  loops match {
+    Let(_, _, body)      -> label_of(body)
+    Repeat(label:, ..)   -> Some(label)
+    _                    -> None
   }
 }
 
@@ -494,7 +582,7 @@ fn rules_for(limits: Table[String, Table[Int, Int]]) -> Rules {
   known = List.fold([StringAppend, BytesAppend, ArrayFold], from: Table.empty(), f: |t, c| {
     Table.insert(t, IrContract.declaration(c), c)
   })
-  Rules(known, Table.empty(), limits, MOST_NUMBERS)
+  Rules(Target.Js, known, Table.empty(), limits, MOST_NUMBERS)
 }
 
 ## `body` after all the rules, in a function with the parameters 0 and 1, and the plans for its
@@ -706,4 +794,52 @@ fn a_library_with_another_body_is_left_as_it_is() {
   assert IrMeta.plans_of(result.meta, "String.append") == [
     FastPathPlan(StringAppend, Downgraded(BodyNotKnown)),
   ]
+}
+
+@test
+fn a_loop_keeps_the_types_of_its_call() {
+  (int, float) = (Con("Int.Int", []), Con("Float.Float", []))
+  add = |n| Closure(n, [n + 1, n + 2], Prim("+", [Local(n + 1), Local(n + 2)]), False)
+  fold = |types, n| CallFn("Std.Array.fold", types, [Local(0), Local(1), add(n)], False)
+  body = Seq(fold([int, int], 2), Seq(fold([float, Core.Open(3)], 5), fold([], 8)))
+  f = CoreFn("Main.f", [], [0, 1], body, False, Table.empty())
+  library = IrContract.known_bodies(ArrayFold)
+  fs = List.fold([f, ..library], from: Table.empty(), f: |t, g| Table.insert(t, g.name, g))
+  policy = OptPolicy.derive(Balanced, LinuxArm64)
+  # A const with the name of the function has loops of its own.
+  other = CoreFn(body: fold([float, float], 2), ..f)
+  result = optimize(Program(fs, Table.insert(Table.empty(), "Main.f", other)), policy)
+  labels = |f: CoreFn| List.reverse(Core.fold_all(f.body, from: [], f: |found, e| e match {
+    Repeat(label:, ..) -> [label, ..found]
+    _                  -> found
+  }))
+  known = |is_const, fs| {
+    found = Table.get(fs, "Main.f") |> Option.map(labels) |> Option.or([])
+    List.map(found, |label| kernel_loop(result.loops, is_const, "Main.f", label))
+  }
+  assert known(False, result.program.functions) == [
+    Some(KernelLoop(ArrayFold, Some(int), Some(int))),
+    Some(KernelLoop(ArrayFold, Some(float), None)),
+    Some(KernelLoop(ArrayFold, None, None)),
+  ]
+  assert known(True, result.program.consts) == [Some(KernelLoop(ArrayFold, Some(float), Some(float)))]
+  assert kernel_loop(result.loops, False, "Main.g", 0) == None
+  dev = optimize(Program(fs, Table.empty()), OptPolicy.derive(OptPolicy.Dev, LinuxArm64))
+  assert Table.is_empty(dev.loops.of_homes)
+}
+
+fn dispatch(rules: Rules, e: Core, st: State) -> (Core, State) {
+  if rules.target == Target.Js { flatten(rules.known, e, st) } else { noted(rules.known, e, st) }
+}
+
+fn noted(known: Table[String, Contract], e: Core, st: State) -> (Core, State) {
+  e match {
+    CallFn(name, _, _, _) -> Table.get(known, name) match {
+      Some(c) where c == StringAppend || c == BytesAppend -> {
+        (e, State(plans: [FastPathPlan(c, Adopted), ..st.plans], ..st))
+      }
+      _ -> (e, st)
+    }
+    _ -> (e, st)
+  }
 }

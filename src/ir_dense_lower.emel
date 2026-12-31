@@ -1,0 +1,706 @@
+# Phase 1. Accept just an unchanged owner whose entire source body is one call.
+# This gives the call a unique position without inventing provenance for clones.
+import Core
+import Core.{CallFn, Closure, Core, CoreFn, Let, Local, Num, Prim, Program, Repeat, Ty}
+import Holders
+import IrContract
+import IrContract.{ArrayFold, ArrayMap, Contract}
+import IrDenseKernel
+import IrDenseKernel.{Adopted, BitAnd, BitOr, BitXor, LoopRecord, ReductionOp, VerifiedStdContract, WrappingIntAdd}
+import IrFactRemap
+import IrFacts
+import IrFacts.{DenseClaim, DenseKind, Sum32, And32, Or32, Xor32, Inc32, IdMap, NotBool}
+import IrProof
+import IrMeta
+import IrMachineVerify
+import IrFastPath
+import IrFastPath.{DenseLoopKernel, IndependentMap, ReassociableReduction}
+import IrKernel
+import IrOpt
+import IrOpt.{KernelLoop, Optimized}
+import IrShare
+import IrVerify
+import OptPolicy
+import OptPolicy.{Policy}
+import Scope
+import Scope.{BOOL, FLOAT, INT, UINT8}
+import Table.{Table}
+import Target.{Js, LinuxArm64, MacOsArm64, Target, Wasm}
+
+
+# Supply the verified pre-inline snapshot and the final bulk bindings, before packing.
+pub type Boundary(
+  source: Program, optimized: Optimized, harvested: IrFacts.FactTable,
+  owned: Program, rebuilt: IrFacts.FactTable, bulk: IrFactRemap.Remap,
+  origins: List[IrFactRemap.Origin], before: Int, after: Int, policy: Policy, target: Target,
+)
+
+pub type Diagnostic(is_const: Bool, owner: String, code: String, suggestion: String)
+enum Decision {
+  Accept(DenseClaim)
+  Skip(String, String)
+}
+
+type Plan(enabled: Bool, claims: List[DenseClaim], diagnostics: List[Diagnostic])
+
+fn diagnostics(p: Plan) -> List[Diagnostic] {
+  p.diagnostics
+}
+
+fn native(t: Target) -> Bool {
+  t == MacOsArm64 || t == LinuxArm64 || Some(t) == Target.from_name("linux-x86_64")
+}
+
+fn clean(p: Program) -> Bool {
+  List.all(List.append(Table.values(p.functions), Table.values(p.consts)), |f| {
+    Core.all_in(f.body, |e| e match {
+      Prim(name, _) -> !String.starts_with(name, "$ir.dense_")
+      _ -> True
+    })
+  })
+}
+
+fn reduction(op: ReductionOp) -> (String, String) {
+  op match {
+    WrappingIntAdd -> ("+", "$ir.dense_sum32")
+    BitAnd -> ("Int.bit_and", "$ir.dense_and32")
+    BitOr -> ("Int.bit_or", "$ir.dense_or32")
+    BitXor -> ("Int.bit_xor", "$ir.dense_xor32")
+  }
+}
+
+fn literal(e: Core) -> Bool {
+  e match {
+    Num(_) -> True
+    _ -> False
+  }
+}
+
+fn transform(ty: Ty, item: Int, body: Core) -> Option[String] {
+  if body == Local(item) && List.any([INT, UINT8, BOOL, FLOAT], |t| t == ty) {
+    Some("$ir.dense_copy_words")
+  } else if ty == INT && body == Prim("+", [Local(item), Num(1)]) {
+    Some("$ir.dense_inc32")
+  } else if ty == BOOL && body == Prim("not", [Local(item)]) {
+    Some("$ir.dense_not_bool")
+  } else {
+    None
+  }
+}
+
+fn replacement(c: IrDenseKernel.Classification, ty: Ty, args: List[Core], loop_body: Core) -> Option[Core] {
+  (c.kernel, args, loop_body) match {
+    (IndependentMap, [Local(src), Closure(_, [item], value, False)], Let(n, size, Let(dst, fill, Repeat(..)))) -> {
+      Option.map(transform(ty, item, value), |op| {
+        Let(n, size, Let(dst, fill, Prim(op, [Local(src), Local(dst)])))
+      })
+    }
+    (ReassociableReduction, [Local(src), init, Closure(_, [acc, item], value, False)], Let(n, size, Repeat(..))) where ty == INT && literal(init) -> {
+      c.shape match {
+        Some(IrDenseKernel.ReductionShape(IrDenseKernel.Reassociable(op), Some(actual), start, phi)) where op == actual && start == init && phi == acc -> {
+          (name, prim) = reduction(op)
+          if value == Prim(name, [Local(acc), Local(item)]) {
+            Some(Let(n, size, Prim(prim, [Local(src), init])))
+          } else { None }
+        }
+        _ -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+fn loop_id(body: Core) -> Option[Int] {
+  body match {
+    Let(_, _, Repeat(label:, ..)) -> Some(label)
+    Let(_, _, Let(_, _, Repeat(label:, ..))) -> Some(label)
+    _ -> None
+  }
+}
+
+fn home(p: Program, constant: Bool, name: String) -> Option[CoreFn] {
+  Table.get(if constant { p.consts } else { p.functions }, name)
+}
+
+fn exact_call(f: CoreFn, r: LoopRecord, body: Core) -> Option[List[Core]] {
+  (f.body, body) match {
+    (CallFn(name, [a, b], args, _), Let(n, _, _)) where (
+      IrContract.is_about(r.contract, name) && Some(Core.resolve(f.types, a)) == r.elem_ty
+        && Some(Core.resolve(f.types, b)) == r.acc_ty
+    ) -> IrKernel.in_place(r.contract, args, n - 1) match {
+      Some((expected, _)) where expected == body -> Some(args)
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+fn record(b: Boundary, r: LoopRecord, ty: Ty, body: Core, id: Int, out: Core, args: List[Core]) -> Decision {
+  kind = out match {
+    Let(_, _, Prim(op, _)) -> IrFacts.dense_kind(op)
+    Let(_, _, Let(_, _, Prim(op, _))) -> IrFacts.dense_kind(op)
+    _ -> None
+  }
+  kind match {
+    None -> Skip("unknown_opcode", "Keep the original loop")
+    Some(k) -> {
+      Accept(DenseClaim(r.is_const, r.fn_name, r.label, ty, r.contract,
+        id, id, b.target,
+        IrFacts.version(b.rebuilt, IrFacts.owner_dep_key(r.is_const, r.fn_name)),
+        k, body, out, args))
+    }
+  }
+}
+
+fn prove(b: Boundary, r: LoopRecord, ty: Ty, args: List[Core], body: Core, id: Int) -> Decision {
+  ev = IrDenseKernel.recorded_evidence(b.source, b.optimized.meta, b.harvested, r)
+  IrDenseKernel.classify(body, VerifiedStdContract(r.contract), ev, b.target) match {
+    Adopted(c) where c.kernel == IrFastPath.OrderedFold -> Skip("ordered_fold", "Preserve scalar order. Phase 1 requires a Num init and a supported Int operation")
+    Adopted(c) -> {
+      required = IrFastPath.required_facts(DenseLoopKernel(c.kernel), b.target)
+      if IrFacts.verdict(b.source, b.rebuilt, r.contract) != IrFacts.Proved {
+        Skip("stale_contract", "Rebuild library evidence")
+      } else if !List.all(required, |k| IrDenseKernel.proven(c, k)) {
+        Skip("missing_fact", "Recheck the required kernel facts")
+      } else {
+        replacement(c, ty, args, body) match {
+          Some(out) -> record(b, r, ty, body, id, out, args)
+          None -> Skip("unsupported_payload", "Keep the canonical loop")
+        }
+      }
+    }
+    IrDenseKernel.Rejected(code, hint) -> Skip(code, hint)
+    IrDenseKernel.Downgraded(_, code, hint) -> Skip(code, hint)
+  }
+}
+
+fn stable(old: CoreFn, prev: CoreFn, f: CoreFn) -> Bool {
+  !Scope.is_library(f.name) && Holders.original(f.name) == f.name
+    && List.length(f.params) <= 8 && old.name == f.name && prev.name == f.name && old.params == f.params
+    && prev.params == f.params && prev.body == f.body
+}
+
+fn candidate(b: Boundary, constant: Bool, f: CoreFn, id: Int) -> Decision {
+  source = home(b.source, constant, f.name)
+  earlier = home(b.optimized.program, constant, f.name)
+  (source, earlier, loop_id(f.body)) match {
+    (Some(old), Some(prev), Some(label)) where stable(old, prev, f) -> IrOpt.kernel_loop(b.optimized.loops, constant, f.name, label) match {
+      Some(KernelLoop(k, Some(a), Some(z))) where a == z && (k == ArrayMap || k == ArrayFold) -> {
+        r = LoopRecord(constant, f.name, label, k, Some(a), Some(z))
+        exact_call(old, r, f.body) match {
+          Some(args) -> prove(b, r, a, args, f.body, id)
+          None -> Skip("origin_mismatch", "Check the original call and loop")
+        }
+      }
+      _ -> Skip("kernel_or_type_mismatch", "Require a recorded map or fold with equal concrete types")
+    }
+    _ -> Skip("unstable_owner", "Check owner identity and body")
+  }
+}
+
+# Only names and rejection diagnostics cross the inliner. Re-prove each claim at the exit.
+pub opaque type Reservations(names: Table[String, Bool], rejected: List[Diagnostic])
+
+pub fn reserve(source: Program, opt: Optimized, facts: IrFacts.FactTable, policy: Policy,
+  target: Target, lowered: Program,
+) -> Reservations {
+  if !native(target) || !policy.emit_facts { Reservations(Table.empty(), []) } else {
+    b = Boundary(source, opt, facts, lowered, facts, IrFactRemap.empty(0, 1), [], 0, 1, policy, target)
+    p = plan(b, True)
+    names = List.fold(p.claims, from: Table.empty(), f: |t, c| {
+      if c.is_const { t } else { Table.insert(t, c.owner, True) }
+    })
+    Reservations(names, List.filter(p.diagnostics, |d| !d.is_const))
+  }
+}
+
+pub fn reserved(r: Reservations, name: String) -> Bool {
+  Table.contains(r.names, name)
+}
+
+fn gate(b: Boundary, enabled: Bool) -> Option[Decision] {
+  if !enabled { Some(Skip("disabled", "Dense lowering is opt-in")) }
+  else if !native(b.target) { Some(Skip("unsupported_target", "Use a supported native target")) }
+  else if !b.policy.emit_facts || !b.policy.enable_fact_harvest { Some(Skip("facts_disabled", "Enable both fact flags")) }
+  else { None }
+}
+
+fn plan(b: Boundary, enabled: Bool) -> Plan {
+  blocked = gate(b, enabled)
+  visit = |constant, fs: Table[String, CoreFn], start: Plan| List.fold(List.sort(Table.keys(fs)), from: start, f: |p, key| {
+    Table.get(fs, key) match {
+      Some(f) where !Scope.is_library(f.name) && Option.is_some(Option.and_then(loop_id(f.body), |label| {
+        IrOpt.kernel_loop(b.optimized.loops, constant, key, label)
+      })) -> {
+        decision = blocked match {
+          Some(reason) -> reason
+          None where key == f.name -> candidate(b, constant, f, List.length(p.claims))
+          None -> Skip("owner_mismatch", "Check the symbol table key")
+        }
+        decision match {
+          Accept(row) -> Plan(claims: [row, ..p.claims], ..p)
+          Skip(code, hint) -> Plan(diagnostics: [Diagnostic(constant, key, code, hint), ..p.diagnostics], ..p)
+        }
+      }
+      _ -> p
+    }
+  })
+  visit(True, b.owned.consts, visit(False, b.owned.functions, Plan(enabled, [], [])))
+}
+
+fn rewrite(p: Program, rows: List[DenseClaim]) -> Program {
+  List.fold(rows, from: p, f: |out, r| {
+    home(out, r.is_const, r.owner) match {
+      Some(f) -> {
+        g = CoreFn(body: r.replacement, ..f)
+        if r.is_const {
+          Program(out.functions, Table.insert(out.consts, r.owner, g))
+        } else {
+          Program(Table.insert(out.functions, r.owner, g), out.consts)
+        }
+      }
+      None -> out
+    }
+  })
+}
+
+fn same_headers(a: Table.Table[String, Core.CoreFn], b: Table.Table[String, Core.CoreFn]) -> Bool {
+  keys = List.sort(Table.keys(a))
+  keys == List.sort(Table.keys(b)) && List.all(keys, |key| (Table.get(a, key), Table.get(b, key)) match {
+    (Some(x), Some(y)) -> {
+      ids = List.sort(Table.keys(x.types))
+      x.name == y.name && x.params == y.params && x.type_params == y.type_params && x.can_fail == y.can_fail
+        && ids == List.sort(Table.keys(y.types))
+        && List.all(ids, |id| Table.at(x.types, id) == Table.at(y.types, id))
+    }
+    _ -> False
+  })
+}
+
+# Enumerate actual changes in canonical order. Unchanged bodies are already clean.
+type Change(constant: Bool, name: String, prior: CoreFn, actual: Core)
+
+fn changes(constant: Bool, a: Table[String, CoreFn], b: Table[String, CoreFn]) -> List[Change] {
+  List.filter_map(List.sort(Table.keys(a)), |key| (Table.get(a, key), Table.get(b, key)) match {
+    (Some(x), Some(y)) where x.body != y.body -> Some(Change(constant, key, x, y.body))
+    _ -> None
+  })
+}
+
+fn evidence(b: Boundary, row: DenseClaim, r: LoopRecord) -> Bool {
+  ev = IrDenseKernel.recorded_evidence(b.source, b.optimized.meta, b.harvested, r)
+  kernel = if row.contract == ArrayMap { IndependentMap } else { ReassociableReduction }
+  required = IrFastPath.required_facts(DenseLoopKernel(kernel), b.target)
+  IrDenseKernel.classify(row.original, VerifiedStdContract(row.contract), ev, b.target) match {
+    Adopted(c) where c.kernel == kernel -> {
+      List.all(required, |k| IrDenseKernel.proven(c, k))
+        && IrFacts.verdict(b.source, b.harvested, row.contract) == IrFacts.Proved
+        && IrFacts.verdict(b.source, b.rebuilt, row.contract) == IrFacts.Proved
+    }
+    _ -> False
+  }
+}
+
+fn origin(b: Boundary, row: DenseClaim, change: Change) -> Bool {
+  k = KernelLoop(row.contract, Some(row.ty), Some(row.ty))
+  r = LoopRecord(row.is_const, row.owner, row.label, row.contract, Some(row.ty), Some(row.ty))
+  (home(b.source, row.is_const, row.owner), home(b.optimized.program, row.is_const, row.owner)) match {
+    (Some(old), Some(prev)) where stable(old, prev, change.prior) -> exact_call(old, r, row.original) match {
+      Some(args) -> loop_id(row.original) == Some(row.label)
+        && IrOpt.kernel_loop(b.optimized.loops, row.is_const, row.owner, row.label) == Some(k)
+        && List.is_empty(IrProof.search_for(change.prior.params, row.original, b.target).wrong)
+        # IrProof rejects unknown primitives. The payload replay below discharges the new leaf.
+        && args == row.args && IrFacts.dense_payload(row, args, change.actual) && evidence(b, row, r)
+      None -> False
+    }
+    _ -> False
+  }
+}
+
+fn valid_site(b: Boundary, id: Int, row: DenseClaim, change: Change) -> Bool {
+  dep = IrFacts.owner_dep_key(change.constant, change.name)
+  row.old == id && row.new == id
+    && row.is_const == change.constant && row.owner == change.name && change.prior.name == change.name
+    && row.target == b.target && row.owner_version == IrFacts.version(b.rebuilt, dep)
+    && row.original == change.prior.body && row.replacement == change.actual && origin(b, row, change)
+}
+
+fn verified_sites(b: Boundary, out: Program, proofs: Plan) -> Bool {
+  actual = List.append(changes(False, b.owned.functions, out.functions), changes(True, b.owned.consts, out.consts))
+  rows = List.reverse(proofs.claims)
+  List.length(actual) == List.length(rows)
+    && (List.is_empty(rows) || Option.is_none(gate(b, proofs.enabled)))
+    && List.all(List.enumerate(List.zip(rows, actual)), |pair| {
+      (id, (row, change)) = pair
+      valid_site(b, id, row, change)
+    })
+}
+
+fn verify_with(b: Boundary, enabled: Bool, out: Program, proofs: Plan) -> Bool {
+  enabled == proofs.enabled && OptPolicy.consistent(b.policy)
+    && clean(b.source) && clean(b.optimized.program) && clean(b.owned)
+    && same_headers(b.owned.functions, out.functions) && same_headers(b.owned.consts, out.consts)
+    && verified_sites(b, out, proofs)
+    && IrFactRemap.verify(b.bulk, b.before, b.after, b.origins, b.owned, b.rebuilt, b.target)
+}
+
+pub type Result(program: Program, facts: IrFacts.FactTable, bindings: IrFactRemap.Remap,
+  origins: List[IrFactRemap.Origin], remarks: List[IrMeta.OptRemark])
+
+fn install(b: Boundary, out: Program, p: Plan) -> Option[Result] {
+  facts = List.fold(p.claims, from: b.rebuilt, f: IrFacts.consume_dense)
+  origins = IrFactRemap.with_dense(out, b.origins, p.claims, b.before)
+  bindings = List.fold(p.claims, from: Some(b.bulk), f: |m, c| {
+    Option.and_then(m, |t| IrFactRemap.attach(t, c))
+  })
+  bindings match {
+    Some(m) where IrFactRemap.verify(m, b.before, b.after, origins, out, facts, b.target) -> {
+      adopted = List.map(p.claims, |c| {
+        op = c.replacement match {
+          Let(_, _, Prim(name, _)) -> name
+          Let(_, _, Let(_, _, Prim(name, _))) -> name
+          _ -> ""
+        }
+        IrMeta.OptRemark(IrMeta.Stage2, IrMeta.FastPathAdopted, "IrDenseLower", c.owner,
+          IrContract.declaration(c.contract), op, "Four scalar lanes", None, None, None)
+      })
+      skipped = List.map(p.diagnostics, |x| IrMeta.OptRemark(if b.target == Js { IrMeta.Stage1 } else { IrMeta.Stage2 }, IrMeta.FastPathDowngraded,
+        "IrDenseLower", x.owner, "loop", x.code, x.suggestion, None, None, None))
+      Some(Result(out, facts, m, origins, List.append(adopted, skipped)))
+    }
+    _ -> None
+  }
+}
+
+# Preserve the rejection even when inlining removed the original loop.
+pub fn with_rejections(r: Reservations, rows: List[IrMeta.OptRemark]) -> List[IrMeta.OptRemark] {
+  List.fold(r.rejected, from: rows, f: |rs, d| {
+    if List.any(rows, |x| x.fn_symbol == d.owner && x.kind == IrMeta.FastPathAdopted) { rs } else {
+      others = List.filter(rs, |x| x.fn_symbol != d.owner)
+      IrMeta.with_remark(others, IrMeta.OptRemark(IrMeta.Stage2, IrMeta.FastPathDowngraded,
+        "IrDenseLower", d.owner, "loop", d.code, d.suggestion, None, None, None))
+    }
+  })
+}
+
+pub fn finish(b: Boundary) -> Option[Result] {
+  lower_with(b, True) match {
+    Some((out, p)) -> install(b, out, p)
+    None -> None
+  }
+}
+
+fn lower_with(b: Boundary, enabled: Bool) -> Option[(Program, Plan)] {
+  proofs = plan(b, enabled)
+  out = rewrite(b.owned, proofs.claims)
+  if verify_with(b, enabled, out, proofs) { Some((out, proofs)) } else { None }
+}
+
+fn disabled(b: Boundary) -> Option[(Program, Plan)] {
+  lower_with(b, False)
+}
+
+fn x86() -> Target {
+  Target.from_name("linux-x86_64") |> Option.or(Js)
+}
+
+fn fixture(k: Contract, a: Ty, z: Ty, callback: Core, target: Target) -> Boundary {
+  fixture_init(k, a, z, callback, target, Num(-7), [0])
+}
+
+fn fixture_init(k: Contract, a: Ty, z: Ty, callback: Core, target: Target, init: Core, params: List[Int]) -> Boundary {
+  args = if k == ArrayMap {
+    [Local(0), Closure(2, [4], callback, False)]
+  } else {
+    [Local(0), init, Closure(2, [3, 4], callback, False)]
+  }
+  call = CallFn(IrContract.declaration(k), [a, z], args, False)
+  main = CoreFn("Main.f", [], params, call, False, Table.empty())
+  fs = List.fold([main, ..IrContract.known_bodies(k)], from: Table.empty(), f: |t, f| Table.insert(t, f.name, f))
+  source = Program(fs, Table.empty())
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  opt = IrOpt.optimize(source, policy)
+  facts = IrFacts.harvest(source, opt.meta)
+  () = IrVerify.verify_with_facts(source, opt.program, opt.meta, facts) escape {
+    IrVerify.VerifyError(message:) -> panic(message)
+  }
+  owned = IrShare.mark(opt.program, "Main.f")
+  Boundary(source, opt, facts, owned, facts, IrFactRemap.empty(0, 1),
+    IrFactRemap.old_sites(0, owned), 0, 1, policy, target)
+}
+
+fn checked(b: Boundary, on: Bool) -> (Program, Plan) {
+  lower_with(b, on) match {
+    Some(pair) -> pair
+    None -> panic("broken remap")
+  }
+}
+
+fn check_site(b: Boundary, name: String, count: Int) -> () {
+  (p, proofs) = checked(b, True)
+  assert verify_with(b, True, p, proofs)
+  proofs.claims match {
+    [row] -> {
+      result = install(b, p, proofs) match {
+        Some(x) -> x
+        None -> panic("failed to install")
+      }
+      assert List.length(IrFacts.dense_ids(result.facts, row.new)) == count
+      if count == 9 {
+        assert row.replacement match {
+          Let(n, Prim("Std.Array.size", [Local(src)]),
+            Let(dst, Prim("$ir.array_fill", [Num(0), Local(length)]), Prim(_, [Local(a), Local(z)]))) -> {
+            src == a && dst == z && n == length && src != dst
+          }
+          _ -> False
+        }
+      }
+      assert Core.fold_all(row.replacement, from: 0, f: |n, e| e match {
+        Prim(op, [_, _]) where op == name -> n + 1
+        _ -> n
+      }) == 1
+    }
+    _ -> panic("missing dense site #{name}")
+  }
+}
+
+fn binary(name: String) -> Core {
+  Prim(name, [Local(3), Local(4)])
+}
+
+@test
+fn four_typed_reductions() {
+  List.each([MacOsArm64, LinuxArm64, x86()], |t| {
+    List.each([WrappingIntAdd, BitAnd, BitOr, BitXor], |op| {
+      (name, prim) = reduction(op)
+      check_site(fixture(ArrayFold, INT, INT, binary(name), t), prim, 8)
+    })
+  })
+}
+
+fn inc() -> Core {
+  Prim("+", [Local(4), Num(1)])
+}
+
+@test
+fn maps_preserve_the_allocation() {
+  List.each([MacOsArm64, LinuxArm64, x86()], |t| {
+    List.each([INT, UINT8, BOOL, FLOAT], |ty| {
+      check_site(fixture(ArrayMap, ty, ty, Local(4), t), "$ir.dense_copy_words", 9)
+    })
+    check_site(fixture(ArrayMap, INT, INT, inc(), t), "$ir.dense_inc32", 9)
+    check_site(fixture(ArrayMap, BOOL, BOOL, Prim("not", [Local(4)]), t), "$ir.dense_not_bool", 9)
+  })
+}
+
+fn skipped(b: Boundary) -> Bool {
+  (p, proofs) = checked(b, True)
+  clean(p) && List.is_empty(proofs.claims)
+}
+
+@test
+fn scalar_fallbacks() {
+  b = fixture(ArrayMap, INT, INT, inc(), MacOsArm64)
+  assert skipped(Boundary(policy: OptPolicy.derive(OptPolicy.Dev, MacOsArm64), ..b))
+  assert disabled(b) match {
+    Some((p, _)) -> clean(p)
+    None -> False
+  }
+  List.each([Js, Wasm], |t| {
+    assert skipped(fixture(ArrayMap, INT, INT, inc(), t))
+    assert skipped(fixture(ArrayFold, INT, INT, binary("+"), t))
+  })
+  assert skipped(fixture(ArrayFold, FLOAT, FLOAT, binary("+"), MacOsArm64))
+  assert skipped(fixture(ArrayMap, Core.Open(77), Core.Open(77), Local(4), MacOsArm64))
+  assert skipped(fixture(ArrayMap, INT, FLOAT, Local(4), MacOsArm64))
+  assert skipped(fixture(ArrayMap, FLOAT, FLOAT, inc(), MacOsArm64))
+  assert skipped(fixture(ArrayMap, UINT8, UINT8, inc(), MacOsArm64))
+  List.each(["-", "/", "Int.shift_left"], |name| {
+    assert skipped(fixture(ArrayFold, INT, INT, binary(name), MacOsArm64))
+  })
+  custom = CallFn("Main.add", [], [Local(3), Local(4)], False)
+  assert skipped(fixture(ArrayFold, INT, INT, custom, MacOsArm64))
+  name = IrContract.declaration(ArrayMap)
+  bad = CoreFn(name, [], [0, 1], Local(0), False, Table.empty())
+  replaced = Program(Table.insert(b.source.functions, name, bad), b.source.consts)
+  assert skipped(Boundary(source: replaced, ..b))
+}
+
+fn changed(p: Program, body: Core) -> Program {
+  f = CoreFn("Main.f", [], [0], body, False, Table.empty())
+  Program(Table.insert(p.functions, f.name, f), p.consts)
+}
+
+@test
+fn untyped_local_init_stays_ordered() {
+  b = fixture_init(ArrayFold, INT, INT, binary("+"), MacOsArm64, Local(1), [0, 1])
+  (out, proofs) = checked(b, True)
+  assert List.is_empty(proofs.claims)
+  assert List.is_empty(changes(False, b.owned.functions, out.functions))
+  assert List.any(diagnostics(proofs), |d| !d.is_const && d.owner == "Main.f" && d.code == "ordered_fold")
+}
+
+# Build a positive control directly from the fixture, without invoking lowering.
+@test
+fn independent_forgery_checks() {
+  b = fixture(ArrayFold, INT, INT, binary("+"), MacOsArm64)
+  original = home(b.owned, False, "Main.f") match {
+    Some(f) -> f.body
+    None -> panic("missing owner")
+  }
+  original match {
+    Let(n, size, Repeat(label:, ..)) -> {
+      good = Let(n, size, Prim("$ir.dense_sum32", [Local(0), Num(-7)]))
+      version = IrFacts.version(b.rebuilt, IrFacts.owner_dep_key(False, "Main.f"))
+      row = DenseClaim(False, "Main.f", label, INT, ArrayFold, 0, 0,
+        b.target, version, Sum32, original, good, [Local(0), Num(-7), Closure(2, [3, 4], binary("+"), False)])
+      check = |r: DenseClaim| verify_with(b, True, changed(b.owned, r.replacement), Plan(True, [r], []))
+      assert check(row)
+      assert !check(DenseClaim(kind: Xor32, replacement: Let(n, size, Prim("$ir.dense_xor32", [Local(0), Num(99)])), ..row))
+      assert !check(DenseClaim(kind: Xor32, replacement: Let(n, size, Prim("$ir.dense_xor32", [Local(0), Num(-7)])), ..row))
+      assert !check(DenseClaim(replacement: Let(n, size, Prim("$ir.dense_sum32", [Local(0)])), ..row))
+      assert !check(DenseClaim(owner: "Main.g", ..row))
+      assert !check(DenseClaim(is_const: True, ..row))
+      assert !check(DenseClaim(new: 1, ..row))
+      assert !check(DenseClaim(replacement: Let(n, good, good), ..row))
+      assert !verify_with(b, True, changed(b.owned, good), Plan(True, [row, row], []))
+    }
+    _ -> panic("expected a canonical fold")
+  }
+}
+
+@test
+fn final_remap_rejects_tampering() {
+  b = fixture(ArrayFold, INT, INT, binary("+"), x86())
+  (p, proofs) = checked(b, True)
+  assert !verify_with(b, True, b.owned, proofs)
+  assert !verify_with(b, True, p, Plan(True, [], []))
+  assert !verify_with(Boundary(bulk: IrFactRemap.empty(1, 2), ..b), True, p, proofs)
+  owner = IrFacts.owner_dep_key(False, "Main.f")
+  changed_owner = IrFacts.invalidate_dep(b.rebuilt, owner)
+  assert !verify_with(Boundary(rebuilt: changed_owner, ..b), True, p, proofs)
+  stale = IrFacts.invalidate(b.rebuilt, IrContract.declaration(ArrayFold))
+  assert !verify_with(Boundary(rebuilt: stale, ..b), True, p, proofs)
+  assert !verify_with(Boundary(harvested: IrFacts.empty(), ..b), True, p, proofs)
+  List.each([Js, Wasm, LinuxArm64], |t| {
+    assert !verify_with(Boundary(target: t, ..b), True, p, proofs)
+  })
+  home(p, False, "Main.f") match {
+    Some(CoreFn(body: Let(n, size, Prim(op, args)), ..)) -> {
+      List.each([Prim(op, []), Prim(op, List.reverse(args)), Prim("$ir.dense_xor32", args),
+        Prim("$ir.dense_unknown", args), Prim(op, [Local(0), Num(0)])], |bad| {
+        forged = changed(p, Let(n, size, bad))
+        assert !verify_with(b, True, forged, proofs)
+        assert Option.is_none(disabled(Boundary(owned: forged, ..b)))
+      })
+    }
+    _ -> panic("expected a lowered fold")
+  }
+}
+
+fn combine(op: ReductionOp, x: Int, y: Int) -> Int {
+  op match {
+    WrappingIntAdd -> x + y
+    BitAnd -> Int.bit_and(x, y)
+    BitOr -> Int.bit_or(x, y)
+    BitXor -> Int.bit_xor(x, y)
+  }
+}
+
+fn lanes(op: ReductionOp, init: Int, xs: List[Int]) -> Int {
+  u = IrDenseKernel.unit(op)
+  apply = |x, y| combine(op, x, y)
+  loop go(rest: xs, a: u, b: u, c: u, d: u) {
+    rest match {
+      [w, x, y, z, ..tail] -> go(tail, apply(a, w), apply(b, x), apply(c, y), apply(d, z))
+      _ -> List.fold(rest, from: apply(init, apply(apply(a, b), apply(c, d))), f: apply)
+    }
+  }
+}
+
+@test
+fn wrapping_blocks_and_tails() {
+  hi = 2147483647
+  lo = -2147483647 - 1
+  assert hi + 1 == lo
+  assert lo + -1 == hi
+  assert -1 + 1 == 0
+  List.each([0, 1, 2, 3, 4, 5, 7, 8, 9], |n| {
+    xs = List.take([hi, 1, lo, -1, hi, hi, -1, lo, 17], n)
+    List.each([WrappingIntAdd, BitAnd, BitOr, BitXor], |op| {
+      List.each([hi, lo, -1, 37], |init| {
+        assert lanes(op, init, xs) == List.fold(xs, from: init, f: |x, y| combine(op, x, y))
+      })
+    })
+  })
+}
+
+fn map_blocks[A](xs: List[A], f: fn(A) -> A) -> List[A] {
+  xs match {
+    [a, b, c, d, ..rest] -> [f(a), f(b), f(c), f(d), ..map_blocks(rest, f)]
+    _ -> List.map(xs, f)
+  }
+}
+
+@test
+fn map_blocks_and_tails() {
+  List.each([0, 1, 2, 3, 4, 5, 7, 8, 9], |n| {
+    ints = List.take([2147483647, -1, -2147483647 - 1, 0, 17, 2, 3, 4, -1], n)
+    flags = List.map(ints, |i| i < 0)
+    bytes = List.map(ints, UInt8.from_int_bits)
+    floats = List.map(flags, |flag| if flag { -0.0 } else { 1.5 })
+    assert map_blocks(ints, |x| x) == ints
+    assert map_blocks(flags, |x| x) == flags
+    assert map_blocks(bytes, |x| x) == bytes
+    assert List.map(map_blocks(floats, |x| x), Float.to_bits) == List.map(floats, Float.to_bits)
+    assert map_blocks(ints, |x| x + 1) == List.map(ints, |x| x + 1)
+    assert map_blocks(flags, |x| !x) == List.map(flags, |x| !x)
+  })
+}
+
+@test
+fn map_replay_rejects_swaps_and_forged_operations() {
+  cases = [(INT, inc(), Inc32), (INT, Local(4), IdMap), (BOOL, Prim("not", [Local(4)]), NotBool)]
+  List.each(cases, |(ty, value, kind)| {
+    b = fixture(ArrayMap, ty, ty, value, MacOsArm64)
+    (out, p) = checked(b, True)
+    result = install(b, out, p) match {
+      Some(x) -> x
+      None -> panic("missing remap")
+    }
+    p.claims match {
+      [row] -> row.replacement match {
+        Let(n, size, Let(dst, fill, Prim(op, args))) -> {
+          forge = |name, operands, k| {
+            body = Let(n, size, Let(dst, fill, Prim(name, operands)))
+            bad = changed(out, body)
+            claim = DenseClaim(kind: k, replacement: body, ..row)
+            assert !verify_with(b, True, bad, Plan(True, [claim], []))
+            assert !IrFactRemap.verify(result.bindings, 0, 1, result.origins, bad, result.facts, b.target)
+            assert !IrMachineVerify.same_dense(out, bad)
+          }
+          forge(op, List.reverse(args), kind)
+          List.each([("$ir.dense_copy_words", IdMap), ("$ir.dense_inc32", Inc32), ("$ir.dense_not_bool", NotBool)], |(name, k)| {
+            if k != kind { forge(name, args, k) }
+          })
+          bad = changed(out, Let(n, size, Let(dst, Num(0), Prim(op, args))))
+          assert !IrFactRemap.verify(result.bindings, 0, 1, result.origins, bad, result.facts, b.target)
+        }
+        _ -> panic("missing map")
+      }
+      _ -> panic("missing claim")
+    }
+  })
+}
+
+@test
+fn rejected_reason_and_remediation_survive() {
+  b = fixture(ArrayMap, INT, INT, CallFn("Main.say", [], [Local(4)], False), MacOsArm64)
+  (_, p) = checked(b, True)
+  hint = "Use a pure Quiet callback body with no calls, interrupts, raises or observable effects inside the loop"
+  assert List.any(diagnostics(p), |x| x.owner == "Main.f" && x.code == "body_has_effects" && x.suggestion == hint)
+  finish(b) match {
+    Some(r) -> assert List.any(r.remarks, |x| x.reason_code == "body_has_effects" && x.suggestion == hint)
+    None -> panic("diagnostics lost")
+  }
+}

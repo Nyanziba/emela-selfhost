@@ -1,0 +1,1939 @@
+# Declaration proofs are shared. Representation evidence belongs to one allocation site.
+import IrBuffer.{BufferRange, ConcatRange, CopyRange, PendingConcatRange, PendingBufferRange, PendingCopyRange}
+import IrRepr
+import IrKernel
+import Mono
+import IrFastPath
+import IrFastPath.{
+  AdoptionPoint, BytesConcatN, StringConcatN, FreshBufferAlloc, BulkScan, BulkByteCompare, BulkCopy, BulkFill, CheckedBufferRange, Dst, FastPathOpKind, FactKind, FactOrigin, NeedsRepr,
+  ReprMaterialized, ReprReady, Src, StageScope, Structural, ValueOnly, VerifiedStdContract,
+}
+import Target.{Target}
+import Core
+import Core.{Core, Local, Repeat, Closure, Let, Ty, Con, CoreFn, Num, Prim, Program}
+import Holders
+import Scope
+import Scope.{INT, UINT8, BOOL, FLOAT}
+import IrContract
+import IrContract.{ArrayMap, ArrayFold, ArrayRepeat, ArraySlice, BytesAppend, Contract, ListFilter, ListMap, ListRange, StringAppend}
+import IrMeta.{Adopted, FastPathPlan, ProgramMeta}
+import Table.{Table}
+
+pub enum Verdict {
+  Proved
+  Refuted
+  Unknown
+}
+  derive Eq
+
+pub enum Reason {
+  MissingDeclaration
+  ChangedBody
+  DependencyChanged
+  UnprovedRepresentation
+  ProofRefuted
+  ProofUnknown
+  BudgetExceeded
+}
+  derive Eq
+
+pub type Provenance(declaration: String, fn_symbol: String, pass: String, tag: String)
+  derive Eq
+
+pub type FuncFactCounters(
+  pending_repr: Int,
+  adopted_plan: Int,
+  proof_required_lowered_op: Int,
+  live_has_fact: Int,
+)
+  derive Eq
+
+type Dependency(name: String, version: Int)
+
+
+pub enum DenseKind {
+  Sum32
+  And32
+  Or32
+  Xor32
+  Inc32
+  NotBool
+  IdMap
+}
+  derive Eq
+
+pub type DenseClaim(
+  is_const: Bool, owner: String, label: Int, ty: Core.Ty, contract: Contract,
+  old: Int, new: Int, target: Target, owner_version: Int,
+  kind: DenseKind, original: Core.Core, replacement: Core.Core, args: List[Core.Core],
+)
+  derive Eq
+
+pub fn dense_kind(op: String) -> Option[DenseKind] {
+  op match {
+    "$ir.dense_sum32" -> Some(Sum32)
+    "$ir.dense_and32" -> Some(And32)
+    "$ir.dense_or32" -> Some(Or32)
+    "$ir.dense_xor32" -> Some(Xor32)
+    "$ir.dense_inc32" -> Some(Inc32)
+    "$ir.dense_not_bool" -> Some(NotBool)
+    "$ir.dense_copy_words" -> Some(IdMap)
+    _ -> None
+  }
+}
+
+pub fn dense_op(k: DenseKind) -> FastPathOpKind {
+  IrFastPath.DenseLoopKernel(if k == Inc32 || k == IdMap || k == NotBool {
+    IrFastPath.IndependentMap
+  } else { IrFastPath.ReassociableReduction })
+}
+
+pub fn dense_site(id: Int) -> String {
+  "$dense:#{id}"
+}
+
+pub fn dense_args(c: DenseClaim) -> Option[List[Core.Core]] {
+  c.replacement match {
+    Core.Let(_, _, Prim(name, [Core.Local(src), Num(n)])) where c.contract == IrContract.ArrayFold
+      && dense_kind(name) == Some(c.kind) -> Some([Core.Local(src), Num(n)])
+    Core.Let(_, _, Core.Let(dst, _, Prim(name, [Core.Local(src), Core.Local(out)]))) where (
+      c.contract == IrContract.ArrayMap && dense_kind(name) == Some(c.kind) && dst == out && src != dst
+    ) -> Some([Core.Local(src), Core.Local(dst)])
+    _ -> None
+  }
+}
+
+fn callback(kind: DenseKind, ty: Ty, params: List[Int], value: Core) -> Bool {
+  (kind, params) match {
+    (IdMap, [item]) -> value == Local(item) && List.any([INT, UINT8, BOOL, FLOAT], |t| ty == t)
+    (Inc32, [item]) -> ty == INT && value == Prim("+", [Local(item), Num(1)])
+    (NotBool, [item]) -> ty == BOOL && value == Prim("not", [Local(item)])
+    (Sum32, [a, x]) -> value == Prim("+", [Local(a), Local(x)])
+    (And32, [a, x]) -> value == Prim("Int.bit_and", [Local(a), Local(x)])
+    (Or32, [a, x]) -> value == Prim("Int.bit_or", [Local(a), Local(x)])
+    (Xor32, [a, x]) -> value == Prim("Int.bit_xor", [Local(a), Local(x)])
+    _ -> False
+  }
+}
+
+pub fn dense_payload(row: DenseClaim, args: List[Core], actual: Core) -> Bool {
+  kind = row.kind
+  (row.contract, args, row.original, actual) match {
+    (ArrayFold, [Local(src), Num(init), Closure(_, [acc, item], value, False)],
+      Let(n, size, Repeat(..)), Let(m, length, Prim(op, [Local(input), Num(seed)]))) -> {
+      row.ty == INT && (n, size, src, init) == (m, length, input, seed)
+        && dense_kind(op) == Some(kind) && callback(kind, row.ty, [acc, item], value)
+    }
+    (ArrayMap, [Local(src), Closure(_, [item], value, False)],
+      Let(n, size, Let(dst, fill, Repeat(..))), Let(m, length, Let(d, alloc, Prim(op, [Local(input), Local(output)])))) -> {
+      (n, size, dst, fill, src, dst) == (m, length, d, alloc, input, output) && src != dst
+        && dense_kind(op) == Some(kind) && callback(kind, row.ty, [item], value)
+    }
+    _ -> False
+  }
+}
+
+fn canonical(c: DenseClaim) -> Bool {
+  c.original match {
+    Let(n, _, rest) -> {
+      label = rest match {
+        Repeat(label:, ..) -> Some(label)
+        Let(_, _, Repeat(label:, ..)) -> Some(label)
+        _ -> None
+      }
+      label == Some(c.label) && (IrKernel.in_place(c.contract, c.args, n - 1) match {
+        Some((body, _)) -> body == c.original
+        _ -> False
+      })
+    }
+    _ -> False
+  }
+}
+
+fn dense_valid(c: DenseClaim) -> Bool {
+  c.new >= 0 && c.old == c.new && c.contract == contract_of(dense_op(c.kind))
+    && canonical(c) && dense_payload(c, c.args, c.replacement)
+    && c.target != Target.Js && c.target != Target.Wasm && Option.is_some(dense_args(c))
+}
+
+# Called only after independent replay against the verified loop and the source callback.
+pub fn consume_dense(t: FactTable, c: DenseClaim) -> FactTable {
+  site = dense_site(c.new)
+  op = dense_op(c.kind)
+  pending = record_pending(t, c.owner, Some(c.is_const), site, op, "IrDenseLower", "dense", PendingDense(c))
+  ready = resolve(pending, site, True, |p| if p == PendingDense(c) { Some(ReadyDense(c)) } else { None })
+  record_lowered_op(adopt_plan(ready, site, op, c.target), site, c.target)
+}
+
+pub fn dense_verdict(t: FactTable, c: DenseClaim) -> Verdict {
+  if c.owner_version == version(t, owner_dep_key(c.is_const, c.owner)) {
+    verdict_at(t, dense_site(c.new), ReadyDense(c))
+  } else { Refuted }
+}
+
+pub fn dense_ids(t: FactTable, id: Int) -> List[String] {
+  Table.get(t.plans, dense_site(id)) match {
+    Some(Consumed(_, _, ids)) -> ids
+    _ -> []
+  }
+}
+
+enum Payload {
+  PendingDense(DenseClaim)
+  ReadyDense(DenseClaim)
+  Library(Contract, List[String])
+  Pending(PendingBufferRange)
+  Ready(BufferRange)
+  PendingCopy(PendingCopyRange)
+  ## With the claim that it was made from, so that it can be checked again.
+  ReadyCopy(PendingCopyRange, CopyRange)
+  PendingCompare(CompareClaim)
+  ReadyCompare(CompareClaim)
+  PendingScan(ScanClaim)
+  ReadyScan(ScanClaim)
+  ## Only IrBulkCompare may establish this declaration proof from the input globals.
+  ArrayEqStd
+  PendingConcat(PendingConcatRange)
+  ReadyConcat(PendingConcatRange, ConcatRange)
+  ConcatStd(FastPathOpKind)
+}
+  derive Eq
+
+type Fact(
+  site: String, scope: StageScope, origin: FactOrigin, kind: FactKind,
+  provenance: Provenance, deps: List[Dependency], payload: Payload, owner: Option[(Bool, String)],
+)
+
+enum FactContract {
+  Valid(Fact)
+  Invalidated(Reason, Provenance)
+}
+
+enum FastPathPlanState {
+  PendingRepr(canonical_fallback: String, pending: Payload)
+  Materialized(required: List[String])
+  Selected(op: FastPathOpKind, point: AdoptionPoint, required: List[String])
+  Consumed(op: FastPathOpKind, point: AdoptionPoint, required: List[String])
+  Downgraded(reason: Reason, provenance: Provenance)
+}
+
+pub opaque type FactTable(
+  entries: Table[String, FactContract],
+  dep_ver: Table[String, Int],
+  rev_deps: Table[String, List[String]],
+  sites: Table[String, Int],
+  headers: Table[String, FuncFactCounters],
+  plans: Table[String, FastPathPlanState],
+  live: Int,
+)
+
+pub fn empty() -> FactTable {
+  FactTable(Table.empty(), Table.empty(), Table.empty(), Table.empty(), Table.empty(), Table.empty(), 0)
+}
+
+pub fn live_count(t: FactTable) -> Int {
+  t.live
+}
+
+pub fn counters(t: FactTable, name: String) -> FuncFactCounters {
+  Table.get(t.headers, name) |> Option.or(FuncFactCounters(0, 0, 0, 0))
+}
+
+fn adjust(t: FactTable, name: String, pending: Int, adopted: Int, ops: Int, sites: Int) -> FactTable {
+  c = counters(t, name)
+  next = FuncFactCounters(c.pending_repr + pending, c.adopted_plan + adopted,
+    c.proof_required_lowered_op + ops, c.live_has_fact + sites)
+  FactTable(headers: Table.insert(t.headers, name, next), ..t)
+}
+
+pub fn reason(t: FactTable, c: Contract) -> Option[Reason] {
+  Table.get(t.entries, IrContract.declaration(c)) match {
+    Some(Invalidated(why, _)) -> Some(why)
+    _ -> None
+  }
+}
+
+pub fn version(t: FactTable, name: String) -> Int {
+  Table.get(t.dep_ver, name) |> Option.or(0)
+}
+
+fn users(t: FactTable, name: String) -> List[String] {
+  Table.get(t.rev_deps, name) |> Option.or([])
+}
+
+fn count_at(t: FactTable, site: String) -> Int {
+  Table.get(t.sites, site) |> Option.or(0)
+}
+
+# Table has no deletion primitive. Only invalidation needs to drop sparse keys.
+fn without[V](t: Table[String, V], key: String) -> Table[String, V] {
+  List.fold(Table.keys(t), from: Table.empty(), f: |acc, k| {
+    Table.get(t, k) match {
+      Some(v) where k != key -> Table.insert(acc, k, v)
+      _ -> acc
+    }
+  })
+}
+
+fn register(t: FactTable, key: String, fact: Fact) -> FactTable {
+  Table.get(t.entries, key) match {
+    Some(Valid(_)) -> t
+    _ -> {
+      rev = List.fold(fact.deps, from: t.rev_deps, f: |r, d| {
+        prior = Table.get(r, d.name) |> Option.or([])
+        prior match {
+          [first, .._] where first == key -> r
+          _ -> Table.insert(r, d.name, [key, ..prior])
+        }
+      })
+      n = count_at(t, fact.site)
+      next = FactTable(entries: Table.insert(t.entries, key, Valid(fact)), rev_deps: rev,
+        sites: Table.insert(t.sites, fact.site, n + 1), live: t.live + 1, ..t)
+      if n == 0 { adjust(next, fact.provenance.fn_symbol, 0, 0, 0, 1) } else { next }
+    }
+  }
+}
+
+fn retire(t: FactTable, key: String, why: Reason) -> FactTable {
+  Table.get(t.entries, key) match {
+    Some(Valid(f)) -> {
+      rev = List.fold(f.deps, from: t.rev_deps, f: |r, d| {
+        prior = Table.get(r, d.name) |> Option.or([])
+        rest = List.filter(prior, |k| k != key)
+        if List.is_empty(prior) { r }
+        else if List.is_empty(rest) { without(r, d.name) }
+        else { Table.insert(r, d.name, rest) }
+      })
+      p = f.provenance
+      n = count_at(t, f.site) - 1
+      next = FactTable(entries: Table.insert(t.entries, key, Invalidated(why, p)), rev_deps: rev,
+        sites: if n == 0 { without(t.sites, f.site) } else { Table.insert(t.sites, f.site, n) }, live: t.live - 1, ..t)
+      if n != 0 {
+        next
+      } else {
+        next = adjust(next, p.fn_symbol, 0, 0, 0, -1)
+        next = f.payload match {
+          Library(_, owners) -> List.fold(owners, from: next, f: |acc, name| adjust(acc, name, 0, -1, 0, 0))
+          _ -> next
+        }
+        gone = Downgraded(why, p)
+        Table.get(t.plans, f.site) match {
+          Some(PendingRepr(..)) -> {
+            adjust(FactTable(plans: Table.insert(t.plans, f.site, gone), ..next), p.fn_symbol, -1, 0, 0, 0)
+          }
+          Some(Materialized(_)) -> FactTable(plans: Table.insert(t.plans, f.site, gone), ..next)
+          Some(Selected(..)) -> {
+            adjust(FactTable(plans: Table.insert(t.plans, f.site, gone), ..next), p.fn_symbol, 0, -1, 0, 0)
+          }
+          Some(Consumed(..)) -> {
+            adjust(FactTable(plans: Table.insert(t.plans, f.site, gone), ..next), p.fn_symbol, 0, -1, -1, 0)
+          }
+          _ -> next
+        }
+      }
+    }
+    _ -> t
+  }
+}
+
+pub fn invalidate_dep(t: FactTable, key: String) -> FactTable {
+  versions = Table.insert(t.dep_ver, key, version(t, key) + 1)
+  # Detach the entire fan-out once, before removing edges to other dependencies.
+  rev = if Table.contains(t.rev_deps, key) { without(t.rev_deps, key) } else { t.rev_deps }
+  detached = FactTable(dep_ver: versions, rev_deps: rev, ..t)
+  List.fold(users(t, key), from: detached, f: |acc, id| {
+    Table.get(acc.entries, id) match {
+      Some(Valid(f)) where Table.contains(acc.plans, f.site) -> downgrade_plan(acc, f.site, DependencyChanged)
+      _ -> retire(acc, id, DependencyChanged)
+    }
+  })
+}
+
+pub fn invalidate(t: FactTable, name: String) -> FactTable {
+  invalidate_dep(t, Holders.original(name))
+}
+
+fn current(t: FactTable, f: Fact) -> Bool {
+  List.all(f.deps, |d| version(t, d.name) == d.version)
+}
+
+fn required(meta: ProgramMeta) -> Table[String, Contract] {
+  List.fold(List.flatten(Table.values(meta.plans)), from: Table.empty(), f: |taken, p| {
+    if p.state == Adopted {
+      Table.insert(taken, IrContract.declaration(p.contract), p.contract)
+    } else {
+      taken
+    }
+  })
+}
+
+fn prove(
+  source: Program,
+  copies: Table[String, List[String]],
+  c: Contract,
+) -> Verdict {
+  if List.any(IrContract.known_bodies(c), |f| !Table.contains(source.functions, f.name)) {
+    Unknown
+  } else if IrContract.keeps_with(copies, source, c) {
+    Proved
+  } else {
+    Refuted
+  }
+}
+
+fn record(t: FactTable, c: Contract, verdict: Verdict, owners: List[String]) -> FactTable {
+  key = IrContract.declaration(c)
+  p = Provenance(key, key, "IrContract", "std")
+  if verdict != Proved {
+    why = if verdict == Unknown { MissingDeclaration } else { ChangedBody }
+    FactTable(entries: Table.insert(t.entries, key, Invalidated(why, p)), ..t)
+  } else {
+    # Helpers may be shared by several library functions, or occur twice in a contract.
+    names = List.fold(IrContract.known_bodies(c), from: Table.empty(), f: |seen, f| {
+      Table.insert(seen, f.name, True)
+    })
+    deps = List.map(Table.keys(names), |name| Dependency(name, version(t, name)))
+    next = register(t, key, Fact(key, ValueOnly, Structural, VerifiedStdContract, p, deps, Library(c, owners), None))
+    List.fold(owners, from: next, f: |acc, name| adjust(acc, name, 0, 1, 0, 0))
+  }
+}
+
+## Only adopted plans need evidence. A refused optimization requires no proof.
+pub fn harvest(source: Program, meta: ProgramMeta) -> FactTable {
+  taken = required(meta)
+  if Table.is_empty(taken) {
+    empty()
+  } else {
+    copies = Holders.copies_in(source.functions)
+    owners = List.fold(Table.keys(meta.plans), from: Table.empty(), f: |acc, name| {
+      List.fold(IrMeta.plans_of(meta, name), from: acc, f: |acc, plan| {
+        key = IrContract.declaration(plan.contract)
+        if plan.state == Adopted {
+          prior = Table.get(acc, key) |> Option.or([])
+          Table.insert(acc, key, [name, ..prior])
+        } else { acc }
+      })
+    })
+    List.fold(Table.values(taken), from: empty(), f: |t, c| {
+      names = Table.get(owners, IrContract.declaration(c)) |> Option.or([])
+      record(t, c, prove(source, copies, c), names)
+    })
+  }
+}
+
+fn recheck(
+  source: Program,
+  copies: Table[String, List[String]],
+  t: FactTable,
+  c: Contract,
+) -> Verdict {
+  Table.get(t.entries, IrContract.declaration(c)) match {
+    Some(Valid(f)) -> {
+      if f.kind != VerifiedStdContract || f.scope != ValueOnly || !current(t, f) {
+        Unknown
+      } else {
+        # Versions cannot catch a missed invalidation. Re-prove on the current bodies.
+        f.payload match {
+          Library(contract, _) where contract == c -> prove(source, copies, c)
+          _ -> Unknown
+        }
+      }
+    }
+    Some(Invalidated(ChangedBody, _)) -> Refuted
+    _                              -> Unknown
+  }
+}
+
+pub fn verdict(source: Program, t: FactTable, c: Contract) -> Verdict {
+  recheck(source, Holders.copies_in(source.functions), t, c)
+}
+
+pub fn value_boundary(t: FactTable, meta: ProgramMeta) -> Bool {
+  names = List.append(Table.keys(t.headers), Table.keys(meta.plans))
+  value_only = List.all(Table.values(t.entries), |entry| entry match {
+    Valid(f) -> f.scope == ValueOnly
+    _ -> True
+  })
+  value_only && consistent(t, False) && List.all(names, |name| {
+    c = counters(t, name)
+    adopted = List.filter(IrMeta.plans_of(meta, name), |p| p.state == Adopted)
+    c.adopted_plan == List.length(adopted) && c.proof_required_lowered_op == 0
+
+  })
+}
+
+pub fn reproved(source: Program, t: FactTable) -> Bool {
+  if t.live == 0 {
+    True
+  } else {
+    copies = Holders.copies_in(source.functions)
+    List.all(Table.values(t.entries), |entry| entry match {
+      Valid(f) -> f.payload match {
+        Library(c, _) -> recheck(source, copies, t, c) == Proved
+        ReadyDense(_) -> verdict_at(t, f.site, f.payload) == Proved
+        Ready(_) -> verdict_at(t, f.site, f.payload) == Proved
+        ArrayEqStd -> f.kind == VerifiedStdContract && f.scope == ValueOnly && current(t, f)
+        ReadyCompare(_) -> verdict_at(t, f.site, f.payload) == Proved
+        ReadyConcat(_, _) -> verdict_at(t, f.site, f.payload) == Proved
+        ConcatStd(op) -> f.site == concat_std(op) && f.kind == VerifiedStdContract && f.scope == ValueOnly && current(t, f)
+        ReadyScan(_) -> verdict_at(t, f.site, f.payload) == Proved
+        ReadyCopy(_, _) -> verdict_at(t, f.site, f.payload) == Proved
+        _ -> False
+      }
+      _ -> True
+    })
+  }
+}
+
+pub fn problems(source: Program, meta: ProgramMeta, t: FactTable) -> List[String] {
+  taken = required(meta)
+  if !consistent(t, False) {
+    ["inconsistent fact table"]
+  } else if Table.is_empty(taken) && t.live == 0 {
+    []
+  } else {
+    copies = Holders.copies_in(source.functions)
+    failures = List.filter_map(Table.values(taken), |c| {
+      name = IrContract.declaration(c)
+      recheck(source, copies, t, c) match {
+        Proved  -> None
+        Refuted -> Some("`#{name}` does not do what its calls were changed for")
+        Unknown -> Some("missing or invalidated proof of `#{name}`")
+      }
+    })
+    std_count = List.length(List.filter(Table.values(t.entries), |entry| entry match {
+      Valid(f) -> f.scope == ValueOnly
+      _ -> False
+    }))
+    if List.is_empty(failures) && std_count != List.length(Table.keys(taken)) {
+      ["live standard contract proof without an adopted plan"]
+    } else {
+      failures
+    }
+  }
+}
+
+fn fixture(cs: List[Contract]) -> (Program, ProgramMeta) {
+  fs = List.fold(List.flat_map(cs, IrContract.known_bodies), from: Table.empty(), f: |t, f| {
+    Table.insert(t, f.name, f)
+  })
+  plans = List.map(cs, |c| FastPathPlan(c, Adopted))
+  (Program(fs, Table.empty()), ProgramMeta(Table.insert(Table.empty(), "Main.f", plans)))
+}
+
+@test
+fn shared_helpers_retire_only_their_dependents() {
+  (source, meta) = fixture([ListFilter, ListMap, ListMap, StringAppend])
+  all = harvest(source, meta)
+  assert live_count(all) == 3
+  fewer = invalidate(all, "List.fold")
+  assert live_count(fewer) == 1
+  assert reason(fewer, ListFilter) == Some(DependencyChanged)
+  assert reason(fewer, ListMap) == Some(DependencyChanged)
+  assert verdict(source, fewer, StringAppend) == Proved
+  assert verdict(source, fewer, ListMap) == Unknown
+  assert !List.is_empty(problems(source, meta, fewer))
+  assert List.is_empty(users(fewer, "List.reverse"))
+  assert live_count(invalidate(fewer, "List.fold")) == 1
+  assert live_count(invalidate(fewer, "String.append$held|a")) == 0
+  assert problems(source, meta, all) == []
+}
+
+@test
+fn changed_or_missing_helpers_cannot_justify_a_rewrite() {
+  (source, meta) = fixture([ListRange])
+  all = harvest(source, meta)
+  name = "List.range_onto"
+  bad = CoreFn(name, [], [], Num(0), False, Table.empty())
+  changed = Program(Table.insert(source.functions, name, bad), source.consts)
+  absent = Program(Table.empty(), Table.empty())
+  assert verdict(changed, all, ListRange) == Refuted
+  assert verdict(absent, all, ListRange) == Unknown
+  assert reason(harvest(changed, meta), ListRange) == Some(ChangedBody)
+  assert reason(harvest(absent, meta), ListRange) == Some(MissingDeclaration)
+  assert !List.is_empty(problems(source, meta, empty()))
+  assert !List.is_empty(problems(changed, meta, all))
+  assert !List.is_empty(problems(absent, meta, all))
+  assert verdict(source, all, BytesAppend) == Unknown
+}
+
+@test
+fn a_live_proof_cannot_be_orphaned() {
+  (source, meta) = fixture([BytesAppend])
+  assert !List.is_empty(problems(source, ProgramMeta(Table.empty()), harvest(source, meta)))
+}
+
+@test
+fn even_an_isolated_program_must_recheck_new_specializations() {
+  (source, meta) = fixture([ListRange])
+  all = harvest(source, meta)
+  name = "List.range$held|a"
+  copy = CoreFn(name, [], [], Num(0), False, Table.empty())
+  changed = Program(Table.insert(source.functions, name, copy), source.consts)
+  assert verdict(changed, all, ListRange) == Refuted
+  assert reason(harvest(changed, meta), ListRange) == Some(ChangedBody)
+}
+
+pub fn fill_site(id: Int) -> String {
+  "$fill:#{id}"
+}
+
+pub fn copy_site(id: Int) -> String {
+  "$copy:#{id}"
+}
+
+pub fn compare_site(id: Int) -> String {
+  "$cmp:#{id}"
+}
+
+## The declaration key of the equality that the compiler derives for `Std.Array.Array`.
+pub const ARRAY_EQ_STD: String = "$std:array_eq"
+
+## One array comparison of `IrBulkCompare`: the site number, the shared element type name, the
+## target and the word (`stride`, `alignment`, `repr`) that holds one element.
+pub type CompareClaim(
+  site: Int,
+  element_type: String,
+  target: Target,
+  stride: Int,
+  alignment: Int,
+  repr: Int,
+)
+  derive Eq
+
+pub type ScanClaim(
+  site: Int, is_const: Bool, owner: String, label: Int, call: Core.Core, generated: Core.Core,
+  array: Int, size: Int, index: Int, item: Int, elem: Core.Ty, compared: Core.Ty,
+  needle: Core.Core, needle_ty: Core.Ty, definition: Core.Core, low: Int, high: Int,
+  target: Target, value_repr: Int, slot_repr: Int, generation: Int,
+)
+  derive Eq
+
+pub fn scan_site(id: Int) -> String {
+  "$scan:#{id}"
+}
+
+pub fn native_scan(t: Target) -> Bool {
+  t == Target.MacOsArm64 || t == Target.LinuxArm64 || Target.from_name("linux-x86_64") == Some(t)
+}
+
+fn captured_range(id: Int, definition: Core.Core, last: Int) -> Option[(Int, Int)] {
+  definition match {
+    Core.Local(p) where p == id -> Some((0, last))
+    Core.CallFn(_, _, _, False) -> Some((0, last))
+    Num(n) where n >= 0 && n <= last -> Some((n, n))
+    _ -> None
+  }
+}
+
+pub fn needle_range(ty: Core.Ty, needle: Core.Core, definition: Core.Core) -> Option[(Int, Int)] {
+  last = if ty == Scope.BOOL { 1 } else { 255 }
+  if ty != Scope.UINT8 && ty != Scope.BOOL {
+    None
+  } else {
+    needle match {
+      Num(n) where n >= 0 && n <= last && definition == needle -> Some((n, n))
+      Core.Local(id) where id >= 0 -> captured_range(id, definition, last)
+      _ -> None
+    }
+  }
+}
+
+fn scan_layout(c: ScanClaim) -> Bool {
+  c.value_repr >= 0 && native_scan(c.target) && (IrRepr.array_slot(c.target, c.elem) match {
+    Some((slot, rt)) -> slot.repr_id == c.slot_repr && slot.size == 8 && slot.align == 8
+      && IrRepr.trivial_bitwise_copy(rt, slot.repr_id)
+    None -> False
+  })
+}
+
+fn scan_bindings(c: ScanClaim, a: Core.Core, own: Int, x: Int) -> Bool {
+  id = a match {
+    Core.Local(n) -> n
+    _ -> c.label - 2
+  }
+  id == c.array && id != x && x != own && x == c.item
+    && !List.any([own, x, id, c.index, c.size], |n| c.needle == Core.Local(n))
+}
+
+fn scan_call(c: ScanClaim) -> Bool {
+  c.call match {
+    Core.CallFn("Std.Array.find_index", [ty], [a, Core.Closure(own, [x],
+      Core.Compare("==", ct, Core.Local(y), k), False)], _) -> {
+      callback = Core.Closure(own, [x], Core.Compare("==", ct, Core.Local(y), k), False)
+      x == y && ty == c.elem && ct == c.compared && k == c.needle && scan_bindings(c, a, own, x)
+        && (IrKernel.in_place(IrContract.ArrayFindIndex, [a, callback], c.label - 2) match {
+          Some((canonical, _)) -> canonical == c.generated
+          None -> False
+        })
+    }
+    _ -> False
+  }
+}
+
+# [0,size(a)) covers the live allocation. For signed Int lengths, 8 + 8*n
+# fits in 2^34 bytes on all supported 64-bit targets. No loads at n=0.
+fn valid_scan(c: ScanClaim) -> Bool {
+  c.site >= 0 && c.label >= 2 && c.size == c.label - 1 && c.index == c.label + 1
+    && c.elem == c.compared && c.elem == c.needle_ty
+    && needle_range(c.elem, c.needle, c.definition) == Some((c.low, c.high))
+    && scan_layout(c) && scan_call(c)
+}
+
+pub fn record_pending_scan_with_owner(t: FactTable, is_const: Bool, name: String, c: ScanClaim) -> FactTable {
+  record_pending(t, name, Some(is_const), scan_site(c.site), BulkScan, "IrBulkScan", "bulk_scan", PendingScan(c))
+}
+
+pub fn resolve_scan(t: FactTable, c: ScanClaim, g: Scope.Globals) -> FactTable {
+  if Mono.strict_find_index(g, "Std.Array.find_index") {
+    resolve_scan_layout(t, c, g)
+  } else {
+    resolve(t, scan_site(c.site), False, |_| None)
+  }
+}
+
+# IrBulkScan checks Eq resolution, the live capture and the exact declarations
+# before calling resolve_scan. This private step checks the physical layout.
+fn resolve_scan_layout(t: FactTable, c: ScanClaim, g: Scope.Globals) -> FactTable {
+  rt = IrRepr.analyze_module(g, c.target)
+  (v, values) = IrRepr.layout_for_ty(g, rt, c.elem)
+  actual = IrRepr.eq_safe_array_slot(g, values, c.target, c.elem)
+  matches = v.repr_id == c.value_repr && (actual match {
+    Some((slot, _)) -> slot.repr_id == c.slot_repr && slot.size == 8 && slot.align == 8
+    None -> False
+  })
+  resolve(t, scan_site(c.site), matches, |pending| pending match {
+    PendingScan(p) where matches && p == c && c.generation == version(t, "Std.Array.find_index") -> Some(ReadyScan(c))
+    _ -> None
+  })
+}
+
+pub fn scan_dependencies_current(old: FactTable, next: FactTable, c: ScanClaim) -> Bool {
+  Table.get(old.entries, scan_site(c.site)) match {
+    Some(Valid(f)) -> current(next, f)
+    _ -> False
+  }
+}
+
+pub fn scan_verdict(t: FactTable, c: ScanClaim) -> Verdict {
+  verdict_at(t, scan_site(c.site), ReadyScan(c))
+}
+
+## The one operation of a site, and what its proofs are about.
+type Site(op: FastPathOpKind, name: String, target: Target, is_valid: Bool)
+
+fn compare_claim_valid(c: CompareClaim) -> Bool {
+  if c.site < 0 {
+    False
+  } else {
+    IrRepr.eq_safe_array_slot(
+      Scope.no_globals(),
+      IrRepr.analyze_module(Scope.no_globals(), c.target),
+      c.target,
+      Con(c.element_type, []),
+    ) match {
+      Some(pair) -> {
+        (slot, _) = pair
+        slot.size == c.stride && slot.align == c.alignment && slot.repr_id == c.repr
+      }
+      None -> False
+    }
+  }
+}
+
+## None if the target is not decided yet. The range is checked again each time, also for `IrBulkFill`.
+fn site_in(p: Payload) -> Option[Site] {
+  p match {
+    ReadyDense(c) -> Some(Site(dense_op(c.kind), dense_site(c.new), c.target, dense_valid(c)))
+    Ready(r) -> Some(Site(BulkFill, fill_site(r.allocation_identity), r.target, is_zero_fill(r)))
+    ReadyCopy(pending, r) -> {
+      is_valid = IrBuffer.verifies_copy(pending, r) && IrBuffer.are_disjoint(r)
+      Some(Site(BulkCopy, copy_site(pending.logical_alloc_origin), r.target, is_valid))
+    }
+    ReadyConcat(pending, r) -> {
+      valid = IrBuffer.verifies_concat(pending, r) && IrBuffer.is_apart(r)
+      Some(Site(pending.kind, concat_site(pending.logical_alloc_origin), r.target, valid))
+    }
+    ReadyScan(c) -> Some(Site(BulkScan, scan_site(c.site), c.target, valid_scan(c)))
+    ReadyCompare(c) -> Some(Site(BulkByteCompare, compare_site(c.site), c.target, compare_claim_valid(c)))
+    _ -> None
+  }
+}
+
+fn is_zero_fill(r: BufferRange) -> Bool {
+  (slot, layouts) = IrRepr.int_array_slot(r.target)
+  IrBuffer.zero_fill_range(layouts, slot, r.allocation_identity, r.element_count) == Some(r)
+}
+
+## The library function whose contract a site rests on.
+pub fn contract_of(op: FastPathOpKind) -> Contract {
+  op match {
+    IrFastPath.DenseLoopKernel(IrFastPath.IndependentMap) -> IrContract.ArrayMap
+    IrFastPath.DenseLoopKernel(_) -> IrContract.ArrayFold
+    BulkScan -> IrContract.ArrayFindIndex
+    BulkCopy -> ArraySlice
+    StringConcatN -> StringAppend
+    BytesConcatN -> BytesAppend
+    _ -> ArrayRepeat
+  }
+}
+
+## The kind of the fact that has the name of the site itself as its id.
+fn first_kind(op: FastPathOpKind) -> FactKind {
+  op match {
+    IrFastPath.DenseLoopKernel(_) -> IrFastPath.KernelOrigin
+    _ -> CheckedBufferRange(if op == BulkCopy || op == BulkByteCompare || op == BulkScan { Src } else { Dst })
+  }
+}
+
+fn requirements(op: FastPathOpKind, target: Target) -> List[FactKind] {
+  List.filter(IrFastPath.required_facts(op, target), |k| k != VerifiedStdContract)
+}
+
+fn origin(kind: FactKind) -> FactOrigin {
+  kind match {
+    IrFastPath.InBoundsAccess -> Structural
+    IrFastPath.ShortCircuitOrder -> Structural
+    IrFastPath.ByteEqualityPredicate -> IrFastPath.Analysis
+    FreshBufferAlloc -> Structural
+    IrFastPath.FreshOutputAlloc -> Structural
+    IrFastPath.DisjointBuffers -> Structural
+    CheckedBufferRange(_) -> Structural
+    _ -> ReprMaterialized
+  }
+}
+
+pub fn owner_dep_key(is_const: Bool, name: String) -> String {
+  if is_const { "$owner:const:#{name}" } else { "$owner:fn:#{name}" }
+}
+
+pub fn site_owner(t: FactTable, site: String) -> Option[(Bool, String)] {
+  Table.get(t.entries, site) match {
+    Some(Valid(f)) where f.site == site -> f.owner
+    _ -> None
+  }
+}
+
+pub fn site_reason(t: FactTable, site: String) -> Option[Reason] {
+  Table.get(t.plans, site) match {
+    Some(Downgraded(why, _)) -> Some(why)
+    _ -> None
+  }
+}
+
+# The first id is a shared declaration. Only the remaining facts belong to this site.
+fn site_ids(t: FactTable, site: String) -> List[String] {
+  Table.get(t.plans, site) match {
+    Some(PendingRepr(..)) -> [site]
+    Some(Materialized([_, ..ids])) -> ids
+    Some(Selected(_, _, [_, ..ids])) -> ids
+    Some(Consumed(_, _, [_, ..ids])) -> ids
+    _ -> []
+  }
+}
+
+pub fn has_owner_dep(t: FactTable, site: String, key: String) -> Bool {
+  site_owner(t, site) match {
+    None -> False
+    Some((is_const, name)) -> {
+      ids = site_ids(t, site)
+      key == owner_dep_key(is_const, name) && !List.is_empty(ids)
+        && List.length(ids) == count_at(t, site) && IrFastPath.are_distinct(ids)
+        && List.all(ids, |id| Table.get(t.entries, id) match {
+          Some(Valid(f)) -> f.site == site && f.owner == Some((is_const, name))
+            && current(t, f) && List.any(f.deps, |d| d.name == key)
+          _ -> False
+        })
+    }
+  }
+}
+
+pub fn record_pending_range_with_owner(
+  t: FactTable, is_const: Bool, owner_name: String, pending: PendingBufferRange,
+) -> FactTable {
+  record_pending(t, owner_name, Some(is_const), fill_site(pending.logical_alloc_origin),
+    BulkFill, "IrBulkFill", "zero_fill", Pending(pending))
+}
+
+pub fn pending_copy_with_owner(
+  t: FactTable, is_const: Bool, owner_name: String, pending: PendingCopyRange,
+) -> FactTable {
+  record_pending(t, owner_name, Some(is_const), copy_site(pending.logical_alloc_origin),
+    BulkCopy, "IrBulkCopy", "bulk_copy", PendingCopy(pending))
+}
+
+## Requires the same builtin equality and slot checks as record_pending_compare.
+pub fn record_pending_compare_with_owner(
+  t: FactTable, is_const: Bool, owner_name: String, claim: CompareClaim,
+) -> FactTable {
+  record_pending(ensure_array_eq_std(t), owner_name, Some(is_const), compare_site(claim.site),
+    BulkByteCompare, "IrBulkCompare", "bulk_compare", PendingCompare(claim))
+}
+
+pub fn record_pending_range(t: FactTable, name: String, pending: PendingBufferRange) -> FactTable {
+  site = fill_site(pending.logical_alloc_origin)
+  record_pending(t, name, None, site, BulkFill, "IrBulkFill", "zero_fill", Pending(pending))
+}
+
+pub fn pending_copy(t: FactTable, name: String, pending: PendingCopyRange) -> FactTable {
+  site = copy_site(pending.logical_alloc_origin)
+  record_pending(t, name, None, site, BulkCopy, "IrBulkCopy", "bulk_copy", PendingCopy(pending))
+}
+
+fn record_pending(
+  t: FactTable,
+  name: String,
+  is_const: Option[Bool],
+  site: String,
+  op: FastPathOpKind,
+  pass: String,
+  tag: String,
+  pending: Payload,
+) -> FactTable {
+  lib = if op == BulkByteCompare { ARRAY_EQ_STD } else { IrContract.declaration(contract_of(op)) }
+  record_pending_on(t, name, is_const, site, op, pass, tag, lib, [], pending)
+}
+
+fn record_pending_on(
+  t: FactTable,
+  name: String,
+  is_const: Option[Bool],
+  site: String,
+  op: FastPathOpKind,
+  pass: String,
+  tag: String,
+  lib: String,
+  others: List[String],
+  pending: Payload,
+) -> FactTable {
+  if count_at(t, site) != 0 {
+    t
+  } else {
+    # The contract rests on other functions too. A site has to go when one of them changes.
+    inherited = Table.get(t.entries, lib) match {
+      Some(Valid(std)) -> std.deps
+      _                -> [Dependency(lib, version(t, lib))]
+    }
+    inherited = pending match {
+      PendingScan(c) -> {
+        names = [c.owner, Mono.type_key(c.elem), "Std.Array.Array", "Std.Array.size",
+          "Std.Array.item_at", "Option.Option", "Eq.Eq", Target.to_name(c.target)]
+        List.fold(names, from: inherited, f: |ds, key| [Dependency(key, version(t, key)), ..ds])
+      }
+      _ -> inherited
+    }
+    more = List.map(others, |dep| Dependency(dep, version(t, dep)))
+    deps = [Dependency(site, version(t, site)), ..List.append(more, inherited)]
+    owner = Option.map(is_const, |c| (c, name))
+    deps = is_const match {
+      None -> deps
+      Some(c) -> {
+        key = owner_dep_key(c, name)
+        [Dependency(key, version(t, key)), ..deps]
+      }
+    }
+    f = Fact(site, NeedsRepr, Structural, first_kind(op), Provenance(lib, name, pass, tag), deps, pending, owner)
+    next = register(t, site, f)
+    plans = Table.insert(t.plans, site, PendingRepr(lib, pending))
+    adjust(FactTable(plans:, ..next), name, 1, 0, 0, 0)
+  }
+}
+
+fn ensure_array_eq_std(t: FactTable) -> FactTable {
+  Table.get(t.entries, ARRAY_EQ_STD) match {
+    Some(Valid(_)) -> t
+    _ -> {
+      p = Provenance(ARRAY_EQ_STD, ARRAY_EQ_STD, "IrBulkCompare", "array_eq")
+      deps = [Dependency(ARRAY_EQ_STD, version(t, ARRAY_EQ_STD))]
+      register(t, ARRAY_EQ_STD, Fact(
+        ARRAY_EQ_STD, ValueOnly, Structural, VerifiedStdContract, p, deps, ArrayEqStd, None,
+      ))
+    }
+  }
+}
+
+## Only IrBulkCompare owns the declaration proof. Do not call outside that pass.
+## It must check both verified_builtin_array_eq and eq_safe_array_slot first.
+pub fn record_pending_compare(t: FactTable, name: String, claim: CompareClaim) -> FactTable {
+  record_pending(ensure_array_eq_std(t), name, None, compare_site(claim.site), BulkByteCompare,
+    "IrBulkCompare", "bulk_compare", PendingCompare(claim))
+}
+
+pub fn resolve_compare(t: FactTable, id: Int, result: Option[CompareClaim]) -> FactTable {
+  resolve(t, compare_site(id), Option.is_some(result), |pending| (pending, result) match {
+    (PendingCompare(p), Some(claim)) where p == claim -> Some(ReadyCompare(claim))
+    _ -> None
+  })
+}
+
+pub fn compare_verdict(t: FactTable, id: Int, claim: CompareClaim) -> Verdict {
+  verdict_at(t, compare_site(id), ReadyCompare(claim))
+}
+
+fn resolved_at(t: FactTable, f: Fact, op: FastPathOpKind, target: Target, payload: Payload) -> FactTable {
+  kinds = requirements(op, target)
+  ids = List.map(List.enumerate(kinds), |(i, k)| if k == f.kind { f.site } else { "#{f.site}:#{i}" })
+  plan = Materialized([f.provenance.declaration, ..ids])
+  next = List.fold(List.zip(ids, kinds), from: t, f: |acc, (id, kind)| {
+    ready = Fact(f.site, ReprReady, origin(kind), kind, f.provenance, f.deps, payload, f.owner)
+    if id == f.site {
+      FactTable(entries: Table.insert(acc.entries, id, Valid(ready)), ..acc)
+    } else { register(acc, id, ready) }
+  })
+  plans = Table.insert(next.plans, f.site, plan)
+  adjust(FactTable(plans:, ..next), f.provenance.fn_symbol, -1, 0, 0, 0)
+}
+
+# The caller proves the direct fresh producer and materializes the actual range.
+pub fn materialize_range(t: FactTable, id: Int, result: Option[BufferRange]) -> FactTable {
+  resolve(t, fill_site(id), Option.is_some(result), |pending| (pending, result) match {
+    (Pending(p), Some(r)) where p.logical_alloc_origin == id && p.element_count == r.element_count -> {
+      Some(Ready(r))
+    }
+    _ -> None
+  })
+}
+
+# The caller proves the bounds on the code around the copy.
+pub fn resolve_copy(t: FactTable, id: Int, result: Option[CopyRange]) -> FactTable {
+  resolve(t, copy_site(id), Option.is_some(result), |pending| (pending, result) match {
+    (PendingCopy(p), Some(r)) -> Some(ReadyCopy(p, r))
+    _                         -> None
+  })
+}
+
+fn resolve(t: FactTable, site: String, supplied: Bool, ready: fn(Payload) -> Option[Payload]) -> FactTable {
+  (Table.get(t.plans, site), Table.get(t.entries, site)) match {
+    (Some(PendingRepr(lib, pending)), Some(Valid(f))) -> {
+      if !current(t, f) {
+        retire(t, site, DependencyChanged)
+      } else if f.scope != NeedsRepr || f.payload != pending {
+        retire(t, site, ProofRefuted)
+      } else if !has_contract(t, lib) {
+        why = Table.get(t.entries, lib) match {
+          Some(Invalidated(DependencyChanged, _)) -> DependencyChanged
+          Some(Invalidated(ChangedBody, _)) -> ProofRefuted
+          _ -> ProofUnknown
+        }
+        retire(t, site, why)
+      } else if !supplied {
+        retire(t, site, ProofUnknown)
+      } else {
+        resolve_payload(t, site, f, pending, ready)
+      }
+    }
+    _ -> t
+  }
+}
+
+fn resolve_payload(
+  t: FactTable,
+  site: String,
+  f: Fact,
+  pending: Payload,
+  ready: fn(Payload) -> Option[Payload],
+) -> FactTable {
+  found = ready(pending)
+  (found, Option.and_then(found, site_in)) match {
+    (Some(payload), Some(s)) where s.is_valid && s.name == site && f.kind == first_kind(s.op) -> {
+      resolved_at(t, f, s.op, s.target, payload)
+    }
+    _ -> retire(t, site, ProofRefuted)
+  }
+}
+
+fn has_contract(t: FactTable, lib: String) -> Bool {
+  Table.get(t.entries, lib) match {
+    Some(Valid(std)) -> std.kind == VerifiedStdContract && current(t, std)
+    _                -> False
+  }
+}
+
+pub fn downgrade_plan(t: FactTable, site: String, why: Reason) -> FactTable {
+  List.fold(site_ids(t, site), from: t, f: |acc, key| retire(acc, key, why))
+}
+
+fn evidence(t: FactTable, site: String, op: FastPathOpKind, target: Target, ids: List[String]) -> Verdict {
+  Table.get(t.entries, site) match {
+    Some(Valid(first)) -> site_in(first.payload) match {
+      Some(s) -> {
+        kinds = op match {
+          IrFastPath.DenseLoopKernel(_) -> [VerifiedStdContract, ..requirements(op, target)]
+          _ -> IrFastPath.required_facts(op, target)
+        }
+        # Each requirement needs a fact of its own, and the site may have no others.
+        if (wrong_site(s, op, target, site)
+          || List.length(ids) != List.length(kinds) || count_at(t, site) + 1 != List.length(ids)
+          || !IrFastPath.are_distinct(ids)) {
+          Refuted
+        } else {
+          complete = List.all(List.zip(ids, kinds), |(key, kind)| proves(t, first, op, key, kind))
+          if complete { Proved } else { Unknown }
+        }
+      }
+      None -> Unknown
+    }
+    _ -> Unknown
+  }
+}
+
+fn wrong_site(s: Site, op: FastPathOpKind, target: Target, site: String) -> Bool {
+  s.op != op || s.target != target || s.name != site || !s.is_valid
+}
+
+## True if the fact `key` is one of this kind, about the same site as `first`.
+fn proves(t: FactTable, first: Fact, op: FastPathOpKind, key: String, kind: FactKind) -> Bool {
+  Table.get(t.entries, key) match {
+    Some(Valid(f)) where f.kind == kind && current(t, f) -> f.payload match {
+      ArrayEqStd -> proves_array_contract(f, first, op, key, kind)
+      ConcatStd(k) -> proves_concat_contract(k, f, first, op, key, kind)
+      Library(c, _) -> proves_library_contract(t, c, f, first, op, key, kind)
+      _ -> proves_representation(f, first, kind)
+    }
+    _ -> False
+  }
+}
+
+fn proves_array_contract(f: Fact, first: Fact, op: FastPathOpKind, key: String, kind: FactKind) -> Bool {
+  kind == VerifiedStdContract && op == BulkByteCompare && f.scope == ValueOnly
+    && key == ARRAY_EQ_STD && key == first.provenance.declaration
+}
+
+fn proves_concat_contract(k: FastPathOpKind, f: Fact, first: Fact, op: FastPathOpKind, key: String, kind: FactKind) -> Bool {
+  kind == VerifiedStdContract && k == op && f.scope == ValueOnly
+    && key == concat_std(op) && key == first.provenance.declaration
+}
+
+fn proves_library_contract(t: FactTable, c: Contract, f: Fact, first: Fact, op: FastPathOpKind, key: String, kind: FactKind) -> Bool {
+  (!(op == StringConcatN || op == BytesConcatN) || has_contract(t, concat_std(op)))
+    && op != BulkByteCompare && kind == VerifiedStdContract && c == contract_of(op) && f.scope == ValueOnly
+    && key == IrContract.declaration(c) && key == first.provenance.declaration
+}
+
+fn proves_representation(f: Fact, first: Fact, kind: FactKind) -> Bool {
+  f.site == first.site && f.scope == ReprReady && f.provenance == first.provenance
+    && f.origin == origin(kind) && f.payload == first.payload
+}
+
+pub fn satisfies_required(t: FactTable, site: String, op: FastPathOpKind, target: Target) -> Bool {
+  Table.get(t.plans, site) match {
+    Some(Materialized(ids)) -> evidence(t, site, op, target, ids) == Proved
+    Some(Selected(k, point, ids)) -> k == op && point == IrFastPath.for_target(op, target).point
+      && evidence(t, site, op, target, ids) == Proved
+    Some(Consumed(k, point, ids)) -> k == op && point == IrFastPath.for_target(op, target).point
+      && evidence(t, site, op, target, ids) == Proved
+    _ -> False
+  }
+}
+
+pub fn adopt_plan(t: FactTable, site: String, op: FastPathOpKind, target: Target) -> FactTable {
+  (Table.get(t.plans, site), Table.get(t.entries, site)) match {
+    (Some(Materialized(ids)), Some(Valid(f))) where satisfies_required(t, site, op, target) -> {
+      plan = Selected(op, IrFastPath.for_target(op, target).point, ids)
+      adjust(FactTable(plans: Table.insert(t.plans, site, plan), ..t), f.provenance.fn_symbol, 0, 1, 0, 0)
+    }
+    (Some(Consumed(..)), _) -> t
+    (Some(Selected(..)), _) -> t
+    (Some(Materialized(ids)), _) -> downgrade_failed_proof(t, site, evidence(t, site, op, target, ids))
+    _ -> downgrade_plan(t, site, ProofUnknown)
+  }
+}
+
+fn downgrade_failed_proof(t: FactTable, site: String, verdict: Verdict) -> FactTable {
+  downgrade_plan(t, site, if verdict == Unknown { ProofUnknown } else { ProofRefuted })
+}
+
+pub fn record_lowered_op(t: FactTable, site: String, target: Target) -> FactTable {
+  (Table.get(t.plans, site), Table.get(t.entries, site)) match {
+    (Some(Selected(op, point, ids)), Some(Valid(f))) -> {
+      if satisfies_required(t, site, op, target) {
+        plan = Consumed(op, point, ids)
+        adjust(FactTable(plans: Table.insert(t.plans, site, plan), ..t), f.provenance.fn_symbol, 0, 0, 1, 0)
+      } else { downgrade_failed_proof(t, site, evidence(t, site, op, target, ids)) }
+    }
+    _ -> t
+  }
+}
+
+# The shared declaration is re-proved against the source by fresh_repeat and proved_slice.
+fn verdict_at(t: FactTable, site: String, expected: Payload) -> Verdict {
+  (Table.get(t.plans, site), Table.get(t.entries, site), site_in(expected)) match {
+    (Some(Consumed(op, point, ids)), Some(Valid(f)), Some(s)) -> {
+      if op != s.op || f.payload != expected || point != IrFastPath.for_target(op, s.target).point {
+        Refuted
+      } else {
+        evidence(t, site, op, s.target, ids)
+      }
+    }
+    _ -> Unknown
+  }
+}
+
+pub fn fill_verdict(t: FactTable, id: Int, r: BufferRange) -> Verdict {
+  verdict_at(t, fill_site(id), Ready(r))
+}
+
+pub fn copy_verdict(t: FactTable, id: Int, pending: PendingCopyRange, r: CopyRange) -> Verdict {
+  verdict_at(t, copy_site(id), ReadyCopy(pending, r))
+}
+
+# ---- The operations in the program ----
+
+fn op_of(e: Core.Core) -> Option[FastPathOpKind] {
+  e match {
+    Prim("$ir.array_zero", _)  -> Some(BulkFill)
+    Prim("$ir.array_slice", _) -> Some(BulkCopy)
+    Prim("$ir.string_concat", _) -> Some(StringConcatN)
+    Prim("$ir.bytes_concat", _) -> Some(BytesConcatN)
+    Prim("$ir.array_scan", _) -> Some(BulkScan)
+    Prim("$ir.array_same", _) -> Some(BulkByteCompare)
+    Prim(name, _) -> Option.map(dense_kind(name), dense_op)
+    _                          -> None
+  }
+}
+
+fn bodies_of(program: Program) -> List[CoreFn] {
+  List.append(Table.values(program.functions), Table.values(program.consts))
+}
+
+fn plus_one(t: Table[String, Int], name: String) -> Table[String, Int] {
+  Table.insert(t, name, (Table.get(t, name) |> Option.or(0)) + 1)
+}
+
+fn agree(a: Table[String, Int], b: Table[String, Int]) -> List[String] {
+  List.filter(List.append(Table.keys(a), Table.keys(b)), |name| Table.get(a, name) != Table.get(b, name))
+}
+
+fn count_message(name: String) -> String {
+  "#{name}: inconsistent lowered operation count"
+}
+
+## Compares how often `op` is in each function with the sites that were proved for it. An operation
+## of another kind is the matter of another pass.
+pub fn op_count_problems(program: Program, t: FactTable, op: FastPathOpKind) -> List[String] {
+  actual = List.fold(bodies_of(program), from: Table.empty(), f: |counts, f| {
+    Core.fold_all(f.body, from: counts, f: |counts, e| {
+      if op_of(e) == Some(op) { plus_one(counts, f.name) } else { counts }
+    })
+  })
+  proved = List.fold(Table.keys(t.plans), from: Table.empty(), f: |counts, site| {
+    (Table.get(t.plans, site), Table.get(t.entries, site)) match {
+      (Some(Consumed(other, _, _)), Some(Valid(f))) where other == op -> plus_one(counts, f.provenance.fn_symbol)
+      _ -> counts
+    }
+  })
+  List.map(agree(actual, proved), count_message)
+}
+
+## The check after the last pass: every function has as many proof-requiring operations as it has
+## proved sites, and each kind for itself too.
+pub fn count_problems(program: Program, t: FactTable) -> List[String] {
+  if !consistent(t, True) {
+    ["unresolved representation proof or inconsistent fact counters"]
+  } else {
+    actual = List.fold(bodies_of(program), from: Table.empty(), f: |counts, f| {
+      Core.fold_all(f.body, from: counts, f: |counts, e| {
+        if Option.is_some(op_of(e)) { plus_one(counts, f.name) } else { counts }
+      })
+    })
+    counted = List.fold(Table.keys(t.headers), from: Table.empty(), f: |counts, name| {
+      n = counters(t, name).proof_required_lowered_op
+      if n == 0 { counts } else { Table.insert(counts, name, n) }
+    })
+    List.flatten([
+      List.map(agree(actual, counted), count_message),
+      op_count_problems(program, t, BulkFill),
+      op_count_problems(program, t, BulkCopy),
+      op_count_problems(program, t, BulkByteCompare),
+      op_count_problems(program, t, BulkScan),
+      op_count_problems(program, t, StringConcatN),
+      op_count_problems(program, t, BytesConcatN),
+      op_count_problems(program, t, dense_op(Sum32)),
+      op_count_problems(program, t, dense_op(IdMap)),
+    ])
+  }
+}
+
+pub fn empty_table_problems(t: FactTable) -> List[String] {
+  if t.live != 0 { [] } else {
+    zero = FuncFactCounters(0, 0, 0, 0)
+    if (Table.is_empty(t.sites) && Table.is_empty(t.rev_deps) && List.all(Table.values(t.headers), |c| c == zero)
+      && List.all(Table.values(t.entries), |e| e match {
+        Invalidated(..) -> True
+        _ -> False
+      })
+      && List.all(Table.values(t.plans), |p| p match {
+        Downgraded(..) -> True
+        _ -> False
+      })) {
+      []
+    } else { ["empty fact table has live sites, plans or nonzero counters"] }
+  }
+}
+
+pub fn post_repr_problems(t: FactTable) -> List[String] {
+  if (List.any(Table.values(t.headers), |c| c.pending_repr != 0)
+    || List.any(Table.values(t.plans), |p| p match {
+        PendingRepr(..) -> True
+        _ -> False
+      })
+    || List.any(Table.values(t.entries), |e| e match {
+        Valid(f) -> f.scope == NeedsRepr
+        _ -> False
+      })) {
+    ["unresolved representation at stage exit"]
+  } else { [] }
+}
+
+pub fn consumed_plan_problems(t: FactTable, target: Target) -> List[String] {
+  ok = List.all(Table.keys(t.plans), |site| Table.get(t.plans, site) match {
+    Some(Consumed(op, _, _)) -> satisfies_required(t, site, op, target)
+    Some(Downgraded(..)) -> count_at(t, site) == 0
+    _ -> False
+  })
+  if ok && consistent(t, True) { [] } else { ["missing or invalid consumed plan evidence"] }
+}
+
+# Checking each reverse list once avoids scanning a shared helper's fan-out for every fact.
+fn reverse_edges_agree(t: FactTable, valid: List[Fact]) -> Bool {
+  forward = List.fold(valid, from: 0, f: |n, f| n + List.length(f.deps))
+  reverse = List.fold(Table.values(t.rev_deps), from: 0, f: |n, ids| n + List.length(ids))
+  forward == reverse && List.all(Table.keys(t.rev_deps), |dep| {
+    ids = users(t, dep)
+    !List.is_empty(ids) && IrFastPath.are_distinct(ids)
+      && List.all(ids, |id| Table.get(t.entries, id) match {
+        Some(Valid(f)) -> List.any(f.deps, |d| d.name == dep)
+        _ -> False
+      })
+  })
+}
+
+pub fn consistent(t: FactTable, resolved: Bool) -> Bool {
+  valid = List.filter_map(Table.values(t.entries), |entry| entry match {
+    Valid(f) -> Some(f)
+    _ -> None
+  })
+  # Reconstruct site and function counts independently of the incremental updates.
+  expected = List.fold(valid, from: empty(), f: |acc, f| recount_fact(t, acc, f))
+  names = List.append(Table.keys(t.headers), Table.keys(expected.headers))
+  plans_ok = consistent_plans(t, expected, resolved)
+  plans_ok && List.length(valid) == t.live && reverse_edges_agree(t, valid)
+    && List.all(names, |name| counters(t, name) == counters(expected, name))
+    && List.all(Table.keys(t.sites), |site| count_at(t, site) > 0 && count_at(t, site) == count_at(expected, site))
+    && List.all(valid, |f| consistent_fact(t, expected, f, resolved))
+}
+
+fn consistent_plans(t: FactTable, expected: FactTable, resolved: Bool) -> Bool {
+  List.all(Table.keys(t.plans), |site| Table.get(t.plans, site) match {
+    Some(PendingRepr(..)) -> !resolved && count_at(expected, site) == 1
+    Some(Materialized(_)) -> !resolved && count_at(expected, site) > 0
+    Some(Selected(..)) -> !resolved && count_at(expected, site) > 0
+    Some(Consumed(_, _, ids)) -> count_at(expected, site) > 0 && List.length(ids) == count_at(expected, site) + 1
+    _ -> count_at(expected, site) == 0
+  })
+}
+
+fn consistent_fact(t: FactTable, expected: FactTable, f: Fact, resolved: Bool) -> Bool {
+  current(t, f) && count_at(t, f.site) == count_at(expected, f.site)
+    && (f.payload match {
+      Library(..) -> f.scope == ValueOnly && f.kind == VerifiedStdContract
+      Pending(_) -> consistent_pending(t, f, resolved)
+      ConcatStd(op) -> f.site == concat_std(op) && f.scope == ValueOnly && f.kind == VerifiedStdContract
+      PendingConcat(_) -> consistent_pending(t, f, resolved)
+      ArrayEqStd -> f.site == ARRAY_EQ_STD && f.scope == ValueOnly && f.kind == VerifiedStdContract
+      PendingCompare(_) -> consistent_pending(t, f, resolved)
+      PendingDense(_) -> consistent_pending(t, f, resolved)
+      PendingScan(_) -> consistent_pending(t, f, resolved)
+      PendingCopy(_) -> consistent_pending(t, f, resolved)
+      _ -> consistent_ready(t, f, resolved)
+    })
+}
+
+fn consistent_pending(t: FactTable, f: Fact, resolved: Bool) -> Bool {
+  !resolved && f.scope == NeedsRepr && Table.contains(t.plans, f.site)
+}
+
+fn consistent_ready(t: FactTable, f: Fact, resolved: Bool) -> Bool {
+  f.scope == ReprReady && Table.contains(t.plans, f.site) && (site_in(f.payload) match {
+    Some(s) -> f.site == s.name
+      && (!resolved || f.kind != first_kind(s.op) || verdict_at(t, f.site, f.payload) == Proved)
+    None -> False
+  })
+}
+
+fn recount_fact(t: FactTable, acc: FactTable, f: Fact) -> FactTable {
+  n = count_at(acc, f.site)
+  next = FactTable(sites: Table.insert(acc.sites, f.site, n + 1), ..acc)
+  name = f.provenance.fn_symbol
+  if n != 0 {
+    next
+  } else {
+    f.payload match {
+      Library(_, owners) -> List.fold(owners, from: adjust(next, name, 0, 0, 0, 1),
+        f: |a, owner| adjust(a, owner, 0, 1, 0, 0))
+      Pending(_) -> adjust(next, name, 1, 0, 0, 1)
+      ConcatStd(_) -> adjust(next, name, 0, 0, 0, 1)
+      PendingConcat(_) -> adjust(next, name, 1, 0, 0, 1)
+      ArrayEqStd -> adjust(next, name, 0, 0, 0, 1)
+      PendingCompare(_) -> adjust(next, name, 1, 0, 0, 1)
+      PendingDense(_) -> adjust(next, name, 1, 0, 0, 1)
+      PendingScan(_) -> adjust(next, name, 1, 0, 0, 1)
+      PendingCopy(_) -> adjust(next, name, 1, 0, 0, 1)
+      _ -> Table.get(t.plans, f.site) match {
+        Some(Consumed(..)) -> adjust(next, name, 0, 1, 1, 1)
+        Some(Selected(..)) -> adjust(next, name, 0, 1, 0, 1)
+        _ -> adjust(next, name, 0, 0, 0, 1)
+      }
+    }
+  }
+}
+
+@test
+fn pending_and_empty_boundaries_fail_closed() {
+  assert !consistent(adjust(empty(), "F", 0, 0, 1, 0), True)
+  assert !consistent(adjust(empty(), "F", 0, 1, 0, 0), False)
+  assert !consistent(adjust(empty(), "F", 1, 0, 0, 0), False)
+  assert !consistent(adjust(empty(), "F", 0, 0, 0, 1), True)
+  t = record_pending_range(empty(), "F", PendingBufferRange(0, 3, None, None))
+  assert consistent(t, False) && !consistent(t, True)
+  assert !List.is_empty(post_repr_problems(t))
+  assert !List.is_empty(post_repr_problems(FactTable(plans: Table.empty(), headers: Table.empty(), ..t)))
+  assert !List.is_empty(post_repr_problems(FactTable(entries: Table.empty(), headers: Table.empty(), ..t)))
+  gone = materialize_range(t, 0, None)
+  assert consistent(gone, True) && live_count(gone) == 0
+  assert counters(gone, "F") == FuncFactCounters(0, 0, 0, 0)
+  assert users(gone, "Std.Array.repeat") == []
+  assert version(invalidate_dep(gone, "unused"), "unused") == 1
+}
+
+@test
+fn a_fill_requires_every_live_proof_and_releases_its_last_site() {
+  (source, meta) = fixture([IrContract.ArrayRepeat])
+  base = harvest(source, meta)
+  pending = record_pending_range(base, "Main.zeros", PendingBufferRange(7, 2, None, None))
+  r = BufferRange(7, 16, 0, 16, 2, 8, 8, 0, "Int.Int", Target.Wasm, IrBuffer.Write)
+  site = fill_site(7)
+  materialized = materialize_range(pending, 7, Some(r))
+  assert !value_boundary(materialized, meta)
+  assert satisfies_required(materialized, site, BulkFill, Target.Wasm)
+  assert counters(materialized, "Main.zeros") == FuncFactCounters(0, 0, 0, 1)
+  selected = adopt_plan(materialized, site, BulkFill, Target.Wasm)
+  assert counters(selected, "Main.zeros") == FuncFactCounters(0, 1, 0, 1)
+  ready = record_lowered_op(selected, site, Target.Wasm)
+  assert consistent(ready, True) && live_count(ready) == 6
+  assert consumed_plan_problems(ready, Target.Wasm) == []
+  assert !List.is_empty(consumed_plan_problems(ready, Target.Js))
+  assert List.length(users(ready, site)) == 5
+  assert List.length(users(ready, "Std.Array.repeat")) == 6
+  assert counters(record_lowered_op(ready, site, Target.Wasm), "Main.zeros") == FuncFactCounters(0, 1, 1, 1)
+  refused = adopt_plan(materialized, site, BulkFill, Target.Js)
+  assert consistent(refused, True) && live_count(refused) == 1
+  assert counters(refused, "Main.zeros") == FuncFactCounters(0, 0, 0, 0)
+  assert fill_verdict(ready, 7, r) == Proved
+  assert counters(ready, "Main.zeros") == FuncFactCounters(0, 1, 1, 1)
+  bad = BufferRange(byte_length: 8, ..r)
+  assert fill_verdict(ready, 7, bad) == Refuted
+  assert live_count(materialize_range(pending, 7, Some(bad))) == 1
+  partial = retire(ready, "$fill:7:1", DependencyChanged)
+  assert counters(partial, "Main.zeros").live_has_fact == 1
+  assert fill_verdict(partial, 7, r) != Proved && !consistent(partial, True)
+  gone = invalidate_dep(partial, fill_site(7))
+  assert consistent(gone, True) && live_count(gone) == 1
+  assert counters(gone, "Main.zeros") == FuncFactCounters(0, 0, 0, 0)
+  assert users(gone, fill_site(7)) == []
+  all = invalidate(ready, "Std.Array.repeat")
+  assert consistent(all, True) && live_count(all) == 0
+  assert fill_verdict(all, 7, r) == Unknown
+  assert List.is_empty(users(all, fill_site(7)))
+  assert Table.is_empty(all.rev_deps) && Table.is_empty(all.sites)
+  assert empty_table_problems(all) == []
+  assert empty_table_problems(invalidate(all, "Std.Array.repeat")) == []
+}
+
+@test
+fn empty_table_checks_every_header_even_without_a_plan() {
+  zero = empty()
+  assert empty_table_problems(zero) == []
+  assert !List.is_empty(empty_table_problems(adjust(zero, "F", 1, 0, 0, 0)))
+  assert !List.is_empty(empty_table_problems(adjust(zero, "F", 0, 1, 0, 0)))
+  assert !List.is_empty(empty_table_problems(adjust(zero, "F", 0, 0, 1, 0)))
+  assert !List.is_empty(empty_table_problems(adjust(zero, "F", 0, 0, 0, 1)))
+}
+
+fn copied(id: Int, ty: Core.Ty, target: Target) -> (PendingCopyRange, CopyRange) {
+  pending = PendingCopyRange(id, ty, IrBuffer.CopyBounds(None, None, True))
+  IrBuffer.materialize_copy(pending, target) match {
+    Some(r) -> (pending, r)
+    None    -> panic("no range")
+  }
+}
+
+## A table with one finished copy, the site 3 in `Main.part`.
+fn with_copy(target: Target) -> (Program, ProgramMeta, FactTable) {
+  (source, meta) = fixture([ArraySlice])
+  (pending, r) = copied(3, Scope.INT, target)
+  t = resolve_copy(pending_copy(harvest(source, meta), "Main.part", pending), 3, Some(r))
+  done = record_lowered_op(adopt_plan(t, copy_site(3), BulkCopy, target), copy_site(3), target)
+  (source, meta, done)
+}
+
+fn is_proved(t: FactTable, target: Target) -> Bool {
+  (pending, r) = copied(3, Scope.INT, target)
+  copy_verdict(t, 3, pending, r) == Proved
+}
+
+fn linux_x64() -> Target {
+  Target.from_name("linux-x86_64") match {
+    Some(t) -> t
+    None    -> panic("linux-x86_64")
+  }
+}
+
+@test
+fn a_copy_records_every_fact_that_its_target_needs() {
+  List.each([Target.Js, Target.Wasm, Target.MacOsArm64, Target.LinuxArm64, linux_x64()], |target| {
+    (source, _, t) = with_copy(target)
+    kinds = List.filter_map(Table.values(t.entries), |e| e match {
+      Valid(f) -> Some(f.kind)
+      _ -> None
+    })
+    needed = IrFastPath.required_facts(BulkCopy, target)
+    assert List.length(kinds) == List.length(needed)
+    assert List.all(needed, |k| List.any(kinds, |other| other == k))
+    assert is_proved(t, target) && consistent(t, True) && reproved(source, t)
+    assert consumed_plan_problems(t, target) == [] && post_repr_problems(t) == []
+    assert counters(t, "Main.part") == FuncFactCounters(0, 1, 1, 1)
+    others = List.filter([Target.Js, Target.Wasm, Target.MacOsArm64], |other| other != target)
+    assert List.all(others, |other| !is_proved(t, other))
+  })
+}
+
+@test
+fn a_copy_needs_a_proof_for_each_side_and_none_twice() {
+  target = Target.MacOsArm64
+  (_, _, t) = with_copy(target)
+  site = copy_site(3)
+  ids = Table.get(t.plans, site) match {
+    Some(Consumed(_, _, ids)) -> ids
+    _ -> panic("no plan")
+  }
+  with_ids = |ids| {
+    plan = Consumed(BulkCopy, IrFastPath.for_target(BulkCopy, target).point, ids)
+    FactTable(plans: Table.insert(t.plans, site, plan), ..t)
+  }
+  assert is_proved(with_ids(ids), target)
+  ids match {
+    [lib, src, dst, ..rest] -> {
+      assert !is_proved(with_ids([lib, src, src, ..rest]), target)
+      assert !is_proved(with_ids([lib, dst, src, ..rest]), target)
+      assert evidence(t, site, BulkCopy, target, [lib, src, src, ..rest]) == Refuted
+      # Two proofs about the source say nothing about the destination.
+      Table.get(t.entries, src) match {
+        Some(Valid(f)) -> {
+          forged = FactTable(entries: Table.insert(t.entries, dst, Valid(f)), ..t)
+          assert !is_proved(forged, target) && !consistent(forged, True)
+        }
+        _ -> assert False
+      }
+    }
+    _ -> assert False
+  }
+  assert !satisfies_required(t, site, BulkFill, target)
+}
+
+@test
+fn a_changed_helper_retires_the_sites_that_rest_on_it() {
+  target = linux_x64()
+  (source, meta, t) = with_copy(target)
+  List.each(IrContract.known_bodies(ArraySlice), |f| {
+    gone = invalidate(t, f.name)
+    assert live_count(gone) == 0 && !is_proved(gone, target) && consistent(gone, True)
+    assert counters(gone, "Main.part") == FuncFactCounters(0, 0, 0, 0)
+    assert empty_table_problems(gone) == []
+  })
+  assert is_proved(invalidate(t, "List.fold"), target)
+  # A helper that changes before the range is known takes the site with it too.
+  (pending, r) = copied(3, Scope.INT, target)
+  waiting = pending_copy(harvest(source, meta), "Main.part", pending)
+  late = resolve_copy(invalidate(waiting, "Int.max"), 3, Some(r))
+  assert live_count(late) == 0 && consistent(late, True)
+}
+
+@test
+fn a_copy_that_is_not_the_one_that_was_claimed_is_refused() {
+  target = Target.Wasm
+  (source, meta) = fixture([ArraySlice])
+  base = harvest(source, meta)
+  (pending, r) = copied(3, Scope.INT, target)
+  resolved = |t, result| consistent(t, False) && live_count(resolve_copy(t, 3, result)) > 1
+  waiting = pending_copy(base, "Main.part", pending)
+  assert !consistent(waiting, True) && !List.is_empty(post_repr_problems(waiting))
+  assert resolved(waiting, Some(r))
+  assert !resolved(waiting, None)
+  assert !resolved(waiting, Some(CopyRange(stride: 1, ..r)))
+  (_, other) = copied(4, Scope.INT, target)
+  assert !resolved(waiting, Some(other))
+  open = PendingCopyRange(bounds: IrBuffer.CopyBounds(None, None, False), ..pending)
+  assert !resolved(pending_copy(base, "Main.part", open), Some(r))
+  assert !resolved(pending_copy(empty(), "Main.part", pending), Some(r))
+}
+
+@test
+fn fills_and_copies_are_counted_together_and_apart() {
+  target = Target.Wasm
+  (_, _, t) = with_copy(target)
+  program_with = |body| {
+    f = CoreFn("Main.part", [], [0], body, False, Table.empty())
+    Program(Table.insert(Table.empty(), f.name, f), Table.empty())
+  }
+  slice = Prim("$ir.array_slice", [Core.Local(0), Num(0), Num(1)])
+  zero = Prim("$ir.array_zero", [Num(1)])
+  assert count_problems(program_with(slice), t) == []
+  assert op_count_problems(program_with(Core.Seq(zero, slice)), t, BulkCopy) == []
+  assert op_count_problems(program_with(slice), t, BulkFill) == []
+  # The sum alone would let one stand for the other.
+  bad = [zero, Num(0), Core.Seq(slice, slice), Core.Seq(zero, slice)]
+  assert List.all(bad, |body| count_problems(program_with(body), t) != [])
+  assert count_problems(Program(Table.empty(), Table.empty()), t) != []
+}
+
+fn owned_copy(t: FactTable, id: Int, is_const: Bool, name: String) -> FactTable {
+  (p, r) = copied(id, Scope.INT, Target.Wasm)
+  pending = pending_copy_with_owner(t, is_const, name, p)
+  ready = resolve_copy(pending, id, Some(r))
+  selected = adopt_plan(ready, copy_site(id), BulkCopy, Target.Wasm)
+  record_lowered_op(selected, copy_site(id), Target.Wasm)
+}
+
+fn owned_copies() -> FactTable {
+  (source, meta) = fixture([ArraySlice])
+  a = owned_copy(harvest(source, meta), 0, False, "Main.part$held|a")
+  b = owned_copy(a, 1, False, "Main.part$held|b")
+  owned_copy(b, 2, True, "Main.part$held|a")
+}
+
+@test
+fn specialized_owner_invalidation_preserves_other_owners_and_shared_contract() {
+  t = owned_copies()
+  name = "Main.part$held|a"
+  key = owner_dep_key(False, name)
+  assert consistent(t, True)
+  assert site_owner(t, copy_site(0)) == Some((False, name))
+  assert site_owner(t, copy_site(2)) == Some((True, name))
+  gone = invalidate_dep(t, key)
+  assert consistent(gone, True) && count_at(gone, copy_site(0)) == 0
+  assert !has_owner_dep(gone, copy_site(0), key)
+  assert has_owner_dep(gone, copy_site(2), owner_dep_key(True, name))
+  assert satisfies_required(gone, copy_site(1), BulkCopy, Target.Wasm)
+  assert satisfies_required(gone, copy_site(2), BulkCopy, Target.Wasm)
+  twice = invalidate_dep(gone, key)
+  assert version(twice, key) == 2 && live_count(twice) == live_count(gone)
+  assert counters(twice, name) == FuncFactCounters(0, 1, 1, 1)
+  assert consistent(twice, True)
+  all = invalidate(twice, "Int.max")
+  assert live_count(all) == 0 && empty_table_problems(all) == []
+  assert !List.is_empty(empty_table_problems(adjust(all, name, 0, 0, 1, 0)))
+}
+
+@test
+fn missing_reverse_edge_cannot_leave_a_partially_consumed_site() {
+  t = owned_copies()
+  key = owner_dep_key(False, "Main.part$held|a")
+  site = copy_site(0)
+  rest = List.filter(users(t, key), |id| id != site)
+  assert !List.is_empty(rest)
+  broken = FactTable(rev_deps: Table.insert(t.rev_deps, key, rest), ..t)
+  assert !consistent(broken, True)
+  gone = invalidate_dep(broken, key)
+  assert consistent(gone, True) && count_at(gone, site) == 0
+  assert site_reason(gone, site) == Some(DependencyChanged)
+  stale = invalidate_dep(FactTable(rev_deps: without(t.rev_deps, key), ..t), key)
+  assert !has_owner_dep(stale, site, key) && !consistent(stale, True)
+}
+
+@test
+fn every_local_requirement_needs_the_owner_dependency() {
+  t = owned_copies()
+  site = copy_site(0)
+  key = owner_dep_key(False, "Main.part$held|a")
+  assert has_owner_dep(t, site, key)
+  id = "#{site}:1"
+  Table.get(t.entries, id) match {
+    Some(Valid(f)) -> {
+      missing = Fact(deps: List.filter(f.deps, |d| d.name != key), ..f)
+      broken = FactTable(entries: Table.insert(t.entries, id, Valid(missing)), ..t)
+      assert !has_owner_dep(broken, site, key)
+    }
+    _ -> assert False
+  }
+  legacy = record_pending_range(empty(), "F", PendingBufferRange(0, 3, None, None))
+  assert site_owner(legacy, fill_site(0)) == None
+  assert !has_owner_dep(legacy, fill_site(0), owner_dep_key(False, "F"))
+}
+
+@test
+fn site_reasons_survive_repeated_reads_and_late_downgrades() {
+  (source, meta) = fixture([ArraySlice])
+  (p, r) = copied(3, Scope.INT, Target.Wasm)
+  t = pending_copy_with_owner(harvest(source, meta), False, "F", p)
+  site = copy_site(3)
+  key = owner_dep_key(False, "F")
+  assert site_reason(t, site) == None && has_owner_dep(t, site, key)
+  cases = [
+    (invalidate_dep(t, key), DependencyChanged),
+    (resolve_copy(t, 3, Some(CopyRange(stride: 1, ..r))), ProofRefuted),
+    (resolve_copy(t, 3, None), ProofUnknown),
+    (downgrade_plan(t, site, BudgetExceeded), BudgetExceeded),
+  ]
+  List.each(cases, |(gone, why)| {
+    v = version(gone, key)
+    assert site_reason(gone, site) == Some(why)
+    assert site_reason(gone, site) == Some(why)
+    assert version(gone, key) == v && counters(gone, "F") == FuncFactCounters(0, 0, 0, 0)
+    assert consistent(gone, True)
+    assert site_reason(downgrade_plan(gone, site, UnprovedRepresentation), site) == Some(why)
+  })
+}
+
+@test
+fn each_scan_requirement_is_indispensable() {
+  (source, meta) = fixture([IrContract.ArrayFindIndex])
+  base = harvest(source, meta)
+  target = Target.LinuxArm64
+  g = Scope.no_globals()
+  ty = Scope.UINT8
+  (v, _) = IrRepr.layout_for_ty(g, IrRepr.analyze_module(g, target), ty)
+  args = [Core.Local(0), Core.Closure(1, [2], Core.Compare("==", ty, Core.Local(2), Num(1)), False)]
+  generated = IrKernel.in_place(IrContract.ArrayFindIndex, args, 3) match {
+    Some((e, _)) -> e
+    None -> panic("missing loop")
+  }
+  call = Core.CallFn("Std.Array.find_index", [ty], args, True)
+  c = ScanClaim(0, False, "Main.f", 5, call, generated, 0, 4, 6, 2, ty, ty, Num(1), ty,
+    Num(1), 1, 1, target, v.repr_id, 0, 0)
+  site = scan_site(0)
+  pending = record_pending_scan_with_owner(base, False, "Main.f", c)
+  assert scan_verdict(resolve_scan(pending, c, g), c) != Proved
+  # Isolate the six entries from front-end declaration validation.
+  t = resolve_scan_layout(pending, c, g)
+  t = record_lowered_op(adopt_plan(t, site, BulkScan, target), site, target)
+  assert scan_verdict(t, c) == Proved
+  Table.get(t.plans, site) match {
+    Some(Consumed(_, _, ids)) -> {
+      assert List.length(ids) == 6
+      List.each(ids, |id| {
+        partial = FactTable(entries: without(t.entries, id), ..t)
+        assert scan_verdict(partial, c) != Proved && !consistent(partial, True)
+      })
+    }
+    _ -> assert False
+  }
+}
+
+pub fn concat_site(id: Int) -> String {
+  "$concat:#{id}"
+}
+
+pub fn concat_std(op: FastPathOpKind) -> String {
+  if op == StringConcatN { "$std:string_concat" } else { "$std:bytes_concat" }
+}
+
+fn ensure_concat_std(t: FactTable, op: FastPathOpKind) -> FactTable {
+  key = concat_std(op)
+  if has_contract(t, key) {
+    t
+  } else {
+    p = Provenance(key, key, "IrConcat", "intrinsic")
+    deps = [Dependency(key, version(t, key))]
+    register(t, key, Fact(key, ValueOnly, Structural, VerifiedStdContract, p, deps, ConcatStd(op), None))
+  }
+}
+
+## Only IrConcat owns the proof of the intrinsic. Do not call outside that pass: it must check
+## `concat_intrinsic_verdict` first. `has_append` is whether the site also takes calls of `append`. Then
+## the contract of that function comes first, and the site needs both.
+pub fn record_pending_concat_with_owner(
+  t: FactTable, is_const: Bool, name: String, pending: PendingConcatRange, has_append: Bool,
+) -> FactTable {
+  op = pending.kind
+  std = concat_std(op)
+  (lib, others) = if has_append { (IrContract.declaration(contract_of(op)), [std]) } else { (std, []) }
+  tag = if op == StringConcatN { "string_concat" } else { "bytes_concat" }
+  site = concat_site(pending.logical_alloc_origin)
+  record_pending_on(ensure_concat_std(t, op), name, Some(is_const), site, op, "IrConcat", tag, lib, others, PendingConcat(pending))
+}
+
+pub fn resolve_concat(t: FactTable, id: Int, result: Option[ConcatRange]) -> FactTable {
+  resolve(t, concat_site(id), Option.is_some(result), |pending| (pending, result) match {
+    (PendingConcat(p), Some(r)) -> Some(ReadyConcat(p, r))
+    _                           -> None
+  })
+}
+
+pub fn concat_verdict(t: FactTable, id: Int, pending: PendingConcatRange, r: ConcatRange) -> Verdict {
+  verdict_at(t, concat_site(id), ReadyConcat(pending, r))
+}
+
+fn joined_range(id: Int, op: FastPathOpKind, target: Target) -> (PendingConcatRange, ConcatRange) {
+  pending = PendingConcatRange(id, op, [Some(20), None], Some(id))
+  IrBuffer.materialize_concat(pending, target, Some(id)) match {
+    Some(r) -> (pending, r)
+    None    -> panic("no range")
+  }
+}
+
+## `t` with one finished join more, in the function `name`.
+fn with_join(t: FactTable, name: String, id: Int, op: FastPathOpKind, has_append: Bool) -> FactTable {
+  target = Target.Wasm
+  (pending, r) = joined_range(id, op, target)
+  t = resolve_concat(record_pending_concat_with_owner(t, False, name, pending, has_append), id, Some(r))
+  record_lowered_op(adopt_plan(t, concat_site(id), op, target), concat_site(id), target)
+}
+
+fn is_joined(t: FactTable, id: Int, op: FastPathOpKind) -> Bool {
+  (pending, r) = joined_range(id, op, Target.Wasm)
+  concat_verdict(t, id, pending, r) == Proved
+}
+
+fn fact_at(t: FactTable, key: String) -> Fact {
+  Table.get(t.entries, key) match {
+    Some(Valid(f)) -> f
+    _              -> panic(key)
+  }
+}
+
+@test
+fn a_join_has_a_structural_proof_of_its_fresh_buffer() {
+  (source, meta) = fixture([StringAppend])
+  assert Table.contains(source.functions, "String.append")
+  t = with_join(harvest(source, meta), "Main.f", 0, StringConcatN, True)
+  assert is_joined(t, 0, StringConcatN) && consistent(t, True) && reproved(source, t)
+  range = fact_at(t, "$concat:0")
+  fresh = fact_at(t, "$concat:0:1")
+  assert range.kind == CheckedBufferRange(Dst) && range.origin == Structural && range.scope == ReprReady
+  assert fresh.kind == FreshBufferAlloc && fresh.origin == Structural && fresh.scope == ReprReady
+  # What is stored for a contract is structural too, though `origin` has no line for its kind.
+  assert fact_at(t, "String.append").origin == Structural
+  assert fact_at(t, "$std:string_concat").origin == Structural
+  # The library, the intrinsic and the two facts of the site.
+  assert live_count(t) == 4 && counters(t, "Main.f") == FuncFactCounters(0, 2, 1, 1)
+  forged = Fact(origin: ReprMaterialized, ..fresh)
+  bad = FactTable(entries: Table.insert(t.entries, "$concat:0:1", Valid(forged)), ..t)
+  assert !is_joined(bad, 0, StringConcatN) && !consistent(bad, True)
+}
+
+@test
+fn a_join_of_a_list_needs_no_append() {
+  t = with_join(empty(), "Main.f", 0, StringConcatN, False)
+  assert is_joined(t, 0, StringConcatN) && consistent(t, True) && live_count(t) == 3
+  assert !Table.contains(t.entries, "String.append")
+  assert reproved(Program(Table.empty(), Table.empty()), t)
+  assert consumed_plan_problems(t, Target.Wasm) == [] && post_repr_problems(t) == []
+  # The proof of one intrinsic is none for the other, and `append` has to be proved by itself.
+  assert live_count(with_join(empty(), "Main.f", 0, StringConcatN, True)) == 1
+  (pending, r) = joined_range(0, BytesConcatN, Target.Wasm)
+  assert concat_verdict(t, 0, pending, r) == Refuted
+  gone = invalidate_dep(t, concat_std(StringConcatN))
+  assert live_count(gone) == 0 && consistent(gone, True) && empty_table_problems(gone) == []
+}
+
+@test
+fn joins_and_comparisons_keep_their_own_declarations() {
+  t = with_join(ensure_array_eq_std(empty()), "Main.f", 0, BytesConcatN, False)
+  assert live_count(t) == 4 && consistent(t, True)
+  assert reproved(Program(Table.empty(), Table.empty()), t)
+  first = fact_at(t, "$concat:0")
+  assert !proves(t, first, BytesConcatN, ARRAY_EQ_STD, VerifiedStdContract)
+  assert proves(t, first, BytesConcatN, concat_std(BytesConcatN), VerifiedStdContract)
+  left = invalidate_dep(t, ARRAY_EQ_STD)
+  assert is_joined(left, 0, BytesConcatN) && live_count(left) == 3
+}
+
+@test
+fn a_join_goes_with_each_declaration_that_it_rests_on() {
+  (source, meta) = fixture([StringAppend, BytesAppend])
+  t = with_join(harvest(source, meta), "Main.f", 0, StringConcatN, True)
+  t = with_join(t, "Main.g", 1, BytesConcatN, True)
+  assert is_joined(t, 0, StringConcatN) && is_joined(t, 1, BytesConcatN) && live_count(t) == 8
+  List.each([invalidate(t, "String.append"), invalidate_dep(t, concat_std(StringConcatN))], |gone| {
+    assert !is_joined(gone, 0, StringConcatN) && is_joined(gone, 1, BytesConcatN)
+    assert consistent(gone, True) && counters(gone, "Main.f").proof_required_lowered_op == 0
+  })
+  # A number that is taken is not given to another site.
+  (pending, _) = joined_range(0, BytesConcatN, Target.Wasm)
+  assert live_count(record_pending_concat_with_owner(t, False, "Main.g", pending, True)) == live_count(t)
+}
+
+## The library with `append` as it is, and with its operands the other way round.
+fn turned_append(name: String) -> CoreFn {
+  body = Prim("String.concat", [Core.Make(Scope.cons_shape(), [
+    Core.Local(1), Core.Make(Scope.cons_shape(), [Core.Local(0), Num(0)]),
+  ])])
+  CoreFn(name, [], [0, 1], body, False, Table.empty())
+}
+
+@test
+fn a_changed_append_cannot_prove_a_join() {
+  (source, meta) = fixture([StringAppend])
+  changed = Program(Table.insert(source.functions, "String.append", turned_append("String.append")), source.consts)
+  t = with_join(harvest(source, meta), "Main.f", 0, StringConcatN, True)
+  assert reproved(source, t) && !reproved(changed, t) && verdict(changed, t, StringAppend) == Refuted
+  # What is left is the proof of the intrinsic, which has no site.
+  late = with_join(harvest(changed, meta), "Main.f", 0, StringConcatN, True)
+  assert live_count(late) == 1 && !is_joined(late, 0, StringConcatN) && consistent(late, True)
+}
+
+@test
+fn a_copy_of_append_has_to_do_the_same() {
+  # `Mono` makes no copy of `String.append`, which has no type arguments. This one is written here.
+  (source, meta) = fixture([StringAppend])
+  name = "String.append$held|a"
+  with_copy_of = |f| Program(Table.insert(source.functions, name, f), source.consts)
+  same = Table.get(source.functions, "String.append") match {
+    Some(f) -> with_copy_of(CoreFn(name:, ..f))
+    None    -> panic("no String.append")
+  }
+  turned = with_copy_of(turned_append(name))
+  t = with_join(harvest(same, meta), "Main.f", 0, StringConcatN, True)
+  assert is_joined(t, 0, StringConcatN) && reproved(same, t)
+  assert verdict(turned, t, StringAppend) == Refuted && !reproved(turned, t)
+  assert reason(harvest(turned, meta), StringAppend) == Some(ChangedBody)
+  # A change of the copy is one of the original for the table.
+  gone = invalidate(t, name)
+  assert !is_joined(gone, 0, StringConcatN) && live_count(gone) == 1 && consistent(gone, True)
+}
+
+@test
+fn each_dense_map_and_fold_id_is_required() {
+  List.each([ArrayMap, ArrayFold], |contract| {
+    (source, meta) = fixture([contract])
+    map = contract == ArrayMap
+    args = if map { [Local(0), Closure(2, [4], Local(4), False)] } else {
+      [Local(0), Num(3), Closure(2, [3, 4], Prim("+", [Local(3), Local(4)]), False)]
+    }
+    original = IrKernel.in_place(contract, args, 5) match {
+      Some((body, _)) -> body
+      _ -> panic("missing loop")
+    }
+    (label, replacement, kind) = original match {
+      Let(n, size, Let(dst, fill, Repeat(label:, ..))) -> (
+        label, Let(n, size, Let(dst, fill, Prim("$ir.dense_copy_words", [Local(0), Local(dst)]))), IdMap,
+      )
+      Let(n, size, Repeat(label:, ..)) -> (label, Let(n, size, Prim("$ir.dense_sum32", [Local(0), Num(3)])), Sum32)
+      _ -> panic("bad loop")
+    }
+    c = DenseClaim(False, "Main.f", label, INT, contract, 0, 0, Target.MacOsArm64, 0, kind, original, replacement, args)
+    t = consume_dense(harvest(source, meta), c)
+    assert dense_verdict(t, c) == Proved && consistent(t, True)
+    ids = dense_ids(t, 0)
+    assert List.length(ids) == (if map { 9 } else { 8 })
+    List.each(ids, |key| {
+      missing = FactTable(entries: without(t.entries, key), ..t)
+      assert dense_verdict(missing, c) != Proved
+      plan = Consumed(dense_op(kind), IrFastPath.ResourcePreFreeze, List.filter(ids, |id| id != key))
+      assert dense_verdict(FactTable(plans: Table.insert(t.plans, dense_site(0), plan), ..t), c) != Proved
+    })
+    stale = invalidate_dep(t, owner_dep_key(False, c.owner))
+    assert dense_verdict(stale, c) != Proved && consistent(stale, True)
+  })
+}
