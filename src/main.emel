@@ -36,6 +36,7 @@ import Core.{
 }
 import Derive
 import Elf
+import HostBoundary.{Bindings, LinkError}
 import Infer.{FailGraph, IoGraph}
 import IrPipeline
 import IrFusion
@@ -48,6 +49,7 @@ import IrShare
 import IrVerify
 import IrVerify.{VerifyError}
 import JsCodegen
+import JsModules
 import LeftOut
 import Lexer.{CompileError}
 import Macho
@@ -96,7 +98,6 @@ import Syntax.{
   DataDecl,
   Decl,
   ErrorKind,
-  ExternalAttr,
   Function,
   FunctionDecl,
   Given,
@@ -157,7 +158,7 @@ type Cli(
 )
 
 ## `remarks` is empty if nobody asked for them. `symbols` has the routines of a machine code target.
-type Built(file: Bytes, remarks: List[OptRemark], symbols: List[(String, Int)])
+type Built(file: Bytes, remarks: List[OptRemark], symbols: List[(String, Int)], assets: List[JsModules.Asset])
 
 fn main() -> ExitCode {
   with SystemArgs, SystemStdout, SystemStderr {
@@ -202,7 +203,7 @@ fn run(args: List[String]) -> Outcome fails Failure {
     if Option.is_some(cli.symbols) {
       fail Failure("error: --symbols does not work with --hex")
     }
-    built = build_bytes(target, pair_sources(cli.positional, []), cli)
+    built = build_bytes(target, pair_sources(cli.positional, []), cli, [])
     PrintHex(Bytes.to_hex(built.file))
   } else {
     run_direct(cli)
@@ -360,7 +361,7 @@ fn run_direct(cli: Cli) -> () fails Failure {
   all_files = List.append(lib_files, user_files)
   modules = read_module_files(all_files, [])
   out_path = resolve_output(cli.output, cli.out_dir, project_dir, target)
-  built = build_bytes(target, modules, cli)
+  built = build_bytes(target, modules, cli, all_files)
 
   # First, so that the program is what is left if both have the same name.
   cli.opt_remarks match {
@@ -383,6 +384,9 @@ fn run_direct(cli: Cli) -> () fails Failure {
   out_parent = Pome.parent_dir(out_path)
   if !Fs.mkdir_all(out_parent) {
     fail Failure("error: could not create output directory `#{out_parent}`")
+  }
+  () = JsModules.write(built.assets, out_parent) escape {
+    LinkError(message:) -> fail Failure("error: #{message}")
   }
   wrote = target match {
     Wasm -> Fs.write_bytes(out_path, built.file)
@@ -471,7 +475,7 @@ fn pair_sources(args: List[String], acc: List[Source]) -> List[Source] fails Fai
   }
 }
 
-fn build_bytes(target: Target, modules: List[Source], cli: Cli) -> Built fails Failure {
+fn build_bytes(target: Target, modules: List[Source], cli: Cli, files: List[ModuleFile]) -> Built fails Failure {
   policy = policy_of(cli.opt_profile, target)
   is_test = cli.is_test
   (units, globals, checked) = check_program(target, modules)
@@ -484,11 +488,18 @@ fn build_bytes(target: Target, modules: List[Source], cli: Cli) -> Built fails F
   source = ShowLower.lower(globals, mono_program, !is_test) escape {
     ShowError(message:) -> fail Failure("error: #{message}")
   }
-  result = IrPipeline.run_with_globals(source, globals, policy, target, entry_name, Option.is_some(cli.opt_remarks)) escape {
+  host = HostBoundary.link(target, globals, List.map(units, |u| u.module), source, entry_name) escape {
+    LinkError(message:) -> fail Failure("error: #{message}")
+  }
+  (host, assets) = if target == Js {
+    JsModules.resolve(host, files) escape { LinkError(message:) -> fail Failure("error: #{message}") }
+  } else { (host, []) }
+  (rooted, root) = HostBoundary.rooted(source, host, entry_name)
+  result = IrPipeline.run_with_globals(rooted, globals, policy, target, root, Option.is_some(cli.opt_remarks)) escape {
     VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
   }
   remarks = result.remarks
-  returns_code = !is_test && main_returns_code(globals)
+  returns_code = !is_test && (host.main || List.is_empty(host.exports)) && main_returns_code(globals)
   program = result.program
   program = target match {
     Js   -> program
@@ -498,12 +509,12 @@ fn build_bytes(target: Target, modules: List[Source], cli: Cli) -> Built fails F
   () = IrPipeline.verify_after_pack(result.program, program, target) escape {
     VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
   }
-  (file, symbols) = file_of(target, program, entry_name, returns_code) escape {
+  (file, symbols) = file_of(target, program, entry_name, returns_code, host) escape {
     TooManyLocals(function:) -> fail Failure(
       "error: #{shown_function(function)} keeps too many values at the same time for #{Target.to_name(target)}, which has room for #{MOST_SLOTS}: move a part of it to another function",
     )
   }
-  Built(file, remarks, symbols)
+  Built(file, remarks, symbols, assets)
 }
 
 ## The file that runs `entry_name`, and where its routines are if they are machine code.
@@ -512,6 +523,7 @@ fn file_of(
   program: Program,
   entry_name: String,
   returns_code: Bool,
+  host: Bindings,
 ) -> (Bytes, List[(String, Int)]) fails TooManyLocals {
   target match {
     MacOsArm64 -> {
@@ -526,7 +538,7 @@ fn file_of(
       image = X64Assembler.assemble(X64Codegen.generate(program, entry_name, returns_code))
       (Elf.executable(image, 0, LinuxX86_64), image.symbols)
     }
-    Js -> (Bytes.encode_utf8(JsCodegen.generate(program, entry_name, returns_code)), [])
+    Js -> (Bytes.encode_utf8(JsCodegen.generate(program, entry_name, returns_code, host)), [])
     Wasm -> (WasmCodegen.generate(program, entry_name, returns_code), [])
   }
 }
@@ -1134,14 +1146,14 @@ fn check_units(
         dependencies,
         start,
         |u, (p, g, io, fl)| {
-          check_decls(target, u.module.decls, u.scope, default_fns, g, p, io, fl)
+          check_decls(target, True, u.module.decls, u.scope, default_fns, g, p, io, fl)
         },
       )
       check_units(target, own, default_fns, g1, program1, io_graph1, fail_graph1)
     }
     [u, ..rest] -> {
       (program1, g1, io_graph1, fail_graph1) = check_decls(
-        target,
+        target, False,
         u.module.decls,
         u.scope,
         default_fns,
@@ -1157,87 +1169,9 @@ fn check_units(
   }
 }
 
-fn is_valid_external_print_attr(e: ExternalAttr) -> Bool {
-  is_js = e.target == "js" && e.args == ["console.log"]
-  is_c = e.target == "c" && (e.args match {
-    [_, "emela_test_print"] -> True
-    ["emela_test_print"]    -> True
-    _                       -> False
-  })
-  is_wasm = e.target == "wasm" && (e.args match {
-    ["env", "print"]        -> True
-    [_, "emela_test_print"] -> True
-    _                       -> False
-  })
-  is_js || is_c || is_wasm
-}
-
-fn validate_external_attrs(f: Function, needed_lang: String) -> () fails CompileError {
-  (has_needed, _) = loop go(rest: f.externals, seen: [], found: False) {
-    rest match {
-      [] -> (found, seen)
-      [e, ..more] -> {
-        if e.target != "js" && e.target != "c" && e.target != "wasm" {
-          fail CompileError(f.at, "unknown `@external` target language `#{e.target}`")
-        }
-        argc = List.length(e.args)
-        if argc != 1 && argc != 2 {
-          fail CompileError(f.at, "invalid `@external` arguments for `#{f.name}`")
-        }
-        if List.any(seen, |x| x == e.target) {
-          fail CompileError(f.at, "duplicate `@external` attribute for target `#{e.target}`")
-        }
-        if !is_valid_external_print_attr(e) {
-          fail CompileError(f.at, "unsupported `@external` declaration")
-        }
-        go(more, [e.target, ..seen], found || e.target == needed_lang)
-      }
-    }
-  }
-  if !has_needed {
-    fail CompileError(
-      f.at,
-      "`@external` function `#{f.name}` has no declaration for target `#{needed_lang}`",
-    )
-  }
-  ()
-}
-
-fn check_external(target: Target, g: Globals, scope: Scope, f: Function) -> CoreFn
-  fails CompileError {
-  if f.is_test {
-    fail CompileError(f.at, "`@test` cannot be used on an `@external` function")
-  }
-  info = Table.get(g.functions, "#{scope.module}.#{f.name}") match {
-    Some(found) -> found
-    None        -> fail CompileError(f.at, "internal error: missing external `#{f.name}`")
-  }
-  if !info.has_return_annotation {
-    fail CompileError(f.at, "`@external` function `#{f.name}` must declare a return type")
-  }
-  needed_lang = target match {
-    Js   -> "js"
-    Wasm -> "wasm"
-    _    -> "c"
-  }
-  validate_external_attrs(f, needed_lang)
-  valid_sig = List.is_empty(info.type_params)
-    && (info.params match {
-      [(_, pty)] -> pty == TEXT
-      _          -> False
-    })
-    && info.returns == UNIT
-    && List.is_empty(info.fails)
-  if valid_sig {
-    body = Prim("Std.Process.write", [Num(1), Join([Local(0), Str("\n")])])
-    CoreFn(info.name, [], [0], body, False, Table.empty())
-  } else {
-    fail CompileError(f.at, "unsupported `@external` declaration")
-  }
-}
-
 fn check_decls(
   target: Target,
+  dependency: Bool,
   decls: List[Decl],
   scope: Scope,
   default_fns: Table[String, (CoreFn, Int, Int)],
@@ -1261,8 +1195,12 @@ fn check_decls(
         FunctionDecl(f) -> {
           qname = "#{scope.module}.#{f.name}"
           if !List.is_empty(f.externals) {
-            checked = check_external(target, g, scope, f)
-            io1 = Check.register_external_io(io_graph, checked.name, f.is_pure)
+            info = Table.get(g.functions, qname) match {
+              Some(found) -> found
+              None -> fail CompileError(f.at, "missing external declaration")
+            }
+            checked = HostBoundary.checked(target, info, f, dependency)
+            io1 = Check.register_external_io(io_graph, checked.name, f.is_pure || f.has_uses && List.is_empty(f.uses))
             fl1 = Check.register_external_fail(fail_graph, checked.name)
             (
               Program(functions: Table.insert(program.functions, checked.name, checked), ..program),
@@ -1299,7 +1237,7 @@ fn check_decls(
           }
         }
       }
-      check_decls(target, rest, scope, default_fns, next_g, next_prog, next_io, next_fail)
+      check_decls(target, dependency, rest, scope, default_fns, next_g, next_prog, next_io, next_fail)
     }
   }
 }
