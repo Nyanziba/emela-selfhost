@@ -69,6 +69,8 @@ Options:
 - `--opt-profile NAME` selects `speed`, `balanced`, `size`, `low-memory`, or `dev`. The default is
   `balanced` on every target (`size` is available explicitly). `dev` skips optional optimizations. All profiles use
   the same calling conventions and representation of values.
+- `--no-fact-harvest` disables optional fact collection while keeping the selected profile's
+  inlining and size budgets. Checked array allocation, ownership and the final IR checks remain active.
 - `--symbols FILE.symbols` writes a line for each routine of a machine code target: where it starts, in
   bytes from the start of the code (the address 0x100001000), and its name. Profilers need it, because
   the executable has no names.
@@ -163,9 +165,16 @@ counts the tail calls that can go round in a circle, and leaves the stack when t
 bin/bootstrap --seed                     # bootstrap from seed/emelac.mjs across all 5 targets
 bin/bootstrap --selfhost build/stage2    # pure self-hosted bootstrap on macOS and Linux (Docker)
 bin/conformance --linux build/stage2-linux-arm64 build/stage2
+bin/conformance-profiles build/stage2    # compare all five profiles and balanced without harvesting
+bin/conformance-profiles build/stage2 --target native -j 1
 bin/check-growth build/stage2            # retired instructions on macOS or Linux with perf
 bin/check-growth build/stage2 --page-faults  # Linux without perf access
 ```
+
+`bin/conformance-profiles` uses Python 3 and runs accepted programs with Node by default. Rejected
+programs, contract checks and remark tests always use the native compiler target. Each profile
+gets a separate execution. The script compares the compiler and program exit codes, stdout
+and stderr byte for byte, including defects. Use `--target native` to include native-only optimizations.
 
 GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) bootstraps from
 `seed/emelac.mjs` independently on `macos-latest` (`macos-arm64`), `ubuntu-24.04` (`linux-x86_64`),
@@ -192,6 +201,7 @@ maps relative file paths to Emela module names.
 `IrDepth` (optimizer), `IrVerify` (its proofs),
 `IrInline` with `IrReduce`, `IrTrees` and `IrProof` (specialization and rechecking),
 `IrShare` with `IrClasses` and `IrTakes` (array ownership), `IrMeta`,
+`IrFacts` with `IrFactRemap` and `IrHandoff` (consume proofs and replay late transforms after packing),
 `IrHints` and `OptPolicy` (`--opt-remarks` and `--opt-profile`),
 `SelfRec` (stackless state-machine lowering for deep non-tail self-recursion), `Macho` with `Digest`
 (Mach-O + ad-hoc signature), `Elf` (ELF64 for AArch64 and x86_64), `Pome` (`Pome.toml` manifest &
