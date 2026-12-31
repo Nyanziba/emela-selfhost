@@ -1,0 +1,164 @@
+# Scalar motion in a single Repeat after ownership lowering. Never move a guarded
+# operation, a constructor, a call or an element read. Record projections and
+# lengths are immutable even when an array is reused (IrShare). A Let is visible
+# to its continuation only. In particular nothing becomes available at a join
+# merely because it was evaluated in one of the arms.
+import Core
+import Core.{Branch, Compare, Core, Let, Local, Num, Part, Prim, Repeat}
+import Scope.{INT}
+import Table
+import Table.{Table}
+
+type State(
+  next: Int, left: Int, lifted: List[(Int, Core)], reused: Bool,
+)
+
+type Context(
+  label: Int, made: Table[Int, Bool], reads: Bool,
+  known: List[(Core, Int)],
+)
+
+fn pure(name: String) -> Bool {
+  name match {
+    "+" -> True
+    "-" -> True
+    "*" -> True
+    "neg" -> True
+    "not" -> True
+    "Int.bit_and" -> True
+    "Int.bit_or" -> True
+    "Int.bit_xor" -> True
+    "Std.Array.size" -> True
+    "Std.Bytes.size" -> True
+    "Float.+" -> True
+    "Float.-" -> True
+    "Float.*" -> True
+    "Float./" -> True
+    "Float.neg" -> True
+    "Float.from_int" -> True
+    "$ir.float_min" -> True
+    "$ir.float_max" -> True
+    "$ir.float_abs" -> True
+    "$ir.float_sqrt" -> True
+    _ -> False
+  }
+}
+
+## Also bound the number of live values. The backends save every live word
+## across a call. Even an inexpensive hoist can lose there.
+pub fn light(e: Core) -> Bool {
+  e match {
+    Core.CallFn(_, _, _, _) -> False
+    Core.Apply(_, _, _) -> False
+    Core.Global(_, _) -> False
+    Core.Make(_, _) -> False
+    Core.Closure(_, _, _, _) -> False
+    Core.Rescue(_, _, _) -> False
+    Core.RescueDefect(_, _, _) -> False
+    Core.Select(_, _) -> False
+    Repeat(_, _, _) -> False
+    Core.ShowOf(_, _, _) -> False
+    Core.Join(_) -> False
+    Prim(name, args) -> pure(name) || Core.prim_is_call_free(name, args)
+    Compare(_, ty, _, _) -> ty == INT
+    _ -> True
+  }
+}
+
+fn stable(cx: Context, e: Core, depth: Int) -> Bool {
+  e match {
+    _ where depth <= 0 -> False
+    Local(id) -> !Option.or(Table.at(cx.made, id), False)
+    Num(_) -> True
+    Core.FloatVal(_, _) -> True
+    Part(x, _) -> stable(cx, x, depth - 1)
+    Prim(name, args) -> pure(name) && List.all(args, |x| stable(cx, x, depth - 1))
+    _ -> False
+  }
+}
+
+fn atom(e: Core) -> Bool {
+  e match {
+    Local(_) -> True
+    Num(_) -> True
+    Core.FloatVal(_, _) -> True
+    _ -> False
+  }
+}
+
+## No memory version is available for mutable reads. Only use a prior
+## successful read in a region with no writer and no unknown calls.
+fn reusable(cx: Context, x: Core) -> Bool {
+  x match {
+    Prim("+", [_, Num(_)]) -> False
+    Prim(name, args) -> (pure(name) || (cx.reads && name == "Std.Array.item_at")) && List.all(args, atom)
+    Part(Local(_), _) -> True
+    _ -> False
+  }
+}
+
+fn visit(cx: Context, e: Core, s: State) -> (Core, State) {
+  descend = |x, s| visit(cx, x, s)
+  e match {
+    Let(id, value, after) where s.left > 0 && !atom(value) && stable(cx, value, 6) && !List.any(s.lifted, |(_, x)| x == value) -> {
+      lifted = [(id, value), ..s.lifted]
+      visit(Context(made: Table.set(cx.made, id, False), ..cx), after, State(lifted:, left: s.left - 1, ..s))
+    }
+    Let(id, value, after) -> {
+      (v, s) = descend(value, s)
+      known = if reusable(cx, v) && List.length(cx.known) < 16 { [(v, id), ..cx.known] } else { cx.known }
+      (after, s) = visit(Context(known:, ..cx), after, s)
+      (Let(id, v, after), s)
+    }
+    Branch(test, yes, no) -> {
+      (test, s) = descend(test, s)
+      nested = !Core.contains_again(cx.label, e)
+      (yes, s) = if nested || Core.contains_again(cx.label, yes) { descend(yes, s) } else { (yes, s) }
+      (no, s) = if nested || Core.contains_again(cx.label, no) { descend(no, s) } else { (no, s) }
+      (Branch(test, yes, no), s)
+    }
+    _ where atom(e) -> (e, s)
+    _ where stable(cx, e, 6) -> List.find(s.lifted, |(_, x)| x == e) match {
+      Some((id, _)) -> (Local(id), s)
+      None where s.left > 0 -> {
+        next = s.next
+        (Local(next), State(next + 1, s.left - 1, [(next, e), ..s.lifted], s.reused))
+      }
+      _ -> (e, s)
+    }
+    _ where light(e) -> {
+      (v, s) = Core.map_parts(e, s, descend)
+      if reusable(cx, v) {
+        List.find(cx.known, |(x, _)| v == x) match {
+          Some((_, id)) -> (Local(id), State(reused: True, ..s))
+          None -> (v, s)
+        }
+      } else { (v, s) }
+    }
+    _ -> (e, s)
+  }
+}
+
+pub fn move(
+  label: Int, inits: List[(Int, Core)], body: Core, round: Core, next: Int, left: Int,
+) -> Option[(Core, Int, Bool)] {
+  if left <= 0 || List.length(inits) > 12 || !Core.all_in(round, light) {
+    None
+  } else {
+    reads = Core.all_in(round, |e| { e match {
+      Prim(name, _) -> pure(name) || name == "Std.Array.item_at"
+      Core.CallFn(_, _, _, _) -> False
+      Core.Apply(_, _, _) -> False
+      _ -> light(e)
+    } })
+    made = Core.fold_all(Repeat(label, inits, body), from: Table.empty(), f: |t, x| {
+      List.fold(Core.locals_made(x), from: t, f: |t, id| Table.set(t, id, True))
+    })
+    cx = Context(label, made, reads, [])
+    (body, s) = visit(cx, body, State(next, Int.min(10, left), [], False))
+    if List.is_empty(s.lifted) && !s.reused { None } else {
+      e = List.fold(s.lifted, from: Repeat(label, inits, body), f: |e, (id, x)| Let(id, x, e))
+      Some((e, s.next, s.reused))
+    }
+  }
+}
