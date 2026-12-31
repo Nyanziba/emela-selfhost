@@ -1,0 +1,303 @@
+# The normal distributions transform in space (Magnusson 2009, "The three-dimensional
+# normal-distributions transform"): the target as one normal distribution for each cell of a grid,
+# and the pose at which the points of the source are most likely, by Newton's method.
+
+import Common.Flat
+import Common.IntTable
+import Common.IntTable.{IntTable}
+import Geom
+import Geom.{Sym3, ZERO3}
+import Lie.Se3.{Se3}
+import Linalg.Mat3
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Math
+import Newton
+import Solve
+import Solve.{Fit, NOTHING, Sums}
+import Std.Array
+import Std.Array.{Array}
+import Voxel
+import Voxel.{Cells}
+
+## A cell with its mean, its covariance and the inverse of that. `count` is 0 if there are too few
+## points for a distribution.
+pub type Normal(mean: Vec3[Float], covariance: Sym3, inverse: Sym3, count: Int)
+
+pub type NormalMap(cells: Array[Normal], table: IntTable, size: Float)
+
+# A flat cell would be infinitely sharp: no eigenvalue may be less than this part of the largest.
+const FLATTEST = 0.01
+
+## The covariance and its inverse with the small eigenvalues made larger (Magnusson, section 6.2).
+pub fn rounded(covariance: Sym3) -> (Sym3, Sym3) {
+  e = Geom.eigen(covariance)
+  high = Float.max(e.high, 1.0e-9)
+  low = Float.max(e.low, FLATTEST * high)
+  middle = Float.max(e.middle, FLATTEST * high)
+  (a, b, c) = (Geom.square(e.low_axis), Geom.square(e.middle_axis), Geom.square(e.high_axis))
+  mix = |x: Float, y: Float, z: Float| {
+    Geom.sum(Geom.sum(Geom.times(a, x), Geom.times(b, y)), Geom.times(c, z))
+  }
+  (mix(low, middle, high), mix(1.0 / low, 1.0 / middle, 1.0 / high))
+}
+
+type Part(n: Int, sum: Vec3[Float], squares: Sym3)
+
+## The distributions of the cells with at least `least` points.
+pub fn normal_map(points: Array[Vec3[Float]], size: Float, least: Int) -> NormalMap {
+  n = Array.size(points)
+  Cells(of_point:, table:, count:) = Voxel.cells(points, size)
+  parts = loop go(i: 0, parts: Array.repeat(Part(0, ZERO3, Geom.scalar(0.0)), count)) {
+    if i >= n {
+      parts
+    } else {
+      p = Flat.at(points, i)
+      c = Flat.at(of_point, i)
+      part = Flat.at(parts, c)
+      part = Part(part.n + 1, part.sum.add(p), Geom.sum(part.squares, Geom.square(p)))
+      go(i + 1, Array.set(parts, c, part))
+    }
+  }
+  cells = Array.map(parts, |part| {
+    mean = part.sum.scale(1.0 / Float.from_int(part.n))
+    if part.n < least {
+      Normal(mean, Geom.scalar(0.0), Geom.scalar(0.0), 0)
+    } else {
+      squares = Geom.sum(part.squares, Geom.times(Geom.square(mean), -Float.from_int(part.n)))
+      (covariance, inverse) = rounded(Geom.times(squares, 1.0 / Float.from_int(part.n - 1)))
+      Normal(mean, covariance, inverse, part.n)
+    }
+  })
+  NormalMap(cells, table, size)
+}
+
+## The chance of a point is a normal distribution with a uniform part for the points that belong to
+## nothing. Its logarithm is next to `d1 exp(-d2 / 2 x^T C^-1 x)` (Magnusson, equation 6.8), here
+## with `d1` positive. `outliers` is the part of such points, and `volume` that of a cell.
+pub fn mixture(outliers: Float, volume: Float) -> (Float, Float) {
+  c1 = 10.0 * (1.0 - outliers)
+  c2 = outliers / volume
+  d3 = -Math.log(c2)
+  d1 = -Math.log(c1 + c2) - d3
+  d2 = -2.0 * Math.log((-Math.log(c1 * Math.exp(-0.5) + c2) - d3) / d1)
+  (-d1, d2)
+}
+
+const OUTLIERS = 0.55
+
+## The sums for the score of all points, the lowest being the best. `cells` are the steps to the
+## cells around a point that count for it, as `Voxel.around` gives them.
+pub fn point_sums(
+  pose: Se3[Float],
+  map: NormalMap,
+  source: Array[Vec3[Float]],
+  cells: Array[Int],
+) -> Sums {
+  (d1, d2) = mixture(OUTLIERS, map.size * map.size * map.size)
+  r = pose.rotation().to_matrix()
+  t = pose.translation()
+  n = Array.size(source)
+  each = Array.size(cells) / 3
+  inverse = 1.0 / map.size
+  loop go(i: 0, s: NOTHING) {
+    if i >= n {
+      s
+    } else {
+      p = r.mul_vec(Flat.at(source, i))
+      q = p.add(t)
+      x = Float.floor(q.x * inverse)
+      y = Float.floor(q.y * inverse)
+      z = Float.floor(q.z * inverse)
+      s = loop near(k: 0, s: s) {
+        if k >= each {
+          s
+        } else {
+          key = Voxel.key(
+            x + Flat.at(cells, 3 * k),
+            y + Flat.at(cells, 3 * k + 1),
+            z + Flat.at(cells, 3 * k + 2),
+          )
+          c = IntTable.get(map.table, key, -1)
+          if c < 0 {
+            near(k + 1, s)
+          } else {
+            cell = Flat.at(map.cells, c)
+            if cell.count == 0 {
+              near(k + 1, s)
+            } else {
+              near(k + 1, with_likelihood(s, p, q.sub(cell.mean), cell.inverse, d1, d2))
+            }
+          }
+        }
+      }
+      go(i + 1, s)
+    }
+  }
+}
+
+## Adds `-d1 exp(-d2 / 2 e^T m e)` with its first two derivatives, for a point at `p` from the
+## sensor.
+fn with_likelihood(s: Sums, p: Vec3[Float], e: Vec3[Float], m: Sym3, d1: Float, d2: Float) -> Sums {
+  g = Geom.apply(m, e)
+  likely = d1 * Math.exp(-0.5 * d2 * e.dot(g))
+  w = 0.5 * d2 * likely
+  if w < 1.0e-12 {
+    s
+  } else {
+    pull = g.scale(w)
+    s = Solve.with_point(s, p, Geom.times(m, w), pull, -likely)
+    s = Newton.with_bend(s, p, pull)
+    Sums(count: s.count - 1, ..Solve.with_row(s, g, p.cross(g), 0.0, -d2 * w))
+  }
+}
+
+## The longest step in metres and radians that one round may take.
+pub const LONGEST = 0.5
+
+pub fn ndt(
+  map: NormalMap,
+  source: Array[Vec3[Float]],
+  start: Se3[Float],
+  neighbours: Int,
+  rounds: Int,
+) -> Fit {
+  cells = Voxel.around(neighbours)
+  Newton.newton(start, LONGEST, rounds, |pose| point_sums(pose, map, source, cells))
+}
+
+## NDT with cells of each of `sizes`, from coarse to fine.
+pub fn ndt_multi(
+  target: Array[Vec3[Float]],
+  source: Array[Vec3[Float]],
+  start: Se3[Float],
+  sizes: List[Float],
+  rounds: Int,
+) -> Fit {
+  sizes.fold(Fit(start, 0.0, 0, False), |fit, size| {
+    next = ndt(normal_map(target, size, 6), source, fit.pose, 7, rounds)
+    Fit(rounds: fit.rounds + next.rounds, ..next)
+  })
+}
+
+# The constants of Stoyanov's score.
+const PAIR_D1 = 1.0
+const PAIR_D2 = 0.05
+
+## The score of Stoyanov 2012 ("Fast and accurate scan registration through minimization of the
+## distance between compact 3D NDT representations"): both clouds are distributions, and a pair of
+## them counts `-d1 exp(-d2 / 2 e^T (C_target + R C_source R^T)^-1 e)`.
+pub fn pair_sums(pose: Se3[Float], map: NormalMap, source: NormalMap, cells: Array[Int]) -> Sums {
+  r = pose.rotation().to_matrix()
+  t = pose.translation()
+  n = Array.size(source.cells)
+  each = Array.size(cells) / 3
+  inverse = 1.0 / map.size
+  loop go(i: 0, s: NOTHING) {
+    if i >= n {
+      s
+    } else {
+      own = Flat.at(source.cells, i)
+      if own.count == 0 {
+        go(i + 1, s)
+      } else {
+        p = r.mul_vec(own.mean)
+        q = p.add(t)
+        covariance = Geom.turned(own.covariance, r)
+        x = Float.floor(q.x * inverse)
+        y = Float.floor(q.y * inverse)
+        z = Float.floor(q.z * inverse)
+        s = loop near(k: 0, s: s) {
+          if k >= each {
+            s
+          } else {
+            key = Voxel.key(
+              x + Flat.at(cells, 3 * k),
+              y + Flat.at(cells, 3 * k + 1),
+              z + Flat.at(cells, 3 * k + 2),
+            )
+            c = IntTable.get(map.table, key, -1)
+            if c < 0 {
+              near(k + 1, s)
+            } else {
+              cell = Flat.at(map.cells, c)
+              if cell.count == 0 {
+                near(k + 1, s)
+              } else {
+                near(k + 1, with_pair(s, p, q.sub(cell.mean), covariance, cell.covariance))
+              }
+            }
+          }
+        }
+        go(i + 1, s)
+      }
+    }
+  }
+}
+
+## A turn around `axis`: how it moves the point, how it changes `c u` for the covariance `c` that
+## turns too, and that change times `b`.
+type Turn(axis: Vec3[Float], move: Vec3[Float], change: Vec3[Float], through: Vec3[Float])
+
+fn turn_around(axis: Vec3[Float], p: Vec3[Float], c: Sym3, u: Vec3[Float], b: Sym3) -> Turn {
+  change = axis.cross(Geom.apply(c, u)).sub(Geom.apply(c, axis.cross(u)))
+  Turn(axis, axis.cross(p), change, Geom.apply(b, change))
+}
+
+# What the turning covariance adds to the second derivative of `e^T b e / 2` by two turns.
+fn both(i: Turn, j: Turn, c: Sym3, u: Vec3[Float]) -> Float {
+  cu = Geom.apply(c, u)
+  bend = 0.5 * (u.dot(i.axis.cross(j.axis.cross(cu))) + u.dot(j.axis.cross(i.axis.cross(cu))))
+  bend = bend + i.axis.cross(u).dot(Geom.apply(c, j.axis.cross(u)))
+  i.change.dot(j.through) - i.move.dot(j.through) - j.move.dot(i.through) - bend
+}
+
+## Adds the score of two distributions with its first two derivatives. The covariance `c` of the
+## source turns with the pose. For `u = b e` with `b` the inverse of the sum, `e^T b e` changes by
+## `2 u . de - u^T dc u`.
+fn with_pair(s: Sums, p: Vec3[Float], e: Vec3[Float], c: Sym3, target: Sym3) -> Sums {
+  b = Geom.inverse(Geom.sum(target, c))
+  u = Geom.apply(b, e)
+  likely = PAIR_D1 * Math.exp(-0.5 * PAIR_D2 * e.dot(u))
+  w = 0.5 * PAIR_D2 * likely
+  if w < 1.0e-12 {
+    s
+  } else {
+    pull = u.scale(w)
+    s = Newton.with_bend(Solve.with_point(s, p, Geom.times(b, w), pull, -likely), p, pull)
+    x = turn_around(Vec3(1.0, 0.0, 0.0), p, c, u, b)
+    y = turn_around(Vec3(0.0, 1.0, 0.0), p, c, u, b)
+    z = turn_around(Vec3(0.0, 0.0, 1.0), p, c, u, b)
+    (bx, by, bz) = (x.through, y.through, z.through)
+    twist = Geom.apply(c, u).cross(u)
+    a = s.ww
+    turned = Sums(
+      tx: Vec3(s.tx.x - w * bx.x, s.tx.y - w * by.x, s.tx.z - w * bz.x),
+      ty: Vec3(s.ty.x - w * bx.y, s.ty.y - w * by.y, s.ty.z - w * bz.y),
+      tz: Vec3(s.tz.x - w * bx.z, s.tz.y - w * by.z, s.tz.z - w * bz.z),
+      ww: Sym3(
+        a.xx + w * both(x, x, c, u),
+        a.xy + w * both(x, y, c, u),
+        a.xz + w * both(x, z, c, u),
+        a.yy + w * both(y, y, c, u),
+        a.yz + w * both(y, z, c, u),
+        a.zz + w * both(z, z, c, u),
+      ),
+      bw: s.bw.sub(twist.scale(w)),
+      ..s,
+    )
+    # The change of the exponential itself.
+    Sums(count: s.count, ..Solve.with_row(turned, u, p.cross(u).sub(twist), 0.0, -PAIR_D2 * w))
+  }
+}
+
+pub fn ndt_d2d(
+  map: NormalMap,
+  source: NormalMap,
+  start: Se3[Float],
+  neighbours: Int,
+  rounds: Int,
+) -> Fit {
+  cells = Voxel.around(neighbours)
+  Newton.newton(start, LONGEST, rounds, |pose| pair_sums(pose, map, source, cells))
+}

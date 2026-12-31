@@ -1,0 +1,709 @@
+# Rewrites the program before a backend gets it (DRAFT 05.6, §2.4 and §4.3):
+#
+# - functions of the standard library, and calls to them, take the faster ways of `IrKernel`
+# - what is known before the program runs is put in its place: arithmetic on numbers, branches that
+#   are never taken, values that are not used
+# - pieces of a text that are joined one after the other are joined at once
+# - a division or a shift by a number that is always allowed needs no check: `$ir.*` operations
+#
+# None of this changes what a program does, in which order, or which of its defects comes first.
+# `--opt-profile dev` turns all of it off.
+
+import Core
+import Core.{
+  Any,
+  Apply,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Con,
+  Core,
+  CoreFn,
+  FloatVal,
+  FnValue,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Num64,
+  NumU32,
+  Part,
+  Prim,
+  Program,
+  Raise,
+  Select,
+  Seq,
+  Shape,
+  Str,
+}
+import IrContract
+import IrContract.{ArrayFold, BytesAppend, Contract, StringAppend}
+import IrDepth
+import IrKernel
+import IrMeta
+import IrMeta.{
+  Adopted,
+  BodyNotKnown,
+  CallbackElsewhere,
+  Downgraded,
+  FastPathPlan,
+  LoopBudget,
+  ProgramMeta,
+  TooLarge,
+  empty_program_meta,
+}
+import OptPolicy
+import OptPolicy.{Balanced, MOST_NUMBERS, Policy, Size}
+import Scope.{cons_shape}
+import Table.{Table}
+import Target.{LinuxArm64}
+
+pub type Optimized(program: Program, meta: ProgramMeta)
+
+## What the rules rest on: the contracts that the library keeps, those that it does not keep, and how
+## large a function can get with a callback in it (`IrDepth`).
+type Rules(
+  known: Table[String, Contract],
+  broken: Table[String, Contract],
+  limits: Table[String, Table[Int, Int]],
+  loop_growth: Int,
+)
+
+## `uses` has the locals whose values may be left out, with how often they are used in what is
+## rewritten already. `room` is None as long as nobody needed it.
+type State(room: Option[Room], uses: Table[Int, Int], plans: List[FastPathPlan])
+
+## `next` is a number that no local or loop of a function has yet, and `count` how many there are.
+type Room(next: Int, count: Int, added: Int)
+
+pub fn optimize(program: Program, policy: Policy) -> Optimized {
+  if policy.optimize {
+    known = IrContract.kept_by(program)
+    broken = List.fold(IrContract.broken_by(program), from: Table.empty(), f: |t, c| {
+      Table.insert(t, IrContract.declaration(c), c)
+    })
+    limits = if policy.small_stack { IrDepth.limits(program, known) } else { Table.empty() }
+    rules = Rules(known, broken, limits, policy.loop_growth)
+    (functions, plans) = optimize_all(rules, program.functions, Table.empty())
+    (consts, plans) = optimize_all(rules, program.consts, plans)
+    Optimized(Program(functions, consts), ProgramMeta(plans))
+  } else {
+    Optimized(program, empty_program_meta())
+  }
+}
+
+fn optimize_all(
+  rules: Rules,
+  fs: Table[String, CoreFn],
+  plans: Table[String, List[FastPathPlan]],
+) -> (Table[String, CoreFn], Table[String, List[FastPathPlan]]) {
+  List.fold(Table.values(fs), from: (fs, plans), f: |(fs, plans), f| {
+    (f, own) = with_faster_body(rules, f)
+    (body, calls) = optimize_body(rules, f)
+    all = List.append(own, calls)
+    plans = if List.is_empty(all) { plans } else { Table.insert(plans, f.name, all) }
+    (Table.insert(fs, f.name, CoreFn(body:, ..f)), plans)
+  })
+}
+
+## The body of `f` after all the rules, and the plans for the calls in it.
+fn optimize_body(rules: Rules, f: CoreFn) -> (Core, List[FastPathPlan]) {
+  (body, st) = Core.rewrite(
+    f.body,
+    State(None, Table.empty(), []),
+    enter: |e, st| expand(rules, f, e, st),
+    leave: simplify,
+  )
+  (body, st.plans)
+}
+
+fn with_faster_body(rules: Rules, f: CoreFn) -> (CoreFn, List[FastPathPlan]) {
+  Table.get(rules.broken, f.name) match {
+    Some(c) -> (f, [FastPathPlan(c, Downgraded(BodyNotKnown))])
+    None -> Table.get(rules.known, f.name) |> Option.and_then(|c| {
+      IrKernel.body_for(c, f) |> Option.map(|body| (CoreFn(body:, ..f), [FastPathPlan(c, Adopted)]))
+    }) |> Option.or((f, []))
+  }
+}
+
+# ---- Before the parts of an expression: loops, and joining at once ----
+
+fn expand(rules: Rules, home: CoreFn, e: Core, st: State) -> (Core, State) {
+  e match {
+    CallFn(name, _, args, _) -> Table.get(rules.known, name) match {
+      Some(c) where IrContract.takes_callback(c) -> with_loop(rules, home, c, args, e, st)
+      _                                          -> flatten(rules.known, e, st)
+    }
+    Let(n, bound, _) where only_gives_a_value(bound) -> {
+      (e, State(uses: Table.set(st.uses, n, 0), ..st))
+    }
+    _ -> flatten(rules.known, e, st)
+  }
+}
+
+## A text or a `Bytes` that is joined from others becomes one join of all the pieces. They are
+## evaluated in the same order as before. Only the sizes in between are gone, and no runtime
+## checks those.
+fn flatten(known: Table[String, Contract], e: Core, st: State) -> (Core, State) {
+  pieces_of_text(known, e) match {
+    Some(_) -> {
+      (pieces, st) = all_pieces(e, st, StringAppend, |x| pieces_of_text(known, x))
+      (Join(pieces), st)
+    }
+    None -> pieces_of_bytes(known, e) match {
+      Some(_) -> {
+        (pieces, st) = all_pieces(e, st, BytesAppend, |x| pieces_of_bytes(known, x))
+        list = List.fold(List.reverse(pieces), from: Num(0), f: |rest, x| Make(cons_shape(), [x, rest]))
+        (Prim("Std.Bytes.concat", [list]), st)
+      }
+      None -> (e, st)
+    }
+  }
+}
+
+## The pieces of `e`, and the pieces of those. Every call that this saves is a plan for `c`.
+fn all_pieces(
+  e: Core,
+  st: State,
+  c: Contract,
+  pieces: fn(Core) -> Option[List[Core]],
+) -> (List[Core], State) {
+  loop go(work: [e], rev: [], plans: st.plans) {
+    work match {
+      [] -> (List.reverse(rev), State(plans:, ..st))
+      [x, ..rest] -> pieces(x) match {
+        Some(xs) -> {
+          plans = x match {
+            CallFn(_, _, _, _) -> [FastPathPlan(c, Adopted), ..plans]
+            _                  -> plans
+          }
+          go(List.append(xs, rest), rev, plans)
+        }
+        None -> go(rest, [x, ..rev], plans)
+      }
+    }
+  }
+}
+
+fn pieces_of_text(known: Table[String, Contract], e: Core) -> Option[List[Core]] {
+  e match {
+    Join(parts)                   -> Some(parts)
+    Prim("String.concat", [list]) -> elements(list)
+    CallFn("String.append", _, args, _) where Table.contains(known, "String.append") -> Some(args)
+    _ -> None
+  }
+}
+
+fn pieces_of_bytes(known: Table[String, Contract], e: Core) -> Option[List[Core]] {
+  e match {
+    Prim("Std.Bytes.concat", [list]) -> elements(list)
+    CallFn("Std.Bytes.append", _, args, _) where Table.contains(known, "Std.Bytes.append") -> Some(args)
+    _ -> None
+  }
+}
+
+## The elements of a list that is written out.
+fn elements(list: Core) -> Option[List[Core]] {
+  loop go(list: list, rev: []) {
+    list match {
+      Num(0)                                              -> Some(List.reverse(rev))
+      Make(shape, [first, rest]) where shape == cons_shape() -> go(rest, [first, ..rev])
+      _                                                   -> None
+    }
+  }
+}
+
+## The call `e` of the function of `c` with `args` as a loop, if the callback is there and the function
+## `home` has room for it.
+fn with_loop(
+  rules: Rules,
+  home: CoreFn,
+  c: Contract,
+  args: List[Core],
+  e: Core,
+  st: State,
+) -> (Core, State) {
+  room = st.room match {
+    Some(room) -> room
+    None       -> room_in(home)
+  }
+  after = |e, room, state| {
+    (e, State(room: Some(room), plans: [FastPathPlan(c, state), ..st.plans], ..st))
+  }
+  IrKernel.in_place(c, args, room.next) match {
+    Some((loops, next)) -> {
+      count = room.count + next - room.next
+      added = room.added + next - room.next
+      if count > most_numbers(rules, home.name, args) {
+        after(e, room, Downgraded(TooLarge))
+      } else if added > rules.loop_growth {
+        after(e, room, Downgraded(LoopBudget(added, rules.loop_growth)))
+      } else {
+        after(loops, Room(next, count, added), Adopted)
+      }
+    }
+    None -> after(e, room, Downgraded(CallbackElsewhere))
+  }
+}
+
+fn room_in(f: CoreFn) -> Room {
+  count = Core.fold_all(f.body, from: List.length(f.params), f: |n, x| {
+    n + List.length(Core.locals_made(x))
+  })
+  Room(Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1, count, 0)
+}
+
+## How many numbers the function `name` can have with the callback of a call with `args` in it.
+fn most_numbers(rules: Rules, name: String, args: List[Core]) -> Int {
+  limit = (Table.get(rules.limits, name), List.last(args)) match {
+    (Some(of_callbacks), Some(Closure(own:, ..))) -> Table.at(of_callbacks, own)
+    _                                             -> None
+  }
+  Int.min(limit |> Option.or(MOST_NUMBERS), MOST_NUMBERS)
+}
+
+# ---- After the parts of an expression ----
+
+## What is left out here was counted in `st.uses` before, so it is taken out of there.
+fn simplify(e: Core, st: State) -> (Core, State) {
+  e match {
+    Local(n)                -> (e, with_uses(st, n, 1))
+    Select(n, _)            -> (e, with_uses(st, n, 1))
+    Prim(name, args)        -> (operation(name, args), st)
+    Seq(first, after) where is_pure(first) -> (after, without(st, first))
+    Let(n, bound, body) where Table.at(st.uses, n) == Some(0) && is_pure(bound) -> {
+      (body, without(st, bound))
+    }
+    Branch(Num(c), yes, no) -> if c != 0 { (yes, without(st, no)) } else { (no, without(st, yes)) }
+    Join(pieces)            -> (joined(pieces), st)
+    _                       -> (e, st)
+  }
+}
+
+fn with_uses(st: State, n: Int, more: Int) -> State {
+  Table.at(st.uses, n) match {
+    Some(count) -> State(uses: Table.set(st.uses, n, count + more), ..st)
+    None        -> st
+  }
+}
+
+fn without(st: State, gone: Core) -> State {
+  Core.fold_all(gone, from: st, f: |st, x| {
+    x match {
+      Local(n)     -> with_uses(st, n, -1)
+      Select(n, _) -> with_uses(st, n, -1)
+      _            -> st
+    }
+  })
+}
+
+## True if `e` does nothing but give a value: it has no effect, no defect, and always ends.
+fn is_pure(e: Core) -> Bool {
+  Core.all_in(e, only_gives_a_value)
+}
+
+## The same, if it holds for the parts of `e`.
+fn only_gives_a_value(e: Core) -> Bool {
+  e match {
+    Num(_)               -> True
+    NumU32(_)            -> True
+    Num64(_, _, _)       -> True
+    FloatVal(_, _)       -> True
+    Str(_)               -> True
+    Local(_)             -> True
+    FnValue(_, _)        -> True
+    Make(_, [])          -> True
+    Part(_, _)           -> True
+    Let(_, _, _)         -> True
+    Seq(_, _)            -> True
+    Branch(_, _, _)      -> True
+    Compare(_, ty, _, _) -> Core.is_word_ty(Table.empty(), ty)
+    Prim(name, args)     -> prim_is_pure(name, args)
+    _                    -> False
+  }
+}
+
+fn prim_is_pure(name: String, args: List[Core]) -> Bool {
+  args match {
+    [_] -> name match {
+      "neg"                 -> True
+      "not"                 -> True
+      "Int.bit_not"         -> True
+      "UInt.bit_not"        -> True
+      "UInt.from_int_bits"  -> True
+      "UInt.to_int_bits"    -> True
+      "UInt8.bit_not"       -> True
+      "UInt8.to_int"        -> True
+      "UInt8.from_int_bits" -> True
+      "Int64.to_int"        -> True
+      "String.byte_size"    -> True
+      "Std.Bytes.size"      -> True
+      "Std.Array.size"      -> True
+      _                     -> False
+    }
+    [_, _] -> name match {
+      "+"                        -> True
+      "-"                        -> True
+      "*"                        -> True
+      "Int.bit_and"              -> True
+      "Int.bit_or"               -> True
+      "Int.bit_xor"              -> True
+      "UInt.+"                   -> True
+      "UInt.-"                   -> True
+      "UInt.*"                   -> True
+      "UInt.bit_and"             -> True
+      "UInt.bit_or"              -> True
+      "UInt.bit_xor"             -> True
+      "UInt8.+"                  -> True
+      "UInt8.-"                  -> True
+      "UInt8.*"                  -> True
+      "UInt8.bit_and"            -> True
+      "UInt8.bit_or"             -> True
+      "UInt8.bit_xor"            -> True
+      "$ir.div_unchecked"        -> True
+      "$ir.rem_unchecked"        -> True
+      "$ir.udiv_unchecked"       -> True
+      "$ir.urem_unchecked"       -> True
+      "$ir.shl_in_range"         -> True
+      "$ir.shr_arith_in_range"   -> True
+      "$ir.shr_logical_in_range" -> True
+      "$ir.ushl_in_range"        -> True
+      "$ir.ushr_in_range"        -> True
+      _                          -> False
+    }
+    _ -> False
+  }
+}
+
+## An operation whose result is known, or that needs no check, because of the numbers in it. The
+## compiler counts as the program would: it is written in the same language.
+pub fn operation(name: String, args: List[Core]) -> Core {
+  known = args match {
+    [Num(a)]         -> of_one(name, a)
+    [Num(a), Num(b)] -> of_two(name, a, b)
+    _                -> None
+  }
+  known match {
+    Some(n) -> Num(n)
+    None -> {
+      checked = args match {
+        [_, Num(n)]    -> without_check(name, n)
+        [_, NumU32(n)] -> without_check_unsigned(name, n)
+        _              -> None
+      }
+      Prim(checked |> Option.or(name), args)
+    }
+  }
+}
+
+fn of_one(name: String, a: Int) -> Option[Int] {
+  name match {
+    "neg" -> Some(-a)
+    "not" -> Some(if a == 0 { 1 } else { 0 })
+    _     -> None
+  }
+}
+
+## None also if the operation is a defect: that has to happen when the program runs.
+fn of_two(name: String, a: Int, b: Int) -> Option[Int] {
+  name match {
+    "+"                                     -> Some(a + b)
+    "-"                                     -> Some(a - b)
+    "*"                                     -> Some(a * b)
+    "/" where b != 0                        -> Some(a / b)
+    "%" where b != 0                        -> Some(a % b)
+    "Int.bit_and"                           -> Some(Int.bit_and(a, b))
+    "Int.bit_or"                            -> Some(Int.bit_or(a, b))
+    "Int.bit_xor"                           -> Some(Int.bit_xor(a, b))
+    "Int.shift_left" where b >= 0           -> Some(Int.shift_left(a, b))
+    "Int.shift_right" where b >= 0          -> Some(Int.shift_right(a, b))
+    "Int.shift_right_unsigned" where b >= 0 -> Some(Int.shift_right_unsigned(a, b))
+    _                                       -> None
+  }
+}
+
+## The name of the same operation without its check, if none is needed for `n` on the right. The
+## division of the lowest number by -1 is not checked for by every machine, so it keeps its check.
+fn without_check(name: String, n: Int) -> Option[String] {
+  if n >= 0 && n < 32 {
+    name match {
+      "Int.shift_left"           -> Some("$ir.shl_in_range")
+      "Int.shift_right"          -> Some("$ir.shr_arith_in_range")
+      "Int.shift_right_unsigned" -> Some("$ir.shr_logical_in_range")
+      "UInt.shift_left"          -> Some("$ir.ushl_in_range")
+      "UInt.shift_right"         -> Some("$ir.ushr_in_range")
+      _                          -> division_without_check(name, n)
+    }
+  } else {
+    division_without_check(name, n)
+  }
+}
+
+fn division_without_check(name: String, n: Int) -> Option[String] {
+  name match {
+    "/" where n != 0 && n != -1 -> Some("$ir.div_unchecked")
+    "%" where n != 0 && n != -1 -> Some("$ir.rem_unchecked")
+    _                           -> None
+  }
+}
+
+fn without_check_unsigned(name: String, n: Int) -> Option[String] {
+  name match {
+    "UInt./" where n != 0 -> Some("$ir.udiv_unchecked")
+    "UInt.%" where n != 0 -> Some("$ir.urem_unchecked")
+    _                     -> None
+  }
+}
+
+## The join of `pieces` with the texts that are next to each other in one, and without empty ones.
+pub fn joined(pieces: List[Core]) -> Core {
+  flat = List.flat_map(pieces, |p| {
+    p match {
+      Join(inner) -> inner
+      _           -> [p]
+    }
+  })
+  rev = loop go(rest: flat, texts: [], rev: []) {
+    rest match {
+      [Str(s), ..more] -> go(more, [s, ..texts], rev)
+      _ -> {
+        rev = String.concat(List.reverse(texts)) match {
+          "" -> rev
+          s  -> [Str(s), ..rev]
+        }
+        rest match {
+          []           -> rev
+          [x, ..more]  -> go(more, [], [x, ..rev])
+        }
+      }
+    }
+  }
+  rev match {
+    []  -> Str("")
+    [x] -> x
+    _   -> Join(List.reverse(rev))
+  }
+}
+
+# ---- Tests ----
+
+fn rules_for(limits: Table[String, Table[Int, Int]]) -> Rules {
+  known = List.fold([StringAppend, BytesAppend, ArrayFold], from: Table.empty(), f: |t, c| {
+    Table.insert(t, IrContract.declaration(c), c)
+  })
+  Rules(known, Table.empty(), limits, MOST_NUMBERS)
+}
+
+## `body` after all the rules, in a function with the parameters 0 and 1, and the plans for its
+## calls.
+fn optimized(body: Core) -> (Core, List[FastPathPlan]) {
+  optimize_body(rules_for(Table.empty()), CoreFn("Main.f", [], [0, 1], body, True, Table.empty()))
+}
+
+fn becomes(body: Core, other: Core) -> Bool {
+  (body, _) = optimized(body)
+  body == other
+}
+
+fn stays(body: Core) -> Bool {
+  becomes(body, body)
+}
+
+fn call(name: String, args: List[Core]) -> Core {
+  CallFn(name, [], args, False)
+}
+
+@test
+fn numbers_are_computed_like_the_program_would() {
+  assert becomes(Prim("*", [Prim("+", [Num(2), Num(3)]), Prim("neg", [Num(4)])]), Num(-20))
+  assert becomes(Prim("+", [Num(2147483647), Num(1)]), Num(-2147483647 - 1))
+  assert becomes(Prim("/", [Num(-2147483647 - 1), Num(-1)]), Num(-2147483647 - 1))
+  assert becomes(Prim("%", [Num(-7), Num(2)]), Num(-1))
+  assert becomes(Prim("Int.shift_left", [Num(1), Num(40)]), Num(0))
+  assert becomes(Prim("Int.shift_right", [Num(-8), Num(40)]), Num(-1))
+  assert becomes(Branch(Prim("not", [Num(0)]), Local(0), Local(1)), Local(0))
+  # These are defects of the program, for the time when it runs.
+  assert stays(Prim("/", [Num(1), Num(0)]))
+  assert stays(Prim("%", [Num(1), Num(0)]))
+  assert stays(Prim("Int.shift_left", [Num(1), Num(-1)]))
+}
+
+@test
+fn a_check_is_left_out_only_where_the_number_needs_none() {
+  same = |name, n| stays(Prim(name, [Local(0), Num(n)]))
+  free = |name, n, other| becomes(Prim(name, [Local(0), Num(n)]), Prim(other, [Local(0), Num(n)]))
+  assert free("/", 3, "$ir.div_unchecked")
+  assert free("%", -3, "$ir.rem_unchecked")
+  assert same("/", 0) && same("/", -1) && same("%", 0) && same("%", -1)
+  assert free("Int.shift_left", 0, "$ir.shl_in_range")
+  assert free("Int.shift_right", 31, "$ir.shr_arith_in_range")
+  assert free("Int.shift_right_unsigned", 31, "$ir.shr_logical_in_range")
+  assert free("UInt.shift_left", 31, "$ir.ushl_in_range")
+  assert free("UInt.shift_right", 0, "$ir.ushr_in_range")
+  assert same("Int.shift_left", 32) && same("Int.shift_right", -1) && same("UInt.shift_left", 32)
+  unsigned = |name, n| Prim(name, [Local(0), NumU32(n)])
+  assert becomes(unsigned("UInt./", -1), unsigned("$ir.udiv_unchecked", -1))
+  assert becomes(unsigned("UInt.%", 3), unsigned("$ir.urem_unchecked", 3))
+  assert stays(unsigned("UInt./", 0)) && stays(unsigned("UInt.%", 0))
+  assert stays(Prim("/", [Num(1), Local(0)]))
+}
+
+@test
+fn only_a_value_that_does_nothing_else_is_left_out() {
+  after = Prim("+", [Local(0), Num(1)])
+  assert becomes(Let(5, Prim("*", [Local(0), Local(1)]), after), after)
+  assert becomes(Let(5, Local(0), Let(6, Local(5), after)), after)
+  assert becomes(Seq(Num(0), after), after)
+  assert stays(Let(5, Prim("/", [Local(0), Local(1)]), after))
+  assert stays(Let(5, Prim("Int.shift_left", [Local(0), Local(1)]), after))
+  assert stays(Let(5, call("Main.g", []), after))
+  assert stays(Seq(call("Main.g", []), after))
+  assert stays(Seq(Raise(Num(0)), after))
+  assert stays(Let(5, Apply(Local(1), [], False), after))
+  assert stays(Let(5, Compare("==", Con("Main.T", []), Local(0), Local(1)), after))
+  assert stays(Let(5, Num(3), Prim("+", [Local(5), Local(0)])))
+}
+
+@test
+fn a_use_that_is_left_out_is_no_use() {
+  after = Prim("+", [Local(0), Num(1)])
+  unused = Prim("*", [Local(0), Local(1)])
+  assert becomes(Let(5, unused, Branch(Num(1), after, Local(5))), after)
+  assert becomes(Let(5, unused, Branch(Num(0), Local(5), after)), after)
+  assert becomes(Let(5, unused, Seq(Prim("neg", [Local(5)]), after)), after)
+  assert becomes(Let(5, unused, Let(6, Prim("+", [Local(5), Local(5)]), after)), after)
+  # One use that is left out, and one that stays.
+  used = Prim("+", [Local(5), Num(1)])
+  assert becomes(Let(5, unused, Branch(Num(1), used, Local(5))), Let(5, unused, used))
+  assert becomes(Let(5, unused, Seq(Local(5), used)), Let(5, unused, used))
+  cases = |n| Select(n, [Case(Any, None, Num(1))])
+  assert stays(Let(5, unused, cases(5)))
+  assert becomes(Let(5, unused, Branch(Num(0), cases(5), after)), after)
+}
+
+@test
+fn many_locals_take_no_time_for_each_pair_of_them() {
+  count = 60000
+  chain = |last| loop go(n: count, body: last) {
+    if n == 1 { body } else { go(n - 1, Let(n, Prim("+", [Local(0), Num(n)]), body)) }
+  }
+  locals_of = |e| {
+    loop go(e: e, n: 0) {
+      e match {
+        Let(_, _, body) -> go(body, n + 1)
+        _               -> n
+      }
+    }
+  }
+  # All of them are used after the last one.
+  all = Make(Shape(0, count, []), List.map(List.range(1, count + 1), Local))
+  (used, _) = optimized(chain(all))
+  assert locals_of(used) == count - 1
+  (unused, _) = optimized(chain(Local(0)))
+  assert locals_of(unused) == 0
+}
+
+## `count` folds one after the other, with callbacks from the number `first` upward.
+fn folds(count: Int, first: Int) -> Core {
+  List.fold(List.range(0, count), from: Num(0), f: |after, i| {
+    n = first + i * 4
+    callback = Closure(n + 1, [n + 2, n + 3], Prim("+", [Local(n + 2), Local(n + 3)]), False)
+    sum = call("Std.Array.fold", [Local(0), Num(0), callback])
+    Let(n, sum, Seq(call("Main.g", [Local(n)]), after))
+  })
+}
+
+@test
+fn callback_loops_obey_the_growth_budget_separately_from_the_stack_limit() {
+  f = CoreFn("Main.f", [], [0, 1], folds(9, 2), True, Table.empty())
+  plans_for = |preset| {
+    policy = OptPolicy.derive(preset, LinuxArm64)
+    rules = Rules(loop_growth: policy.loop_growth, ..rules_for(Table.empty()))
+    (_, plans) = optimize_body(rules, f)
+    plans
+  }
+  adopted = |p: FastPathPlan| p.state == Adopted
+  assert List.all(plans_for(Balanced), adopted)
+  small = plans_for(Size)
+  assert List.length(List.filter(small, adopted)) == 8
+  assert List.any(small, |p| p.state == Downgraded(LoopBudget(54, 48)))
+}
+
+@test
+fn a_function_does_not_get_more_numbers_than_fit() {
+  size = |e| Core.fold_all(e, from: 0, f: |n, x| n + List.length(Core.locals_made(x)))
+  is_taken = |p: FastPathPlan| p.state == Adopted
+  (body, plans) = optimized(folds(400, 2))
+  left = FastPathPlan(ArrayFold, Downgraded(TooLarge))
+  assert size(folds(400, 2)) == 1600 && size(body) <= MOST_NUMBERS
+  assert List.length(plans) == 400 && List.length(List.filter(plans, is_taken)) > 50
+  assert List.any(plans, |p| p == left) && List.all(plans, |p| is_taken(p) || p == left)
+  # What counts is how many there are, not how high they are.
+  (_, plans) = optimized(folds(3, 100000))
+  assert List.all(plans, is_taken)
+}
+
+@test
+fn a_callback_that_has_to_stay_out_stays_out() {
+  plans_with = |callback, most| {
+    limits = Table.insert(Table.empty(), "Main.f", Table.set(Table.empty(), callback, most))
+    f = CoreFn("Main.f", [], [0, 1], folds(1, 2), True, Table.empty())
+    (_, plans) = optimize_body(rules_for(limits), f)
+    plans
+  }
+  left = [FastPathPlan(ArrayFold, Downgraded(TooLarge))]
+  taken = [FastPathPlan(ArrayFold, Adopted)]
+  assert plans_with(3, 0) == left
+  # The parameters, the four numbers that are there, and those of the walk.
+  assert plans_with(3, 11) == left && plans_with(3, 12) == taken
+  assert plans_with(9, 0) == taken
+}
+
+@test
+fn pieces_of_a_text_are_joined_at_once_in_their_order() {
+  piece = |n| call("Main.piece", [Num(n)])
+  append = |a, b| call("String.append", [a, b])
+  nested = append(append(piece(1), Str("")), append(Str("a"), Join([Str("b"), piece(2)])))
+  (body, plans) = optimized(nested)
+  assert body == Join([piece(1), Str("ab"), piece(2)])
+  taken = FastPathPlan(StringAppend, Adopted)
+  assert plans == [taken, taken, taken]
+  assert becomes(append(Str(""), piece(1)), piece(1))
+  assert becomes(append(Str(""), Str("")), Str(""))
+  cons = |first, rest| Make(cons_shape(), [first, rest])
+  assert becomes(Prim("String.concat", [cons(piece(1), cons(Str("x"), Num(0)))]), Join([piece(1), Str("x")]))
+  assert stays(Prim("String.concat", [cons(piece(1), Local(0))]))
+  bytes = |a, b| call("Std.Bytes.append", [a, b])
+  all = cons(piece(1), cons(piece(2), cons(piece(3), Num(0))))
+  assert becomes(bytes(bytes(piece(1), piece(2)), piece(3)), Prim("Std.Bytes.concat", [all]))
+}
+
+@test
+fn a_callback_that_is_not_in_the_call_leaves_a_plan() {
+  fold = |f| call("Std.Array.fold", [Local(0), Num(0), f])
+  (body, plans) = optimized(fold(Closure(2, [3, 4], Prim("+", [Local(3), Local(4)]), False)))
+  assert body != fold(Local(1))
+  assert plans == [FastPathPlan(ArrayFold, Adopted)]
+  (body, plans) = optimized(fold(Local(1)))
+  assert body == fold(Local(1))
+  assert plans == [FastPathPlan(ArrayFold, Downgraded(CallbackElsewhere))]
+}
+
+@test
+fn a_library_with_another_body_is_left_as_it_is() {
+  turned = Prim("String.concat", [Make(cons_shape(), [Local(1), Num(0)])])
+  append = CoreFn("String.append", [], [0, 1], turned, False, Table.empty())
+  body = call("String.append", [Local(0), Str("")])
+  f = CoreFn("Main.f", [], [0], body, False, Table.empty())
+  functions = Table.insert(Table.insert(Table.empty(), append.name, append), f.name, f)
+  result = optimize(Program(functions, Table.empty()), OptPolicy.derive(Balanced, LinuxArm64))
+  body_of = |name| Table.get(result.program.functions, name) |> Option.map(|f| f.body)
+  assert body_of("Main.f") == Some(body)
+  assert IrMeta.plans_of(result.meta, "Main.f") == []
+  assert IrMeta.plans_of(result.meta, "String.append") == [
+    FastPathPlan(StringAppend, Downgraded(BodyNotKnown)),
+  ]
+}

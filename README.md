@@ -13,7 +13,7 @@ targets:
 | `wasm` | `main.wasm` | standalone WASI preview1 WebAssembly binary (runnable with `wasmtime`) |
 | `native` | `main` | alias for the current host native target |
 
-It reads source files, resolves `Pome.toml` manifests and local `[dependencies]`, emits AArch64,
+It reads source files, resolves `Pome.toml` manifests and their dependencies, emits AArch64,
 x86_64, JavaScript, or WebAssembly bytecode directly, writes outputs via native OS syscalls, and
 signs Mach-O binaries itself: no C compiler, assembler, linker, LLVM, `wasm-tools`, `codesign`,
 `xxd`, or Rust toolchain is required. Output bytes depend only on the sources and target, not on
@@ -66,6 +66,81 @@ Options:
 - `--lib DIR`: explicit standard library directory (otherwise auto-discovered from `<project>/lib`,
   `<exe_dir>/../lib/emelac`, `<exe_dir>/../lib`, `<exe_dir>/lib`, `./lib`, or `/usr/local/lib/emelac`).
 - `--hex`: legacy hex-on-stdout mode for Stage-0 / `bin/emelac` compatibility.
+- `--opt-profile NAME` selects `speed`, `balanced`, `size`, `low-memory`, or `dev`. The default is
+  `size` on Wasm and `balanced` elsewhere. `dev` skips optional optimizations. All profiles use
+  the same calling conventions and representation of values.
+- `--opt-remarks FILE.jsonl` records optimization decisions and suggestions, one JSON object per
+  line. When a callback loop would exceed its budget, `evidence` gives the requested growth and
+  the limit. The name has to end in `.jsonl`.
+
+## Dependencies
+
+`Pome.toml` names a dependency by the path of its source, as for the official compiler, and
+`[replace]` has its directory: nothing is fetched. `bench/linalg/Pome.toml` is an example with six
+libraries. A dependency may also have parts that this compiler cannot build, such as effects, as long
+as the program does not reach them. `docs/subset.md` has the rules.
+
+## Benchmarks
+
+`bench/compute`, `bench/linalg` and `bench/image` are projects that use real libraries, and
+`bench/common` is what they share. `bench/deps` puts the libraries in `bench/.deps`, each at a fixed
+commit, and has to run first:
+
+```sh
+bench/deps
+emelac build bench/linalg -o build/linalg && ./build/linalg    # lists what it can run
+```
+
+## Optimizer
+
+What a function of the standard library does is handed on to the backends as it is, so that none of
+them has to find it out again from calls and lists:
+
+| In the source | In the output |
+| --- | --- |
+| `Array.fold`, `map`, `each`, `find_index` with a callback that is written in the call | a loop with the callback in it |
+| Supported list and array operations followed by a single traversal | a loop that avoids the intermediate collection when evaluation order permits it |
+| `Array.map`, `Array.repeat`, `Array.set` | one array, without a list of its elements |
+| `String.append`, `Bytes.append`, `String.concat([..])` and `"#{..}"` in one another | one join of all the pieces |
+| `/`, `%`, and shifts by a number | the operation without its check |
+
+`--lib` can replace the library, so this is done only for functions whose bodies are the ones that
+`src/ir_contract.emel` knows. A change of such a function in `lib/` needs the same change there, and
+`bin/conformance` tells if it is missing. `IrVerify` proves every operation without a check again,
+from the form of the code around it, and the build fails if it cannot.
+
+`OptPolicy` converts the four costs of a profile (time, memory, binary size and compile time)
+once per build. For callback loops, the growth budget per function counts fresh locals and labels.
+It is 2,000 for `speed`, 1,024 for `balanced`, 128 for `low-memory`, 48 for `size` and zero for
+`dev`. These budgets never raise the separate limit of 2,000 locals and labels. On JS, a callback
+also stays separate in a function that can call itself outside that callback (`IrDepth`).
+
+`IrInline` visits callees before their callers. `IrReduce` can then specialize a call with a
+known callback or constructor and simplify the surrounding code. The per-function growth
+budget is 6,000 for `speed`, 3,000 for `balanced` and `low-memory`, and 1,000 for `size`.
+`dev` skips this pass. Before accepting a rewrite, `IrProof` checks the safety of unchecked
+operations in their new context. If a required proof fails, the compiler keeps the original
+function. Array ownership is computed on the resulting program.
+
+`IrShare` tracks which arrays may still be read by another owner. An update can reuse the storage of
+a uniquely owned array. A shared array is copied. The shared mark sticks, so a later update can still
+copy after the other owner has gone away. This analysis also runs on `dev`. The specification lets JS
+copy on every update. The generated JS writes in place like the other targets.
+
+## Backends
+
+The AArch64 and x86-64 backends keep values in registers until there is a call. A local that is
+needed after the call is saved in the frame once, right before the call, and only on the path that
+has the call: the frame itself is made by the first path that needs one. A Float and a 64-bit number
+stay as they are in a register, and become a word or an object only where they leave the function or
+go into an object. Where paths of a function come together, each path gets the moves that bring its
+values to the same places. A function that needs more than 4,000 slots in its frame is refused with an
+error.
+
+The WebAssembly backend holds a local as an `i32`, `i64` or `f64` if its type is certain to be a
+number, and as a word of 64 bits otherwise. A word that is needed after a call that may collect is
+also written to a stack in the linear memory, where the collector finds it. The JavaScript backend
+counts the tail calls that can go round in a circle, and leaves the stack when there are too many.
 
 ## Bootstrap & Verification
 
@@ -77,8 +152,8 @@ bin/conformance --linux build/stage2-linux-arm64 build/stage2
 
 GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) bootstraps from
 `seed/emelac.mjs` independently on `macos-latest` (`macos-arm64`), `ubuntu-24.04` (`linux-x86_64`),
-and `ubuntu-24.04-arm` (`linux-arm64`), builds all 5 targets on each runner, tests all 13
-conformance programs across Native, JS, and Wasm, and asserts via `diff -u` that all 3 runners
+and `ubuntu-24.04-arm` (`linux-arm64`), builds all 5 targets on each runner, tests all programs of
+`tests/programs` across Native, JS, and Wasm, and asserts via `diff -u` that all 3 runners
 produce byte-for-byte identical binaries for every target.
 
 ## Direct File I/O & `Pome.toml`
@@ -88,15 +163,33 @@ The native runtime implements macOS ARM64, Linux ARM64, and Linux x86_64 file sy
 `access`/`faccessat`, `getdirentries64`/`getdents64`) exposed through `Std.Fs`
 (`lib/std/fs.emel`), and the JS backend implements `Std.Fs` over `node:fs`.
 
-`Pome` (`src/pome.emel`) parses `Pome.toml` manifests (`[pome]`, `[build]`, and local path
-`[dependencies]`), recursively discovers `src/**/*.emel` and `lib/**/*.emel`, and maps relative
-file paths to Emela module names.
+`Pome` (`src/pome.emel`) parses `Pome.toml` manifests (`[pome]`, `[build]`, `[dependencies]`,
+`[dev-dependencies]` and `[replace]`), recursively discovers `src/**/*.emel` and `lib/**/*.emel`, and
+maps relative file paths to Emela module names.
 
 ## Source
 
 `Lexer`, `Parser` (to `Syntax`), `Scope` (names), `Check`, `Infer` and `Coverage` (to `Core`),
-`SelfRec` (stackless state-machine lowering for deep non-tail self-recursion), AArch64 backend
-(`Codegen`, `Aarch`, `Runtime`, `AsmText`, `Assembler`), x86_64 backend (`X64Codegen`, `Amd64`,
-`X64Runtime`, `X64Assembler`), JavaScript backend (`JsCodegen`), WebAssembly backend
-(`WasmCodegen`), `Macho` with `Digest` (Mach-O + ad-hoc signature), `Elf` (ELF64 for AArch64 and
-x86_64), `Pome` (`Pome.toml` manifest & module tree loader), and `Target`.
+`Mono` with `Holders` (copies of generic functions for the types that need one), `ShowLower`,
+`IrFusion` with `IrEffect`, `IrFill` and `IrOnce`, and `IrOpt` with `IrContract`, `IrKernel` and
+`IrDepth` (optimizer), `IrVerify` (its proofs),
+`IrInline` with `IrReduce`, `IrTrees` and `IrProof` (specialization and rechecking),
+`IrShare` with `IrClasses` and `IrTakes` (array ownership), `IrMeta`,
+`IrHints` and `OptPolicy` (`--opt-remarks` and `--opt-profile`),
+`SelfRec` (stackless state-machine lowering for deep non-tail self-recursion), `Macho` with `Digest`
+(Mach-O + ad-hoc signature), `Elf` (ELF64 for AArch64 and x86_64), `Pome` (`Pome.toml` manifest &
+module tree loader), and `Target`.
+
+| Backend | Modules |
+| --- | --- |
+| AArch64 | `Codegen`, `ArmPlan` (what a function needs), `ArmState` (where its values are), `ArmBody`, `ArmOps`, `ArmPrims`, `Aarch`, `Runtime`, `AsmText`, `Assembler` |
+| x86-64 | `X64Codegen`, `X64Low` (what a function needs), `X64Places` (where its values are), `X64Values`, `Amd64`, `X64Runtime`, `X64Assembler` |
+| WebAssembly | `WasmCodegen`, `WasmKinds` (how a value is held), `WasmFacts` (what can collect or fail), `WasmFrame` (what the collector sees), `WasmModule`, `WasmCode`, `WasmRuntime`, `WasmText` |
+| JavaScript | `JsCodegen`, `JsBody`, `JsMatch`, `JsPrims`, `JsUses` (how locals are used), `JsCalls` (tail calls), `JsMachine` (deep recursion), `JsCode`, `JsOutput`, `JsRuntime` |
+
+Smaller parts of the front: `Derive` makes the `impl`s of `derive Encode` and the like, `LeftOut` takes
+out of a dependency what cannot be built, `Attempt` makes the body of `Exit.attempt`, and `WideCalls`
+packs the arguments of a call that has more than there are registers.
+
+`lib/` has files of the official library (Apache License 2.0, `lib/APACHE-LICENSE.txt`) and data of
+Unicode (`lib/UNICODE-LICENSE.txt`).

@@ -1,0 +1,496 @@
+# Gradient boosting on histograms with the second-order objective and regularization of XGBoost
+# (Chen and Guestrin, 2016) and best-first (leaf-wise) leaf growth (LightGBM, Ke et al., 2017).
+
+import Common.Flat
+import Data
+import Std.Array.{Array}
+import Tree
+
+pub type RegTree(
+  feature: Array[Int],
+  threshold: Array[Float],
+  left: Array[Int],
+  right: Array[Int],
+  value: Array[Float],
+  size: Int,
+)
+
+pub type BoostConfig(
+  rounds: Int,
+  lr: Float,
+  max_depth: Int,
+  lambda: Float,
+  gamma: Float,
+  min_child_weight: Float,
+)
+
+pub type BoostResult(pred: Array[Float], trace: Array[Float])
+
+## Histogram split for the second-order objective: gain = 1/2 (G_L^2/(H_L+l) + G_R^2/(H_R+l)
+## - G^2/(H+l)). Returns the feature, threshold and gain, or feature -1.
+fn best_hist_split(
+  points: Array[Float],
+  gradients: Array[Float],
+  hessians: Array[Float],
+  indices: Array[Int],
+  d: Int,
+  bins: Int,
+  lambda: Float,
+  min_child_weight: Float,
+) -> (Int, Float, Float) {
+  m = Array.size(indices)
+  total_g = loop sg(t: 0, acc: 0.0) {
+    if t == m { acc } else { sg(t + 1, acc + Flat.at(gradients, Flat.at(indices, t))) }
+  }
+  total_h = loop sh(t: 0, acc: 0.0) {
+    if t == m { acc } else { sh(t + 1, acc + Flat.at(hessians, Flat.at(indices, t))) }
+  }
+  base = total_g * total_g / (total_h + lambda)
+  loop feat(f: 0, bestf: -1, bestt: 0.0, bestg: -1.0e300) {
+    if f == d {
+      (bestf, bestt, bestg)
+    } else {
+      (lo, hi) = loop range(t: 0, lo: 1.0e300, hi: -1.0e300) {
+        if t == m {
+          (lo, hi)
+        } else {
+          x = Flat.at(points, Flat.at(indices, t) * d + f)
+          range(t + 1, Float.min(lo, x), Float.max(hi, x))
+        }
+      }
+      if hi - lo <= 1.0e-12 {
+        feat(f + 1, bestf, bestt, bestg)
+      } else {
+        width = (hi - lo) / Float.from_int(bins)
+        (sums_g, sums_h) = loop hist(
+          t: 0,
+          sums_g: Array.repeat(0.0, bins),
+          sums_h: Array.repeat(0.0, bins),
+        ) {
+          if t == m {
+            (sums_g, sums_h)
+          } else {
+            idx = Flat.at(indices, t)
+            x = Flat.at(points, idx * d + f)
+            b = Float.truncate((x - lo) / width)
+            b = Int.min(bins - 1, Int.max(0, b))
+            hist(
+              t + 1,
+              Array.set(sums_g, b, Flat.at(sums_g, b) + Flat.at(gradients, idx)),
+              Array.set(sums_h, b, Flat.at(sums_h, b) + Flat.at(hessians, idx)),
+            )
+          }
+        }
+        (bf, bb, bg) = loop scan(b: 0, lg: 0.0, lh: 0.0, bf: -1, bb: 0, bg: -1.0e300) {
+          if b >= bins - 1 {
+            (bf, bb, bg)
+          } else {
+            lg = lg + Flat.at(sums_g, b)
+            lh = lh + Flat.at(sums_h, b)
+            rh = total_h - lh
+            if lh >= min_child_weight && rh >= min_child_weight {
+              rg = total_g - lg
+              gain = 0.5 * (lg * lg / (lh + lambda) + rg * rg / (rh + lambda) - base)
+              if gain > bg {
+                scan(b + 1, lg, lh, f, b, gain)
+              } else {
+                scan(b + 1, lg, lh, bf, bb, bg)
+              }
+            } else {
+              scan(b + 1, lg, lh, bf, bb, bg)
+            }
+          }
+        }
+        if bf >= 0 && bg > bestg {
+          threshold = lo + width * Float.from_int(bb + 1)
+          feat(f + 1, bf, threshold, bg)
+        } else {
+          feat(f + 1, bestf, bestt, bestg)
+        }
+      }
+    }
+  }
+}
+
+fn build_reg_tree(
+  points: Array[Float],
+  gradients: Array[Float],
+  hessians: Array[Float],
+  n: Int,
+  d: Int,
+  cfg: BoostConfig,
+  all: Array[Int],
+) -> RegTree {
+  bins = 32
+  cap = 2 * n + 4
+  (feature, threshold, left, right, value, size) = loop grow(
+    stack: [(0, all, 0)],
+    feature: Array.repeat(-1, cap),
+    threshold: Array.repeat(0.0, cap),
+    left: Array.repeat(-1, cap),
+    right: Array.repeat(-1, cap),
+    value: Array.repeat(0.0, cap),
+    size: 1,
+  ) {
+    stack match {
+      [] -> (feature, threshold, left, right, value, size)
+      [(node, indices, depth), ..rest] -> {
+        m = Array.size(indices)
+        total_g = loop sg(t: 0, acc: 0.0) {
+          if t == m { acc } else { sg(t + 1, acc + Flat.at(gradients, Flat.at(indices, t))) }
+        }
+        total_h = loop sh(t: 0, acc: 0.0) {
+          if t == m { acc } else { sh(t + 1, acc + Flat.at(hessians, Flat.at(indices, t))) }
+        }
+        weight = -total_g / (total_h + cfg.lambda)
+        if m <= 1 || depth >= cfg.max_depth {
+          grow(rest, feature, threshold, left, right, Array.set(value, node, weight), size)
+        } else {
+          (bf, bt, bg) = best_hist_split(
+            points,
+            gradients,
+            hessians,
+            indices,
+            d,
+            bins,
+            cfg.lambda,
+            cfg.min_child_weight,
+          )
+          if bf < 0 || bg <= cfg.gamma {
+            grow(rest, feature, threshold, left, right, Array.set(value, node, weight), size)
+          } else {
+            (li, ri) = Tree.split_rows(points, indices, bf, d, bt, False)
+            left_node = size
+            right_node = size + 1
+            feature = Array.set(feature, node, bf)
+            threshold = Array.set(threshold, node, bt)
+            left = Array.set(left, node, left_node)
+            right = Array.set(right, node, right_node)
+            grow(
+              [(left_node, li, depth + 1), (right_node, ri, depth + 1), ..rest],
+              feature,
+              threshold,
+              left,
+              right,
+              value,
+              size + 2,
+            )
+          }
+        }
+      }
+    }
+  }
+  RegTree(
+    feature: feature,
+    threshold: threshold,
+    left: left,
+    right: right,
+    value: value,
+    size: size,
+  )
+}
+
+fn reg_predict_one(tree: RegTree, points: Array[Float], i: Int, d: Int) -> Float {
+  loop go(node: 0) {
+    f = Flat.at(tree.feature, node)
+    if f < 0 {
+      Flat.at(tree.value, node)
+    } else {
+      x = Flat.at(points, i * d + f)
+      if x < Flat.at(tree.threshold, node) {
+        go(Flat.at(tree.left, node))
+      } else {
+        go(Flat.at(tree.right, node))
+      }
+    }
+  }
+}
+
+## Gradient boosting with squared error loss (gradient pred - target, hessian 1), depth-bounded
+## regression trees on 32-bin histograms, second-order gains, L2 leaf regularization and
+## minimum child weight as in XGBoost (Chen and Guestrin, 2016).
+pub fn gradient_boosting(
+  points: Array[Float],
+  targets: Array[Float],
+  n: Int,
+  d: Int,
+  cfg: BoostConfig,
+) -> BoostResult {
+  all = Array.repeat(0, n)
+  all = loop fill(i: 0, all: all) {
+    if i == n { all } else { fill(i + 1, Array.set(all, i, i)) }
+  }
+  mean0 = Data.array_mean(targets)
+  pred0 = Array.repeat(mean0, n)
+  hess = Array.repeat(1.0, n)
+  loop go(
+    r: 0,
+    pred: pred0,
+    gradients: Flat.tabulate(n, |i| mean0 - Flat.at(targets, i)),
+    trace: Array.repeat(0.0, cfg.rounds),
+  ) {
+    if r == cfg.rounds {
+      BoostResult(pred: pred, trace: trace)
+    } else {
+      tree = build_reg_tree(points, gradients, hess, n, d, cfg, all)
+      pred = loop boost(i: 0, pred: pred) {
+        if i == n {
+          pred
+        } else {
+          increment = cfg.lr * reg_predict_one(tree, points, i, d)
+          boost(i + 1, Array.set(pred, i, Flat.at(pred, i) + increment))
+        }
+      }
+      gradients = Flat.tabulate(n, |i| Flat.at(pred, i) - Flat.at(targets, i))
+      rmse = Data.root_mean_square(pred, targets, n)
+      go(r + 1, pred, gradients, Array.set(trace, r, rmse))
+    }
+  }
+}
+
+pub fn gradient_boosting_bench(n: Int) -> List[String] {
+  (xs, ys) = Data.regression(n, 23)
+  cfg = BoostConfig(
+    rounds: 40,
+    lr: 0.15,
+    max_depth: 3,
+    lambda: 1.0,
+    gamma: 0.0,
+    min_child_weight: 1.0,
+  )
+  result = gradient_boosting(xs, ys, n, 1, cfg)
+  rmse = Data.root_mean_square(result.pred, ys, n)
+  first = Flat.at(result.trace, 0)
+  last = Flat.at(result.trace, 39)
+  ["right: #{rmse < 0.34 && rmse <= first}", "rmse: #{rmse}", "trace: #{first} #{last}"]
+}
+
+pub type LeafConfig(
+  rounds: Int,
+  lr: Float,
+  num_leaves: Int,
+  max_depth: Int,
+  lambda: Float,
+  gamma: Float,
+  min_child_weight: Float,
+)
+
+type Leaf(
+  node: Int,
+  indices: Array[Int],
+  depth: Int,
+  feature: Int,
+  threshold: Float,
+  gain: Float,
+  value: Float,
+)
+
+fn leaf_info(
+  points: Array[Float],
+  gradients: Array[Float],
+  hessians: Array[Float],
+  indices: Array[Int],
+  d: Int,
+  depth: Int,
+  cfg: LeafConfig,
+) -> (Int, Float, Float, Float) {
+  m = Array.size(indices)
+  total_g = loop sg(t: 0, acc: 0.0) {
+    if t == m { acc } else { sg(t + 1, acc + Flat.at(gradients, Flat.at(indices, t))) }
+  }
+  total_h = loop sh(t: 0, acc: 0.0) {
+    if t == m { acc } else { sh(t + 1, acc + Flat.at(hessians, Flat.at(indices, t))) }
+  }
+  weight = if total_h + cfg.lambda > 1.0e-12 {
+    -total_g / (total_h + cfg.lambda)
+  } else {
+    0.0
+  }
+  if m <= 1 || depth >= cfg.max_depth {
+    (-1, 0.0, -1.0e300, weight)
+  } else {
+    (bf, bt, bg) = best_hist_split(
+      points,
+      gradients,
+      hessians,
+      indices,
+      d,
+      32,
+      cfg.lambda,
+      cfg.min_child_weight,
+    )
+    (bf, bt, bg, weight)
+  }
+}
+
+fn best_leaf(leaves: List[Leaf]) -> (Int, Leaf) {
+  leaves match {
+    [] -> (
+      0,
+      Leaf(
+        node: -1,
+        indices: Array.repeat(0, 0),
+        depth: 0,
+        feature: -1,
+        threshold: 0.0,
+        gain: -1.0e300,
+        value: 0.0,
+      ),
+    )
+    [first, ..rest] -> loop go(i: 1, best: first, bi: 0, more: rest) {
+      more match {
+        [] -> (bi, best)
+        [l, ..tail] -> if l.gain > best.gain {
+          go(i + 1, l, i, tail)
+        } else {
+          go(i + 1, best, bi, tail)
+        }
+      }
+    }
+  }
+}
+
+fn build_leaf_tree(
+  points: Array[Float],
+  gradients: Array[Float],
+  hessians: Array[Float],
+  n: Int,
+  d: Int,
+  cfg: LeafConfig,
+  all: Array[Int],
+) -> RegTree {
+  cap = 2 * n + 4
+  (bf0, bt0, g0, w0) = leaf_info(points, gradients, hessians, all, d, 0, cfg)
+  value0 = Array.repeat(0.0, cap)
+  value0 = Array.set(value0, 0, w0)
+  loop grow(
+    leaves: [
+      Leaf(node: 0, indices: all, depth: 0, feature: bf0, threshold: bt0, gain: g0, value: w0),
+    ],
+    leaves_n: 1,
+    feature: Array.repeat(-1, cap),
+    threshold: Array.repeat(0.0, cap),
+    left: Array.repeat(-1, cap),
+    right: Array.repeat(-1, cap),
+    value: value0,
+    size: 1,
+  ) {
+    (bi, best) = best_leaf(leaves)
+    if bi < 0 || best.gain <= cfg.gamma || leaves_n >= cfg.num_leaves {
+      RegTree(
+        feature: feature,
+        threshold: threshold,
+        left: left,
+        right: right,
+        value: value,
+        size: size,
+      )
+    } else {
+      node = best.node
+      base = best.indices
+      dep = best.depth
+      (li, ri) = Tree.split_rows(points, base, best.feature, d, best.threshold, False)
+      left_node = size
+      right_node = size + 1
+      feature2 = Array.set(feature, node, best.feature)
+      threshold2 = Array.set(threshold, node, best.threshold)
+      left2 = Array.set(left, node, left_node)
+      right2 = Array.set(right, node, right_node)
+      (bf_l, bt_l, g_l, w_l) = leaf_info(points, gradients, hessians, li, d, dep + 1, cfg)
+      (bf_r, bt_r, g_r, w_r) = leaf_info(points, gradients, hessians, ri, d, dep + 1, cfg)
+      value2 = Array.set(Array.set(value, left_node, w_l), right_node, w_r)
+      kept = loop drop(rest: leaves, acc: []) {
+        rest match {
+          [] -> List.reverse(acc)
+          [l, ..more] -> if l.node == node {
+            drop(more, acc)
+          } else {
+            drop(more, [l, ..acc])
+          }
+        }
+      }
+      leaves2 = [
+        Leaf(
+          node: left_node,
+          indices: li,
+          depth: dep + 1,
+          feature: bf_l,
+          threshold: bt_l,
+          gain: g_l,
+          value: w_l,
+        ),
+        Leaf(
+          node: right_node,
+          indices: ri,
+          depth: dep + 1,
+          feature: bf_r,
+          threshold: bt_r,
+          gain: g_r,
+          value: w_r,
+        ),
+        ..kept,
+      ]
+      grow(leaves2, leaves_n + 1, feature2, threshold2, left2, right2, value2, size + 2)
+    }
+  }
+}
+
+## Histogram gradient boosting with leaf-wise (best-first) growth: at each step the leaf with the
+## largest second-order gain is split until `num_leaves` leaves or no gain above gamma is left
+## (LightGBM, Ke et al., 2017).
+pub fn leaf_boosting(
+  points: Array[Float],
+  targets: Array[Float],
+  n: Int,
+  d: Int,
+  cfg: LeafConfig,
+) -> BoostResult {
+  all = Array.repeat(0, n)
+  all = loop fill(i: 0, all: all) {
+    if i == n { all } else { fill(i + 1, Array.set(all, i, i)) }
+  }
+  mean0 = Data.array_mean(targets)
+  pred0 = Array.repeat(mean0, n)
+  hess = Array.repeat(1.0, n)
+  loop go(
+    r: 0,
+    pred: pred0,
+    gradients: Flat.tabulate(n, |i| mean0 - Flat.at(targets, i)),
+    trace: Array.repeat(0.0, cfg.rounds),
+  ) {
+    if r == cfg.rounds {
+      BoostResult(pred: pred, trace: trace)
+    } else {
+      tree = build_leaf_tree(points, gradients, hess, n, d, cfg, all)
+      pred = loop boost(i: 0, pred: pred) {
+        if i == n {
+          pred
+        } else {
+          increment = cfg.lr * reg_predict_one(tree, points, i, d)
+          boost(i + 1, Array.set(pred, i, Flat.at(pred, i) + increment))
+        }
+      }
+      gradients = Flat.tabulate(n, |i| Flat.at(pred, i) - Flat.at(targets, i))
+      rmse = Data.root_mean_square(pred, targets, n)
+      go(r + 1, pred, gradients, Array.set(trace, r, rmse))
+    }
+  }
+}
+
+pub fn leaf_boosting_bench(n: Int) -> List[String] {
+  (xs, ys) = Data.regression(n, 23)
+  cfg = LeafConfig(
+    rounds: 40,
+    lr: 0.15,
+    num_leaves: 8,
+    max_depth: 8,
+    lambda: 1.0,
+    gamma: 0.0,
+    min_child_weight: 1.0,
+  )
+  result = leaf_boosting(xs, ys, n, 1, cfg)
+  rmse = Data.root_mean_square(result.pred, ys, n)
+  first = Flat.at(result.trace, 0)
+  last = Flat.at(result.trace, 39)
+  ["right: #{rmse < 0.3 && rmse <= first}", "rmse: #{rmse}", "trace: #{first} #{last}"]
+}

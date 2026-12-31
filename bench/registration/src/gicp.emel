@@ -1,0 +1,286 @@
+# Generalized-ICP (Segal, Haehnel and Thrun 2009) and its form with voxels (VGICP; Koide 2021).
+#
+# Each point stands for a small piece of plane with a covariance of its own. The cost of a pair is
+# `e^T (C_target + R C_source R^T)^-1 e`, with that matrix found again in each round. VGICP takes the
+# mean point and the mean covariance of the cells of a grid in place of the nearest point.
+
+import Common.Flat
+import Common.IntTable
+import Common.IntTable.{IntTable}
+import Common.KdTree
+import Common.KdTree.{KdTree}
+import Geom
+import Geom.{Sym3, ZERO3}
+import Lie.Se3.{Se3}
+import Linalg.Mat3
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import RobustIcp
+import RobustIcp.{Kernel}
+import Solve
+import Solve.{Fit, NOTHING, Sums}
+import Std.Array
+import Std.Array.{Array}
+import Voxel
+import Voxel.{Cells}
+
+## Points with the covariance of each, in the order of `points`.
+pub type Surface(points: Array[Vec3[Float]], covariances: Array[Sym3])
+
+## A cloud with its search tree and the covariance of each point.
+pub type Cloud(tree: KdTree, covariances: Array[Sym3])
+
+## The number of neighbours for a covariance, and the variance across the plane, where it is 1 along
+## it. Both are those of the paper.
+pub const NEIGHBOURS = 20
+
+pub const THIN = 1.0e-3
+
+pub fn cloud(points: Array[Vec3[Float]]) -> Cloud {
+  tree = KdTree.build(points)
+  Cloud(tree, Geom.plane_covariances(tree, NEIGHBOURS, THIN))
+}
+
+pub fn surface(cloud: Cloud) -> Surface {
+  Surface(cloud.tree.points, cloud.covariances)
+}
+
+## The pair of each point of the source, or -1, and the inverse of the sum of both covariances.
+pub type Pairs(ids: Array[Int], weights: Array[Sym3])
+
+## The scale is that of the length `sqrt(e^T m e)`, which has no unit.
+pub enum Loss {
+  Squares
+  Robust(kernel: Kernel, scale: Float)
+}
+
+fn weigh(loss: Loss, d2: Float) -> (Float, Float) {
+  loss match {
+    Squares                 -> (d2, 1.0)
+    Robust(kernel:, scale:) -> RobustIcp.weigh2(kernel, d2, scale * scale)
+  }
+}
+
+## `find` gives the point of the target that is next to a point, or -1.
+pub fn gicp_sums(
+  pose: Se3[Float],
+  target: Surface,
+  find: fn(Vec3[Float]) -> Int,
+  source: Surface,
+  loss: Loss,
+) -> (Sums, Pairs) {
+  r = pose.rotation().to_matrix()
+  t = pose.translation()
+  n = Array.size(source.points)
+  loop go(i: 0, s: NOTHING, ids: Array.repeat(-1, n), weights: Array.repeat(Geom.scalar(0.0), n)) {
+    if i >= n {
+      (s, Pairs(ids, weights))
+    } else {
+      p = r.mul_vec(Flat.at(source.points, i))
+      q = p.add(t)
+      j = find(q)
+      if j < 0 {
+        go(i + 1, s, ids, weights)
+      } else {
+        spread = Geom.sum(
+          Flat.at(target.covariances, j),
+          Geom.turned(Flat.at(source.covariances, i), r),
+        )
+        m = Geom.inverse(spread)
+        e = q.sub(Flat.at(target.points, j))
+        g = Geom.apply(m, e)
+        (cost, w) = weigh(loss, e.dot(g))
+        s = Solve.with_point(s, p, Geom.times(m, w), g.scale(w), cost)
+        go(i + 1, s, Array.set(ids, i, j), Array.set(weights, i, m))
+      }
+    }
+  }
+}
+
+pub fn gicp_cost(
+  pose: Se3[Float],
+  target: Surface,
+  source: Surface,
+  pairs: Pairs,
+  loss: Loss,
+) -> Float {
+  r = pose.rotation().to_matrix()
+  t = pose.translation()
+  n = Array.size(source.points)
+  loop go(i: 0, sum: 0.0) {
+    if i >= n {
+      sum
+    } else {
+      j = Flat.at(pairs.ids, i)
+      if j < 0 {
+        go(i + 1, sum)
+      } else {
+        e = r.mul_vec(Flat.at(source.points, i)).add(t).sub(Flat.at(target.points, j))
+        (cost, _) = weigh(loss, e.dot(Geom.apply(Flat.at(pairs.weights, i), e)))
+        go(i + 1, sum + cost)
+      }
+    }
+  }
+}
+
+pub fn gicp(
+  target: Cloud,
+  source: Cloud,
+  start: Se3[Float],
+  limit: Float,
+  loss: Loss,
+  rounds: Int,
+) -> Fit {
+  find = |q: Vec3[Float]| {
+    (j, _) = KdTree.nearest(target.tree, q, limit * limit)
+    j
+  }
+  align(surface(target), find, surface(source), start, loss, rounds)
+}
+
+## `gicp` with any way to find the pairs.
+pub fn align(
+  target: Surface,
+  find: fn(Vec3[Float]) -> Int,
+  source: Surface,
+  start: Se3[Float],
+  loss: Loss,
+  rounds: Int,
+) -> Fit {
+  Solve.levenberg(
+    start,
+    rounds,
+    |pose| gicp_sums(pose, target, find, source, loss),
+    |pose, pairs| gicp_cost(pose, target, source, pairs, loss),
+  )
+}
+
+## The points of a cell of a grid as one: their mean, the mean of their covariances and their
+## number.
+pub type Lump(mean: Vec3[Float], covariance: Sym3, count: Float)
+
+pub type VoxelMap(lumps: Array[Lump], table: IntTable, size: Float)
+
+pub fn voxel_map(cloud: Cloud, size: Float) -> VoxelMap {
+  points = cloud.tree.points
+  n = Array.size(points)
+  Cells(of_point:, table:, count:) = Voxel.cells(points, size)
+  sums = loop go(i: 0, sums: Array.repeat(Lump(ZERO3, Geom.scalar(0.0), 0.0), count)) {
+    if i >= n {
+      sums
+    } else {
+      c = Flat.at(of_point, i)
+      s = Flat.at(sums, c)
+      lump = Lump(
+        s.mean.add(Flat.at(points, i)),
+        Geom.sum(s.covariance, Flat.at(cloud.covariances, i)),
+        s.count + 1.0,
+      )
+      go(i + 1, Array.set(sums, c, lump))
+    }
+  }
+  lumps = Array.map(sums, |s| {
+    over = 1.0 / s.count
+    Lump(s.mean.scale(over), Geom.times(s.covariance, over), s.count)
+  })
+  VoxelMap(lumps, table, size)
+}
+
+## The cells of each point of the source, `cells.size() / 3` for each point, or -1.
+type VoxelPairs(ids: Array[Int], weights: Array[Sym3], each: Int)
+
+## `cells` are the steps to the cells to look at, as `Voxel.around` gives them. A pair counts as
+## often as the cell has points.
+pub fn vgicp_sums(
+  pose: Se3[Float],
+  map: VoxelMap,
+  source: Cloud,
+  cells: Array[Int],
+) -> (Sums, VoxelPairs) {
+  r = pose.rotation().to_matrix()
+  t = pose.translation()
+  points = source.tree.points
+  n = Array.size(points)
+  each = Array.size(cells) / 3
+  inverse = 1.0 / map.size
+  loop go(
+    i: 0,
+    s: NOTHING,
+    ids: Array.repeat(-1, n * each),
+    weights: Array.repeat(Geom.scalar(0.0), n * each),
+  ) {
+    if i >= n {
+      (s, VoxelPairs(ids, weights, each))
+    } else {
+      p = r.mul_vec(Flat.at(points, i))
+      q = p.add(t)
+      turned = Geom.turned(Flat.at(source.covariances, i), r)
+      x = Float.floor(q.x * inverse)
+      y = Float.floor(q.y * inverse)
+      z = Float.floor(q.z * inverse)
+      (s, ids, weights) = loop near(k: 0, s: s, ids: ids, weights: weights) {
+        if k >= each {
+          (s, ids, weights)
+        } else {
+          key = Voxel.key(
+            x + Flat.at(cells, 3 * k),
+            y + Flat.at(cells, 3 * k + 1),
+            z + Flat.at(cells, 3 * k + 2),
+          )
+          c = IntTable.get(map.table, key, -1)
+          if c < 0 {
+            near(k + 1, s, ids, weights)
+          } else {
+            lump = Flat.at(map.lumps, c)
+            m = Geom.times(Geom.inverse(Geom.sum(lump.covariance, turned)), lump.count)
+            e = q.sub(lump.mean)
+            g = Geom.apply(m, e)
+            s = Solve.with_point(s, p, m, g, e.dot(g))
+            at = i * each + k
+            near(k + 1, s, Array.set(ids, at, c), Array.set(weights, at, m))
+          }
+        }
+      }
+      go(i + 1, s, ids, weights)
+    }
+  }
+}
+
+pub fn vgicp_cost(pose: Se3[Float], map: VoxelMap, source: Cloud, pairs: VoxelPairs) -> Float {
+  r = pose.rotation().to_matrix()
+  t = pose.translation()
+  points = source.tree.points
+  n = Array.size(points)
+  loop go(i: 0, sum: 0.0) {
+    if i >= n {
+      sum
+    } else {
+      q = r.mul_vec(Flat.at(points, i)).add(t)
+      sum = loop near(at: i * pairs.each, sum: sum) {
+        if at >= (i + 1) * pairs.each {
+          sum
+        } else {
+          c = Flat.at(pairs.ids, at)
+          if c < 0 {
+            near(at + 1, sum)
+          } else {
+            e = q.sub(Flat.at(map.lumps, c).mean)
+            near(at + 1, sum + e.dot(Geom.apply(Flat.at(pairs.weights, at), e)))
+          }
+        }
+      }
+      go(i + 1, sum)
+    }
+  }
+}
+
+## `neighbours` is 1, 7 or 27.
+pub fn vgicp(map: VoxelMap, source: Cloud, start: Se3[Float], neighbours: Int, rounds: Int) -> Fit {
+  cells = Voxel.around(neighbours)
+  Solve.levenberg(
+    start,
+    rounds,
+    |pose| vgicp_sums(pose, map, source, cells),
+    |pose, pairs| vgicp_cost(pose, map, source, pairs),
+  )
+}

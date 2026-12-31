@@ -1,0 +1,417 @@
+# LOAM: lidar odometry from edge and plane features (Zhang and Singh, 2014). One scan is made of
+# rings of points; curvature along a ring separates edge points (large) from plane points (small).
+# A ring is cut into four parts, and each part gives at most two edges and four planes, leaving out
+# points next to a taken one, points next to a jump in range, and points on surfaces seen edge-on.
+# Points move during the sweep with a constant velocity, so a point of column `j` is moved to the
+# end of the sweep by the pose at the part `j / columns` of the motion.
+#
+# Two poses are matched at a time: first the current scan to the previous scan, then the current
+# scan to a map of the earlier features. An edge is matched to the line through two nearby edge
+# points, a plane to the plane through three nearby plane points. For the map, the line or plane
+# comes from the five nearest features of the same kind by `Rigid.axes`: a line when the largest
+# value is over three times the middle one, a plane when the middle is over 0.1 of the largest and
+# the smallest is under 0.1 of the middle. Each iteration linearizes the distances and weights
+# them by the Tukey loss with a width that shrinks over three rounds.
+#
+# Simplified against the paper: the map keeps every feature that is not within `MAP_APART` of an
+# older one instead of a voxel grid of one feature per cube, and the pose is solved by
+# Gauss-Newton with a small damping instead of a hand-written LM. The motion during a scan is taken
+# from the previous scan-to-scan pose (constant velocity), without moving the points again after
+# the match; the scan-to-scan error is larger for it, and the map path is the one to use.
+
+import Common.Flat
+import Common.KdTree
+import Lie.Se3
+import Lie.Se3.{Se3}
+import Lie.So3
+import Linalg.Mat3.{Mat3}
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Linalg.Vec6.{Vec6}
+import Mat
+import Math
+import Rigid
+import ScanContext
+import LoamMatch
+import LoamMatch.{Features, MapData}
+import Std.Array
+import Tour
+import Std.Array.{Array}
+
+const NEIGHBOURS = 5
+const PARTS = 4
+const MAX_EDGES = 2
+const MAX_PLANES = 4
+const EDGE_MIN = 0.03
+const PLANE_MAX = 0.025
+const EXCLUDE = 3
+const GRAZE = 0.08
+const JUMP = 0.1
+
+fn wrap_index(j: Int, n: Int) -> Int {
+  m = j % n
+  if m < 0 { m + n } else { m }
+}
+
+fn point_at(points: Array[Float], k: Int) -> Vec3[Float] {
+  Mat.vec3(points, 3 * k)
+}
+
+# Points of the scan moved to the end of its sweep by the motion `xi` from its start to its end.
+fn compensated(points: Array[Float], columns: Int, xi: Se3[Float]) -> Array[Float] {
+  v = Se3.log(xi)
+  comp = Flat.tabulate(columns * 12, |q| {
+    j = q / 12
+    s = Float.from_int(j) / Float.from_int(columns) - 1.0
+    pose = Se3.exp(Vec6(head: v.head.scale(s), tail: v.tail.scale(s)))
+    m = pose.rotation().to_matrix()
+    k = q % 12
+    if k == 0 {
+      m.m00
+    } else if k == 1 {
+      m.m01
+    } else if k == 2 {
+      m.m02
+    } else if k == 3 {
+      m.m10
+    } else if k == 4 {
+      m.m11
+    } else if k == 5 {
+      m.m12
+    } else if k == 6 {
+      m.m20
+    } else if k == 7 {
+      m.m21
+    } else if k == 8 {
+      m.m22
+    } else if k == 9 {
+      pose.translation().x
+    } else if k == 10 {
+      pose.translation().y
+    } else {
+      pose.translation().z
+    }
+  })
+  Array.from_list(
+    List.range(0, Array.size(points) / 3).flat_map(|k| {
+      c = (k % columns) * 12
+      (x, y, z) = (Flat.at(points, 3 * k), Flat.at(points, 3 * k + 1), Flat.at(points, 3 * k + 2))
+      [
+        Flat.at(comp, c) * x
+          + Flat.at(comp, c + 1) * y
+          + Flat.at(comp, c + 2) * z
+          + Flat.at(comp, c + 9),
+        Flat.at(comp, c + 3) * x
+          + Flat.at(comp, c + 4) * y
+          + Flat.at(comp, c + 5) * z
+          + Flat.at(comp, c + 10),
+        Flat.at(comp, c + 6) * x
+          + Flat.at(comp, c + 7) * y
+          + Flat.at(comp, c + 8) * z
+          + Flat.at(comp, c + 11),
+      ]
+    }),
+  )
+}
+
+# Which points of a ring may be a feature: not too near, not next to a jump in range, and not on
+# a surface nearly along the beam. All with plain numbers, as it runs for every point.
+fn usable_at(points: Array[Float], i: Int, j: Int, columns: Int, curv: Array[Float]) -> Bool {
+  k = i * columns + j
+  px = Flat.at(points, 3 * k)
+  py = Flat.at(points, 3 * k + 1)
+  pz = Flat.at(points, 3 * k + 2)
+  r0 = Math.sqrt(px * px + py * py + pz * pz)
+  if r0 < 1.5 || r0 > 60.0 {
+    False
+  } else {
+    jump = loop go(d: 0, bad: False) {
+      if d == NEIGHBOURS || bad {
+        bad
+      } else {
+        a = 3 * (i * columns + wrap_index(j + d, columns))
+        b = 3 * (i * columns + wrap_index(j + d + 1, columns))
+        ra = Math.sqrt(
+          Flat.at(points, a) * Flat.at(points, a)
+            + Flat.at(points, a + 1) * Flat.at(points, a + 1)
+            + Flat.at(points, a + 2) * Flat.at(points, a + 2),
+        )
+        rb = Math.sqrt(
+          Flat.at(points, b) * Flat.at(points, b)
+            + Flat.at(points, b + 1) * Flat.at(points, b + 1)
+            + Flat.at(points, b + 2) * Flat.at(points, b + 2),
+        )
+        go(d + 1, bad || Float.abs(ra - rb) > JUMP * Float.min(ra, rb) + 0.02)
+      }
+    }
+    if jump {
+      False
+    } else {
+      (l, r) = (
+        3 * (i * columns + wrap_index(j - 1, columns)),
+        3 * (i * columns + wrap_index(j + 1, columns)),
+      )
+      ax = Flat.at(points, l) - px
+      ay = Flat.at(points, l + 1) - py
+      az = Flat.at(points, l + 2) - pz
+      bx = Flat.at(points, r) - px
+      by = Flat.at(points, r + 1) - py
+      bz = Flat.at(points, r + 2) - pz
+      nx = ay * bz - az * by
+      ny = az * bx - ax * bz
+      nz = ax * by - ay * bx
+      nn = Math.sqrt(nx * nx + ny * ny + nz * nz)
+      if nn < 1.0e-12 {
+        False
+      } else {
+        Float.abs(nx * px + ny * py + nz * pz) / (nn * r0) > GRAZE && Flat.at(curv, k) < 1.0
+      }
+    }
+  }
+}
+
+# A cyclic window around a column: is any taken index within EXCLUDE of it?
+fn near_taken(taken: List[Int], j: Int, columns: Int) -> Bool {
+  List.any(taken, |t| {
+    d = wrap_index(j - t, columns)
+    d <= EXCLUDE || d >= columns - EXCLUDE
+  })
+}
+
+fn take(taken: List[Int], j: Int) -> List[Int] {
+  [j, ..taken]
+}
+
+# The best unused point of each part, by largest (edges) or smallest (planes) curvature.
+fn pick(
+  points: Array[Float],
+  curv: Array[Float],
+  usable: Array[Bool],
+  i: Int,
+  columns: Int,
+  part_lo: Int,
+  part_hi: Int,
+  edges: Bool,
+  taken: List[Int],
+) -> Option[(Vec3[Float], Int)] {
+  loop go(j: part_lo, best: -1, value: if edges { 0.0 } else { 1.0e300 }) {
+    if j == part_hi {
+      if best < 0 {
+        None
+      } else {
+        Some((point_at(points, i * columns + best), best))
+      }
+    } else {
+      k = i * columns + j
+      c = Flat.at(curv, k)
+      ok = Flat.at(usable, k)
+        && !near_taken(taken, j, columns)
+        && !(edges && c <= EDGE_MIN)
+        && !(!edges && (c >= PLANE_MAX || c <= 0.0))
+      better = ok && ((edges && (best < 0 || c > value)) || (!edges && (best < 0 || c < value)))
+      if better {
+        go(j + 1, j, c)
+      } else {
+        go(j + 1, best, value)
+      }
+    }
+  }
+}
+
+# Adds up to `limit` features of one kind to `chosen` from a part of a ring.
+fn fill(
+  points: Array[Float],
+  curv: Array[Float],
+  usable: Array[Bool],
+  i: Int,
+  columns: Int,
+  part_lo: Int,
+  part_hi: Int,
+  edges: Bool,
+  limit: Int,
+  chosen: List[Vec3[Float]],
+  taken: List[Int],
+  count: Int,
+) -> (List[Vec3[Float]], List[Int]) {
+  if count == limit {
+    (chosen, taken)
+  } else {
+    pick(points, curv, usable, i, columns, part_lo, part_hi, edges, taken) match {
+      None -> (chosen, taken)
+      Some((p, j)) -> fill(
+        points,
+        curv,
+        usable,
+        i,
+        columns,
+        part_lo,
+        part_hi,
+        edges,
+        limit,
+        [p, ..chosen],
+        take(taken, j),
+        count + 1,
+      )
+    }
+  }
+}
+
+## The edge and plane features of a scan, after moving its points to the end of its sweep by the
+## motion `xi` from its start to its end.
+pub fn extract(points: Array[Float], rings: Int, columns: Int, xi: Se3[Float]) -> Features {
+  moved = compensated(points, columns, xi)
+  n = rings * columns
+  curv = Flat.tabulate(n, |k| {
+    i = k / columns
+    j = k % columns
+    (px, py, pz) = (Flat.at(moved, 3 * k), Flat.at(moved, 3 * k + 1), Flat.at(moved, 3 * k + 2))
+    (sx, sy, sz) = loop go(d: 1, s: (0.0, 0.0, 0.0)) {
+      if d > NEIGHBOURS {
+        s
+      } else {
+        (sa, sb) = (
+          3 * (i * columns + wrap_index(j - d, columns)),
+          3 * (i * columns + wrap_index(j + d, columns)),
+        )
+        s match {
+          (x, y, z) -> go(
+            d + 1,
+            (
+              x + Flat.at(moved, sa) + Flat.at(moved, sb),
+              y + Flat.at(moved, sa + 1) + Flat.at(moved, sb + 1),
+              z + Flat.at(moved, sa + 2) + Flat.at(moved, sb + 2),
+            ),
+          )
+        }
+      }
+    }
+    cx = 10.0 * px - sx
+    cy = 10.0 * py - sy
+    cz = 10.0 * pz - sz
+    Math.sqrt(cx * cx + cy * cy + cz * cz) / (10.0 * Math.sqrt(px * px + py * py + pz * pz))
+  })
+  usable = Flat.tabulate(n, |k| usable_at(moved, k / columns, k % columns, columns, curv))
+  (edges, planes) = List.range(0, rings).fold(([], []), |(edges, planes), i| {
+    (e, p) = List.range(0, PARTS).fold(([], []), |(es, ps), part| {
+      lo = part * columns / PARTS
+      hi = (part + 1) * columns / PARTS
+      (es1, taken) = fill(moved, curv, usable, i, columns, lo, hi, True, MAX_EDGES, es, [], 0)
+      (ps1, _) = fill(moved, curv, usable, i, columns, lo, hi, False, MAX_PLANES, ps, taken, 0)
+      (es1, ps1)
+    })
+    (e.append(edges), p.append(planes))
+  })
+  Features(
+    edges: Array.from_list(List.reverse(edges)),
+    planes: Array.from_list(List.reverse(planes)),
+  )
+}
+
+# ---- Odometry and the benchmark run ----------------------------------------------------------
+
+const TURN = 0.1
+
+pub type Run(
+  way: Float,
+  scan_error: Float,
+  map_error: Float,
+  scan_end: Float,
+  map_end: Float,
+  map_edges: Int,
+  map_planes: Int,
+)
+
+fn truth_lidar(t: Float) -> Se3[Float] {
+  Tour.motion(t).pose.compose(Tour.mount())
+}
+
+type State(
+  k: Int,
+  xi: Se3[Float],
+  previous: Option[Features],
+  map: MapData,
+  chain: Se3[Float],
+  map_pose: Se3[Float],
+  scan_poses: Array[Se3[Float]],
+  map_poses: Array[Se3[Float]],
+)
+
+## Runs `scans` scans of `rings` by `columns` at 10 Hz along the tour, building both the
+## scan-to-scan chain and the path from the map, and compares both with the truth.
+pub fn run(scans: Int, rings: Int, columns: Int) -> Run {
+  identity = Se3.identity()
+  start = State(
+    k: 0,
+    xi: identity,
+    previous: None,
+    map: LoamMatch.empty_map(),
+    chain: identity,
+    map_pose: identity,
+    scan_poses: Array.from_list([identity]),
+    map_poses: Array.from_list([identity]),
+  )
+  finish = loop go(s: start) {
+    if s.k == scans {
+      s
+    } else {
+      t = Float.from_int(s.k) * TURN
+      points = ScanContext.cloud(1000 + s.k, t, TURN, rings, columns)
+      s.previous match {
+        None -> {
+          first = extract(points, rings, columns, identity)
+          go(
+            State(
+              k: 1,
+              xi: identity,
+              previous: Some(first),
+              map: LoamMatch.add_features(s.map, first, identity),
+              chain: identity,
+              map_pose: identity,
+              scan_poses: s.scan_poses,
+              map_poses: s.map_poses,
+            ),
+          )
+        }
+        Some(previous) -> {
+          initial = extract(points, rings, columns, s.xi)
+          rel = LoamMatch.align_scan(initial, previous, s.xi)
+          features = initial
+          chain = s.chain.compose(rel)
+          guess = s.map_pose.compose(rel)
+          map_pose = LoamMatch.align_map(features, s.map, guess)
+          next = State(
+            k: s.k + 1,
+            xi: rel,
+            previous: Some(features),
+            map: LoamMatch.add_features(s.map, features, map_pose),
+            chain:,
+            map_pose:,
+            scan_poses: Array.append(s.scan_poses, Array.from_list([chain])),
+            map_poses: Array.append(s.map_poses, Array.from_list([map_pose])),
+          )
+          go(next)
+        }
+      }
+    }
+  }
+  base = truth_lidar(TURN)
+  truth = Array.from_list(
+    List.range(0, scans).map(|k| {
+      base.between(truth_lidar(Float.from_int(k + 1) * TURN))
+    }),
+  )
+  way = List.range(1, scans).fold(0.0, |sum, k| {
+    sum + Flat.at(truth, k).translation().sub(Flat.at(truth, k - 1).translation()).norm()
+  })
+  scan_error = Rigid.path_error(finish.scan_poses, truth)
+  map_error = Rigid.path_error(finish.map_poses, truth)
+  Run(
+    way:,
+    scan_error:,
+    map_error:,
+    scan_end: Rigid.distance(Flat.at(finish.scan_poses, scans - 1), Flat.at(truth, scans - 1)),
+    map_end: Rigid.distance(Flat.at(finish.map_poses, scans - 1), Flat.at(truth, scans - 1)),
+    map_edges: Array.size(finish.map.edges),
+    map_planes: Array.size(finish.map.planes),
+  )
+}

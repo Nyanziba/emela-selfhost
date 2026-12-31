@@ -1,0 +1,734 @@
+# Makes expressions of code that has a local for the result of every operation.
+#
+# `IrReduce` gives such code. A value that is used once goes to the place where it is used, and an
+# object or a number that only one side of a test needs is made there. So an object that is needed
+# on one path only is made on that path only.
+#
+# Nothing moves into a loop or into a function value, and what can be seen from outside keeps its
+# order: something that reads does not go past something that acts. That also keeps the last use of
+# an array where it was, which decides whether the array can be changed in place.
+
+import Core
+import Core.{
+  Again,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Core,
+  FloatVal,
+  FnValue,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Num64,
+  NumU32,
+  Part,
+  Pat,
+  Prim,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  Str,
+}
+import IrOpt
+import Scope.{INT, tuple_shape}
+import Table.{Table}
+
+# ---- What an operation does ----
+
+## What the evaluation of an expression depends on, and what it can do.
+pub enum Kind {
+  ## It gives a value, and can be anywhere.
+  Free
+  ## It looks into an object. The value is the same later, but the object lives until then.
+  Reads
+  ## Everything else: it may have an effect or a defect, or never end.
+  Acts
+}
+  derive Eq
+
+pub fn stronger(a: Kind, b: Kind) -> Kind {
+  (a, b) match {
+    (Acts, _)  -> Acts
+    (_, Acts)  -> Acts
+    (Reads, _) -> Reads
+    _          -> b
+  }
+}
+
+## What the operation `e` does besides evaluating its operands.
+pub fn kind_of(e: Core) -> Kind {
+  e match {
+    Num(_)               -> Free
+    NumU32(_)            -> Free
+    Num64(_, _, _)       -> Free
+    FloatVal(_, _)       -> Free
+    Str(_)               -> Free
+    Local(_)             -> Free
+    FnValue(_, _)        -> Free
+    Make(_, _)           -> Free
+    Part(_, _)           -> Reads
+    Compare(_, ty, _, _) -> if Core.is_word_ty(Table.empty(), ty) { Free } else { Acts }
+    Prim(name, args)     -> kind_of_prim(name, args)
+    _                    -> Acts
+  }
+}
+
+fn kind_of_prim(name: String, args: List[Core]) -> Kind {
+  args match {
+    [_] -> name match {
+      "neg"                    -> Free
+      "not"                    -> Free
+      "Int.bit_not"            -> Free
+      "UInt.bit_not"           -> Free
+      "UInt.from_int_bits"     -> Free
+      "UInt.to_int_bits"       -> Free
+      "UInt.to_int64"          -> Free
+      "UInt8.bit_not"          -> Free
+      "UInt8.to_int"           -> Free
+      "UInt8.from_int_bits"    -> Free
+      "Int64.neg"              -> Free
+      "Int64.from_int"         -> Free
+      "Int64.to_int"           -> Free
+      "Int64.bit_not"          -> Free
+      "UInt64.from_uint"       -> Free
+      "UInt64.from_int64_bits" -> Free
+      "UInt64.to_int64_bits"   -> Free
+      "UInt64.bit_not"         -> Free
+      "Float.neg"              -> Free
+      "Float.from_int"         -> Free
+      "Float.to_bits"          -> Free
+      "Float.from_bits"        -> Free
+      "String.byte_size"       -> Reads
+      "Std.Bytes.size"         -> Reads
+      "Std.Array.size"         -> Reads
+      _                        -> Acts
+    }
+    [_, _] -> name match {
+      "+"                        -> Free
+      "-"                        -> Free
+      "*"                        -> Free
+      "Int.bit_and"              -> Free
+      "Int.bit_or"               -> Free
+      "Int.bit_xor"              -> Free
+      "UInt.+"                   -> Free
+      "UInt.-"                   -> Free
+      "UInt.*"                   -> Free
+      "UInt.<"                   -> Free
+      "UInt.<="                  -> Free
+      "UInt.>"                   -> Free
+      "UInt.>="                  -> Free
+      "UInt.bit_and"             -> Free
+      "UInt.bit_or"              -> Free
+      "UInt.bit_xor"             -> Free
+      "UInt8.+"                  -> Free
+      "UInt8.-"                  -> Free
+      "UInt8.*"                  -> Free
+      "UInt8.bit_and"            -> Free
+      "UInt8.bit_or"             -> Free
+      "UInt8.bit_xor"            -> Free
+      "Int64.+"                  -> Free
+      "Int64.-"                  -> Free
+      "Int64.*"                  -> Free
+      "Int64.bit_and"            -> Free
+      "Int64.bit_or"             -> Free
+      "Int64.bit_xor"            -> Free
+      "UInt64.+"                 -> Free
+      "UInt64.-"                 -> Free
+      "UInt64.*"                 -> Free
+      "UInt64.bit_and"           -> Free
+      "UInt64.bit_or"            -> Free
+      "UInt64.bit_xor"           -> Free
+      "Float.+"                  -> Free
+      "Float.-"                  -> Free
+      "Float.*"                  -> Free
+      "Float./"                  -> Free
+      "Float.=="                 -> Free
+      "Float.!="                 -> Free
+      "Float.<"                  -> Free
+      "Float.<="                 -> Free
+      "Float.>"                  -> Free
+      "Float.>="                 -> Free
+      "$ir.div_unchecked"        -> Free
+      "$ir.rem_unchecked"        -> Free
+      "$ir.udiv_unchecked"       -> Free
+      "$ir.urem_unchecked"       -> Free
+      "$ir.shl_in_range"         -> Free
+      "$ir.shr_arith_in_range"   -> Free
+      "$ir.shr_logical_in_range" -> Free
+      "$ir.ushl_in_range"        -> Free
+      "$ir.ushr_in_range"        -> Free
+      "Std.Bytes.byte_at"        -> Reads
+      "Std.Array.item_at"        -> Reads
+      _                          -> Acts
+    }
+    _ -> Acts
+  }
+}
+
+# ---- Where the values are used ----
+
+## A region is a part of the code that runs as a whole or not at all: a side of a test, or a case.
+type Region(parent: Int, form: Form)
+
+enum Form {
+  Plain
+  ## The body of a loop or of a function value, which runs any number of times.
+  Apart
+  ## A case with a guard: the regions of the guard and of the body are in it, and no code of its
+  ## own.
+  Guarded
+}
+  derive Eq
+
+## `region` is the innermost one that has all uses of a local in it, or -1 without a use. `from` is
+## the one that the local is in.
+type Uses(count: Int, region: Int, from: Int)
+
+## `here` is the region of the code that is looked at.
+type Survey(uses: Table[Int, Uses], regions: Table[Int, Region], next: Int, here: Int)
+
+fn survey(e: Core, params: List[Int]) -> Survey {
+  s = Survey(Table.empty(), Table.set(Table.empty(), 0, Region(-1, Plain)), 1, 0)
+  look_at(List.fold(params, from: s, f: defined), e)
+}
+
+fn defined(s: Survey, id: Int) -> Survey {
+  Survey(uses: Table.set(s.uses, id, Uses(0, -1, s.here)), ..s)
+}
+
+fn used(s: Survey, id: Int) -> Survey {
+  Table.at(s.uses, id) match {
+    Some(Uses(count, region, from)) -> {
+      region = if region < 0 {
+        s.here
+      } else if region == s.here || region == from {
+        region
+      } else {
+        around_both(s.regions, region, s.here)
+      }
+      Survey(uses: Table.set(s.uses, id, Uses(count + 1, region, from)), ..s)
+    }
+    None -> panic("the local #{id} is used before it has a value")
+  }
+}
+
+## The innermost region around both. A region has a higher number than the one around it.
+fn around_both(regions: Table[Int, Region], a: Int, b: Int) -> Int {
+  if a == b {
+    a
+  } else if a > b {
+    around_both(regions, parent_of(regions, a), b)
+  } else {
+    around_both(regions, a, parent_of(regions, b))
+  }
+}
+
+fn region_of(regions: Table[Int, Region], id: Int) -> Region {
+  Table.at(regions, id) match {
+    Some(r) -> r
+    None    -> panic("the region #{id} is not known")
+  }
+}
+
+fn parent_of(regions: Table[Int, Region], id: Int) -> Int {
+  region_of(regions, id).parent
+}
+
+fn look_at(s: Survey, e: Core) -> Survey {
+  e match {
+    Local(id)                     -> used(s, id)
+    Let(id, value, body)          -> look_at(defined(look_at(s, value), id), body)
+    Seq(first, after)             -> look_at(look_at(s, first), after)
+    Branch(test, yes, no) -> {
+      s = look_inside(look_at(s, test), Plain, [], yes)
+      look_inside(s, Plain, [], no)
+    }
+    Select(id, cases)             -> look_at_cases(used(s, id), [], cases)
+    Closure(own, params, body, _) -> look_inside(s, Apart, [own, ..params], body)
+    Repeat(_, inits, body) -> {
+      s = List.fold(inits, from: s, f: |s, (_, x)| look_at(s, x))
+      look_inside(s, Apart, List.map(inits, |(p, _)| p), body)
+    }
+    Rescue(body, caught, cases) -> {
+      look_at_cases(look_inside(s, Plain, [], body), [caught], cases)
+    }
+    RescueDefect(body, caught, on_defect) -> {
+      look_inside(look_inside(s, Plain, [], body), Plain, [caught], on_defect)
+    }
+    _                             -> Core.fold_parts(e, from: s, f: look_at)
+  }
+}
+
+fn look_inside(s: Survey, form: Form, locals: List[Int], e: Core) -> Survey {
+  id = s.next
+  regions = Table.set(s.regions, id, Region(s.here, form))
+  inner = Survey(s.uses, regions, id + 1, id)
+  Survey(here: s.here, ..look_at(List.fold(locals, from: inner, f: defined), e))
+}
+
+fn look_at_cases(s: Survey, locals: List[Int], cases: List[Case]) -> Survey {
+  List.fold(cases, from: s, f: |s, c| {
+    locals = Core.bound_in(c.pattern, locals)
+    c.guard match {
+      None -> look_inside(s, Plain, locals, c.body)
+      Some(g) -> {
+        id = s.next
+        regions = Table.set(s.regions, id, Region(s.here, Guarded))
+        inner = List.fold(locals, from: Survey(s.uses, regions, id + 1, id), f: defined)
+        inner = look_inside(look_inside(inner, Plain, [], g), Plain, [], c.body)
+        Survey(here: s.here, ..inner)
+      }
+    }
+  })
+}
+
+# ---- Putting the values in their places ----
+
+## A value that waits for the place where it is used. `depth` is how deep its operations are in
+## each other.
+type Item(id: Int, value: Core, kind: Kind, depth: Int)
+
+type State(
+  ## Values that can be anywhere, and are used once.
+  free: Table[Int, Item],
+  ## Values that go to the start of a region, the last one first.
+  sent: Table[Int, List[Item]],
+  ## The number of the next region.
+  next: Int,
+)
+
+## The code of a region up to some place. `rest` is after it.
+type Place(
+  region: Int,
+  ## What is done, the last one first. Nothing uses the value of an `Item` with a negative number.
+  done: List[Item],
+  ## Values that are used once, further on and in their order. The last one is first.
+  waiting: List[Item],
+  ## What the code of `done` does.
+  kind: Kind,
+)
+
+type Context(uses: Table[Int, Uses], regions: Table[Int, Region])
+
+## How deep operations may be in each other. The backends call themselves for every level.
+const MOST_NESTED = 40
+
+pub fn trees(params: List[Int], e: Core) -> Core {
+  s = survey(e, params)
+  (e, _, _) = region(Context(s.uses, s.regions), State(Table.empty(), Table.empty(), 0), e)
+  e
+}
+
+## The code of the next region.
+fn region(cx: Context, st: State, e: Core) -> (Core, Kind, State) {
+  id = st.next
+  first = Table.at(st.sent, id) |> Option.or([])
+  st = State(next: id + 1, ..st)
+  code(cx, st, Place(id, first, [], Free), e)
+}
+
+fn code(cx: Context, st: State, p: Place, e: Core) -> (Core, Kind, State) {
+  e match {
+    Let(id, value, body) -> {
+      (item, p, st) = evaluated(cx, st, p, id, value)
+      (p, st) = put(cx, st, p, item, is_needed_next(id, value, body))
+      code(cx, st, p, body)
+    }
+    Seq(first, after) -> {
+      (item, p, st) = evaluated(cx, st, p, -1, first)
+      p = if item.kind == Acts { emitted(all_done(p), item) } else { p }
+      code(cx, st, p, after)
+    }
+    Local(id) -> {
+      (value, p) = tail_value(st, p, id)
+      finished(st, p, value)
+    }
+    _ -> {
+      (item, p, st) = evaluated(cx, st, p, -1, e)
+      finished(st, p, item)
+    }
+  }
+}
+
+## The value of the local `id` at the end of the code.
+fn tail_value(st: State, p: Place, id: Int) -> (Item, Place) {
+  Table.at(st.free, id) match {
+    Some(item) -> (item, p)
+    None -> p.waiting match {
+      [item, ..rest] where item.id == id -> (item, Place(waiting: rest, ..p))
+      _                                  -> (Item(-1, Local(id), Free, 0), p)
+    }
+  }
+}
+
+fn finished(st: State, p: Place, last: Item) -> (Core, Kind, State) {
+  p = all_done(p)
+  e = List.fold(p.done, from: last.value, f: |e, item| {
+    if item.id < 0 { Seq(item.value, e) } else { Let(item.id, item.value, e) }
+  })
+  (e, stronger(p.kind, last.kind), st)
+}
+
+fn emitted(p: Place, item: Item) -> Place {
+  Place(done: [item, ..p.done], kind: stronger(p.kind, item.kind), ..p)
+}
+
+fn all_done(p: Place) -> Place {
+  Place(waiting: [], ..List.fold(List.reverse(p.waiting), from: p, f: emitted))
+}
+
+## Puts a value where it belongs. `is_next` is whether the code right after it takes it as it is.
+fn put(cx: Context, st: State, p: Place, item: Item, is_next: Bool) -> (Place, State) {
+  uses = Table.at(cx.uses, item.id) |> Option.or(Uses(0, -1, 0))
+  is_here = uses.region == p.region
+  if uses.count == 0 {
+    (if item.kind == Acts { emitted(all_done(p), Item(id: -1, ..item)) } else { p }, st)
+  } else if is_block(item.value) && !is_next {
+    placed(cx, st, p, item, uses)
+  } else if uses.count > 1 || item.depth > MOST_NESTED {
+    placed(cx, st, p, item, uses)
+  } else if item.kind == Free && !is_block(item.value) {
+    if is_here || entry_of(cx, p.region, uses.region) == uses.region {
+      (p, State(free: Table.set(st.free, item.id, item), ..st))
+    } else {
+      placed(cx, st, p, item, uses)
+    }
+  } else if is_here {
+    (Place(waiting: [item, ..p.waiting], ..p), st)
+  } else {
+    placed(cx, st, p, item, uses)
+  }
+}
+
+## A value that gets a local: here, or at the start of the region that has all uses.
+fn placed(cx: Context, st: State, p: Place, item: Item, uses: Uses) -> (Place, State) {
+  item.kind match {
+    Free -> {
+      to = if uses.region == p.region { p.region } else { entry_of(cx, p.region, uses.region) }
+      if to == p.region {
+        (emitted(p, item), st)
+      } else {
+        others = Table.at(st.sent, to) |> Option.or([])
+        (p, State(sent: Table.set(st.sent, to, [item, ..others]), ..st))
+      }
+    }
+    Reads where !List.any(p.waiting, |w| w.kind == Acts) -> (emitted(p, item), st)
+    _                                                    -> (emitted(all_done(p), item), st)
+  }
+}
+
+## The innermost region from `from` to `to` that a value of `from` can go to.
+fn entry_of(cx: Context, from: Int, to: Int) -> Int {
+  loop go(id: to, entry: to) {
+    if id == from {
+      entry
+    } else {
+      r = region_of(cx.regions, id)
+      is_closed = r.form == Apart || r.form == Guarded && id == entry
+      go(r.parent, if is_closed { r.parent } else { entry })
+    }
+  }
+}
+
+## True for code that is more than one expression.
+fn is_block(e: Core) -> Bool {
+  e match {
+    Let(_, _, _)          -> True
+    Seq(_, _)             -> True
+    Branch(_, _, _)       -> True
+    Select(_, _)          -> True
+    Repeat(_, _, _)       -> True
+    Rescue(_, _, _)       -> True
+    RescueDefect(_, _, _) -> True
+    _                     -> False
+  }
+}
+
+## True if the local `id` is the value of `body`, or the test that comes first in it.
+fn is_needed_next(id: Int, value: Core, body: Core) -> Bool {
+  is_block(value)
+    && (body match {
+      Local(n)                                                -> n == id
+      Branch(Local(n), _, _)                                  -> n == id && is_test(value)
+      Let(_, Branch(Local(n), _, _), _)                       -> n == id && is_test(value)
+      Seq(Branch(Local(n), _, _), _)                          -> n == id && is_test(value)
+      Let(m, Prim("not", [Local(n)]), Branch(Local(k), _, _)) -> n == id && m == k && is_test(value)
+      _                                                       -> False
+    })
+}
+
+## True for `a && b` and `a || b`, which the backends make jumps of.
+fn is_test(e: Core) -> Bool {
+  e match {
+    Branch(_, _, Num(0)) -> True
+    Branch(_, Num(1), _) -> True
+    _                    -> False
+  }
+}
+
+# ---- One operation ----
+
+## The operation with its operands in it.
+fn evaluated(cx: Context, st: State, p: Place, id: Int, e: Core) -> (Item, Place, State) {
+  e match {
+    Branch(test, yes, no) -> {
+      (test, kind, depth, p) = operand(cx, st, p, test, True)
+      p = all_done(p)
+      (yes, k1, st) = region(cx, st, yes)
+      (no, k2, st) = region(cx, st, no)
+      (Item(id, Branch(test, yes, no), stronger(kind, stronger(k1, k2)), depth + 1), p, st)
+    }
+    Select(n, cases) -> {
+      p = all_done(with_local(cx, st, p, n))
+      (cases, kind, st) = regions_of_cases(cx, st, cases)
+      (Item(id, Select(n, cases), kind, 1), p, st)
+    }
+    Closure(own, params, body, can_fail) -> {
+      (body, _, st) = region(cx, st, body)
+      (Item(id, Closure(own, params, body, can_fail), Free, 1), p, st)
+    }
+    Repeat(label, inits, body) -> {
+      (starts, _, depth, p) = operands(cx, st, p, List.map(inits, |(_, x)| x), False)
+      p = all_done(p)
+      (body, _, st) = region(cx, st, body)
+      inits = List.map(List.zip(inits, starts), |((n, _), x)| (n, x))
+      (Item(id, Repeat(label, inits, body), Acts, depth + 1), p, st)
+    }
+    Rescue(body, caught, cases) -> {
+      p = all_done(p)
+      (body, _, st) = region(cx, st, body)
+      (cases, _, st) = regions_of_cases(cx, st, cases)
+      (Item(id, Rescue(body, caught, cases), Acts, 1), p, st)
+    }
+    RescueDefect(body, caught, on_defect) -> {
+      p = all_done(p)
+      (body, _, st) = region(cx, st, body)
+      (on_defect, _, st) = region(cx, st, on_defect)
+      (Item(id, RescueDefect(body, caught, on_defect), Acts, 1), p, st)
+    }
+    _ -> {
+      args = List.reverse(Core.fold_parts(e, from: [], f: |acc, x| [x, ..acc]))
+      if List.is_empty(args) {
+        (Item(id, e, kind_of(e), 0), p, st)
+      } else {
+        (args, kind, depth, p) = operands(cx, st, p, args, is_not(e))
+        (whole, _) = Core.map_parts(e, args, |old, args| {
+          args match {
+            [x, ..rest] -> (x, rest)
+            []          -> (old, [])
+          }
+        })
+        (Item(id, joined(whole), stronger(kind, kind_of(e)), depth + 1), p, st)
+      }
+    }
+  }
+}
+
+## A join in a join takes no text of its own.
+fn joined(e: Core) -> Core {
+  e match {
+    Join(parts) -> IrOpt.joined(parts)
+    _           -> e
+  }
+}
+
+fn regions_of_cases(cx: Context, st: State, cases: List[Case]) -> (List[Case], Kind, State) {
+  (rev, kind, st) = List.fold(cases, from: ([], Free, st), f: |acc, c| {
+    (rev, kind, st) = acc
+    (c, k, st) = c.guard match {
+      None -> {
+        (body, k, st) = region(cx, st, c.body)
+        (Case(c.pattern, None, body), k, st)
+      }
+      Some(g) -> guarded(cx, st, c.pattern, g, c.body)
+    }
+    ([c, ..rev], stronger(kind, k), st)
+  })
+  (List.reverse(rev), kind, st)
+}
+
+fn guarded(cx: Context, st: State, pattern: Pat, guard: Core, body: Core) -> (Case, Kind, State) {
+  # The region of the pattern has the first number.
+  (guard, k1, st) = region(cx, State(next: st.next + 1, ..st), guard)
+  (body, k2, st) = region(cx, st, body)
+  (Case(pattern, Some(guard), body), stronger(k1, k2), st)
+}
+
+## The operands of an operation, from left to right, and what their evaluation does. The last one is
+## looked at first: the values that wait can go in the operation if they are the last ones.
+fn operands(
+  cx: Context,
+  st: State,
+  p: Place,
+  args: List[Core],
+  is_test: Bool,
+) -> (List[Core], Kind, Int, Place) {
+  List.fold(List.reverse(args), from: ([], Free, 0, p), f: |acc, x| {
+    (args, kind, depth, p) = acc
+    (x, k, d, p) = operand(cx, st, p, x, is_test)
+    ([x, ..args], stronger(kind, k), Int.max(depth, d), p)
+  })
+}
+
+## `is_test` is whether the operation can take `a && b` as code.
+fn operand(cx: Context, st: State, p: Place, e: Core, is_test: Bool) -> (Core, Kind, Int, Place) {
+  e match {
+    Local(id) where is_used_once(cx, id) -> Table.at(st.free, id) match {
+      Some(item) -> (item.value, item.kind, item.depth, p)
+      None -> taken(p, id, is_test) match {
+        Some((item, p)) -> (item.value, item.kind, item.depth, p)
+        None            -> (e, Free, 0, with_waiting(p, id))
+      }
+    }
+    _ -> (e, Free, 0, p)
+  }
+}
+
+## Only the value of such a local waits, or can be anywhere.
+fn is_used_once(cx: Context, id: Int) -> Bool {
+  Table.at(cx.uses, id) match {
+    Some(uses) -> uses.count == 1
+    None       -> False
+  }
+}
+
+fn is_not(e: Core) -> Bool {
+  e match {
+    Prim("not", _) -> True
+    _              -> False
+  }
+}
+
+## Takes the value of the local `id` from those that wait, if it can be evaluated after all of
+## them.
+fn taken(p: Place, id: Int, is_test: Bool) -> Option[(Item, Place)] {
+  p.waiting match {
+    [] -> None
+    [item, ..rest] where item.id == id -> {
+      if is_test || !is_block(item.value) { Some((item, Place(waiting: rest, ..p))) } else { None }
+    }
+    _ -> loop go(rest: p.waiting, above: []) {
+      rest match {
+        [item, ..rest] where item.kind != Acts -> {
+          if item.id == id && !is_block(item.value) {
+            waiting = List.fold(above, from: rest, f: |acc, x| [x, ..acc])
+            Some((item, Place(waiting:, ..p)))
+          } else {
+            go(rest, [item, ..above])
+          }
+        }
+        _ -> None
+      }
+    }
+  }
+}
+
+## The place where the local `id` has its value, and with it all that waits from before it.
+fn with_waiting(p: Place, id: Int) -> Place {
+  if List.any(p.waiting, |item| item.id == id) {
+    (above, rest) = loop go(rest: p.waiting, above: []) {
+      rest match {
+        [item, ..] where item.id == id -> (above, rest)
+        [item, ..more]                 -> go(more, [item, ..above])
+        []                             -> (above, [])
+      }
+    }
+    p = all_done(Place(waiting: rest, ..p))
+    Place(waiting: List.reverse(above), ..p)
+  } else {
+    p
+  }
+}
+
+## The place where the local `id` has its value, also if that can be anywhere.
+fn with_local(cx: Context, st: State, p: Place, id: Int) -> Place {
+  if is_used_once(cx, id) {
+    Table.at(st.free, id) match {
+      Some(item) -> emitted(p, item)
+      None       -> with_waiting(p, id)
+    }
+  } else {
+    p
+  }
+}
+
+# ---- Tests ----
+
+## `e` in a function with the parameters 0 and 1.
+fn becomes(e: Core, other: Core) -> Bool {
+  trees([0, 1], e) == other
+}
+
+fn stays(e: Core) -> Bool {
+  becomes(e, e)
+}
+
+fn act(n: Int) -> Core {
+  CallFn("Main.act", [], [Num(n)], False)
+}
+
+fn give(args: List[Core]) -> Core {
+  CallFn("Main.give", [], args, False)
+}
+
+fn plus(a: Core, b: Core) -> Core {
+  Prim("+", [a, b])
+}
+
+@test
+fn a_value_that_is_used_once_goes_to_its_place() {
+  sum = plus(Local(0), Local(1))
+  assert becomes(Let(2, sum, Let(3, plus(Local(2), Num(1)), Local(3))), plus(sum, Num(1)))
+  assert becomes(Let(2, act(1), Let(3, act(2), plus(Local(2), Local(3)))), plus(act(1), act(2)))
+  assert stays(Let(2, sum, plus(Local(2), Local(2))))
+}
+
+@test
+fn calls_keep_their_order() {
+  body = |last| Let(2, act(1), Let(3, act(2), last))
+  assert becomes(body(plus(Local(2), Local(3))), plus(act(1), act(2)))
+  assert becomes(body(plus(Local(3), Local(2))), Let(2, act(1), plus(act(2), Local(2))))
+  assert becomes(body(Local(2)), Let(2, act(1), Seq(act(2), Local(2))))
+  assert becomes(body(give([Local(2), Num(0), Local(3)])), give([act(1), Num(0), act(2)]))
+}
+
+@test
+fn what_reads_an_object_does_not_go_past_a_call() {
+  size = Prim("Std.Array.size", [Local(0)])
+  assert stays(Let(2, size, Seq(act(1), Local(2))))
+  body = |last| Let(2, Part(Local(0), 1), Let(3, act(1), last))
+  assert becomes(
+    body(give([Local(3), Local(2)])),
+    Let(2, Part(Local(0), 1), give([act(1), Local(2)])),
+  )
+  assert becomes(body(give([Local(2), Local(3)])), give([Part(Local(0), 1), act(1)]))
+  reads = Let(2, size, Let(3, Part(Local(1), 0), plus(Local(3), Local(2))))
+  assert becomes(reads, plus(Part(Local(1), 0), size))
+}
+
+@test
+fn a_value_for_one_side_of_a_test_is_made_there() {
+  whole = Make(tuple_shape(2), [Local(0), Local(1)])
+  test = Compare("<", INT, Local(0), Local(1))
+  body = |yes| Let(2, whole, Branch(test, yes, Num(0)))
+  assert becomes(body(give([Local(2)])), Branch(test, give([whole]), Num(0)))
+  twice = |v| give([v, v])
+  assert becomes(body(twice(Local(2))), Branch(test, Let(2, whole, twice(Local(2))), Num(0)))
+  assert stays(Let(2, whole, Branch(test, give([Local(2)]), give([Local(2), Num(1)]))))
+}
+
+@test
+fn nothing_goes_into_a_loop_or_a_function_value() {
+  sum = plus(Local(0), Local(1))
+  test = Compare("<", INT, Local(4), Num(9))
+  turn = Again(3, [plus(Local(4), Local(2))])
+  assert stays(Let(2, sum, Repeat(3, [(4, Num(0))], Branch(test, turn, Local(4)))))
+  assert stays(Let(2, sum, Closure(3, [4], plus(Local(4), Local(2)), False)))
+}

@@ -1,0 +1,753 @@
+# Which values of a program can be the same, and which can hold an array that the program changes.
+#
+# `IrShare` needs this for every local, and the types are gone when it runs. So every local gets a
+# class. Where a value goes from one to another, into a parameter or out of a function, the two
+# classes become one, whatever the direction. That way one walk over the program is enough. A class
+# has parts, which are classes too: the fields of each of its constructors, the elements of its
+# arrays, and the parameters and the result of its functions.
+#
+# The checker knew more: here all calls of a function put their arguments in the same classes. So a
+# value that holds no array can look as if it did, but never the other way round.
+
+import Core
+import Core.{
+  Again,
+  Apply,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Core,
+  CoreFn,
+  FloatVal,
+  FnValue,
+  Global,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Num64,
+  NumU32,
+  Part,
+  Pat,
+  Prim,
+  Raise,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  Shape,
+  Str,
+  Tagged,
+}
+import Scope.{cons_shape}
+import Table.{Table}
+
+## The locals of a function as numbers that no other function has: `base` is added to each one.
+## `locals` is the first number that no local of the function has. `result` is the number for the
+## value of the function, or `NONE` if it never comes back.
+pub type Home(base: Int, params: List[Int], locals: Int, result: Int)
+
+## The class of a value that holds nothing, or that nobody looks at.
+pub const NONE = 0
+
+## The class of all errors that are raised.
+const ERRORS = 1
+
+# The key of a field has the tag of the constructor before these bits, if there can be another
+# constructor with fields.
+const BITS_OF_A_FIELD = 20
+
+# The parts of a class that are not a field. The parameters go on downwards.
+const ELEMENT = -1
+const RESULT = -2
+const FIRST_PARAMETER = -3
+
+## A class is a number. That of a local is the number of the local.
+pub type Classes(
+  homes: Table[String, Home],
+  ## The next free class.
+  next: Int,
+  ## For a class that was put into another one, that one.
+  into: Table[Int, Int],
+  parts: Table[Int, List[(Int, Int)]],
+  ## The parameters of a loop, by its label.
+  loops: Table[Int, List[Int]],
+  ## The functions that are used as a value, each with a class that the value is in.
+  named: List[(Int, String)],
+  ## The classes of the arrays that are changed.
+  changed: List[Int],
+  holding: Table[Int, Bool],
+  tracked: Table[Int, Bool],
+)
+
+## An expression of the function that starts at `base`, and the class that its value goes to.
+type Flow(e: Core, to: Int)
+
+## The classes for the functions and consts of a program. All that they use has to be among them.
+pub fn of_program(fns: List[CoreFn]) -> Classes {
+  ends = without_return(fns)
+  (homes, next) = List.fold(fns, from: (Table.empty(), ERRORS + 1), f: |(homes, next), f| {
+    locals = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+    # The value of a call that never comes back goes nowhere, although it stands where an array, a
+    # number or anything else is expected.
+    result = if Table.contains(ends, f.name) { NONE } else { next + locals }
+    home = Home(next, List.map(f.params, |p| next + p), locals, result)
+    (Table.insert(homes, f.name, home), next + locals + 1)
+  })
+  none = Table.empty()
+  start = Classes(homes, next, Table.empty(), Table.empty(), Table.empty(), [], [], none, none)
+  List.fold(fns, from: start, f: walk) |> with_fields_of_all |> settled
+}
+
+## The functions and consts that never come back.
+fn without_return(fns: List[CoreFn]) -> Table[String, Bool] {
+  loop go(ends: Table.empty(), rest: fns) {
+    (found, others) = List.partition(rest, |f| gives_nothing(ends, f.body))
+    if List.is_empty(found) {
+      ends
+    } else {
+      go(List.fold(found, from: ends, f: |t, f| Table.insert(t, f.name, True)), others)
+    }
+  }
+}
+
+fn gives_nothing(ends: Table[String, Bool], e: Core) -> Bool {
+  e match {
+    Let(_, bound, body) -> gives_nothing(ends, bound) || gives_nothing(ends, body)
+    Seq(first, after)   -> gives_nothing(ends, first) || gives_nothing(ends, after)
+    Branch(_, yes, no)  -> gives_nothing(ends, yes) && gives_nothing(ends, no)
+    Select(_, cases)    -> List.all(cases, |c| gives_nothing(ends, c.body))
+    CallFn(name:, ..)   -> Table.contains(ends, name)
+    Prim(name, _)       -> name == "Prelude.exit"
+    Raise(_)            -> True
+    _                   -> False
+  }
+}
+
+## The numbers of the function or const `name`.
+pub fn home(st: Classes, name: String) -> Home {
+  Table.get(st.homes, name) match {
+    Some(found) -> found
+    None        -> panic("internal error: #{name} is used, but is not in the program")
+  }
+}
+
+## True if a value of the class can be or hold an array that is changed. What is in an array does
+## not count.
+pub fn holds(st: Classes, class: Int) -> Bool {
+  Table.at(st.holding, root(st, class)) |> Option.or(False)
+}
+
+## True if it matters who has a value of the class: it holds an array that is changed, or a function,
+## which can have such an array from outside.
+pub fn is_tracked(st: Classes, class: Int) -> Bool {
+  Table.at(st.tracked, root(st, class)) |> Option.or(False)
+}
+
+## The key of the field at `index` of a constructor. Fields of different constructors of a type have
+## nothing to do with each other, and all errors together are like one type.
+pub fn key_of(shape: Shape, index: Int) -> Int {
+  Shape(tag:, all:, ..) = shape
+  is_alone = all match {
+    [_] -> tag == 0
+    _   -> List.all(all, |(other, arity)| other == tag || arity == 0)
+  }
+  if is_alone { index } else { Int.shift_left(tag + 1, BITS_OF_A_FIELD) + index }
+}
+
+## The position of the field with this key.
+pub fn index_of(key: Int) -> Int {
+  Int.bit_and(key, Int.shift_left(1, BITS_OF_A_FIELD) - 1)
+}
+
+## True if the two keys can be about the same field of a value. A `Part` does not say of which
+## constructor its field is, so its key is the index alone.
+pub fn can_be_same(a: Int, b: Int) -> Bool {
+  a == b || (index_of(a) == index_of(b) && (index_of(a) == a || index_of(b) == b))
+}
+
+## The class of the field with this key of a value of `class`.
+pub fn field(st: Classes, class: Int, key: Int) -> Int {
+  known_part(st, class, key) |> Option.or(NONE)
+}
+
+## The class of the elements of an array of `class`.
+pub fn element(st: Classes, class: Int) -> Int {
+  known_part(st, class, ELEMENT) |> Option.or(NONE)
+}
+
+## The class of what a function of `class` gives.
+pub fn result(st: Classes, class: Int) -> Int {
+  known_part(st, class, RESULT) |> Option.or(NONE)
+}
+
+## The one number for all classes that became one.
+pub fn root(st: Classes, class: Int) -> Int {
+  loop go(class: class) {
+    Table.at(st.into, class) match {
+      Some(other) -> go(other)
+      None        -> class
+    }
+  }
+}
+
+# ---- Classes and their parts ----
+
+fn known_part(st: Classes, class: Int, key: Int) -> Option[Int] {
+  parts_of(st, root(st, class)) |> with_key(key)
+}
+
+fn parts_of(st: Classes, root: Int) -> List[(Int, Int)] {
+  Table.at(st.parts, root) |> Option.or([])
+}
+
+fn with_key(parts: List[(Int, Int)], key: Int) -> Option[Int] {
+  parts match {
+    []               -> None
+    [(k, c), ..rest] -> if k == key { Some(c) } else { with_key(rest, key) }
+  }
+}
+
+fn fresh(st: Classes) -> (Int, Classes) {
+  (st.next, Classes(next: st.next + 1, ..st))
+}
+
+## The class of a part, which is made if there is none yet.
+fn part(st: Classes, class: Int, key: Int) -> (Int, Classes) {
+  class = root(st, class)
+  known = parts_of(st, class)
+  with_key(known, key) match {
+    Some(c) -> (c, st)
+    None -> {
+      (c, st) = fresh(st)
+      (c, Classes(parts: Table.set(st.parts, class, [(key, c), ..known]), ..st))
+    }
+  }
+}
+
+## Makes one class of two, and of their parts.
+fn unite(st: Classes, a: Int, b: Int) -> Classes {
+  loop go(work: [(a, b)], st: st) {
+    work match {
+      [] -> st
+      [(a, b), ..rest] -> {
+        a = root(st, a)
+        b = root(st, b)
+        if a == b || a == NONE || b == NONE {
+          go(rest, st)
+        } else {
+          (kept, gone) = if rank(a) < rank(b) { (b, a) } else { (a, b) }
+          (parts, work) = List.fold(
+            parts_of(st, gone),
+            from: (parts_of(st, kept), rest),
+            f: |(parts, work), (key, class)| {
+              with_key(parts, key) match {
+                Some(other) -> (parts, [(class, other), ..work])
+                None        -> ([(key, class), ..parts], work)
+              }
+            },
+          )
+          into = Table.set(st.into, gone, kept)
+          go(work, Classes(into:, parts: Table.set(st.parts, kept, parts), ..st))
+        }
+      }
+    }
+  }
+}
+
+## Mixes the bits of a class. The order of these numbers has nothing to do with the program, so the
+## ways to the root stay short.
+fn rank(class: Int) -> Int {
+  mixed = class * -1640531527
+  Int.bit_xor(mixed, Int.shift_right_unsigned(mixed, 15))
+}
+
+# ---- The walk ----
+
+fn walk(st: Classes, f: CoreFn) -> Classes {
+  home = home(st, f.name)
+  loop go(work: [Flow(f.body, home.result)], st: st) {
+    work match {
+      [] -> st
+      [flow, ..rest] -> {
+        (work, st) = follow(home.base, flow, rest, st)
+        go(work, st)
+      }
+    }
+  }
+}
+
+## Puts the value of an expression in the class that it goes to, and gives the parts of the
+## expression that are still to be followed, before `rest`.
+fn follow(base: Int, flow: Flow, rest: List[Flow], st: Classes) -> (List[Flow], Classes) {
+  Flow(e, to) = flow
+  e match {
+    Local(n)         -> (rest, unite(st, to, base + n))
+    Part(record, index) -> {
+      (class, rest, st) = class_of(base, record, rest, st)
+      (class, st) = part(st, class, index)
+      (rest, unite(st, to, class))
+    }
+    Global(name:, ..) -> (rest, unite(st, to, home(st, name).result))
+    FnValue(name:, ..) -> {
+      if to == NONE {
+        (rest, st)
+      } else {
+        home = home(st, name)
+        st = with_params(Classes(named: [(to, name), ..st.named], ..st), to, home.params)
+        (result, st) = part(st, to, RESULT)
+        (rest, unite(st, result, home.result))
+      }
+    }
+    CallFn(name:, args:, ..) -> {
+      home = home(st, name)
+      (into_each(args, home.params, rest), unite(st, to, home.result))
+    }
+    Prim(name, args) -> follow_prim(base, name, args, to, rest, st)
+    Apply(callee, args, _) -> {
+      (class, rest, st) = class_of(base, callee, rest, st)
+      (rest, st) = List.fold(List.enumerate(args), from: (rest, st), f: |(rest, st), (i, x)| {
+        (param, st) = part(st, class, FIRST_PARAMETER - i)
+        ([Flow(x, param), ..rest], st)
+      })
+      (result, st) = part(st, class, RESULT)
+      (rest, unite(st, to, result))
+    }
+    Make(shape, args) -> follow_fields(shape, args, to, rest, st)
+    Let(id, bound, body) -> ([Flow(bound, base + id), Flow(body, to), ..rest], st)
+    Seq(first, after) -> ([Flow(first, NONE), Flow(after, to), ..rest], st)
+    Branch(c, yes, no) -> ([Flow(c, NONE), Flow(yes, to), Flow(no, to), ..rest], st)
+    Select(id, cases) -> follow_cases(base, base + id, cases, to, rest, st)
+    Closure(own, params, body, _) -> {
+      own = base + own
+      st = with_params(unite(st, to, own), own, List.map(params, |p| base + p))
+      (result, st) = part(st, own, RESULT)
+      ([Flow(body, result), ..rest], st)
+    }
+    Repeat(label, inits, body) -> {
+      params = List.map(inits, |(id, _)| base + id)
+      rest = into_each(List.map(inits, |(_, x)| x), params, [Flow(body, to), ..rest])
+      (rest, Classes(loops: Table.set(st.loops, base + label, params), ..st))
+    }
+    Again(label, args) -> (into_each(args, params_of_loop(st, base + label), rest), st)
+    Compare(left:, right:, ..) -> ([Flow(left, NONE), Flow(right, NONE), ..rest], st)
+    Join(parts)      -> (into_none(parts, rest), st)
+    Raise(value)     -> ([Flow(value, ERRORS), ..rest], st)
+    Rescue(body, caught, cases) -> {
+      st = unite(st, base + caught, ERRORS)
+      follow_cases(base, base + caught, cases, to, [Flow(body, to), ..rest], st)
+    }
+    RescueDefect(body:, on_defect:, ..) -> ([Flow(body, to), Flow(on_defect, to), ..rest], st)
+    Num(_)           -> (rest, st)
+    NumU32(_)        -> (rest, st)
+    Num64(_, _, _)   -> (rest, st)
+    FloatVal(_, _)   -> (rest, st)
+    Str(_)           -> (rest, st)
+    _                -> panic("internal error: an expression of the checker is left in the program")
+  }
+}
+
+## The parameters of the loop with this label.
+pub fn params_of_loop(st: Classes, label: Int) -> List[Int] {
+  Table.at(st.loops, label) |> Option.or([])
+}
+
+fn into_each(args: List[Core], classes: List[Int], rest: List[Flow]) -> List[Flow] {
+  List.fold(List.zip(args, classes), from: rest, f: |rest, (x, class)| [Flow(x, class), ..rest])
+}
+
+fn into_none(args: List[Core], rest: List[Flow]) -> List[Flow] {
+  List.fold(args, from: rest, f: |rest, x| [Flow(x, NONE), ..rest])
+}
+
+## Makes the parameters of the functions of `class` those of one that is in it.
+fn with_params(st: Classes, class: Int, params: List[Int]) -> Classes {
+  List.fold(List.enumerate(params), from: st, f: |st, (i, p)| {
+    (param, st) = part(st, class, FIRST_PARAMETER - i)
+    unite(st, param, p)
+  })
+}
+
+## The class of the value of `e`, which is a new one if `e` is not just a local or a part of one.
+fn class_of(base: Int, e: Core, rest: List[Flow], st: Classes) -> (Int, List[Flow], Classes) {
+  e match {
+    Local(n) -> (base + n, rest, st)
+    Part(record, index) -> {
+      (class, rest, st) = class_of(base, record, rest, st)
+      (class, st) = part(st, class, index)
+      (class, rest, st)
+    }
+    _ -> {
+      (class, st) = fresh(st)
+      (class, [Flow(e, class), ..rest], st)
+    }
+  }
+}
+
+## A list that is written out is one class, however long it is.
+fn follow_fields(
+  shape: Shape,
+  args: List[Core],
+  to: Int,
+  rest: List[Flow],
+  st: Classes,
+) -> (List[Flow], Classes) {
+  if to == NONE {
+    (into_none(args, rest), st)
+  } else if List.is_empty(shape.all) {
+    # A literal lowered by IrFill still has one element class, just like Std.Array.from_list.
+    (item, st) = part(st, to, ELEMENT)
+    (List.fold(args, from: rest, f: |r, v| [Flow(v, item), ..r]), st)
+  } else {
+    in_list = shape == cons_shape()
+    List.fold(List.enumerate(args), from: (rest, st), f: |(rest, st), (i, x)| {
+      (class, st) = part(st, to, key_of(shape, i))
+      x match {
+        Make(_, [_, _]) where in_list && i == 1 -> ([Flow(x, to), ..rest], unite(st, to, class))
+        _                                       -> ([Flow(x, class), ..rest], st)
+      }
+    })
+  }
+}
+
+fn follow_cases(
+  base: Int,
+  class: Int,
+  cases: List[Case],
+  to: Int,
+  rest: List[Flow],
+  st: Classes,
+) -> (List[Flow], Classes) {
+  List.fold(cases, from: (rest, st), f: |(rest, st), c| {
+    st = with_pattern(base, class, c.pattern, st)
+    rest = [Flow(c.body, to), ..rest]
+    c.guard match {
+      Some(g) -> ([Flow(g, NONE), ..rest], st)
+      None    -> (rest, st)
+    }
+  })
+}
+
+fn with_pattern(base: Int, class: Int, p: Pat, st: Classes) -> Classes {
+  p match {
+    Bound(n) -> unite(st, base + n, class)
+    Tagged(shape, args) -> List.fold(List.enumerate(args), from: st, f: |st, (i, p)| {
+      p match {
+        Bound(_) -> {
+          (field, st) = part(st, class, key_of(shape, i))
+          with_pattern(base, field, p, st)
+        }
+        Tagged(_, [_, ..]) -> {
+          (field, st) = part(st, class, key_of(shape, i))
+          with_pattern(base, field, p, st)
+        }
+        _ -> st
+      }
+    })
+    _        -> st
+  }
+}
+
+fn follow_prim(
+  base: Int,
+  name: String,
+  args: List[Core],
+  to: Int,
+  rest: List[Flow],
+  st: Classes,
+) -> (List[Flow], Classes) {
+  (name, args) match {
+    ("Std.Array.item_at", [array, index]) -> {
+      (item, rest, st) = elements_of(base, array, [Flow(index, NONE), ..rest], st)
+      (rest, unite(st, to, item))
+    }
+    ("Std.Array.from_list", [list]) -> {
+      (class, rest, st) = class_of(base, list, rest, st)
+      (item, st) = part(st, class, 0)
+      (others, st) = part(st, class, 1)
+      (rest, with_elements(unite(st, class, others), to, item))
+    }
+    ("$ir.array_copy", [array]) -> {
+      (item, rest, st) = elements_of(base, array, rest, st)
+      (rest, with_elements(st, to, item))
+    }
+    ("$ir.array_fill", [value, count]) -> {
+      (item, rest, st) = class_of(base, value, [Flow(count, NONE), ..rest], st)
+      (rest, with_elements(st, to, item))
+    }
+    ("$ir.array_put", [array, index, value]) -> {
+      (item, rest, st) = elements_of(base, array, [Flow(index, NONE), ..rest], st)
+      ([Flow(value, item), ..rest], st)
+    }
+    ("$ir.array_set", [array, index, value]) -> {
+      (class, rest, st) = class_of(base, array, [Flow(index, NONE), ..rest], st)
+      (item, st) = part(st, class, ELEMENT)
+      st = unite(Classes(changed: [class, ..st.changed], ..st), to, class)
+      ([Flow(value, item), ..rest], st)
+    }
+    _ -> if gives_plain_values(name) {
+      (into_none(args, rest), st)
+    } else {
+      panic("internal error: `IrClasses` has to know what #{name} does with its arguments")
+    }
+  }
+}
+
+## True for the operations that neither keep an argument nor give back a part of one. An operation
+## on arrays that is not known here could do that.
+fn gives_plain_values(name: String) -> Bool {
+  is_of_arrays = String.starts_with(name, "Std.Array.") || String.starts_with(name, "$ir.array")
+  !is_of_arrays || name == "Std.Array.size"
+}
+
+fn elements_of(
+  base: Int,
+  array: Core,
+  rest: List[Flow],
+  st: Classes,
+) -> (Int, List[Flow], Classes) {
+  (class, rest, st) = class_of(base, array, rest, st)
+  (item, st) = part(st, class, ELEMENT)
+  (item, rest, st)
+}
+
+fn with_elements(st: Classes, array: Int, item: Int) -> Classes {
+  if array == NONE {
+    st
+  } else {
+    (own, st) = part(st, array, ELEMENT)
+    unite(st, own, item)
+  }
+}
+
+## A field that is read without its constructor is that of every constructor.
+fn with_fields_of_all(st: Classes) -> Classes {
+  loop go(st: st) {
+    same = List.flat_map(Table.keys(st.parts), |class| {
+      if root(st, class) == class { fields_of_all(st, parts_of(st, class)) } else { [] }
+    })
+    if List.is_empty(same) {
+      st
+    } else {
+      go(List.fold(same, from: st, f: |st, (a, b)| unite(st, a, b)))
+    }
+  }
+}
+
+fn fields_of_all(st: Classes, parts: List[(Int, Int)]) -> List[(Int, Int)] {
+  tagged = List.filter(parts, |(key, _)| key >= 0 && index_of(key) != key)
+  List.filter_map(tagged, |(key, class)| {
+    with_key(parts, index_of(key)) match {
+      Some(other) where root(st, other) != root(st, class) -> Some((class, other))
+      _                                                    -> None
+    }
+  })
+}
+
+# ---- What a class can hold ----
+
+## Finds the classes that hold an array that is changed, and those that hold a function.
+fn settled(st: Classes) -> Classes {
+  classes = List.filter(Table.keys(st.parts), |c| root(st, c) == c)
+  holders = List.fold(classes, from: Table.empty(), f: |holders, class| {
+    List.fold(parts_of(st, class), from: holders, f: |holders, (key, c)| {
+      if key >= 0 { with_edge(holders, root(st, c), class) } else { holders }
+    })
+  })
+  arrays = List.map(st.changed, |c| root(st, c))
+  functions = List.filter(classes, |c| Option.is_some(with_key(parts_of(st, c), RESULT)))
+  holding = reached(holders, arrays, Table.empty())
+  Classes(holding:, tracked: reached(holders, functions, holding), ..st)
+}
+
+pub fn with_edge(edges: Table[Int, List[Int]], from: Int, to: Int) -> Table[Int, List[Int]] {
+  Table.set(edges, from, [to, ..Table.at(edges, from) |> Option.or([])])
+}
+
+## All that can be reached from `starts`, and what was reached before.
+pub fn reached(
+  edges: Table[Int, List[Int]],
+  starts: List[Int],
+  before: Table[Int, Bool],
+) -> Table[Int, Bool] {
+  loop go(work: starts, seen: before) {
+    work match {
+      [] -> seen
+      [n, ..rest] -> {
+        if Option.is_some(Table.at(seen, n)) {
+          go(rest, seen)
+        } else {
+          next = Table.at(edges, n) |> Option.or([])
+          go(List.fold(next, from: rest, f: |work, m| [m, ..work]), Table.set(seen, n, True))
+        }
+      }
+    }
+  }
+}
+
+# ---- Tests ----
+
+fn function(name: String, params: List[Int], body: Core) -> CoreFn {
+  CoreFn(name, [], params, body, False, Table.empty())
+}
+
+fn cons(first: Core, rest: Core) -> Core {
+  Make(cons_shape(), [first, rest])
+}
+
+fn change(array: Core) -> Core {
+  Prim("$ir.array_set", [array, Num(0), Num(1)])
+}
+
+fn size(array: Core) -> Core {
+  Prim("Std.Array.size", [array])
+}
+
+fn pair(a: Core, b: Core) -> Core {
+  Make(Shape(0, 2, [(0, 2)]), [a, b])
+}
+
+## The locals of the function `Main.f` with this body and the parameters 0 and 1 that can hold an
+## array that is changed.
+fn holding_in(body: Core, others: List[CoreFn]) -> List[Int] {
+  f = function("Main.f", [0, 1], body)
+  st = of_program([f, ..others])
+  base = home(st, "Main.f").base
+  List.filter(List.range(0, Core.highest_id(body, 1) + 1), |n| holds(st, base + n))
+}
+
+@test
+fn a_class_goes_through_locals_constructors_and_parts() {
+  # The array 0 goes into the pair 2, and comes out of it as 3.
+  body = Let(2, pair(Local(0), Local(1)), Let(3, Part(Local(2), 0), change(Local(3))))
+  assert holding_in(body, []) == [0, 2, 3]
+  other = Let(2, pair(Local(0), Local(1)), Let(3, Part(Local(2), 1), change(Local(0))))
+  assert holding_in(other, []) == [0, 2]
+  assert holding_in(Let(2, Local(0), Local(1)), []) == []
+}
+
+@test
+fn what_is_in_an_array_does_not_count() {
+  item = |a| Prim("Std.Array.item_at", [Local(a), Num(0)])
+  # 0 is an array of arrays, and only the arrays in it are changed.
+  assert holding_in(Let(2, item(0), change(Local(2))), []) == [2]
+  copy = Let(2, Prim("$ir.array_copy", [Local(0)]), Let(3, item(2), change(Local(3))))
+  assert holding_in(Let(4, copy, Let(5, item(0), Local(5))), []) == [3, 4, 5]
+  list = Let(2, Prim("Std.Array.from_list", [cons(Num(1), cons(Local(1), Num(0)))]), item(2))
+  assert holding_in(Let(3, list, change(Local(3))), []) == [1, 3]
+  literal = Let(2, Make(Shape(0, 2, []), [Local(0), Local(1)]), item(2))
+  assert holding_in(Let(3, literal, change(Local(3))), []) == [0, 1, 3]
+}
+
+@test
+fn a_class_goes_in_and_out_of_functions() {
+  call = |name, args| CallFn(name, [], args, False)
+  same = function("Main.same", [0], Local(0))
+  changes = function("Main.changes", [5], change(Local(5)))
+  through = Let(2, call("Main.same", [Local(1)]), call("Main.changes", [Local(2)]))
+  assert holding_in(through, [same, changes]) == [1, 2]
+  # The function is in a local, and in a list.
+  value = FnValue("Main.changes", [])
+  assert holding_in(Let(2, value, Apply(Local(2), [Local(0)], False)), [changes]) == [0]
+  first = Part(cons(value, Num(0)), 0)
+  assert holding_in(Let(2, first, Apply(Local(2), [Local(0)], False)), [changes]) == [0]
+  inside = Closure(2, [3], change(Local(3)), False)
+  assert holding_in(Let(4, inside, Apply(Local(4), [Local(1)], False)), []) == [1, 3]
+}
+
+@test
+fn the_value_of_a_call_that_never_comes_back_is_nowhere() {
+  stop = function("Main.stop", [0], Prim("Prelude.exit", [Local(0)]))
+  stops = CallFn("Main.stops", [], [Num(1)], False)
+  # This one stops in all of its ways.
+  after = Seq(CallFn("Main.stop", [], [Local(0)], False), Local(0))
+  either = function("Main.stops", [0], Branch(Local(0), after, Raise(Local(0))))
+  # The arrays 0 and 1 have nothing to do with each other.
+  body = Let(
+    2,
+    Branch(Num(1), Local(0), stops),
+    Let(3, Branch(Num(1), Local(1), stops), change(Local(2))),
+  )
+  assert holding_in(body, [stop, either]) == [0, 2]
+  # One that can come back gives what it says.
+  same = function("Main.stops", [0], Branch(Local(0), Local(0), after))
+  assert holding_in(body, [stop, same]) == [0, 1, 2, 3]
+}
+
+@test
+fn a_function_is_tracked_wherever_it_is() {
+  body = Let(2, pair(Closure(3, [], Num(1), False), Local(0)), Local(1))
+  st = of_program([function("Main.f", [0, 1], body)])
+  base = home(st, "Main.f").base
+  assert List.filter(List.range(0, 4), |n| is_tracked(st, base + n)) == [2, 3]
+  assert !holds(st, base + 2)
+}
+
+@test
+fn fields_of_different_constructors_are_apart() {
+  # A `Row` has an array, and a `Count` has a number at the same place.
+  all = [(0, 1), (1, 1), (2, 0)]
+  (row, count) = (Shape(0, 1, all), Shape(1, 1, all))
+  either = Branch(Num(1), Make(row, [Local(0)]), Make(count, [Local(1)]))
+  cases = [
+    Case(Tagged(row, [Bound(3)]), None, size(change(Local(3)))),
+    Case(Tagged(count, [Bound(4)]), None, Local(4)),
+  ]
+  assert holding_in(Let(2, either, Select(2, cases)), []) == [0, 2, 3]
+  # Nothing says here which of them it is.
+  assert holding_in(Let(2, either, change(Part(Local(2), 0))), []) == [0, 1, 2]
+  # The only constructor with fields needs no tag.
+  assert key_of(Shape(1, 2, [(0, 0), (1, 2)]), 1) == 1 && key_of(count, 1) != 1
+  assert index_of(key_of(count, 7)) == 7 && index_of(7) == 7
+}
+
+@test
+fn fields_of_different_errors_are_apart() {
+  (full, missing) = (Shape(4, 1, [(4, 1)]), Shape(5, 1, [(5, 1)]))
+  body = Rescue(
+    Branch(Num(1), Raise(Make(full, [Local(0)])), Raise(Make(missing, [Local(1)]))),
+    4,
+    [
+      Case(Tagged(full, [Bound(2)]), None, size(change(Local(2)))),
+      Case(Tagged(missing, [Bound(3)]), None, Local(3)),
+    ],
+  )
+  assert holding_in(body, []) == [0, 2, 4]
+}
+
+@test
+fn a_class_goes_through_loops_and_errors() {
+  turns = Repeat(
+    9,
+    [(2, Local(0)), (3, Num(0))],
+    Branch(Local(3), change(Local(2)), Again(9, [Local(1), Local(3)])),
+  )
+  assert holding_in(turns, []) == [0, 1, 2]
+  caught = Tagged(Shape(4, 1, [(4, 1)]), [Bound(5)])
+  body = Rescue(
+    Raise(Make(Shape(4, 1, [(4, 1)]), [Local(1)])),
+    4,
+    [Case(caught, None, change(Local(5)))],
+  )
+  assert holding_in(body, []) == [1, 4, 5]
+}
+
+@test
+fn a_long_list_is_one_class() {
+  list = List.fold(List.range(0, 1000), from: Num(0), f: |list, _| cons(Local(0), list))
+  body = Let(
+    2,
+    list,
+    Select(2, [Case(Tagged(cons_shape(), [Bound(3), Bound(4)]), None, change(Local(3)))]),
+  )
+  assert holding_in(body, []) == [0, 2, 3, 4]
+  f = function("Main.f", [0, 1], body)
+  st = of_program([f])
+  # Eight numbers for the locals and the result, and a few for the parts.
+  assert st.next < 20
+}

@@ -1,0 +1,449 @@
+# Layers of picture networks for inference: convolution as a matrix product (im2col), with the
+# minimal multiplications of Winograd (Lavin and Gray, 2016) and transposed, batch normalization
+# folded into the weights, group normalization (Wu and He, 2018) and bilinear enlargement.
+#
+# A picture is planes of `h` rows of `w` numbers, one plane after the other. The weights of a
+# convolution are `outputs` by `inputs` by `kernel` by `kernel`.
+
+import Common.Flat
+import Common.Rng
+import Math
+import Std.Array
+import Std.Array.{Array}
+
+## A convolution of pictures of `h` by `w` with zeros around them.
+pub type Conv(h: Int, w: Int, inputs: Int, outputs: Int, kernel: Int, stride: Int, pad: Int)
+
+pub fn out_h(c: Conv) -> Int {
+  (c.h + 2 * c.pad - c.kernel) / c.stride + 1
+}
+
+pub fn out_w(c: Conv) -> Int {
+  (c.w + 2 * c.pad - c.kernel) / c.stride + 1
+}
+
+## The convolution straight from its definition.
+pub fn conv_slowly(
+  c: Conv,
+  x: Array[Float],
+  weights: Array[Float],
+  shift: Array[Float],
+) -> Array[Float] {
+  (oh, ow, k) = (out_h(c), out_w(c), c.kernel)
+  Flat.tabulate(c.outputs * oh * ow, |e| {
+    (o, y, u) = (e / (oh * ow), e / ow % oh, e % ow)
+    loop go(j: 0, sum: Flat.at(shift, o)) {
+      if j == c.inputs * k * k {
+        sum
+      } else {
+        (iy, ix) = (y * c.stride + j / k % k - c.pad, u * c.stride + j % k - c.pad)
+        if iy < 0 || iy >= c.h || ix < 0 || ix >= c.w {
+          go(j + 1, sum)
+        } else {
+          pixel = Flat.at(x, (j / (k * k) * c.h + iy) * c.w + ix)
+          go(j + 1, sum + pixel * Flat.at(weights, o * c.inputs * k * k + j))
+        }
+      }
+    }
+  })
+}
+
+## The matrix in whose column `p` is everything that output pixel `p` sees: a row for each weight of
+## one output.
+pub fn im2col(c: Conv, x: Array[Float]) -> Array[Float] {
+  (oh, ow, k) = (out_h(c), out_w(c), c.kernel)
+  loop go(row: 0, y: 0, u: 0, out: Array.repeat(0.0, c.inputs * k * k * oh * ow)) {
+    if row == c.inputs * k * k {
+      out
+    } else if y == oh {
+      go(row + 1, 0, 0, out)
+    } else if u == ow {
+      go(row, y + 1, 0, out)
+    } else {
+      (iy, ix) = (y * c.stride + row / k % k - c.pad, u * c.stride + row % k - c.pad)
+      if iy < 0 || iy >= c.h || ix < 0 || ix >= c.w {
+        go(row, y, u + 1, out)
+      } else {
+        pixel = Flat.at(x, (row / (k * k) * c.h + iy) * c.w + ix)
+        go(row, y, u + 1, Array.set(out, (row * oh + y) * ow + u, pixel))
+      }
+    }
+  }
+}
+
+## Adds the product of `a` (`rows` by `inner`, from the place `a_at`) and `b` (`inner` by `cols`,
+## from `b_at`) to the numbers of `out` from `out_at`.
+type Product(rows: Int, inner: Int, cols: Int, a_at: Int, b_at: Int, out_at: Int)
+
+## Four rows of `b` go into a row of the result at a time.
+fn add_product(out: Array[Float], a: Array[Float], b: Array[Float], p: Product) -> Array[Float] {
+  Product(rows:, inner:, cols:, a_at:, b_at:, out_at:) = p
+  loop go(i: 0, k: 0, out: out) {
+    if i == rows {
+      out
+    } else if k >= inner {
+      go(i + 1, 0, out)
+    } else {
+      at = a_at + i * inner + k
+      (to, row) = (out_at + i * cols, b_at + k * cols)
+      if k + 4 <= inner {
+        (a0, a1) = (Flat.at(a, at), Flat.at(a, at + 1))
+        (a2, a3) = (Flat.at(a, at + 2), Flat.at(a, at + 3))
+        go(
+          i,
+          k + 4,
+          loop add(j: 0, out: out) {
+            if j == cols {
+              out
+            } else {
+              q = row + j
+              sum = Flat.at(out, to + j) + a0 * Flat.at(b, q) + a1 * Flat.at(b, q + cols)
+              sum = sum + a2 * Flat.at(b, q + 2 * cols) + a3 * Flat.at(b, q + 3 * cols)
+              add(j + 1, Array.set(out, to + j, sum))
+            }
+          },
+        )
+      } else {
+        a0 = Flat.at(a, at)
+        go(
+          i,
+          k + 1,
+          loop add(j: 0, out: out) {
+            if j == cols {
+              out
+            } else {
+              add(j + 1, Array.set(out, to + j, Flat.at(out, to + j) + a0 * Flat.at(b, row + j)))
+            }
+          },
+        )
+      }
+    }
+  }
+}
+
+## The convolution as the product of the weights and the matrix of `im2col`.
+pub fn conv(c: Conv, x: Array[Float], weights: Array[Float], shift: Array[Float]) -> Array[Float] {
+  pixels = out_h(c) * out_w(c)
+  inner = c.inputs * c.kernel * c.kernel
+  columns = if c.kernel == 1 && c.stride == 1 && c.pad == 0 { x } else { im2col(c, x) }
+  out = shifts(shift, pixels)
+  add_product(out, weights, columns, Product(c.outputs, inner, pixels, 0, 0, 0))
+}
+
+## `n` times each number.
+fn shifts(shift: Array[Float], n: Int) -> Array[Float] {
+  size = Array.size(shift) * n
+  loop go(i: 0, out: Array.repeat(0.0, size)) {
+    if i == size { out } else { go(i + 1, Array.set(out, i, Flat.at(shift, i / n))) }
+  }
+}
+
+## The transposed convolution: from pictures with the shape of the output of `c` to ones with the
+## shape of its input. Every number of `x` puts a multiple of the kernel into the result.
+pub fn conv_transposed(
+  c: Conv,
+  x: Array[Float],
+  weights: Array[Float],
+  shift: Array[Float],
+) -> Array[Float] {
+  (oh, ow, k) = (out_h(c), out_w(c), c.kernel)
+  (pixels, inner) = (oh * ow, c.inputs * k * k)
+  turned = Flat.tabulate(inner * c.outputs, |e| {
+    Flat.at(weights, e % c.outputs * inner + e / c.outputs)
+  })
+  columns = add_product(
+    Array.repeat(0.0, inner * pixels),
+    turned,
+    x,
+    Product(inner, c.outputs, pixels, 0, 0, 0),
+  )
+  # The way back of `im2col`, which adds where columns meet.
+  loop go(row: 0, y: 0, u: 0, out: shifts(shift, c.h * c.w)) {
+    if row == inner {
+      out
+    } else if y == oh {
+      go(row + 1, 0, 0, out)
+    } else if u == ow {
+      go(row, y + 1, 0, out)
+    } else {
+      (iy, ix) = (y * c.stride + row / k % k - c.pad, u * c.stride + row % k - c.pad)
+      if iy < 0 || iy >= c.h || ix < 0 || ix >= c.w {
+        go(row, y, u + 1, out)
+      } else {
+        p = (row / (k * k) * c.h + iy) * c.w + ix
+        add = Flat.at(columns, (row * oh + y) * ow + u)
+        go(row, y, u + 1, Array.set(out, p, Flat.at(out, p) + add))
+      }
+    }
+  }
+}
+
+## The weights of a 3 by 3 convolution brought to the 16 places of Winograd's products: a matrix
+## `outputs` by `inputs` for each place. For one row `(a, b, c)` the transform is
+## `(a, (a + b + c) / 2, (a - b + c) / 2, c)`.
+pub fn winograd_weights(outputs: Int, inputs: Int, weights: Array[Float]) -> Array[Float] {
+  part = |r: Int, a: Float, b: Float, c: Float| {
+    if r == 0 {
+      a
+    } else if r == 1 {
+      0.5 * (a + b + c)
+    } else if r == 2 {
+      0.5 * (a - b + c)
+    } else {
+      c
+    }
+  }
+  n = outputs * inputs
+  Flat.tabulate(16 * n, |e| {
+    (r, s, at) = (e / n / 4, e / n % 4, e % n * 9)
+    row = |i: Int| {
+      part(
+        s,
+        Flat.at(weights, at + 3 * i),
+        Flat.at(weights, at + 3 * i + 1),
+        Flat.at(weights, at + 3 * i + 2),
+      )
+    }
+    part(r, row(0), row(1), row(2))
+  })
+}
+
+## The numbers `a` to `d` of a row of a tile become `(a - c, b + c, c - b, b - d)`.
+fn spread_row(t: Array[Float], at: Int, step: Int) -> Array[Float] {
+  (a, b) = (Flat.at(t, at), Flat.at(t, at + step))
+  (c, d) = (Flat.at(t, at + 2 * step), Flat.at(t, at + 3 * step))
+  t = Array.set(t, at, a - c)
+  t = Array.set(t, at + step, b + c)
+  t = Array.set(t, at + 2 * step, c - b)
+  Array.set(t, at + 3 * step, b - d)
+}
+
+fn four(t: Array[Float], step: Int, next: Int) -> Array[Float] {
+  t = spread_row(spread_row(t, 0, step), next, step)
+  spread_row(spread_row(t, 2 * next, step), 3 * next, step)
+}
+
+## A 3 by 3 convolution with stride 1 by Winograd's F(2 x 2, 3 x 3): 2 by 2 pixels at a time from 4
+## by 4 ones with 16 products instead of 36. `weights` are those of `winograd_weights`.
+pub fn conv_winograd(
+  c: Conv,
+  x: Array[Float],
+  weights: Array[Float],
+  shift: Array[Float],
+) -> Array[Float] {
+  if c.kernel != 3 || c.stride != 1 { panic("a kernel of #{c.kernel} by steps of #{c.stride}") }
+  (oh, ow) = (out_h(c), out_w(c))
+  (down, across) = ((oh + 1) / 2, (ow + 1) / 2)
+  tiles = down * across
+  spread = loop go(
+    i: 0,
+    n: 0,
+    tile: Array.repeat(0.0, 16),
+    out: Array.repeat(0.0, 16 * c.inputs * tiles),
+  ) {
+    if i == c.inputs {
+      out
+    } else if n == tiles {
+      go(i + 1, 0, tile, out)
+    } else {
+      (y, u) = (n / across * 2 - c.pad, n % across * 2 - c.pad)
+      tile = loop take(e: 0, tile: tile) {
+        if e == 16 {
+          tile
+        } else {
+          (iy, ix) = (y + e / 4, u + e % 4)
+          inside = iy >= 0 && iy < c.h && ix >= 0 && ix < c.w
+          take(
+            e + 1,
+            Array.set(tile, e, if inside { Flat.at(x, (i * c.h + iy) * c.w + ix) } else { 0.0 }),
+          )
+        }
+      }
+      tile = four(four(tile, 1, 4), 4, 1)
+      out = loop put(e: 0, out: out) {
+        if e == 16 {
+          out
+        } else {
+          put(e + 1, Array.set(out, (e * c.inputs + i) * tiles + n, Flat.at(tile, e)))
+        }
+      }
+      go(i, n + 1, tile, out)
+    }
+  }
+  products = loop go(e: 0, out: Array.repeat(0.0, 16 * c.outputs * tiles)) {
+    if e == 16 {
+      out
+    } else {
+      p = Product(
+        rows: c.outputs,
+        inner: c.inputs,
+        cols: tiles,
+        a_at: e * c.outputs * c.inputs,
+        b_at: e * c.inputs * tiles,
+        out_at: e * c.outputs * tiles,
+      )
+      go(e + 1, add_product(out, weights, spread, p))
+    }
+  }
+  loop go(o: 0, n: 0, out: Array.repeat(0.0, c.outputs * oh * ow)) {
+    if o == c.outputs {
+      out
+    } else if n == tiles {
+      go(o + 1, 0, out)
+    } else {
+      at = |e: Int| Flat.at(products, (e * c.outputs + o) * tiles + n)
+      # `(a, b, c, d)` becomes `(a + b + c, b - c - d)`, first the columns and then the rows.
+      (a0, b0) = (at(0) + at(4) + at(8), at(4) - at(8) - at(12))
+      (a1, b1) = (at(1) + at(5) + at(9), at(5) - at(9) - at(13))
+      (a2, b2) = (at(2) + at(6) + at(10), at(6) - at(10) - at(14))
+      (a3, b3) = (at(3) + at(7) + at(11), at(7) - at(11) - at(15))
+      s = Flat.at(shift, o)
+      (y, u) = (n / across * 2, n % across * 2)
+      p = (o * oh + y) * ow + u
+      out = Array.set(out, p, a0 + a1 + a2 + s)
+      out = if u + 1 < ow { Array.set(out, p + 1, a1 - a2 - a3 + s) } else { out }
+      out = if y + 1 < oh { Array.set(out, p + ow, b0 + b1 + b2 + s) } else { out }
+      go(
+        o,
+        n + 1,
+        if u + 1 < ow && y + 1 < oh { Array.set(out, p + ow + 1, b1 - b2 - b3 + s) } else { out },
+      )
+    }
+  }
+}
+
+## What a batch normalization (Ioffe and Szegedy, 2015) has learned for each plane.
+pub type Norm(gain: Array[Float], shift: Array[Float], mean: Array[Float], variance: Array[Float])
+
+const EPSILON: Float = 1.0e-5
+
+pub fn batch_norm(n: Norm, x: Array[Float]) -> Array[Float] {
+  size = Array.size(x) / Array.size(n.gain)
+  Flat.tabulate(Array.size(x), |e| {
+    c = e / size
+    z = (Flat.at(x, e) - Flat.at(n.mean, c)) / Math.sqrt(Flat.at(n.variance, c) + EPSILON)
+    z * Flat.at(n.gain, c) + Flat.at(n.shift, c)
+  })
+}
+
+## The weights and shifts of a convolution that does the normalization after it as well.
+pub fn folded(n: Norm, weights: Array[Float], shift: Array[Float]) -> (Array[Float], Array[Float]) {
+  outputs = Array.size(shift)
+  size = Array.size(weights) / outputs
+  scale = Flat.tabulate(
+    outputs,
+    |o| Flat.at(n.gain, o) / Math.sqrt(Flat.at(n.variance, o) + EPSILON),
+  )
+  (
+    Flat.tabulate(Array.size(weights), |e| Flat.at(weights, e) * Flat.at(scale, e / size)),
+    Flat.tabulate(outputs, |o| {
+      (Flat.at(shift, o) - Flat.at(n.mean, o)) * Flat.at(scale, o) + Flat.at(n.shift, o)
+    }),
+  )
+}
+
+pub fn relu(x: Array[Float]) -> Array[Float] {
+  n = Array.size(x)
+  loop go(i: 0, x: x) {
+    if i == n { x } else { go(i + 1, Array.set(x, i, Float.max(0.0, Flat.at(x, i)))) }
+  }
+}
+
+pub fn plus(x: Array[Float], y: Array[Float]) -> Array[Float] {
+  n = Array.size(x)
+  loop go(i: 0, x: x) {
+    if i == n { x } else { go(i + 1, Array.set(x, i, Flat.at(x, i) + Flat.at(y, i))) }
+  }
+}
+
+## Group normalization: the planes are split into `groups`, and each group gets the mean 0 and the
+## deviation 1. Every plane has a gain and a shift.
+pub fn group_norm(
+  groups: Int,
+  x: Array[Float],
+  gain: Array[Float],
+  shift: Array[Float],
+) -> Array[Float] {
+  planes = Array.size(gain)
+  (pixels, size) = (Array.size(x) / planes, Array.size(x) / groups)
+  loop go(g: 0, x: x) {
+    if g == groups {
+      x
+    } else {
+      (from, to) = (g * size, (g + 1) * size)
+      mean = loop add(i: from, sum: 0.0) {
+        if i == to { sum / Float.from_int(size) } else { add(i + 1, sum + Flat.at(x, i)) }
+      }
+      variance = loop add(i: from, sum: 0.0) {
+        if i == to {
+          sum / Float.from_int(size)
+        } else {
+          d = Flat.at(x, i) - mean
+          add(i + 1, sum + d * d)
+        }
+      }
+      scale = 1.0 / Math.sqrt(variance + EPSILON)
+      go(
+        g + 1,
+        loop put(i: from, x: x) {
+          if i == to {
+            x
+          } else {
+            c = i / pixels
+            y = (Flat.at(x, i) - mean) * scale * Flat.at(gain, c) + Flat.at(shift, c)
+            put(i + 1, Array.set(x, i, y))
+          }
+        },
+      )
+    }
+  }
+}
+
+## For each of `size` places of a line that is made out of `from` numbers: the first of the two
+## numbers that it lies between, the second one, and how far it is on the way. The middles of the
+## pixels stay where they are, and the ends are held.
+pub fn between(from: Int, size: Int) -> (Array[Int], Array[Int], Array[Float]) {
+  place = |i: Int| {
+    x = (Float.from_int(i) + 0.5) * Float.from_int(from) / Float.from_int(size) - 0.5
+    Float.min(Float.max(x, 0.0), Float.from_int(from - 1))
+  }
+  (
+    Flat.tabulate(size, |i| Float.floor(place(i))),
+    Flat.tabulate(size, |i| Int.min(Float.floor(place(i)) + 1, from - 1)),
+    Flat.tabulate(size, |i| place(i) - Float.from_int(Float.floor(place(i)))),
+  )
+}
+
+## Planes of `h` by `w` brought to `oh` by `ow` by bilinear interpolation.
+pub fn enlarged(x: Array[Float], h: Int, w: Int, oh: Int, ow: Int) -> Array[Float] {
+  planes = Array.size(x) / (h * w)
+  (top, bottom, down) = between(h, oh)
+  (left, right, across) = between(w, ow)
+  loop go(c: 0, y: 0, u: 0, out: Array.repeat(0.0, planes * oh * ow)) {
+    if c == planes {
+      out
+    } else if y == oh {
+      go(c + 1, 0, 0, out)
+    } else if u == ow {
+      go(c, y + 1, 0, out)
+    } else {
+      (a, b) = ((c * h + Flat.at(top, y)) * w, (c * h + Flat.at(bottom, y)) * w)
+      (l, r, t) = (Flat.at(left, u), Flat.at(right, u), Flat.at(across, u))
+      above = Flat.at(x, a + l) + t * (Flat.at(x, a + r) - Flat.at(x, a + l))
+      below = Flat.at(x, b + l) + t * (Flat.at(x, b + r) - Flat.at(x, b + l))
+      z = above + Flat.at(down, y) * (below - above)
+      go(c, y, u + 1, Array.set(out, (c * oh + y) * ow + u, z))
+    }
+  }
+}
+
+pub fn random(n: Int, seed: Int) -> Array[Float] {
+  loop go(i: 0, s: Rng.seed(seed), x: Array.repeat(0.0, n)) {
+    if i == n {
+      x
+    } else {
+      s = Rng.step(s)
+      go(i + 1, s, Array.set(x, i, Rng.between(s, -1.0, 1.0)))
+    }
+  }
+}

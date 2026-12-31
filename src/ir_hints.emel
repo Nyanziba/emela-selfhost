@@ -1,0 +1,500 @@
+# Finds loops that copy all that they have made so far in every turn, which takes time that grows
+# with the square of the number of turns. `--opt-remarks` writes what can be done.
+#
+# A loop here is a `loop`, a callback of a `fold` of the library, or a function that calls itself.
+# Each has locals that it gives a new value for the next turn, and a hint is about a call that takes
+# such a local, or a part of it, and whose result goes into the next value of the same local.
+
+import Core
+import Core.{
+  Again,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Core,
+  CoreFn,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Part,
+  Pat,
+  Program,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  Shape,
+  Str,
+  Tagged,
+}
+import Holders
+import IrMeta
+import IrMeta.{ApiHint, CopyInserted, OptRemark, RemarkKind}
+import Scope
+import Table.{Table}
+
+## The hints about the functions and consts of `program` that are not from the library.
+pub fn hints(program: Program) -> List[OptRemark] {
+  all = List.append(Table.values(program.functions), Table.values(program.consts))
+  is_copy = |f: CoreFn| Holders.original(f.name) != f.name
+  List.flat_map(all, |f| if Scope.is_library(f.name) || is_copy(f) { [] } else { hints_of(f) })
+}
+
+fn hints_of(f: CoreFn) -> List[OptRemark] {
+  loops = loops_of(f)
+  if List.is_empty(loops) {
+    []
+  } else {
+    origins = origins_of(f.body)
+    copies = List.fold(loops, from: [], f: |acc, l| {
+      View(l.turn, l.carried, origins) |> copies_in(l.next) |> Option.or([]) |> joined(acc)
+    })
+    List.fold(copies, from: [], f: |acc, callee| {
+      (kind, reason_code, suggestion) = advice(callee)
+      r = OptRemark(kind:, pass: "IrHints", fn_symbol: f.name, callee:, reason_code:, suggestion:, loop_budget: None)
+      IrMeta.with_remark(acc, r)
+    })
+  }
+}
+
+# ---- Loops ----
+
+## A local that a loop carries from one turn to the next. `turn` is what runs in a turn, and `next`
+## is one of the values that the local gets for the next one.
+type Carried(turn: Core, carried: Int, next: Core)
+
+fn loops_of(f: CoreFn) -> List[Carried] {
+  rev = Core.fold_all(f.body, from: [], f: |acc, x| {
+    x match {
+      Repeat(label, inits, body) -> {
+        Core.fold_all(body, from: acc, f: |acc, y| {
+          y match {
+            Again(l, args) where l == label -> with_values(
+              acc,
+              body,
+              List.map(inits, |(n, _)| n),
+              args,
+            )
+            _ -> acc
+          }
+        })
+      }
+      CallFn(name, _, [_, _, Closure(_, [n, ..], body, _)], _) -> {
+        if Scope.is_library(name) && String.ends_with(name, ".fold") {
+          [Carried(body, n, body), ..acc]
+        } else {
+          acc
+        }
+      }
+      CallFn(name, _, args, _) where name == f.name -> with_values(acc, f.body, f.params, args)
+      _                                             -> acc
+    }
+  })
+  List.reverse(rev)
+}
+
+fn with_values(acc: List[Carried], turn: Core, ns: List[Int], values: List[Core]) -> List[Carried] {
+  List.fold(List.zip(ns, values), from: acc, f: |acc, (n, value)| [Carried(turn, n, value), ..acc])
+}
+
+# ---- Where values come from ----
+
+## A local, and which part of its value, by the numbers of the fields from the outside in.
+type Place(root: Int, path: List[Int])
+
+enum Origin {
+  ## The value of an expression.
+  ValueOf(Core)
+  ## What a pattern takes out of another local.
+  TakenFrom(Place)
+}
+
+fn origins_of(e: Core) -> Table[Int, Origin] {
+  Core.fold_all(e, from: Table.empty(), f: |t, x| {
+    x match {
+      Let(n, bound, _)  -> Table.set(t, n, ValueOf(bound))
+      Select(id, cases) -> List.fold(cases, from: t, f: |t, c| taken(t, c.pattern, id, []))
+      _                 -> t
+    }
+  })
+}
+
+## `rev` is the path to `p`, with the innermost field first.
+fn taken(t: Table[Int, Origin], p: Pat, id: Int, rev: List[Int]) -> Table[Int, Origin] {
+  p match {
+    Bound(n) -> Table.set(t, n, TakenFrom(Place(id, List.reverse(rev))))
+    Tagged(_, ps) -> {
+      List.fold(List.enumerate(ps), from: t, f: |t, (i, p)| taken(t, p, id, [i, ..rev]))
+    }
+    _        -> t
+  }
+}
+
+## The place that `e` is another name for.
+fn place_of(origins: Table[Int, Origin], e: Core) -> Option[Place] {
+  e match {
+    Local(n) -> Table.at(origins, n) match {
+      Some(ValueOf(bound))             -> Some(place_of(origins, bound) |> Option.or(Place(n, [])))
+      Some(TakenFrom(Place(id, path))) -> within(place_of(origins, Local(id)), path)
+      None                             -> Some(Place(n, []))
+    }
+    Part(record, i) -> within(place_of(origins, record), [i])
+    _               -> None
+  }
+}
+
+fn within(p: Option[Place], path: List[Int]) -> Option[Place] {
+  Option.map(p, |p| Place(p.root, List.append(p.path, path)))
+}
+
+## True if one of the two is the other or a part of it.
+fn overlap(a: Place, b: Place) -> Bool {
+  a.root == b.root && List.all(List.zip(a.path, b.path), |(i, j)| i == j)
+}
+
+# ---- Copies ----
+
+type View(turn: Core, carried: Int, origins: Table[Int, Origin])
+
+## The functions that copy what comes from the carried local on the way to the value of `e`. None if
+## nothing in it comes from there.
+fn copies_in(v: View, e: Core) -> Option[List[String]] {
+  (found, _) = search(v, e, [], Table.empty())
+  found
+}
+
+## The same for the part of the value of `e` that `path` tells. `seen` has what is known of whole
+## locals.
+fn search(
+  v: View,
+  e: Core,
+  path: List[Int],
+  seen: Table[Int, Option[List[String]]],
+) -> (Option[List[String]], Table[Int, Option[List[String]]]) {
+  e match {
+    Local(n) -> Table.at(v.origins, n) match {
+      None where n == v.carried          -> (Some([]), seen)
+      None                               -> (None, seen)
+      Some(TakenFrom(Place(id, inside))) -> search(v, Local(id), List.append(inside, path), seen)
+      Some(ValueOf(bound)) -> Table.at(seen, n) match {
+        Some(found) -> (found, seen)
+        None -> {
+          (found, seen) = search(v, bound, path, seen)
+          (found, if path == [] { Table.set(seen, n, found) } else { seen })
+        }
+      }
+    }
+    Part(record, i)        -> search(v, record, [i, ..path], seen)
+    Let(_, _, body)        -> search(v, body, path, seen)
+    Seq(_, after)          -> search(v, after, path, seen)
+    Branch(_, yes, no)     -> search_all(v, [yes, no], path, seen)
+    Select(_, cases)       -> search_all(v, List.map(cases, |c| c.body), path, seen)
+    Rescue(body, _, cases) -> search_all(v, [body, ..List.map(cases, |c| c.body)], path, seen)
+    RescueDefect(body, _, on_defect) -> search_all(v, [body, on_defect], path, seen)
+    Make(_, args) -> path match {
+      [i, ..inside] -> List.get(args, i) match {
+        Some(field) -> search(v, field, inside, seen)
+        None        -> (None, seen)
+      }
+      [] -> search_all(v, args, [], seen)
+    }
+    _ -> copied_by(e) match {
+      Some((callee, sources)) -> {
+        (found, seen) = search_all(v, sources, [], seen)
+        (
+          Option.map(found, |fs| if makes_copy(v, e, callee) { joined([callee], fs) } else { fs }),
+          seen,
+        )
+      }
+      None -> (None, seen)
+    }
+  }
+}
+
+fn search_all(
+  v: View,
+  es: List[Core],
+  path: List[Int],
+  seen: Table[Int, Option[List[String]]],
+) -> (Option[List[String]], Table[Int, Option[List[String]]]) {
+  List.fold(es, from: (None, seen), f: |(all, seen), e| {
+    (found, seen) = search(v, e, path, seen)
+    found match {
+      Some(fs) -> (Some(joined(fs, Option.or(all, []))), seen)
+      None     -> (all, seen)
+    }
+  })
+}
+
+## `more` after `names`, without those that are there.
+fn joined(more: List[String], names: List[String]) -> List[String] {
+  List.append(names, List.filter(more, |m| !List.any(names, |n| n == m)))
+}
+
+## The function that `e` calls and the arguments that it copies as a whole.
+fn copied_by(e: Core) -> Option[(String, List[Core])] {
+  e match {
+    CallFn(name, _, [first, ..rest], _) -> {
+      name = Holders.original(name)
+      name match {
+        "Std.Array.set"    -> Some((name, [first]))
+        "List.append"      -> Some((name, [first]))
+        "Std.Array.append" -> Some((name, [first, ..rest]))
+        "Std.Bytes.append" -> Some((name, [first, ..rest]))
+        "String.append"    -> Some((name, [first, ..rest]))
+        _                  -> None
+      }
+    }
+    Join(parts) -> Some(("String.append", parts))
+    _           -> None
+  }
+}
+
+## `Array.set` can write into an array that nothing else uses any more.
+fn makes_copy(v: View, call: Core, callee: String) -> Bool {
+  call match {
+    CallFn(_, _, [array, ..], _) where callee == "Std.Array.set" -> place_of(v.origins, array) match {
+      Some(p) -> is_used_again(v.origins, v.turn, call, p) |> Option.or(False)
+      None    -> False
+    }
+    _ -> callee != "Std.Array.set"
+  }
+}
+
+# ---- Uses ----
+
+## Whether something has or takes the value of `p` after `call`, in the part `e` of the turn. None if
+## the call is not in `e`.
+fn is_used_again(o: Table[Int, Origin], e: Core, call: Core, p: Place) -> Option[Bool] {
+  if e == call {
+    Some(False)
+  } else {
+    in_any = |es| {
+      List.fold(es, from: None, f: |found, x| {
+        if Option.is_some(found) { found } else { is_used_again(o, x, call, p) }
+      })
+    }
+    e match {
+      # The value of a condition does not go into the next turn.
+      Branch(_, yes, no)  -> in_any([yes, no])
+      Select(_, cases)    -> in_any(List.map(cases, |c| c.body))
+      Closure(_, _, _, _) -> None
+      Let(_, bound, body) -> is_used_again(o, bound, call, p) match {
+        Some(again) -> Some(again || uses(o, body, p))
+        None -> {
+          # Another name for the array is not another user.
+          is_kept = Option.is_none(place_of(o, bound)) && has(o, bound, p)
+          is_used_again(o, body, call, p) |> Option.map(|again| again || is_kept)
+        }
+      }
+      Seq(first, after) -> is_used_again(o, first, call, p) match {
+        Some(again) -> Some(again || uses(o, after, p))
+        None        -> is_used_again(o, after, call, p)
+      }
+      _ -> {
+        parts = List.reverse(Core.fold_parts(e, from: [], f: |acc, x| [x, ..acc]))
+        # The values of the arguments before are kept until the last one is there.
+        (found, _) = List.fold(parts, from: (None, False), f: |(found, is_kept), x| {
+          found match {
+            Some(again) -> (Some(again || uses(o, x, p)), is_kept)
+            None -> {
+              inside = is_used_again(o, x, call, p) |> Option.map(|again| again || is_kept)
+              (inside, is_kept || has(o, x, p))
+            }
+          }
+        })
+        found
+      }
+    }
+  }
+}
+
+## Whether `e` takes the value of `p`, or of a part of it.
+fn uses(o: Table[Int, Origin], e: Core, p: Place) -> Bool {
+  loop go(work: [e]) {
+    work match {
+      [] -> False
+      [x, ..rest] -> place_of(o, x) match {
+        Some(q) -> if overlap(p, q) { True } else { go(rest) }
+        None -> x match {
+          Let(_, bound, body) where Option.is_some(place_of(o, bound)) -> go([body, ..rest])
+          _ -> go(Core.fold_parts(x, from: rest, f: |work, part| [part, ..work]))
+        }
+      }
+    }
+  }
+}
+
+## Whether the value of `p` is the value of `e`, or in it.
+fn has(o: Table[Int, Origin], e: Core, p: Place) -> Bool {
+  loop go(work: [e]) {
+    work match {
+      [] -> False
+      [x, ..rest] -> place_of(o, x) match {
+        Some(q) -> if overlap(p, q) { True } else { go(rest) }
+        None -> x match {
+          Let(_, _, body)    -> go([body, ..rest])
+          Seq(_, after)      -> go([after, ..rest])
+          Branch(_, yes, no) -> go([yes, no, ..rest])
+          Select(_, cases)   -> go(List.fold(cases, from: rest, f: |work, c| [c.body, ..work]))
+          Make(_, args)      -> go(List.append(args, rest))
+          Closure(body:, ..) -> if uses(o, body, p) { True } else { go(rest) }
+          _                  -> go(rest)
+        }
+      }
+    }
+  }
+}
+
+fn advice(callee: String) -> (RemarkKind, String, String) {
+  after = |what, how| {
+    text = "Every turn of the loop copies #{what} so far. Collect #{how} after the loop"
+    (ApiHint, "append_in_loop", text)
+  }
+  callee match {
+    "Std.Array.set" -> (
+      CopyInserted,
+      "array_set_in_loop",
+      "Every turn of the loop copies the whole array, because something still uses the array from before `Array.set`. Read what you need from it before the call, and go on only with the new one",
+    )
+    "Std.Array.append" -> after("the array", "the arrays in a List and call `Array.concat`")
+    "Std.Bytes.append" -> after("the bytes", "the pieces in a List and call `Bytes.concat`")
+    "List.append" -> after("the list", "the elements with `[x, ..acc]` and call `List.reverse`")
+    _             -> after("the text", "the pieces in a List and call `String.concat`")
+  }
+}
+
+# ---- Tests ----
+
+fn hints_in(body: Core) -> List[(String, String)] {
+  f = CoreFn("Main.f", [], [0], body, False, Table.empty())
+  List.map(hints_of(f), |r| (r.callee, r.reason_code))
+}
+
+fn call(name: String, args: List[Core]) -> Core {
+  CallFn(name, [], args, False)
+}
+
+fn set(array: Core) -> Core {
+  call("Std.Array.set", [array, Num(0), Num(0)])
+}
+
+fn longer(text: Core) -> Core {
+  call("String.append", [text, Str(",")])
+}
+
+## A loop that carries the local 2.
+fn turn(body: Core) -> Core {
+  Repeat(1, [(2, Local(0))], body)
+}
+
+fn next(value: Core) -> Core {
+  Again(1, [value])
+}
+
+fn pair(a: Core, b: Core) -> Core {
+  Make(PAIR, [a, b])
+}
+
+const PAIR: Shape = Shape(0, 2, [(0, 2)])
+const SET = ("Std.Array.set", "array_set_in_loop")
+const APPEND = ("String.append", "append_in_loop")
+
+@test
+fn a_text_that_goes_into_the_next_turn_should_not_grow() {
+  assert hints_in(turn(next(longer(Local(2))))) == [APPEND]
+  assert hints_in(turn(next(Join([Str(","), Local(2)])))) == [APPEND]
+  assert hints_in(turn(next(longer(longer(Local(2)))))) == [APPEND]
+  assert hints_in(turn(next(call("List.map", [Local(2)])))) == []
+  # `List.append` only copies the first one.
+  lists = |a, b| turn(next(call("List.append", [a, b])))
+  assert hints_in(lists(Local(2), Num(0))) == [("List.append", "append_in_loop")]
+  assert hints_in(lists(Num(0), Local(2))) == []
+  # One that stays the same in all turns, and one that the loop only gives back.
+  assert hints_in(turn(next(longer(Local(0))))) == []
+  assert hints_in(longer(Local(0))) == []
+  assert hints_in(turn(Branch(Local(0), next(Local(2)), longer(Local(2))))) == []
+  # The next turn of a loop inside is another one.
+  inner = Repeat(7, [(4, Num(0))], Branch(Local(0), Again(7, [longer(Local(2))]), Local(4)))
+  assert hints_in(turn(Seq(inner, next(Local(2))))) == []
+}
+
+@test
+fn a_value_that_grows_is_found_under_other_names() {
+  assert hints_in(turn(Let(3, Local(2), next(longer(Local(3)))))) == [APPEND]
+  assert hints_in(turn(Let(3, longer(Local(2)), next(Local(3))))) == [APPEND]
+  either = Branch(Local(0), longer(Local(2)), Local(2))
+  assert hints_in(turn(Let(3, either, Seq(Num(0), next(Local(3)))))) == [APPEND]
+  # The same field of a record, and an element of a list that goes into another one.
+  fields = |body| turn(Select(2, [Case(Tagged(PAIR, [Bound(3), Bound(4)]), None, body)]))
+  assert hints_in(fields(next(pair(longer(Local(3)), Local(4))))) == [APPEND]
+  assert hints_in(turn(next(pair(longer(Part(Local(2), 0)), Num(0))))) == [APPEND]
+  assert hints_in(fields(next(pair(Local(3), Num(0))))) == []
+  lists = |value| Repeat(1, [(2, Local(0)), (3, Num(0))], Again(1, [Local(2), value]))
+  assert hints_in(lists(pair(longer(Part(Local(2), 0)), Local(3)))) == []
+  # What only the other field of a pair has.
+  other = Let(5, pair(longer(Local(2)), Local(2)), next(Part(Local(5), 1)))
+  assert hints_in(turn(other)) == []
+}
+
+@test
+fn a_changed_array_is_only_copied_if_something_still_uses_the_old_one() {
+  read = |array| call("Std.Array.get", [array, Num(0)])
+  assert hints_in(turn(next(set(Local(2))))) == []
+  assert hints_in(turn(next(set(set(Local(2)))))) == []
+  assert hints_in(turn(Seq(read(Local(2)), next(set(Local(2)))))) == []
+  after = |later| turn(Let(3, set(Local(2)), Seq(later, next(Local(3)))))
+  assert hints_in(after(read(Local(3)))) == []
+  assert hints_in(after(read(Local(2)))) == [SET]
+  # Another name, with and without a use of the first one.
+  alias = |later| turn(Let(4, Local(2), Let(3, set(Local(4)), Seq(later, next(Local(3))))))
+  assert hints_in(alias(Num(0))) == []
+  assert hints_in(alias(read(Local(2)))) == [SET]
+  assert hints_in(turn(Let(3, set(Local(2)), Let(4, Local(2), next(Local(3)))))) == []
+  # In the other branch it is not after the call.
+  assert hints_in(turn(Branch(Local(0), next(set(Local(2))), read(Local(2))))) == []
+  assert hints_in(turn(Let(3, Branch(Local(0), set(Local(2)), read(Local(2))), next(Local(3)))))
+    == []
+  # Kept for later, before the call or as an argument beside it.
+  kept = |held| Repeat(1, [(2, Local(0)), (3, Num(0))], Again(1, [set(Local(2)), held]))
+  assert hints_in(kept(pair(Local(2), Local(3)))) == [SET]
+  assert hints_in(kept(Local(3))) == []
+  first = Repeat(
+    1,
+    [(3, Num(0)), (2, Local(0))],
+    Again(1, [pair(Local(2), Local(3)), set(Local(2))]),
+  )
+  assert hints_in(first) == [SET]
+  before = |held| turn(
+    Let(3, held, Let(4, set(Local(2)), Seq(call("Main.g", [Local(3)]), next(Local(4))))),
+  )
+  assert hints_in(before(pair(Local(2), Num(0)))) == [SET]
+  assert hints_in(before(Closure(5, [], read(Local(2)), False))) == [SET]
+  assert hints_in(before(read(Local(2)))) == []
+  # The other fields of a record are not the array.
+  fields = |b| turn(next(pair(set(Part(Local(2), 0)), b)))
+  assert hints_in(fields(Part(Local(2), 1))) == []
+  assert hints_in(fields(Part(Local(2), 0))) == [SET]
+  assert hints_in(fields(Local(2))) == [SET]
+}
+
+@test
+fn callbacks_of_folds_and_functions_that_call_themselves_are_loops_too() {
+  over = |name, body| call(name, [Local(0), Str(""), Closure(4, [5, 6], body, False)])
+  assert hints_in(over("List.fold", longer(Local(5)))) == [APPEND]
+  assert hints_in(over("Std.Array.fold", longer(Local(5)))) == [APPEND]
+  assert hints_in(over("List.sort_by", longer(Local(5)))) == []
+  assert hints_in(over("List.fold", longer(Local(6)))) == []
+  # Nobody knows what another function of that name does.
+  assert hints_in(over("Main.fold", longer(Local(5)))) == []
+  again = |name, value| call(name, [value])
+  assert hints_in(again("Main.f", longer(Local(0)))) == [APPEND]
+  assert hints_in(again("Main.g", longer(Local(0)))) == []
+  assert hints_in(again("Main.f", set(Local(0)))) == []
+  assert hints_in(Seq(again("Main.f", set(Local(0))), Local(0))) == [SET]
+}

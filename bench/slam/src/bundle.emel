@@ -1,0 +1,578 @@
+# Bundle adjustment: poses of cameras and points of the scene from where the cameras saw the points,
+# by Levenberg-Marquardt with the Schur complement (Triggs et al. 2000; the damping is that of
+# Nielsen 1999). A loss that grows slowly keeps false measurements from pulling the result (the
+# weights of iterated least squares, without the correction of second order by Triggs).
+#
+# A pose is `world_camera`, and changes on the right, the translation first. With `p` for a point in
+# the frame of its camera, a change `(t, w)` of the pose moves `p` by `p x w - t`.
+#
+# All parts of the normal equations are in one array, so that it can be changed in place:
+# for each camera 36 numbers of its block and 6 of its right side, for each point 9 and 3, for each
+# observation the 6 by 3 block that ties its camera to its point, and 27 numbers of scratch.
+
+import Common.Flat
+import Lie.Se3
+import Lie.Se3.{Se3}
+import Linalg.Mat3.{Mat3}
+import Linalg.Mat6.{Mat6}
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Linalg.Vec6.{Vec6}
+import Loss
+import Loss.{Loss}
+import Mat
+import Std.Array
+import Std.Array.{Array}
+
+## What the cameras saw. The observations of the point `i` go from `starts[i]` up to `starts[i + 1]`,
+## with the numbers of their cameras rising. Each has three numbers in `seen`, on the image plane at
+## distance 1: across, down, and across in a second camera to the right, if there is one.
+pub type Tracks(starts: Array[Int], cameras: Array[Int], seen: Array[Float])
+
+## What is known of the first poses from elsewhere. For the changes `d` from the poses `at`, the cost
+## is `d^T h d - 2 g^T d`, and a constant.
+pub type Prior(at: Array[Se3[Float]], h: Array[Float], g: Array[Float])
+
+## The first `fixed` poses stay. `baseline` is the distance of the second camera, and 0 without one.
+## `precision` is one over the noise of what was seen.
+pub type Problem(
+  poses: Array[Se3[Float]],
+  points: Array[Float],
+  tracks: Tracks,
+  fixed: Int,
+  baseline: Float,
+  precision: Float,
+  prior: Option[Prior],
+)
+
+# The part of the cost by which a round has to lower it, or it was the last one.
+const SMALL = 1.0e-6
+
+pub type Solution(problem: Problem, cost: Float, rounds: Int)
+
+## The normal equations around the present poses and points. `prior` and `prior_g` are the part of
+## `Problem.prior`, a dense matrix over the first poses.
+pub type System(h: Array[Float], prior: Array[Float], prior_g: Array[Float], cost: Float)
+
+fn camera_side(cameras: Int) -> Int {
+  36 * cameras
+}
+
+fn point_block(cameras: Int) -> Int {
+  42 * cameras
+}
+
+fn point_side(cameras: Int, points: Int) -> Int {
+  42 * cameras + 9 * points
+}
+
+fn tie(cameras: Int, points: Int) -> Int {
+  42 * cameras + 12 * points
+}
+
+## Twelve numbers for each pose: the rows of its rotation, and its translation.
+fn flat_poses(poses: Array[Se3[Float]]) -> Array[Float] {
+  Array.from_list(
+    poses.to_list().flat_map(|pose| {
+      (m, t) = (pose.rotation().to_matrix(), pose.translation())
+      [m.m00, m.m01, m.m02, m.m10, m.m11, m.m12, m.m20, m.m21, m.m22, t.x, t.y, t.z]
+    }),
+  )
+}
+
+## `h[to + i m + j]` more by `k h[a + i] h[b + j]`, for `n` times `m` numbers.
+fn add_product(h: Array[Float], to: Int, a: Int, n: Int, b: Int, m: Int, k: Float) -> Array[Float] {
+  loop row(i: 0, h: h) {
+    if i == n {
+      h
+    } else {
+      x = k * Flat.at(h, a + i)
+      row(
+        i + 1,
+        loop term(j: 0, h: h) {
+          if j == m {
+            h
+          } else {
+            at = to + i * m + j
+            term(j + 1, Array.set(h, at, Flat.at(h, at) + x * Flat.at(h, b + j)))
+          }
+        },
+      )
+    }
+  }
+}
+
+## The normal equations and the cost.
+pub fn linearize(p: Problem, loss: Loss) -> System {
+  cameras = Array.size(p.poses)
+  points = Array.size(p.points) / 3
+  poses = flat_poses(p.poses)
+  size = tie(cameras, points) + 18 * Array.size(p.tracks.cameras) + 27
+  (h, cost) = loop point(i: 0, h: Array.repeat(0.0, size), cost: 0.0) {
+    if i == points {
+      (h, cost)
+    } else {
+      last = Flat.at(p.tracks.starts, i + 1)
+      (h, cost) = loop view(o: Flat.at(p.tracks.starts, i), h: h, cost: cost) {
+        if o == last {
+          (h, cost)
+        } else {
+          (h, own) = with_observation(p, loss, poses, points, i, o, h)
+          view(o + 1, h, cost + own)
+        }
+      }
+      point(i + 1, h, cost)
+    }
+  }
+  p.prior match {
+    None -> System(h:, prior: Array.empty(), prior_g: Array.empty(), cost:)
+    Some(prior) -> {
+      (dense, side, own) = around(prior, p.poses)
+      System(h:, prior: dense, prior_g: side, cost: cost + own)
+    }
+  }
+}
+
+## Adds the observation `o` of the point `i`, and gives its cost.
+fn with_observation(
+  p: Problem,
+  loss: Loss,
+  poses: Array[Float],
+  points: Int,
+  i: Int,
+  o: Int,
+  h: Array[Float],
+) -> (Array[Float], Float) {
+  cameras = Array.size(p.poses)
+  camera = Flat.at(p.tracks.cameras, o)
+  c = 12 * camera
+  dx = Flat.at(p.points, 3 * i) - Flat.at(poses, c + 9)
+  dy = Flat.at(p.points, 3 * i + 1) - Flat.at(poses, c + 10)
+  dz = Flat.at(p.points, 3 * i + 2) - Flat.at(poses, c + 11)
+  x = Flat.at(poses, c) * dx + Flat.at(poses, c + 3) * dy + Flat.at(poses, c + 6) * dz
+  y = Flat.at(poses, c + 1) * dx + Flat.at(poses, c + 4) * dy + Flat.at(poses, c + 7) * dz
+  z = Flat.at(poses, c + 2) * dx + Flat.at(poses, c + 5) * dy + Flat.at(poses, c + 8) * dz
+  if z < 1.0e-3 {
+    # Behind the camera. The cost is what makes the optimizer turn back.
+    (h, 1.0e12)
+  } else {
+    k = p.precision / z
+    rows = if p.baseline > 0.0 { 3 } else { 2 }
+    r0 = k * x - p.precision * Flat.at(p.tracks.seen, 3 * o)
+    r1 = k * y - p.precision * Flat.at(p.tracks.seen, 3 * o + 1)
+    r2 = if rows == 3 {
+      k * (x - p.baseline) - p.precision * Flat.at(p.tracks.seen, 3 * o + 2)
+    } else {
+      0.0
+    }
+    s = r0 * r0 + r1 * r1 + r2 * r2
+    w = Loss.weight(loss, s)
+    scratch = Array.size(h) - 27
+    filled = loop row(j: 0, h: h) {
+      if j == rows {
+        h
+      } else {
+        # The derivative by `p`, then by the pose and by the point of the scene.
+        (a0, a1) = if j == 1 { (0.0, k) } else { (k, 0.0) }
+        a2 = if j == 0 {
+          -k * x / z
+        } else if j == 1 {
+          -k * y / z
+        } else {
+          -k * (x - p.baseline) / z
+        }
+        at = scratch + 9 * j
+        h = Array.set(h, at, -a0)
+        h = Array.set(h, at + 1, -a1)
+        h = Array.set(h, at + 2, -a2)
+        h = Array.set(h, at + 3, a1 * z - a2 * y)
+        h = Array.set(h, at + 4, a2 * x - a0 * z)
+        h = Array.set(h, at + 5, a0 * y - a1 * x)
+        h = Array.set(
+          h,
+          at + 6,
+          Flat.at(poses, c) * a0 + Flat.at(poses, c + 1) * a1 + Flat.at(poses, c + 2) * a2,
+        )
+        h = Array.set(
+          h,
+          at + 7,
+          Flat.at(poses, c + 3) * a0 + Flat.at(poses, c + 4) * a1 + Flat.at(poses, c + 5) * a2,
+        )
+        h = Array.set(
+          h,
+          at + 8,
+          Flat.at(poses, c + 6) * a0 + Flat.at(poses, c + 7) * a1 + Flat.at(poses, c + 8) * a2,
+        )
+        r = if j == 0 { r0 } else if j == 1 { r1 } else { r2 }
+        h = add_product(h, 36 * camera, at, 6, at, 6, w)
+        h = Mat.add_scaled_within(h, camera_side(cameras) + 6 * camera, at, 6, -w * r)
+        h = add_product(h, point_block(cameras) + 9 * i, at + 6, 3, at + 6, 3, w)
+        h = Mat.add_scaled_within(h, point_side(cameras, points) + 3 * i, at + 6, 3, -w * r)
+        row(j + 1, add_product(h, tie(cameras, points) + 18 * o, at, 6, at + 6, 3, w))
+      }
+    }
+    (filled, Loss.cost(loss, s))
+  }
+}
+
+## The matrix, the right side and the cost of a prior for changes from the poses that it has now.
+fn around(prior: Prior, poses: Array[Se3[Float]]) -> (Array[Float], Array[Float], Float) {
+  n = 6 * Array.size(prior.at)
+  changes = Array.from_list(
+    List.range(0, Array.size(prior.at)).flat_map(|i| {
+      d = Flat.at(prior.at, i).local(Flat.at(poses, i))
+      [d.head.x, d.head.y, d.head.z, d.tail.x, d.tail.y, d.tail.z]
+    }),
+  )
+  image = Mat.mul_vec(prior.h, changes, n, n)
+  slopes = loop go(i: 0, slopes: Array.repeat(0.0, n * n)) {
+    if 6 * i == n {
+      slopes
+    } else {
+      d = Vec6(head: Mat.vec3(changes, 6 * i), tail: Mat.vec3(changes, 6 * i + 3))
+      go(i + 1, set_block6(slopes, n, 6 * i, Se3.right_jacobian_inverse(d)))
+    }
+  }
+  turned = Mat.transpose(slopes, n, n)
+  left = Flat.tabulate(n, |i| Flat.at(prior.g, i) - Flat.at(image, i))
+  (
+    Mat.mul(turned, Mat.mul(prior.h, slopes, n, n, n), n, n, n),
+    Mat.mul_vec(turned, left, n, n),
+    Mat.dot(changes, 0, image, 0, n) - 2.0 * Mat.dot(changes, 0, prior.g, 0, n),
+  )
+}
+
+fn set_block6(a: Array[Float], n: Int, at: Int, m: Mat6[Float]) -> Array[Float] {
+  a
+    |> Mat.set_block(n, at, at, m.m00)
+    |> Mat.set_block(n, at, at + 3, m.m01)
+    |> Mat.set_block(n, at + 3, at, m.m10)
+    |> Mat.set_block(n, at + 3, at + 3, m.m11)
+}
+
+## The matrix over the free poses with the prior, without the points, and after it the right side.
+## The diagonal is `1 + damping` times larger.
+fn over_poses(p: Problem, system: System, damping: Float) -> Array[Float] {
+  cameras = Array.size(p.poses)
+  n = 6 * (cameras - p.fixed)
+  size = Array.size(system.prior_g)
+  own = loop go(k: 0, s: Array.repeat(0.0, n * n + n)) {
+    if k == 6 * n {
+      s
+    } else {
+      (row, column) = (k / 6, k / 36 * 6 + k % 6)
+      go(k + 1, Array.set(s, row * n + column, Flat.at(system.h, 36 * p.fixed + k)))
+    }
+  }
+  side = Mat.add_scaled(own, n * n, system.h, camera_side(cameras) + 6 * p.fixed, n, 1.0)
+  with_prior = loop go(i: 0, s: side) {
+    if i == size {
+      s
+    } else {
+      s = Mat.add_scaled(s, i * n, system.prior, i * size, size, 1.0)
+      go(i + 1, Array.set(s, n * n + i, Flat.at(s, n * n + i) + Flat.at(system.prior_g, i)))
+    }
+  }
+  loop go(i: 0, s: with_prior) {
+    if i == n {
+      s
+    } else {
+      at = i * n + i
+      go(i + 1, Array.set(s, at, Flat.at(s, at) * (1.0 + damping)))
+    }
+  }
+}
+
+## The inverse of the block of the point `i` with a larger diagonal.
+fn point_inverse(h: Array[Float], cameras: Int, i: Int, damping: Float) -> Mat3[Float] {
+  m = Mat.mat3(h, point_block(cameras) + 9 * i)
+  k = 1.0 + damping
+  damped = Mat3(m00: m.m00 * k, m11: m.m11 * k, m22: m.m22 * k, ..m)
+  damped.inverse()
+    |> Option.or(
+      Mat3(
+        m00: 0.0,
+        m01: 0.0,
+        m02: 0.0,
+        m10: 0.0,
+        m11: 0.0,
+        m12: 0.0,
+        m20: 0.0,
+        m21: 0.0,
+        m22: 0.0,
+      ),
+    )
+}
+
+## The equations of the free poses alone, once the points are eliminated: the lower half of a matrix,
+## and the right side after it.
+pub fn reduced(p: Problem, system: System, damping: Float) -> Array[Float] {
+  h = system.h
+  cameras = Array.size(p.poses)
+  points = Array.size(p.points) / 3
+  n = 6 * (cameras - p.fixed)
+  ties = tie(cameras, points)
+  loop point(i: 0, s: over_poses(p, system, damping)) {
+    if i == points {
+      s
+    } else {
+      inverse = point_inverse(h, cameras, i, damping)
+      g = Mat.vec3(h, point_side(cameras, points) + 3 * i)
+      (first, last) = (Flat.at(p.tracks.starts, i), Flat.at(p.tracks.starts, i + 1))
+      eliminated = loop view(a: first, s: s) {
+        if a == last {
+          s
+        } else if Flat.at(p.tracks.cameras, a) < p.fixed {
+          view(a + 1, s)
+        } else {
+          view(a + 1, less_ties(p, h, s, n, ties, a, first, inverse, g))
+        }
+      }
+      point(i + 1, eliminated)
+    }
+  }
+}
+
+## Takes what the observation `a` of a point ties to those from `first` to itself.
+fn less_ties(
+  p: Problem,
+  h: Array[Float],
+  s: Array[Float],
+  n: Int,
+  ties: Int,
+  a: Int,
+  first: Int,
+  inverse: Mat3[Float],
+  g: Vec3[Float],
+) -> Array[Float] {
+  row = 6 * (Flat.at(p.tracks.cameras, a) - p.fixed)
+  loop line(i: 0, s: s) {
+    if i == 6 {
+      s
+    } else {
+      at = ties + 18 * a + 3 * i
+      (x, y, z) = (Flat.at(h, at), Flat.at(h, at + 1), Flat.at(h, at + 2))
+      u = x * inverse.m00 + y * inverse.m10 + z * inverse.m20
+      v = x * inverse.m01 + y * inverse.m11 + z * inverse.m21
+      w = x * inverse.m02 + y * inverse.m12 + z * inverse.m22
+      side = n * n + row + i
+      s = Array.set(s, side, Flat.at(s, side) - u * g.x - v * g.y - w * g.z)
+      line(
+        i + 1,
+        loop other(b: first, s: s) {
+          if b > a {
+            s
+          } else {
+            column = 6 * (Flat.at(p.tracks.cameras, b) - p.fixed)
+            if column < 0 {
+              other(b + 1, s)
+            } else {
+              to = (row + i) * n + column
+              from = ties + 18 * b
+              other(
+                b + 1,
+                loop term(j: 0, s: s) {
+                  if j == 6 {
+                    s
+                  } else {
+                    x = Flat.at(h, from + 3 * j) * u
+                      + Flat.at(h, from + 3 * j + 1) * v
+                      + Flat.at(h, from + 3 * j + 2) * w
+                    term(j + 1, Array.set(s, to + j, Flat.at(s, to + j) - x))
+                  }
+                },
+              )
+            }
+          }
+        },
+      )
+    }
+  }
+}
+
+## The step of the poses and the points by the Schur complement: 6 numbers for every free pose, then
+## 3 for every point.
+pub fn schur_step(p: Problem, system: System, damping: Float) -> Option[Array[Float]] {
+  h = system.h
+  cameras = Array.size(p.poses)
+  points = Array.size(p.points) / 3
+  n = 6 * (cameras - p.fixed)
+  ties = tie(cameras, points)
+  s = reduced(p, system, damping)
+  side = Array.slice(s, n * n, n * n + n)
+  Mat.solve(s, n, side).map(|moved| {
+    loop point(i: 0, step: Array.append(moved, Array.repeat(0.0, 3 * points))) {
+      if i == points {
+        step
+      } else {
+        last = Flat.at(p.tracks.starts, i + 1)
+        g = Mat.vec3(h, point_side(cameras, points) + 3 * i)
+        left = loop view(o: Flat.at(p.tracks.starts, i), g: g) {
+          if o == last {
+            g
+          } else {
+            c = 6 * (Flat.at(p.tracks.cameras, o) - p.fixed)
+            view(
+              o + 1,
+              if c < 0 {
+                g
+              } else {
+                along = |j: Int| {
+                  loop go(k: 0, sum: 0.0) {
+                    if k == 6 {
+                      sum
+                    } else {
+                      go(k + 1, sum + Flat.at(h, ties + 18 * o + 3 * k + j) * Flat.at(step, c + k))
+                    }
+                  }
+                }
+                g.sub(Vec3(x: along(0), y: along(1), z: along(2)))
+              },
+            )
+          }
+        }
+        d = point_inverse(h, cameras, i, damping).mul_vec(left)
+        point(i + 1, Mat.set_vec3(step, n + 3 * i, d))
+      }
+    }
+  })
+}
+
+## The same step from the whole matrix, which is only possible for small problems.
+pub fn full_step(p: Problem, system: System, damping: Float) -> Option[Array[Float]] {
+  h = system.h
+  cameras = Array.size(p.poses)
+  points = Array.size(p.points) / 3
+  n = 6 * (cameras - p.fixed)
+  size = n + 3 * points
+  s = over_poses(p, system, damping)
+  poses = loop go(i: 0, a: Array.repeat(0.0, size * size)) {
+    if i == n { a } else { go(i + 1, Mat.add_scaled(a, i * size, s, i * n, n, 1.0)) }
+  }
+  filled = loop point(i: 0, a: poses) {
+    if i == points {
+      a
+    } else {
+      row = n + 3 * i
+      m = Mat.mat3(h, point_block(cameras) + 9 * i)
+      k = 1.0 + damping
+      damped = Mat3(m00: m.m00 * k, m11: m.m11 * k, m22: m.m22 * k, ..m)
+      last = Flat.at(p.tracks.starts, i + 1)
+      point(
+        i + 1,
+        loop view(o: Flat.at(p.tracks.starts, i), a: Mat.set_block(a, size, row, row, damped)) {
+          if o == last {
+            a
+          } else {
+            c = 6 * (Flat.at(p.tracks.cameras, o) - p.fixed)
+            view(
+              o + 1,
+              if c < 0 { a } else { with_tie(a, size, row, c, h, tie(cameras, points) + 18 * o) },
+            )
+          }
+        },
+      )
+    }
+  }
+  side = Flat.tabulate(size, |i| {
+    if i < n {
+      Flat.at(s, n * n + i)
+    } else {
+      Flat.at(h, point_side(cameras, points) + i - n)
+    }
+  })
+  Mat.solve(filled, size, side)
+}
+
+## Writes the 6 by 3 block at `from` of `h` turned, at a row and a column of the lower half of `a`.
+fn with_tie(
+  a: Array[Float],
+  size: Int,
+  row: Int,
+  column: Int,
+  h: Array[Float],
+  from: Int,
+) -> Array[Float] {
+  loop go(k: 0, a: a) {
+    if k == 18 {
+      a
+    } else {
+      go(k + 1, Array.set(a, (row + k % 3) * size + column + k / 3, Flat.at(h, from + k)))
+    }
+  }
+}
+
+pub fn moved(p: Problem, step: Array[Float]) -> Problem {
+  cameras = Array.size(p.poses)
+  n = 6 * (cameras - p.fixed)
+  poses = loop go(i: p.fixed, poses: p.poses) {
+    if i == cameras {
+      poses
+    } else {
+      at = 6 * (i - p.fixed)
+      d = Vec6(head: Mat.vec3(step, at), tail: Mat.vec3(step, at + 3))
+      go(i + 1, Array.set(poses, i, Flat.at(poses, i).retract(d)))
+    }
+  }
+  Problem(poses:, points: Mat.add_scaled(p.points, 0, step, n, Array.size(p.points), 1.0), ..p)
+}
+
+## By how much the cost falls if the linear equations are right.
+fn expected(p: Problem, system: System, step: Array[Float], damping: Float) -> Float {
+  cameras = Array.size(p.poses)
+  points = Array.size(p.points) / 3
+  n = 6 * (cameras - p.fixed)
+  s = over_poses(p, system, 0.0)
+  loop go(i: 0, sum: 0.0) {
+    if i == n + 3 * points {
+      sum
+    } else {
+      d = Flat.at(step, i)
+      (own, side) = if i < n {
+        (Flat.at(s, i * n + i), Flat.at(s, n * n + i))
+      } else {
+        k = i - n
+        (
+          Flat.at(system.h, point_block(cameras) + 9 * (k / 3) + 4 * (k % 3)),
+          Flat.at(system.h, point_side(cameras, points) + k),
+        )
+      }
+      go(i + 1, sum + d * (damping * own * d + side))
+    }
+  }
+}
+
+## Goes down from `start` until a round lowers the cost by less than one part in a million, for
+## at most `rounds` rounds. `solve` is `schur_step` or `full_step`.
+pub fn optimize(
+  start: Problem,
+  loss: Loss,
+  rounds: Int,
+  solve: fn(Problem, System, Float) -> Option[Array[Float]] fails {} uses {},
+) -> Solution {
+  loop go(round: 0, p: start, system: linearize(start, loss), damping: 1.0e-4, growth: 2.0) {
+    if round == rounds {
+      Solution(problem: p, cost: system.cost, rounds: round)
+    } else {
+      solve(p, system, damping) match {
+        None -> go(round + 1, p, system, damping * growth, growth * 2.0)
+        Some(step) -> {
+          next = moved(p, step)
+          system1 = linearize(next, loss)
+          gain = system.cost - system1.cost
+          hoped = expected(p, system, step, damping)
+          if gain > 0.0 && gain < SMALL * Float.abs(system1.cost) {
+            Solution(problem: next, cost: system1.cost, rounds: round + 1)
+          } else if gain > 0.0 {
+            q = 2.0 * gain / hoped - 1.0
+            go(round + 1, next, system1, damping * Float.max(1.0 / 3.0, 1.0 - q * q * q), 2.0)
+          } else if hoped < SMALL * Float.abs(system.cost) {
+            Solution(problem: p, cost: system.cost, rounds: round + 1)
+          } else {
+            go(round + 1, p, system, damping * growth, growth * 2.0)
+          }
+        }
+      }
+    }
+  }
+}

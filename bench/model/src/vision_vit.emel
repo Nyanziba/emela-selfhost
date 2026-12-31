@@ -1,0 +1,200 @@
+# A vision transformer (Dosovitskiy et al., 2021) with one block: patches of the picture as tokens, a
+# class token, learned positions, attention where every token sees all others, and a perceptron with
+# GELU, both behind a layer normalization. It learns to tell which way a line in a noisy picture
+# goes. The class is read from the class token.
+
+import Common.Flat
+import Common.Rng
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Tape.{Constant, Normal, Program, Tape, Tensor}
+import TapeLayers
+import TapeLoss
+import TapeNets
+import TapeNets.{Dense}
+import TapeVision
+import TapeVision.{Filter}
+import Training
+import VisionNet.{Conv}
+
+pub const CLASSES: Int = 4
+
+## Pictures of `side` by `side`, cut into patches of `patch` by `patch`.
+pub type Sizes(side: Int, patch: Int, width: Int, heads: Int)
+
+## The patches in a picture.
+pub fn patches(z: Sizes) -> Int {
+  (z.side / z.patch) * (z.side / z.patch)
+}
+
+## A gain and a shift for a layer normalization.
+type Scale(gain: Tensor, shift: Tensor)
+
+fn scale(t: Tape, width: Int) -> (Tape, Scale) {
+  (t, gain) = Tape.parameter(t, 1, width, Constant(1.0))
+  (t, shift) = Tape.parameter(t, 1, width, Constant(0.0))
+  (t, Scale(gain:, shift:))
+}
+
+type Block(norm1: Scale, asks: Dense, leave: Dense, norm2: Scale, wide: Dense, narrow: Dense)
+
+fn block(t: Tape, width: Int) -> (Tape, Block) {
+  (t, norm1) = scale(t, width)
+  # The questions, the keys and the values next to each other.
+  (t, asks) = TapeNets.dense(t, width, 3 * width, 1.0)
+  (t, leave) = TapeNets.dense(t, width, width, 0.5)
+  (t, norm2) = scale(t, width)
+  (t, wide) = TapeNets.dense(t, width, 4 * width, 1.0)
+  (t, narrow) = TapeNets.dense(t, 4 * width, width, 0.5)
+  (t, Block(norm1:, asks:, leave:, norm2:, wide:, narrow:))
+}
+
+## `x` is sequences of `length` tokens one after the other.
+fn through_block(t: Tape, b: Block, x: Tensor, heads: Int, length: Int) -> (Tape, Tensor) {
+  w = x.cols
+  (t, y) = TapeLayers.layer_norm(t, x, b.norm1.gain, b.norm1.shift)
+  (t, y) = TapeNets.through(t, b.asks, y)
+  (t, q) = Tape.columns(t, y, 0, w)
+  (t, k) = Tape.columns(t, y, w, 2 * w)
+  (t, y) = Tape.columns(t, y, 2 * w, 3 * w)
+  (t, y) = TapeLayers.attention(t, q, k, y, heads, length, False)
+  (t, y) = TapeNets.through(t, b.leave, y)
+  (t, x) = Tape.add(t, x, y)
+  (t, y) = TapeLayers.layer_norm(t, x, b.norm2.gain, b.norm2.shift)
+  (t, y) = TapeNets.through(t, b.wide, y)
+  (t, y) = TapeLayers.gelu(t, y)
+  (t, y) = TapeNets.through(t, b.narrow, y)
+  Tape.add(t, x, y)
+}
+
+## `pictures` has a picture in each row and `out` the scores of the classes. The ids are the labels
+## of the pictures and then the rows of their class tokens.
+pub type Vit(
+  program: Program,
+  sizes: Sizes,
+  pictures: Tensor,
+  embed: Filter,
+  positions: Tensor,
+  out: Tensor,
+)
+
+pub fn vit(z: Sizes, batch: Int) -> Vit {
+  if z.side % z.patch != 0 { panic("patches of #{z.patch} in #{z.side}") }
+  length = patches(z) + 1
+  # The embedding of the patches is a convolution that moves by a whole patch.
+  c = Conv(
+    h: z.side,
+    w: z.side,
+    inputs: 1,
+    outputs: z.width,
+    kernel: z.patch,
+    stride: z.patch,
+    pad: 0,
+  )
+  (t, embed) = TapeVision.filter(Tape.empty(), c, 3.0)
+  (t, first) = Tape.parameter(t, 1, z.width, Normal(0.1))
+  (t, positions) = Tape.parameter(t, length, z.width, Normal(0.3))
+  (t, b) = block(t, z.width)
+  (t, norm) = scale(t, z.width)
+  (t, head) = TapeNets.dense(t, z.width, CLASSES, 0.1)
+  (t, pictures) = Tape.room(t, batch, z.side * z.side)
+  (t, tokens) = List.range(0, batch).fold((t, []), |(t, done), i| {
+    (t, x) = TapeVision.filtered(t, embed, Tape.part(pictures, i, i + 1))
+    (t, x) = Tape.transpose(t, x)
+    (t, x) = Tape.stack(t, [first, x])
+    (t, x) = Tape.add(t, x, positions)
+    (t, [x, ..done])
+  })
+  (t, x) = Tape.stack(t, List.reverse(tokens))
+  (t, x) = through_block(t, b, x, z.heads, length)
+  (t, x) = TapeLoss.take_rows(t, x, batch, batch)
+  (t, x) = TapeLayers.layer_norm(t, x, norm.gain, norm.shift)
+  (t, out) = TapeNets.through(t, head, x)
+  (t, loss) = TapeLoss.cross_entropy(t, out, 0)
+  Vit(program: Tape.program(t, loss), sizes: z, pictures:, embed:, positions:, out:)
+}
+
+## A line through a random point near the middle, with noise: class 0 lies, 1 stands, 2 goes down to
+## the right and 3 up to the right. Neither one pixel nor one patch tells which it is.
+fn put_line(v: Array[Float], x: Tensor, side: Int, class: Int, s: Int) -> (Int, Array[Float]) {
+  middle = 0.5 * Float.from_int(side - 1)
+  s = Rng.step(s)
+  cx = middle + Rng.between(s, -2.0, 2.0)
+  s = Rng.step(s)
+  cy = middle + Rng.between(s, -2.0, 2.0)
+  half = Math.sqrt(0.5)
+  (nx, ny) = if class == 0 {
+    (0.0, 1.0)
+  } else if class == 1 {
+    (1.0, 0.0)
+  } else if class == 2 {
+    (half, -half)
+  } else {
+    (half, half)
+  }
+  (s, v) = Tape.scatter(v, x, 0.2, s)
+  loop go(e: 0, v: v) {
+    if e == side * side {
+      (s, v)
+    } else {
+      d = (Float.from_int(e % side) - cx) * nx + (Float.from_int(e / side) - cy) * ny
+      go(e + 1, Array.set(v, x.at + e, Flat.at(v, x.at + e) + Math.exp(-d * d)))
+    }
+  }
+}
+
+## New pictures, and their ids.
+pub fn put_lines(v: Array[Float], n: Vit, s: Int) -> (Int, Array[Float], Array[Int]) {
+  (batch, length) = (n.pictures.rows, patches(n.sizes) + 1)
+  ids = Flat.tabulate(2 * batch, |i| if i < batch { 0 } else { (i - batch) * length })
+  loop go(i: 0, s: s, v: v, ids: ids) {
+    if i == batch {
+      (s, v, ids)
+    } else {
+      s = Rng.step(s)
+      class = Rng.below(s, CLASSES)
+      (s, v) = put_line(v, Tape.part(n.pictures, i, i + 1), n.sizes.side, class, s)
+      go(i + 1, s, v, Array.set(ids, i, class))
+    }
+  }
+}
+
+fn right_ones(n: Vit, v: Array[Float], ids: Array[Int]) -> Int {
+  best = |i: Int| TapeNets.largest(v, n.out.at + i * CLASSES, CLASSES)
+  List.length(List.range(0, n.out.rows).filter(|i| best(i) == Flat.at(ids, i)))
+}
+
+pub fn bench_vit(steps: Int) -> List[String] {
+  small = steps < 20
+  (z, batch) = if small { (Sizes(4, 2, 4, 2), 2) } else { (Sizes(12, 3, 16, 4), 8) }
+  n = vit(z, batch)
+  p = n.program
+  (_, start, ids) = put_lines(Tape.initial(p, 1), n, Rng.seed(9))
+  slope = Training.slope_error_along(p, start, ids, 3)
+  l = loop go(i: 0, l: Training.learner(p, 1), s: Rng.seed(2)) {
+    if i == steps {
+      l
+    } else {
+      (s, values, ids) = put_lines(l.values, n, s)
+      rate = Training.cosine_rate(i, 10, steps, 0.01, 0.0002)
+      go(i + 1, Training.step(p, Training.Learner(values:, ..l), ids, Training.plain(rate)), s)
+    }
+  }
+  rounds = if small { 1 } else { 32 }
+  (_, _, hits, sum) = List.range(0, rounds).fold(
+    (l.values, Rng.seed(50), 0, 0.0),
+    |(v, s, hits, sum), _| {
+      (s, v, ids) = put_lines(v, n, s)
+      v = Tape.forward(p, v, ids)
+      (v, s, hits + right_ones(n, v, ids), sum + Flat.at(v, p.loss.at))
+    },
+  )
+  all = rounds * batch
+  [
+    "right: #{slope < 1.0e-8 && (small || hits * 100 >= all * 95)}",
+    "#{p.learned} parameters, loss: #{sum / Float.from_int(rounds)}",
+    "new pictures: #{hits} of #{all}",
+  ]
+}

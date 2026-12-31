@@ -1,0 +1,1796 @@
+# Loops in the place of lists that are made only to be walked over.
+#
+# `Array.from_list(List.range(0, n).map(f))` says that `f` is called for every number and that the
+# results are the elements of an array, and that is what becomes of it here: one loop. The library
+# would make two lists first, and copy the second one. The same goes for every chain of functions of
+# `List` and `Array`: it has a source (a range, an array, a list), stages that change, drop or multiply
+# the elements, and a goal (a new list or array, a sum, the first element of a kind).
+#
+# The compiler can do this because it knows what these functions do (`IrContract`). Nobody can see
+# the difference:
+#
+# - What the functions of the chain are given is evaluated once, and in its order.
+# - The library is done with a stage before it begins the next one, and a loop is not. So two
+#   functions of a chain get into one loop only if nobody can see which of them is called first
+#   (`IrEffect`). If the goal can be reached before the last element, the stages before it may do
+#   nothing at all, because they are not called for the others.
+# - A new array is written into while nothing else can see it (`IrKernel` has the operations, and
+#   `IrVerify` proves them again).
+#
+# A list that is used anywhere else is made as before.
+
+import Core
+import Core.{
+  Again,
+  Any,
+  Apply,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Core,
+  CoreFn,
+  FnValue,
+  Let,
+  Local,
+  Make,
+  Num,
+  Pat,
+  Prim,
+  Program,
+  Raise,
+  Repeat,
+  Select,
+  Seq,
+  Tagged,
+}
+import Holders
+import Holders.{HELD, PLAIN}
+import IrContract
+import IrContract.{
+  ArrayConcat,
+  ArrayEach,
+  ArrayFindIndex,
+  ArrayFold,
+  ArrayMap,
+  ArrayReverse,
+  ArraySlice,
+  ArrayToList,
+  Contract,
+  ListAll,
+  ListAny,
+  ListEach,
+  ListEnumerate,
+  ListFilter,
+  ListFilterMap,
+  ListFind,
+  ListFindIndex,
+  ListFlatMap,
+  ListFlatten,
+  ListFold,
+  ListLength,
+  ListMap,
+  ListRange,
+  ListReverse,
+  ListZip,
+}
+import IrEffect
+import IrEffect.{Effect, Effects, Loud, Quiet, bound_in}
+import IrFill
+import IrFill.{REVERSED_NUMBERS, less, plus}
+import IrMeta
+import IrMeta.{Adopted, BodyNotKnown, Downgraded, FastPathPlan, ProgramMeta, empty_program_meta}
+import IrOnce
+import Scope.{cons_shape, tuple_shape}
+import SelfRec
+import Table.{Table}
+import Target.{Js, LinuxArm64, Target, Wasm}
+
+pub type Fused(program: Program, meta: ProgramMeta)
+
+## The contracts that the library keeps, by the names of the functions.
+type Known(contracts: Table[String, Contract], functions: Table[String, CoreFn])
+
+## `next` is a number that no local of the function has yet, and `room` is how many more it can have.
+## `next` is -1 as long as nobody needed it.
+type State(next: Int, room: Int, plans: List[FastPathPlan], effects: Effects)
+
+## A function with more locals than this gets no more loops: every one needs a place in its frame.
+const MOST_LOCALS = 2000
+
+## The program with loops in it, if `is_on`.
+pub fn fuse(program: Program, is_on: Bool, target: Target) -> Fused {
+  if is_on {
+    known = Known(IrContract.all_kept_by(program), program.functions)
+    broken = List.fold(IrContract.chains_broken_by(program), from: Table.empty(), f: |plans, c| {
+      Table.insert(plans, IrContract.declaration(c), [FastPathPlan(c, Downgraded(BodyNotKnown))])
+    })
+    effects = IrEffect.of_program(program)
+    (functions, plans, effects) = fuse_all(known, program.functions, target, broken, effects)
+    (consts, plans, _) = fuse_all(known, program.consts, target, plans, effects)
+    Fused(Program(functions, consts), ProgramMeta(plans))
+  } else {
+    Fused(program, empty_program_meta())
+  }
+}
+
+fn fuse_all(
+  known: Known,
+  fs: Table[String, CoreFn],
+  target: Target,
+  plans: Table[String, List[FastPathPlan]],
+  effects: Effects,
+) -> (Table[String, CoreFn], Table[String, List[FastPathPlan]], Effects) {
+  fixed = IrContract.foundations()
+  List.fold(Table.values(fs), from: (fs, plans, effects), f: |(fs, plans, effects), f| {
+    if (
+      Table.contains(fixed, Holders.original(f.name))
+        || Core.all_in(f.body, |e| !is_end(known, e))
+        || needs_a_small_frame(f, target)
+    ) {
+      (fs, plans, effects)
+    } else {
+      (body, st) = body_of_library(known, f) match {
+        Some((c, body)) -> (body, State(-1, 0, [FastPathPlan(c, Adopted)], effects))
+        None            -> fuse_body(known, f, effects)
+      }
+      if List.is_empty(st.plans) {
+        (fs, plans, st.effects)
+      } else {
+        before = Table.get(plans, f.name) |> Option.or([])
+        fs = Table.insert(fs, f.name, CoreFn(body:, ..f))
+        (fs, Table.insert(plans, f.name, List.append(before, st.plans)), st.effects)
+      }
+    }
+  })
+}
+
+## The body of a function of the library that makes an array out of others.
+fn body_of_library(known: Known, f: CoreFn) -> Option[(Contract, Core)] {
+  (Table.get(known.contracts, f.name), f.params, f.body) match {
+    (Some(ArrayConcat), [parts], _)  -> Some((ArrayConcat, IrFill.joined(parts, free_number(f))))
+    (Some(ArrayReverse), [array], _) -> Some((ArrayReverse, IrFill.turned(array, free_number(f))))
+    (
+      Some(ArraySlice),
+      [array, _, _],
+      Let(n, size, Let(low, first, Let(high, second, Branch(no, empty, _)))),
+    ) -> {
+      some = IrFill.cut(array, n, low, high, free_number(f))
+      Some((ArraySlice, Let(n, size, Let(low, first, Let(high, second, Branch(no, empty, some))))))
+    }
+    _                                -> None
+  }
+}
+
+## The body of `f` with loops in it, and the plans for them. An expression is looked at before its
+## parts, so that a chain of calls is seen as a whole. The parts of a chain can have names (`IrOnce`).
+fn fuse_body(known: Known, f: CoreFn, effects: Effects) -> (Core, State) {
+  (body, effects) = IrOnce.moved(f, f.body, |e| is_end(known, e), effects)
+  Core.rewrite(
+    body,
+    State(-1, 0, [], effects),
+    enter: |e, st| if is_end(known, e) { with_room(known, f, e, st) } else { (e, st) },
+    leave: |e, st| (e, st),
+  )
+}
+
+fn with_room(known: Known, home: CoreFn, e: Core, st: State) -> (Core, State) {
+  st = if st.next < 0 {
+    State(next: free_number(home), room: MOST_LOCALS - locals_in(home.body), ..st)
+  } else {
+    st
+  }
+  if st.room > 0 {
+    (e, after) = put_in_a_loop(known, home, e, st)
+    (e, State(room: st.room - (after.next - st.next), ..after))
+  } else {
+    (e, st)
+  }
+}
+
+## How many locals and loops there are in `e`.
+fn locals_in(e: Core) -> Int {
+  Core.fold_all(e, from: 0, f: |n, x| {
+    x match {
+      Let(_, _, _)     -> n + 1
+      Select(_, cases) -> List.fold(cases, from: n, f: |n, c| n + List.length(bound_in(c.pattern)))
+      Closure(_, params, _, _) -> n + 1 + List.length(params)
+      Repeat(_, inits, _) -> n + 1 + List.length(inits)
+      _                -> n
+    }
+  })
+}
+
+fn free_number(f: CoreFn) -> Int {
+  Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+}
+
+## True if the backend turns the recursion of `f` into a loop with a stack of its own (`SelfRec`),
+## which it cannot do for a function with another loop in it, or if `f` calls itself and waits for the
+## result. The stack of these targets is small, and the locals of the loop would be in every frame.
+fn needs_a_small_frame(f: CoreFn, target: Target) -> Bool {
+  target match {
+    Js   -> SelfRec.is_candidate(f) || waits_for_itself(f.name, f.body, True)
+    Wasm -> SelfRec.is_candidate(f) || waits_for_itself(f.name, f.body, True)
+    _    -> False
+  }
+}
+
+## True if `e` calls the function `name` somewhere else than at its end, and outside of callbacks.
+fn waits_for_itself(name: String, e: Core, is_end: Bool) -> Bool {
+  within = |x, is_end| waits_for_itself(name, x, is_end)
+  e match {
+    CallFn(callee, _, args, _) -> {
+      (callee == name && !is_end) || List.any(args, |a| within(a, False))
+    }
+    Let(_, bound, body) -> within(bound, False) || within(body, is_end)
+    Seq(first, after)   -> within(first, False) || within(after, is_end)
+    Branch(c, yes, no)  -> within(c, False) || within(yes, is_end) || within(no, is_end)
+    Select(_, cases)    -> List.any(cases, |c| within(c.body, is_end))
+    Repeat(_, inits, body) -> List.any(inits, |(_, x)| within(x, False)) || within(body, is_end)
+    Closure(_, _, _, _) -> False
+    _                   -> Core.fold_parts(e, from: False, f: |found, x| found || within(x, False))
+  }
+}
+
+# ---- What a chain is ----
+
+## Where the elements come from.
+enum Source {
+  ## The numbers from the first one on that are less than the second one.
+  Numbers(Core, Core)
+  ## The elements of an array, and the local with its size. That is -1 as long as there is none.
+  Items(Core, Int)
+  ## The elements of a list.
+  Cells(Core)
+  ## Pairs of the elements of both, until one of them ends.
+  Pairs(Source, Source)
+}
+
+## What happens to an element on its way. The functions are called with it.
+enum Stage {
+  ## The result takes its place.
+  Mapped(Core)
+  ## It goes on if the result is True.
+  Kept(Core)
+  ## What is in the result goes on, if that is `Some`.
+  Picked(Core)
+  ## All elements of the list that is the result go on.
+  Spread(Core)
+  ## The element is a list, and all elements of it go on.
+  Opened
+  ## A pair of its place, which is in the local, and the element.
+  Numbered(Int)
+}
+  derive Eq
+
+## What the elements are for.
+enum Goal {
+  InList
+  ## A list with the last element first.
+  InListBackwards
+  InArray
+  ## What the function makes of the first value and all elements.
+  Folded(Core, Core)
+  ForEach(Core)
+  ## `True` or `False`
+  IfAll(Core)
+  IfAny(Core)
+  ## The first element for which the function is True, and the place of it, which is in the local.
+  First(Core)
+  FirstPlace(Core, Int)
+  Counted
+}
+  derive Eq
+
+## The elements of `source` go through the stages to the goal. This rests on the contracts of `uses`.
+## `elements` is the key of the type of the elements of the list or the array that it makes
+## (`Holders`).
+type Chain(source: Source, stages: List[Stage], goal: Goal, uses: List[Contract], elements: String)
+
+## The functions that can end a chain.
+fn is_end(known: Known, e: Core) -> Bool {
+  e match {
+    Prim("Std.Array.from_list", _) -> True
+    CallFn(name, _, _, _)          -> Table.contains(known.contracts, name)
+    _                              -> False
+  }
+}
+
+## The contract of the function that `e` calls, and the arguments.
+fn contract_of(known: Known, e: Core) -> Option[(Contract, List[Core])] {
+  e match {
+    CallFn(name, _, args, _) -> Table.get(known.contracts, name) |> Option.map(|c| (c, args))
+    _                        -> None
+  }
+}
+
+## True if `e` is a function whose body or name the loop can use in place of a call through a value.
+fn is_written(e: Core) -> Bool {
+  e match {
+    Closure(_, _, _, _) -> stays_where_it_is(e)
+    FnValue(_, _)       -> True
+    _                   -> False
+  }
+}
+
+# ---- Reading a chain ----
+
+## The loop for `e`, if it ends a chain that is worth one.
+fn put_in_a_loop(known: Known, home: CoreFn, e: Core, st: State) -> (Core, State) {
+  e match {
+    Prim("Std.Array.from_list", [list]) -> {
+      (IrFill.of_elements(list), contract_of(known, list)) match {
+        (Some(array), _)               -> (array, with_plans(st, []))
+        (_, Some((ListReverse, [xs]))) -> backwards_in_array(st, xs)
+        _                              -> from_list(known, home, list, InArray, [], e, st)
+      }
+    }
+    _ -> contract_of(known, e) match {
+      Some((c, args)) -> (c, args) match {
+        (ListReverse, [xs])        -> from_list(known, home, xs, InListBackwards, [c], e, st)
+        (ListLength, [xs])         -> from_list(known, home, xs, Counted, [c], e, st)
+        (ListFold, [xs, start, f]) -> from_list(known, home, xs, Folded(start, f), [c], e, st)
+        (ListEach, [xs, f])        -> from_list(known, home, xs, ForEach(f), [c], e, st)
+        (ListAll, [xs, f])         -> from_list(known, home, xs, IfAll(f), [c], e, st)
+        (ListAny, [xs, f])         -> from_list(known, home, xs, IfAny(f), [c], e, st)
+        (ListFind, [xs, f])        -> from_list(known, home, xs, First(f), [c], e, st)
+        (ListFindIndex, [xs, f])   -> from_list(known, home, xs, FirstPlace(f, -1), [c], e, st)
+        (ArrayFold, [a, start, f]) -> from_array(known, home, a, Folded(start, f), [], [c], e, st)
+        (ArrayEach, [a, f])        -> from_array(known, home, a, ForEach(f), [], [c], e, st)
+        (ArrayFindIndex, [a, f])   -> from_array(known, home, a, FirstPlace(f, -1), [], [c], e, st)
+        (ArrayMap, [a, f])         -> from_array(known, home, a, InArray, [Mapped(f)], [c], e, st)
+        _                          -> from_list(known, home, e, InList, [], e, st)
+      }
+      None -> (e, st)
+    }
+  }
+}
+
+fn with_plans(st: State, uses: List[Contract]) -> State {
+  plans = List.map(uses, |c| FastPathPlan(c, Adopted))
+  State(plans: List.append(plans, st.plans), ..st)
+}
+
+## The part of a chain that is read so far. It is read from the goal to the source.
+type After(goal: Goal, stages: List[Stage], uses: List[Contract], effects: Effects)
+
+fn from_list(
+  known: Known,
+  home: CoreFn,
+  list: Core,
+  goal: Goal,
+  uses: List[Contract],
+  e: Core,
+  st: State,
+) -> (Core, State) {
+  (source, after) = read_list(known, home, list, After(goal, [], uses, st.effects))
+  as_loop(known, home, source, after, e, st)
+}
+
+## The same for a function of `Std.Array`. `IrKernel` has the loops over an array that are no chain.
+fn from_array(
+  known: Known,
+  home: CoreFn,
+  array: Core,
+  goal: Goal,
+  stages: List[Stage],
+  uses: List[Contract],
+  e: Core,
+  st: State,
+) -> (Core, State) {
+  (source, after) = read_array(known, home, array, After(goal, stages, uses, st.effects))
+  source match {
+    Items(_, _) where List.length(after.stages) == List.length(stages) -> (e, st)
+    _ -> as_loop(known, home, source, after, e, st)
+  }
+}
+
+fn as_loop(
+  known: Known,
+  home: CoreFn,
+  source: Source,
+  after: After,
+  e: Core,
+  st: State,
+) -> (Core, State) {
+  st = State(effects: after.effects, ..st)
+  if is_worth_it(source, after) {
+    chain = Chain(source, after.stages, after.goal, after.uses, key_of_elements(known, e))
+    (e, st) = write(known, home, chain, st)
+    (e, with_plans(st, after.uses))
+  } else {
+    (e, st)
+  }
+}
+
+## The key of the type of the elements of the list or the array that `e` gives. The last type
+## parameter of a function that makes a list from another one is for the new elements.
+fn key_of_elements(known: Known, e: Core) -> String {
+  e match {
+    Prim("Std.Array.from_list", [list]) -> key_of_elements(known, list)
+    CallFn(name, _, _, _) -> {
+      (first, second) = (Holders.key_at(name, 0), Holders.key_at(name, 1))
+      Table.get(known.contracts, name) match {
+        Some(ListMap)       -> second
+        Some(ListFilterMap) -> second
+        Some(ListFlatMap)   -> second
+        Some(ArrayMap)      -> second
+        Some(ListZip)       -> Holders.key_of_pair(first, second)
+        Some(ListEnumerate) -> Holders.key_of_pair(Holders.key(PLAIN), first)
+        _                   -> first
+      }
+    }
+    _                                   -> Holders.key(PLAIN)
+  }
+}
+
+## True if the loop saves a list, or a call through a value for every element.
+fn is_worth_it(source: Source, after: After) -> Bool {
+  is_list = source match {
+    Cells(_) -> True
+    _        -> False
+  }
+  (after.goal, after.stages) match {
+    (InList, [])      -> is_pairs(source) && has_no_list(source)
+    (InList, [stage]) -> !is_list || is_written(function_of(stage))
+    (Counted, [])     -> False
+    (goal, [])        -> !is_list || is_written(function_in(goal))
+    _                 -> True
+  }
+}
+
+fn is_pairs(source: Source) -> Bool {
+  source match {
+    Pairs(_, _) -> True
+    _           -> False
+  }
+}
+
+## True if some of the elements come from something that would have to become a list first.
+fn has_no_list(source: Source) -> Bool {
+  source match {
+    Cells(_)    -> False
+    Pairs(a, b) -> has_no_list(a) || has_no_list(b)
+    _           -> True
+  }
+}
+
+## The function of a stage, or `()` if it has none.
+fn function_of(stage: Stage) -> Core {
+  stage match {
+    Mapped(f) -> f
+    Kept(f)   -> f
+    Picked(f) -> f
+    Spread(f) -> f
+    _         -> Num(0)
+  }
+}
+
+## Where the elements of the list `e` come from, and all that happens to them after that.
+fn read_list(known: Known, home: CoreFn, e: Core, after: After) -> (Source, After) {
+  through = |stage, c, xs| {
+    (fits, effects) = can_come_before(stage, home, after)
+    if fits {
+      stages = [stage, ..after.stages]
+      read_list(known, home, xs, After(stages:, uses: [c, ..after.uses], effects:, ..after))
+    } else {
+      (Cells(e), After(effects:, ..after))
+    }
+  }
+  contract_of(known, e) match {
+    Some((ListMap, [xs, f]))       -> through(Mapped(f), ListMap, xs)
+    Some((ListFilter, [xs, f]))    -> through(Kept(f), ListFilter, xs)
+    Some((ListFilterMap, [xs, f])) -> through(Picked(f), ListFilterMap, xs)
+    Some((ListFlatMap, [xs, f]))   -> through(Spread(f), ListFlatMap, xs)
+    Some((ListFlatten, [xs]))      -> through(Opened, ListFlatten, xs)
+    Some((ListEnumerate, [xs]))    -> through(Numbered(-1), ListEnumerate, xs)
+    Some((ArrayToList, [a])) -> {
+      read_array(known, home, a, After(uses: [ArrayToList, ..after.uses], ..after))
+    }
+    _ -> {
+      (source, uses) = lane_of(known, e, after.uses)
+      (source, After(uses:, ..after))
+    }
+  }
+}
+
+fn read_array(known: Known, home: CoreFn, e: Core, after: After) -> (Source, After) {
+  e match {
+    Prim("Std.Array.from_list", [list]) -> read_list(known, home, list, after) match {
+      (Cells(list), rest) where !is_written_out(list) -> (Cells(list), rest)
+      # A few elements are an array as fast as they are a list.
+      (Cells(_), _)                                   -> (Items(e, -1), after)
+      read                                            -> read
+    }
+    _ -> contract_of(known, e) match {
+      Some((ArrayMap, [a, f])) -> {
+        (fits, effects) = can_come_before(Mapped(f), home, after)
+        if fits {
+          stages = [Mapped(f), ..after.stages]
+          read_array(
+            known,
+            home,
+            a,
+            After(stages:, uses: [ArrayMap, ..after.uses], effects:, ..after),
+          )
+        } else {
+          (Items(e, -1), After(effects:, ..after))
+        }
+      }
+      _ -> (Items(e, -1), after)
+    }
+  }
+}
+
+fn is_written_out(list: Core) -> Bool {
+  Option.is_some(IrFill.of_elements(list))
+}
+
+## A source without stages. The lists that `List.zip` gets are made one after the other, so nothing
+## is called for their elements in the loop.
+fn lane_of(known: Known, e: Core, uses: List[Contract]) -> (Source, List[Contract]) {
+  contract_of(known, e) match {
+    Some((ListRange, [from, to])) -> (Numbers(from, to), [ListRange, ..uses])
+    Some((ArrayToList, [a]))      -> (Items(a, -1), [ArrayToList, ..uses])
+    Some((ListZip, [xs, ys])) -> {
+      (ys, uses) = lane_of(known, ys, [ListZip, ..uses])
+      (xs, uses) = lane_of(known, xs, uses)
+      (Pairs(xs, ys), uses)
+    }
+    _                             -> (Cells(e), uses)
+  }
+}
+
+# ---- What may be in one loop ----
+
+## True if the stage can take turns with all that comes after it.
+fn can_come_before(stage: Stage, home: CoreFn, after: After) -> (Bool, Effects) {
+  f = function_of(stage)
+  if !has_place_before(stage, after) {
+    (False, after.effects)
+  } else if f == Num(0) || is_all_quiet(after) {
+    (True, after.effects)
+  } else {
+    (own, effects) = IrEffect.of_call(f, home, after.effects)
+    if own == Quiet || ends_early(after.goal) {
+      (own == Quiet, effects)
+    } else {
+      (later, effects) = effect_after(home, After(effects:, ..after))
+      (IrEffect.can_swap(own, later), effects)
+    }
+  }
+}
+
+## True if the goal can be reached before the last element.
+fn ends_early(goal: Goal) -> Bool {
+  goal match {
+    IfAll(_)         -> True
+    IfAny(_)         -> True
+    First(_)         -> True
+    FirstPlace(_, _) -> True
+    _                -> False
+  }
+}
+
+## The elements of the lists of `Spread` have a loop of their own inside of the other one. It does not
+## count for the outer one, and cannot end it.
+fn has_place_before(stage: Stage, after: After) -> Bool {
+  makes_lists = stage match {
+    Spread(_) -> True
+    Opened    -> True
+    _         -> False
+  }
+  !makes_lists || (!ends_early(after.goal) && !List.any(after.stages, is_numbered))
+}
+
+fn is_numbered(stage: Stage) -> Bool {
+  stage match {
+    Numbered(_) -> True
+    _           -> False
+  }
+}
+
+## True if no function is called after this, and nothing is evaluated.
+fn is_all_quiet(after: After) -> Bool {
+  function_in(after.goal) == Num(0) && List.all(after.stages, |s| function_of(s) == Num(0))
+}
+
+## What the stages and the goal can do, with what is evaluated for them.
+fn effect_after(home: CoreFn, after: After) -> (Effect, Effects) {
+  start = after.goal match {
+    Folded(start, _) -> start
+    _                -> Num(0)
+  }
+  fs = List.filter(
+    [function_in(after.goal), ..List.map(after.stages, function_of)],
+    |f| f != Num(0),
+  )
+  begin = IrEffect.of_expression(start, home, after.effects)
+  List.fold(fs, from: begin, f: |(does, effects), f| {
+    (own, effects) = IrEffect.of_call(f, home, effects)
+    (IrEffect.both(does, own), effects)
+  })
+}
+
+# ---- Elements ----
+
+## An element as the loop has it. A pair is not made as long as nobody needs it as a whole. The parts
+## of a pair are locals and numbers. Another element can be any expression, and is evaluated once.
+enum Element {
+  One(Core)
+  Both(Element, Element)
+}
+
+fn value_of(x: Element) -> Core {
+  x match {
+    One(e)     -> e
+    Both(a, b) -> Make(tuple_shape(2), [value_of(a), value_of(b)])
+  }
+}
+
+## `body` with the local `p` for the element.
+fn with_element(p: Int, x: Element, body: Core) -> Core {
+  x match {
+    One(Local(n)) where n == p -> body
+    One(e)     -> Let(p, e, body)
+    Both(_, _) -> taken_apart(Bound(p), x, body) |> Option.or(Let(p, value_of(x), body))
+  }
+}
+
+## `body` with the locals of the pattern for the parts of a pair, if the pair is not needed for it.
+fn taken_apart(pattern: Pat, x: Element, body: Core) -> Option[Core] {
+  (pattern, x) match {
+    (Any, _)                      -> Some(body)
+    (Bound(p), One(e))            -> Some(Let(p, e, body))
+    (Bound(p), Both(_, _)) -> body match {
+      Select(n, [Case(inner, None, rest)]) where n == p && !Core.mentions(rest, p) -> {
+        taken_apart(inner, x, rest)
+      }
+      _ -> if Core.mentions(body, p) { None } else { Some(body) }
+    }
+    (Tagged(_, [first, second]), Both(a, b)) -> {
+      taken_apart(second, b, body) |> Option.and_then(|rest| taken_apart(first, a, rest))
+    }
+    # The case is the only one, so every value has this form.
+    (Tagged(_, _), One(Local(n))) -> Some(Select(n, [Case(pattern, None, body)]))
+    _                             -> None
+  }
+}
+
+## A call of `f`, with the body of `f` in its place if it is written there.
+fn call(known: Known, f: Core, args: List[Element]) -> Core {
+  f match {
+    Closure(_, params, body, _) -> {
+      List.fold(
+        List.reverse(List.zip(params, args)),
+        from: body,
+        f: |e, (p, x)| with_element(p, x, e),
+      )
+    }
+    FnValue(name, type_args) -> Table.get(known.functions, name) match {
+      Some(g) -> CallFn(name, type_args, List.map(args, value_of), g.can_fail)
+      None    -> Apply(f, List.map(args, value_of), True)
+    }
+    _ -> Apply(f, List.map(args, value_of), True)
+  }
+}
+
+## An element that can be used more than once, and the local that has to be bound for that. The
+## parameter of the function `f` is that local, if it can be.
+fn named(x: Element, f: Core, st: State) -> (Element, Option[(Int, Core)], State) {
+  x match {
+    One(Local(_)) -> (x, None, st)
+    One(Num(_))   -> (x, None, st)
+    One(e) -> f match {
+      Closure(_, [p], _, _) -> (One(Local(p)), Some((p, e)), st)
+      _ -> {
+        (id, st) = fresh(st)
+        (One(Local(id)), Some((id, e)), st)
+      }
+    }
+    Both(_, _)    -> (x, None, st)
+  }
+}
+
+fn with_name(name: Option[(Int, Core)], body: Core) -> Core {
+  name match {
+    Some((id, e)) -> Let(id, e, body)
+    None          -> body
+  }
+}
+
+fn fresh(st: State) -> (Int, State) {
+  (st.next, State(next: st.next + 1, ..st))
+}
+
+# ---- What is evaluated before the loop ----
+
+## True if `e` can be used in a loop, or be evaluated later, as it is: it does nothing, and is the
+## same every time.
+fn stays_where_it_is(e: Core) -> Bool {
+  e match {
+    Num(_)                   -> True
+    Local(_)                 -> True
+    FnValue(_, _)            -> True
+    Closure(own, _, body, _) -> !Core.mentions(body, own)
+    _                        -> False
+  }
+}
+
+## What stands for `e` in the loop. `before` has what is evaluated before the loop, the last one
+## first.
+fn held(e: Core, before: List[(Int, Core)], st: State) -> (Core, List[(Int, Core)], State) {
+  if stays_where_it_is(e) { (e, before, st) } else { in_a_local(e, before, st) }
+}
+
+fn in_a_local(e: Core, before: List[(Int, Core)], st: State) -> (Core, List[(Int, Core)], State) {
+  e match {
+    Local(_) -> (e, before, st)
+    _ -> {
+      (id, st) = fresh(st)
+      (Local(id), [(id, e), ..before], st)
+    }
+  }
+}
+
+fn evaluated_before(before: List[(Int, Core)], e: Core) -> Core {
+  List.fold(before, from: e, f: |e, (id, x)| Let(id, x, e))
+}
+
+## The source with locals and numbers in it. If `is_last` holds, nothing is evaluated between the
+## source and the loop. Then a list can be the start of the loop, and is not kept for longer.
+fn held_source(
+  source: Source,
+  is_last: Bool,
+  before: List[(Int, Core)],
+  st: State,
+) -> (Source, List[(Int, Core)], State) {
+  source match {
+    Numbers(from, to) -> {
+      (from, before, st) = held(from, before, st)
+      (to, before, st) = held(to, before, st)
+      (Numbers(from, to), before, st)
+    }
+    Items(array, _) -> {
+      (array, before, st) = in_a_local(array, before, st)
+      (size, st) = fresh(st)
+      (Items(array, size), [(size, Prim("Std.Array.size", [array])), ..before], st)
+    }
+    Cells(list) -> {
+      (list, before, st) = if is_last { (list, before, st) } else { held(list, before, st) }
+      (Cells(list), before, st)
+    }
+    Pairs(a, b) -> {
+      (a, before, st) = held_source(a, False, before, st)
+      (b, before, st) = held_source(b, is_last, before, st)
+      (Pairs(a, b), before, st)
+    }
+  }
+}
+
+fn held_stages(
+  stages: List[Stage],
+  before: List[(Int, Core)],
+  st: State,
+) -> (List[Stage], List[(Int, Core)], State) {
+  (rev, before, st) = List.fold(stages, from: ([], before, st), f: |(rev, before, st), stage| {
+    (f, before, st) = held(function_of(stage), before, st)
+    stage = stage match {
+      Mapped(_) -> Mapped(f)
+      Kept(_)   -> Kept(f)
+      Picked(_) -> Picked(f)
+      Spread(_) -> Spread(f)
+      _         -> stage
+    }
+    ([stage, ..rev], before, st)
+  })
+  (List.reverse(rev), before, st)
+}
+
+fn held_goal(goal: Goal, before: List[(Int, Core)], st: State) -> (Goal, List[(Int, Core)], State) {
+  goal match {
+    Folded(start, f) -> {
+      (start, before, st) = if stays_where_it_is(f) {
+        (start, before, st)
+      } else {
+        held(start, before, st)
+      }
+      (f, before, st) = held(f, before, st)
+      (Folded(start, f), before, st)
+    }
+    _ -> {
+      (f, before, st) = held(function_in(goal), before, st)
+      goal = goal match {
+        ForEach(_)       -> ForEach(f)
+        IfAll(_)         -> IfAll(f)
+        IfAny(_)         -> IfAny(f)
+        First(_)         -> First(f)
+        FirstPlace(_, n) -> FirstPlace(f, n)
+        _                -> goal
+      }
+      (goal, before, st)
+    }
+  }
+}
+
+## The function that the goal calls for every element, or `()` if it has none.
+fn function_in(goal: Goal) -> Core {
+  goal match {
+    Folded(_, f)     -> f
+    ForEach(f)       -> f
+    IfAll(f)         -> f
+    IfAny(f)         -> f
+    First(f)         -> f
+    FirstPlace(f, _) -> f
+    _                -> Num(0)
+  }
+}
+
+# ---- Loops ----
+
+## What the functions below need to know of the chain. `out` and `size` are the locals with the new
+## array and its size, or -1 if the loop fills none.
+type Work(known: Known, home: CoreFn, goal: Goal, elements: String, out: Int, size: Int)
+
+## A call of the function `name` of `List` with elements of the result.
+fn call_for_result(w: Work, name: String, args: List[Core]) -> Core {
+  copies = List.map([w.elements, Holders.key(HELD)], |key| Holders.copy_for(name, [key]))
+  copy = if w.elements == Holders.key(PLAIN) {
+    name
+  } else {
+    List.find(copies, |copy| Table.contains(w.known.functions, copy)) |> Option.or(name)
+  }
+  CallFn(copy, [], args, False)
+}
+
+## How a turn of a loop ends. `label` is -1 where there is no next turn to go to, and what the elements
+## come to so far is the value.
+type Turn(
+  label: Int,
+  ## The local with the place of the element, or -1.
+  index: Int,
+  ## What the locals of the source are in the next turn.
+  next: List[Core],
+  ## The locals that count elements, and those that have counted this one.
+  counters: List[Int],
+  counted: List[Int],
+  ## What the elements before this one come to. Num(0) for a goal that keeps nothing.
+  so_far: Core,
+)
+
+## True if the loop hands on a value from one element to the next.
+fn keeps_a_value(w: Work) -> Bool {
+  w.goal match {
+    InList          -> True
+    InListBackwards -> True
+    InArray         -> w.out < 0
+    Folded(_, _)    -> True
+    Counted         -> True
+    _               -> False
+  }
+}
+
+## The next turn, or the value if there is none.
+fn go_on(w: Work, t: Turn, so_far: Core) -> Core {
+  if t.label < 0 {
+    so_far
+  } else {
+    counts = List.map(t.counters, |c| {
+      if List.any(t.counted, |n| n == c) { plus(Local(c), 1) } else { Local(c) }
+    })
+    Again(t.label, List.flatten([t.next, counts, if keeps_a_value(w) { [so_far] } else { [] }]))
+  }
+}
+
+## The rest of the turn after `inner`, which gives what the elements come to with those of a list.
+fn go_on_after(w: Work, t: Turn, inner: Core, st: State) -> (Core, State) {
+  if keeps_a_value(w) {
+    (id, st) = fresh(st)
+    (Let(id, inner, go_on(w, t, Local(id))), st)
+  } else {
+    (Seq(inner, go_on(w, t, Num(0))), st)
+  }
+}
+
+## Puts the element through the stages, and then ends the turn.
+fn pass(w: Work, t: Turn, x: Element, stages: List[Stage], st: State) -> (Core, State) {
+  stages match {
+    []                  -> reach(w, t, x, st)
+    [Mapped(f), ..rest] -> pass(w, t, One(call(w.known, f, [x])), rest, st)
+    [Kept(f), ..rest] -> {
+      (x, name, st) = named(x, f, st)
+      (more, st) = pass(w, t, x, rest, st)
+      (with_name(name, Branch(call(w.known, f, [x]), more, go_on(w, t, t.so_far))), st)
+    }
+    [Numbered(by), ..rest] -> {
+      (x, name, st) = named(x, Num(0), st)
+      t = Turn(counted: [by, ..t.counted], ..t)
+      (more, st) = pass(w, t, Both(One(Local(by)), x), rest, st)
+      (with_name(name, more), st)
+    }
+    [Picked(f), ..rest] -> pour(w, t, call(w.known, f, [x]), rest, False, st)
+    [Spread(f), ..rest] -> pour(w, t, call(w.known, f, [x]), rest, True, st)
+    [Opened, ..rest]    -> pour(w, t, value_of(x), rest, True, st)
+  }
+}
+
+## Adds an element to what the goal is made of.
+fn reach(w: Work, t: Turn, x: Element, st: State) -> (Core, State) {
+  test = |f| call(w.known, f, [x])
+  add = || go_on(w, t, Make(cons_shape(), [value_of(x), t.so_far]))
+  w.goal match {
+    InList                  -> (add(), st)
+    InListBackwards         -> (add(), st)
+    InArray where w.out < 0 -> (add(), st)
+    InArray -> {
+      (id, st) = fresh(st)
+      (Let(id, value_of(x), Seq(IrFill.put(w.out, t.index, id), go_on(w, t, Num(0)))), st)
+    }
+    Folded(_, f)            -> (go_on(w, t, call(w.known, f, [One(t.so_far), x])), st)
+    ForEach(f)              -> (Seq(test(f), go_on(w, t, Num(0))), st)
+    IfAll(f)                -> (Branch(test(f), go_on(w, t, Num(0)), Num(0)), st)
+    IfAny(f)                -> (Branch(test(f), Num(1), go_on(w, t, Num(0))), st)
+    First(f) -> {
+      (x, name, st) = named(x, f, st)
+      found = Make(IrContract.some_shape(), [value_of(x)])
+      (with_name(name, Branch(call(w.known, f, [x]), found, go_on(w, t, Num(0)))), st)
+    }
+    FirstPlace(f, by) -> {
+      t = Turn(counted: [by, ..t.counted], ..t)
+      found = Make(IrContract.some_shape(), [Local(by)])
+      (Branch(test(f), found, go_on(w, t, Num(0))), st)
+    }
+    Counted -> {
+      more = go_on(w, t, plus(t.so_far, 1))
+      x match {
+        One(e) where !stays_where_it_is(e) -> (Seq(e, more), st)
+        _                                  -> (more, st)
+      }
+    }
+  }
+}
+
+## Puts the elements of the list or the `Option` that `e` gives through the stages. Where the code
+## says which elements these are, there is no list: `if f(x) { [x] } else { [] }` ends in a turn with
+## an element or one without.
+fn pour(w: Work, t: Turn, e: Core, stages: List[Stage], is_list: Bool, st: State) -> (Core, State) {
+  if is_only_added(w, stages) || ends_with_elements(e) <= 1 {
+    poured(w, t, e, stages, is_list, st)
+  } else {
+    pour_value(w, t, e, stages, is_list, st)
+  }
+}
+
+## True if an element is only put in the new list or counted. This can be written more than once, as
+## no locals are bound in it.
+fn is_only_added(w: Work, stages: List[Stage]) -> Bool {
+  List.is_empty(stages) && function_in(w.goal) == Num(0)
+}
+
+## At how many places `e` ends with elements.
+fn ends_with_elements(e: Core) -> Int {
+  e match {
+    Num(_)             -> 0
+    Raise(_)           -> 0
+    Make(_, [_, rest]) -> 1 + ends_with_elements(rest)
+    Let(_, _, body)    -> ends_with_elements(body)
+    Seq(_, after)      -> ends_with_elements(after)
+    Branch(_, yes, no) -> ends_with_elements(yes) + ends_with_elements(no)
+    Select(_, cases)   -> List.fold(cases, from: 0, f: |n, c| n + ends_with_elements(c.body))
+    CallFn("Prelude.panic", _, _, _) -> 0
+    _                  -> 1
+  }
+}
+
+fn poured(
+  w: Work,
+  t: Turn,
+  e: Core,
+  stages: List[Stage],
+  is_list: Bool,
+  st: State,
+) -> (Core, State) {
+  within = |x, st| poured(w, t, x, stages, is_list, st)
+  e match {
+    Num(_)                           -> (go_on(w, t, t.so_far), st)
+    Raise(_)                         -> (e, st)
+    CallFn("Prelude.panic", _, _, _) -> (e, st)
+    Make(_, [x]) where !is_list      -> pass(w, t, One(x), stages, st)
+    Make(_, [x, Num(0)])             -> pass(w, t, One(x), stages, st)
+    Make(_, [x, rest]) -> {
+      (first, st) = pass(w, Turn(label: -1, ..t), One(x), stages, st)
+      (id, st) = fresh(st)
+      (rest, st) = poured(w, Turn(so_far: Local(id), ..t), rest, stages, is_list, st)
+      (Let(id, first, rest), st)
+    }
+    Let(id, bound, body) -> {
+      (body, st) = within(body, st)
+      (Let(id, bound, body), st)
+    }
+    Seq(first, after) -> {
+      (after, st) = within(after, st)
+      (Seq(first, after), st)
+    }
+    Branch(c, yes, no) -> {
+      (yes, st) = within(yes, st)
+      (no, st) = within(no, st)
+      (Branch(c, yes, no), st)
+    }
+    Select(id, cases) -> {
+      (rev, st) = List.fold(cases, from: ([], st), f: |(rev, st), c| {
+        (body, st) = within(c.body, st)
+        ([Case(body:, ..c), ..rev], st)
+      })
+      (Select(id, List.reverse(rev)), st)
+    }
+    _                                -> pour_value(w, t, e, stages, is_list, st)
+  }
+}
+
+## The same for a list or an `Option` that has to be there.
+fn pour_value(
+  w: Work,
+  t: Turn,
+  e: Core,
+  stages: List[Stage],
+  is_list: Bool,
+  st: State,
+) -> (Core, State) {
+  if !is_list {
+    (option, st) = fresh(st)
+    (x, st) = fresh(st)
+    (more, st) = pass(w, t, One(Local(x)), stages, st)
+    cases = [
+      Case(Tagged(IrContract.some_shape(), [Bound(x)]), None, more),
+      Case(Tagged(IrContract.none_shape(), []), None, go_on(w, t, t.so_far)),
+    ]
+    (Let(option, e, Select(option, cases)), st)
+  } else {
+    (source, after) = read_list(w.known, w.home, e, After(w.goal, stages, [], st.effects))
+    st = with_plans(State(effects: after.effects, ..st), after.uses)
+    source match {
+      Cells(list) where is_only_added(w, after.stages) && w.goal != Counted -> {
+        (go_on(w, t, call_for_result(w, "List.reverse_onto", [list, t.so_far])), st)
+      }
+      _ -> {
+        is_last = List.all(after.stages, |s| stays_where_it_is(function_of(s)))
+        (source, before, st) = held_source(source, is_last, [], st)
+        (own, before, st) = held_stages(after.stages, before, st)
+        (inner, st) = loop_over(w, source, own, t.so_far, st)
+        go_on_after(w, t, evaluated_before(before, inner), st)
+      }
+    }
+  }
+}
+
+# ---- The loop itself ----
+
+## What a source is in a loop. In every turn, the numbers of `limits` are less than their limits, the
+## index is less than each of `sizes`, and the lists of `cells` have a first element: otherwise the
+## loop ends.
+type Lanes(
+  ## The locals that the source goes on in, and what they are in the next turn.
+  starts: List[(Int, Core)],
+  next: List[Core],
+  sizes: List[Int],
+  limits: List[(Core, Core)],
+  ## The local with the list, and those for its first element and the others.
+  cells: List[(Int, Int, Int)],
+  ## The elements that need a local.
+  reads: List[(Int, Core)],
+)
+
+## A loop that puts the elements of `source` through the stages. The goal starts with `start`.
+fn loop_over(
+  w: Work,
+  source: Source,
+  stages: List[Stage],
+  start: Core,
+  st: State,
+) -> (Core, State) {
+  (label, st) = fresh(st)
+  (index, st) = fresh(st)
+  (stages, goal, counters, st) = with_counters(stages, w.goal, index, st)
+  w = Work(goal:, ..w)
+  is_sized = w.out >= 0
+  has_index = is_sized || has_items(source) || is_index_used(stages, goal, index)
+  empty = Lanes([], [], [], [], [], [])
+  (x, lanes, st) = lanes_of(source, index, has_index, is_sized, False, empty, st)
+  (value, st) = local_of_value(w, stages, st)
+  so_far = if keeps_a_value(w) { Local(value) } else { Num(0) }
+  next = if has_index { [plus(Local(index), 1), ..lanes.next] } else { lanes.next }
+  (body, st) = pass(w, Turn(label:, index:, next:, counters:, counted: [], so_far:), x, stages, st)
+  done = goal match {
+    IfAll(_) -> Num(1)
+    _        -> so_far
+  }
+  starts = List.flatten(
+    [
+      if has_index { [(index, Num(0))] } else { [] },
+      lanes.starts,
+      List.map(counters, |c| (c, Num(0))),
+      if keeps_a_value(w) { [(value, start)] } else { [] },
+    ],
+  )
+  (Repeat(label, starts, with_tests(w, lanes, index, done, body)), st)
+}
+
+## The body of a loop with the tests for its end before it. The index is compared first, so that
+## `IrVerify` finds it.
+fn with_tests(w: Work, lanes: Lanes, index: Int, done: Core, body: Core) -> Core {
+  body = List.fold(lanes.reads, from: body, f: |body, (id, e)| Let(id, e, body))
+  body = List.fold(lanes.cells, from: body, f: |body, (cell, x, rest)| {
+    Select(cell, IrFill.cases_of(done, x, rest, body))
+  })
+  body = List.fold(lanes.limits, from: body, f: |body, (n, limit)| {
+    Branch(less(n, limit), body, done)
+  })
+  sizes = if w.size < 0 { lanes.sizes } else { List.filter(lanes.sizes, |n| n != w.size) }
+  body = List.fold(sizes, from: body, f: |body, size| {
+    Branch(less(Local(index), Local(size)), body, done)
+  })
+  if w.size < 0 { body } else { Branch(less(Local(index), Local(w.size)), body, done) }
+}
+
+## The stages and the goal with a local for every `Numbered` and `FirstPlace`. That is the index as
+## long as every element of the source comes there, and one that counts otherwise.
+fn with_counters(
+  stages: List[Stage],
+  goal: Goal,
+  index: Int,
+  st: State,
+) -> (List[Stage], Goal, List[Int], State) {
+  counter = |is_exact: Bool, counters: List[Int], st: State| {
+    if is_exact {
+      (index, counters, st)
+    } else {
+      (id, st) = fresh(st)
+      (id, [id, ..counters], st)
+    }
+  }
+  (rev, is_exact, counters, st) = List.fold(
+    stages,
+    from: ([], True, [], st),
+    f: |(rev, is_exact, counters, st), stage| {
+      stage match {
+        Mapped(_) -> ([stage, ..rev], is_exact, counters, st)
+        Numbered(_) -> {
+          (by, counters, st) = counter(is_exact, counters, st)
+          ([Numbered(by), ..rev], is_exact, counters, st)
+        }
+        _         -> ([stage, ..rev], False, counters, st)
+      }
+    },
+  )
+  goal match {
+    FirstPlace(f, _) -> {
+      (by, counters, st) = counter(is_exact, counters, st)
+      (List.reverse(rev), FirstPlace(f, by), counters, st)
+    }
+    _ -> (List.reverse(rev), goal, counters, st)
+  }
+}
+
+fn is_index_used(stages: List[Stage], goal: Goal, index: Int) -> Bool {
+  is_place = goal match {
+    FirstPlace(_, by) -> by == index
+    _                 -> False
+  }
+  is_place || List.any(stages, |s| s == Numbered(index))
+}
+
+fn has_items(source: Source) -> Bool {
+  source match {
+    Items(_, _) -> True
+    Pairs(a, b) -> has_items(a) || has_items(b)
+    _           -> False
+  }
+}
+
+## The local for what the elements come to. It is the parameter of the callback, if that will be in
+## this loop and not in one inside of it.
+fn local_of_value(w: Work, stages: List[Stage], st: State) -> (Int, State) {
+  makes_loops = List.any(stages, |s| {
+    s match {
+      Spread(_) -> True
+      Opened    -> True
+      _         -> False
+    }
+  })
+  w.goal match {
+    Folded(_, Closure(_, [value, _], _, _)) where !makes_loops -> (value, st)
+    _                                                          -> fresh(st)
+  }
+}
+
+## The element that a source gives in a turn, and what is added to `lanes` for that.
+fn lanes_of(
+  source: Source,
+  index: Int,
+  has_index: Bool,
+  is_sized: Bool,
+  is_part: Bool,
+  lanes: Lanes,
+  st: State,
+) -> (Element, Lanes, State) {
+  # A part of a pair has to be a local or a number.
+  read = |e: Core, lanes: Lanes, st: State| {
+    if is_part {
+      (id, st) = fresh(st)
+      (One(Local(id)), Lanes(reads: [(id, e), ..lanes.reads], ..lanes), st)
+    } else {
+      (One(e), lanes, st)
+    }
+  }
+  source match {
+    Numbers(Num(0), _) where is_sized -> (One(Local(index)), lanes, st)
+    Numbers(from, _) where is_sized   -> read(Prim("+", [from, Local(index)]), lanes, st)
+    Numbers(Num(0), to) where has_index -> {
+      (One(Local(index)), Lanes(limits: [(Local(index), to), ..lanes.limits], ..lanes), st)
+    }
+    Numbers(from, to) -> {
+      (n, st) = fresh(st)
+      lanes = Lanes(
+        starts: List.append(lanes.starts, [(n, from)]),
+        next: List.append(lanes.next, [plus(Local(n), 1)]),
+        limits: [(Local(n), to), ..lanes.limits],
+        ..lanes,
+      )
+      (One(Local(n)), lanes, st)
+    }
+    Items(array, size) -> {
+      e = Prim("Std.Array.item_at", [array, Local(index)])
+      read(e, Lanes(sizes: [size, ..lanes.sizes], ..lanes), st)
+    }
+    Cells(list) -> {
+      (cell, st) = fresh(st)
+      (x, st) = fresh(st)
+      (rest, st) = fresh(st)
+      lanes = Lanes(
+        starts: List.append(lanes.starts, [(cell, list)]),
+        next: List.append(lanes.next, [Local(rest)]),
+        cells: [(cell, x, rest), ..lanes.cells],
+        ..lanes,
+      )
+      (One(Local(x)), lanes, st)
+    }
+    Pairs(a, b) -> {
+      (a, lanes, st) = lanes_of(a, index, has_index, is_sized, True, lanes, st)
+      (b, lanes, st) = lanes_of(b, index, has_index, is_sized, True, lanes, st)
+      (Both(a, b), lanes, st)
+    }
+  }
+}
+
+# ---- The whole chain ----
+
+fn write(known: Known, home: CoreFn, chain: Chain, st: State) -> (Core, State) {
+  (from_the_back, st) = can_go_from_the_back(home, chain, st)
+  is_sized = chain.goal == InArray
+    && List.all(chain.stages, |s| {
+      s match {
+        Mapped(_)   -> True
+        Numbered(_) -> True
+        _           -> False
+      }
+    })
+  fs = [function_in(chain.goal), ..List.map(chain.stages, function_of)]
+  is_last = !is_sized && !from_the_back && List.all(fs, stays_where_it_is)
+  (source, before, st) = held_source(chain.source, is_last, [], st)
+  (stages, before, st) = held_stages(chain.stages, before, st)
+  (goal, before, st) = held_goal(chain.goal, before, st)
+  w = Work(known, home, goal, chain.elements, -1, -1)
+  if is_sized {
+    (size, before, st) = size_of(source, before, st)
+    (out, st) = fresh(st)
+    (loops, st) = loop_over(Work(out:, size:, ..w), source, stages, Num(0), st)
+    (evaluated_before(before, IrFill.filled(out, size, loops)), st)
+  } else if from_the_back {
+    (loops, st) = loop_from_the_back(w, source, stages, st)
+    (evaluated_before(before, loops), st)
+  } else {
+    start = goal match {
+      Folded(start, _) -> start
+      _                -> Num(0)
+    }
+    (loops, st) = loop_over(w, source, stages, start, st)
+    goal match {
+      InList -> (evaluated_before(before, call_for_result(w, "List.reverse", [loops])), st)
+      InArray -> {
+        array = IrFill.of_reversed(loops, st.next)
+        (evaluated_before(before, array), State(next: st.next + REVERSED_NUMBERS, ..st))
+      }
+      _      -> (evaluated_before(before, loops), st)
+    }
+  }
+}
+
+## `Array.from_list(List.reverse(xs))`. The elements are written from the back.
+fn backwards_in_array(st: State, xs: Core) -> (Core, State) {
+  array = IrFill.of_reversed(xs, st.next)
+  (array, with_plans(State(next: st.next + REVERSED_NUMBERS, ..st), [ListReverse]))
+}
+
+## The local with the number of elements of a source.
+fn size_of(
+  source: Source,
+  before: List[(Int, Core)],
+  st: State,
+) -> (Int, List[(Int, Core)], State) {
+  in_new = |e: Core, before: List[(Int, Core)], st: State| {
+    (id, st) = fresh(st)
+    (id, [(id, e), ..before], st)
+  }
+  source match {
+    Items(_, size) -> (size, before, st)
+    Numbers(from, to) -> {
+      (size, st) = fresh(st)
+      (count, next) = count_of(from, to, st.next)
+      (size, [(size, count), ..before], State(next:, ..st))
+    }
+    Cells(list)    -> in_new(IrFill.count(list, st.next), before, State(next: st.next + 4, ..st))
+    Pairs(a, b) -> {
+      (a, before, st) = size_of(a, before, st)
+      (b, before, st) = size_of(b, before, st)
+      in_new(Branch(less(Local(a), Local(b)), Local(a), Local(b)), before, st)
+    }
+  }
+}
+
+## How many numbers there are from `from` on that are less than `to`. It can be negative if there are
+## none. The numbers of all of `Int` are more than a list can have.
+fn count_of(from: Core, to: Core, next: Int) -> (Core, Int) {
+  fewer = less(from, to)
+  distance = Prim("-", [to, from])
+  from match {
+    Num(0)             -> (to, next)
+    Num(n) where n > 0 -> (Branch(fewer, distance, Num(0)), next)
+    _ -> {
+      checked = Branch(less(Local(next), Num(0)), IrFill.out_of_memory(), Local(next))
+      (Branch(fewer, Let(next, distance, checked), Num(0)), next + 1)
+    }
+  }
+}
+
+## A list that is made from the back needs no `List.reverse`. This calls the functions for the last
+## element first, so they may do nothing that shows it.
+fn can_go_from_the_back(home: CoreFn, chain: Chain, st: State) -> (Bool, State) {
+  has_places = chain.source match {
+    Numbers(_, _) -> True
+    Items(_, _)   -> True
+    _             -> False
+  }
+  if chain.goal == InList && has_places && List.all(chain.stages, |s| function_of(s) != Num(0)) {
+    after = After(InList, chain.stages, [], st.effects)
+    (does, effects) = effect_after(home, after)
+    is_simple = List.all(chain.stages, |s| {
+      s match {
+        Spread(_) -> False
+        _         -> True
+      }
+    })
+    (is_simple && does != Loud, State(effects:, ..st))
+  } else {
+    (False, st)
+  }
+}
+
+fn loop_from_the_back(w: Work, source: Source, stages: List[Stage], st: State) -> (Core, State) {
+  (label, end, place, value) = (st.next, st.next + 1, st.next + 2, st.next + 3)
+  st = State(next: st.next + 4, ..st)
+  t = Turn(label:, index: -1, next: [Local(place)], counters: [], counted: [], so_far: Local(value))
+  repeat = |high, body| Repeat(label, [(end, high), (value, Num(0))], body)
+  before_end = |body| Let(place, plus(Local(end), -1), body)
+  source match {
+    Numbers(from, to) -> {
+      (body, st) = pass(w, t, One(Local(place)), stages, st)
+      (repeat(to, Branch(less(from, Local(end)), before_end(body), Local(value))), st)
+    }
+    Items(array, size) -> {
+      x = One(Prim("Std.Array.item_at", [array, Local(place)]))
+      (body, st) = pass(w, t, x, stages, st)
+      checked = Branch(IrFill.is_outside(place, size), Local(value), body)
+      (repeat(Local(size), before_end(checked)), st)
+    }
+    _ -> panic("a list has no last element to begin with")
+  }
+}
+
+# ---- Tests ----
+
+## A program with the library, `body` in `Main.f`, and two functions that nobody knows.
+fn program_of(body: Core) -> Program {
+  main = CoreFn("Main.f", [], [0, 1, 2], body, True, Table.empty())
+  contracts = [ArrayMap, ArrayFold, ArrayEach, ArrayFindIndex, ..IrContract.chain_contracts()]
+  fs = [main, ..List.flat_map(contracts, IrContract.known_bodies)]
+  Program(List.fold(fs, from: Table.empty(), f: |t, f| Table.insert(t, f.name, f)), Table.empty())
+}
+
+fn body_of(program: Program, name: String) -> Option[Core] {
+  Table.get(program.functions, name) |> Option.map(|f| f.body)
+}
+
+fn fused_on(target: Target, body: Core) -> Core {
+  body_of(fuse(program_of(body), True, target).program, "Main.f")
+    |> Option.or(Num(-1))
+}
+
+fn fused(body: Core) -> Core {
+  fused_on(LinuxArm64, body)
+}
+
+fn stays(body: Core) -> Bool {
+  fused(body) == body
+}
+
+fn list(name: String, args: List[Core]) -> Core {
+  CallFn("List.#{name}", [], args, True)
+}
+
+fn range(from: Core, to: Core) -> Core {
+  CallFn("List.range", [], [from, to], False)
+}
+
+fn array(xs: Core) -> Core {
+  Prim("Std.Array.from_list", [xs])
+}
+
+## Functions with one parameter that do nothing, stop or write. The numbers of the locals start at
+## `n`.
+fn quiet(n: Int) -> Core {
+  Closure(n, [n + 1], Prim("*", [Local(n + 1), Num(3)]), False)
+}
+
+fn stops(n: Int) -> Core {
+  Closure(n, [n + 1], Prim("/", [Num(9), Local(n + 1)]), False)
+}
+
+fn says(n: Int, name: String) -> Core {
+  Closure(n, [n + 1], CallFn(name, [], [Local(n + 1)], False), False)
+}
+
+fn sum(xs: Core, n: Int) -> Core {
+  list(
+    "fold",
+    [xs, Num(0), Closure(n, [n + 1, n + 2], Prim("+", [Local(n + 1), Local(n + 2)]), False)],
+  )
+}
+
+fn count_in(e: Core, is_it: fn(Core) -> Bool) -> Int {
+  Core.fold_all(e, from: 0, f: |n, x| if is_it(x) { n + 1 } else { n })
+}
+
+fn loops_in(e: Core) -> Int {
+  count_in(e, |x| {
+    x match {
+      Repeat(_, _, _) -> True
+      _               -> False
+    }
+  })
+}
+
+fn calls_of(e: Core, name: String) -> Int {
+  count_in(e, |x| {
+    x match {
+      CallFn(callee, _, _, _) -> callee == name
+      _                       -> False
+    }
+  })
+}
+
+## How many calls of the library and new lists there are.
+fn lists_in(e: Core) -> Int {
+  count_in(e, |x| {
+    x match {
+      CallFn(name, _, _, _) -> String.starts_with(name, "List.") || String.starts_with(name, "Std.")
+      Make(shape, _)        -> shape == cons_shape()
+      _                     -> False
+    }
+  })
+}
+
+## True if one loop calls both functions.
+fn has_loop_with(e: Core, a: String, b: String) -> Bool {
+  Core.fold_all(e, from: False, f: |found, x| {
+    x match {
+      Repeat(_, _, body) -> found || (calls_of(body, a) > 0 && calls_of(body, b) > 0)
+      _                  -> found
+    }
+  })
+}
+
+@test
+fn an_array_of_a_range_is_filled_in_a_loop() {
+  value = Let(4, Local(8), Prim("*", [Local(4), Num(3)]))
+  assert fused(array(list("map", [range(Num(0), Local(0)), quiet(3)])))
+    == Let(
+      5,
+      Local(0),
+      IrFill.filled(
+        6,
+        5,
+        Repeat(
+          7,
+          [(8, Num(0))],
+          Branch(
+            less(Local(8), Local(5)),
+            Let(10, value, Seq(IrFill.put(6, 8, 10), Again(7, [plus(Local(8), 1)]))),
+            Num(0),
+          ),
+        ),
+      ),
+    )
+}
+
+@test
+fn a_function_is_called_in_the_loop_as_it_was_given() {
+  called = |f| fused(list("each", [range(Num(0), Local(0)), f]))
+  assert count_in(called(Local(1)), |x| x == Apply(Local(1), [Local(5)], True)) == 1
+  assert calls_of(called(FnValue("Main.say", [])), "Main.say") == 0
+  assert calls_of(called(FnValue("List.length", [])), "List.length") == 1
+  assert calls_of(called(says(3, "Main.say")), "Main.say") == 1
+}
+
+@test
+fn what_a_loop_needs_is_evaluated_once_and_in_the_order_of_the_calls() {
+  part = |n| CallFn("Main.part", [], [Num(n)], False)
+  fused(array(list("map", [range(part(1), part(2)), part(3)]))) match {
+    Let(3, a, Let(4, b, Let(5, f, Let(6, count, after)))) -> {
+      assert (a, b, f) == (part(1), part(2), part(3))
+      assert Core.mentions(count, 3) && Core.mentions(count, 4) && !Core.mentions(count, 5)
+      assert Core.mentions(after, 3) && !Core.mentions(after, 4) && Core.mentions(after, 5)
+    }
+    _ -> panic("no loop")
+  }
+  fused(list("fold", [range(Num(0), part(1)), part(2), part(3)])) match {
+    Let(3, a, Let(4, b, Let(5, f, Repeat(_, _, _)))) -> {
+      assert (a, b, f) == (part(1), part(2), part(3))
+    }
+    _ -> panic("no loop")
+  }
+  # A function that calls itself is made before the loop.
+  itself = Closure(7, [8], Apply(Local(7), [Local(8)], False), False)
+  fused(array(list("map", [range(Num(0), Num(9)), itself]))) match {
+    Let(9, f, _) -> assert f == itself
+    _            -> panic("no loop")
+  }
+}
+
+@test
+fn a_range_is_counted_without_an_overflow() {
+  distance = |from| Prim("-", [Local(0), from])
+  assert count_of(Num(0), Local(0), 9) == (Local(0), 9)
+  assert count_of(Num(3), Local(0), 9)
+    == (Branch(less(Num(3), Local(0)), distance(Num(3)), Num(0)), 9)
+  List.each([Num(-1), Local(1)], |from| {
+    (count, next) = count_of(from, Local(0), 9)
+    assert next == 10
+    count match {
+      Branch(c, Let(9, d, Branch(negative, refusal, Local(9))), Num(0)) -> {
+        assert c == less(from, Local(0)) && d == distance(from)
+        assert negative == less(Local(9), Num(0)) && refusal == IrFill.out_of_memory()
+      }
+      _ -> panic("not checked")
+    }
+  })
+}
+
+@test
+fn every_consumer_of_a_range_is_one_loop_without_a_list() {
+  xs = range(Local(0), Local(1))
+  is_one_loop = |e| {
+    e = fused(e)
+    loops_in(e) == 1 && lists_in(e) == 0
+  }
+  assert is_one_loop(sum(xs, 3))
+  List.each(["each", "all", "any", "find", "find_index"], |name| {
+    assert is_one_loop(list(name, [xs, quiet(3)]))
+    # With a stage between
+    assert is_one_loop(list(name, [list("map", [xs, quiet(3)]), quiet(5)]))
+    assert is_one_loop(list(name, [list("filter", [xs, quiet(3)]), quiet(5)]))
+  })
+  assert is_one_loop(list("length", [list("filter", [xs, quiet(3)])]))
+  assert is_one_loop(sum(list("enumerate", [list("filter", [xs, quiet(3)])]), 5))
+  assert is_one_loop(sum(list("zip", [xs, range(Num(3), Local(2))]), 5))
+  assert is_one_loop(sum(list("zip", [xs, CallFn("Std.Array.to_list", [], [Local(2)], False)]), 5))
+  assert is_one_loop(
+    CallFn(
+      "Std.Array.fold",
+      [],
+      [
+        CallFn("Std.Array.map", [], [Local(2), quiet(3)], True),
+        Num(0),
+        Closure(5, [6, 7], Prim("+", [Local(6), Local(7)]), False),
+      ],
+      True,
+    ),
+  )
+}
+
+@test
+fn a_new_list_is_made_from_the_back_if_nobody_can_see_that() {
+  mapped = |f| fused(list("map", [range(Num(0), Local(0)), f]))
+  assert calls_of(mapped(quiet(3)), "List.reverse") == 0 && loops_in(mapped(quiet(3))) == 1
+  assert calls_of(mapped(stops(3)), "List.reverse") == 0
+  assert calls_of(mapped(says(3, "Main.say")), "List.reverse") == 1
+  assert calls_of(mapped(Local(1)), "List.reverse") == 1
+}
+
+@test
+fn a_loop_calls_at_most_one_function_that_shows_something() {
+  both = |first, second| fused(sum(list("map", [list("map", [Local(0), first]), second]), 7))
+  a = says(3, "Main.a")
+  b = says(5, "Main.b")
+  assert !has_loop_with(both(a, b), "Main.a", "Main.b")
+  assert loops_in(both(quiet(3), b)) == 1 && loops_in(both(a, quiet(5))) == 1
+  assert loops_in(both(quiet(3), quiet(5))) == 1
+  # The same message, or two of which one can come first
+  assert loops_in(both(stops(3), stops(5))) == 1
+  assert loops_in(both(stops(3), b)) + lists_in(both(stops(3), b)) > 1
+  other = Closure(5, [6], CallFn("Prelude.panic", [], [Core.Str("other")], False), False)
+  assert loops_in(both(stops(3), other)) + lists_in(both(stops(3), other)) > 1
+  # The first value of a fold comes after the list.
+  start = CallFn("Main.b", [], [], False)
+  fused(list("fold", [list("map", [Local(0), a]), start, FnValue("Int.max", [])])) match {
+    Repeat(_, [(_, xs), (_, first)], _) -> assert calls_of(xs, "Main.a") == 1 && first == start
+    _                                   -> panic("no loop after the first one")
+  }
+}
+
+@test
+fn stages_before_an_early_end_do_nothing() {
+  search = |f| fused(list("any", [list("map", [Local(0), f]), says(5, "Main.b")]))
+  assert loops_in(search(quiet(3))) == 1 && lists_in(search(quiet(3))) == 0
+  assert lists_in(search(stops(3))) > 0
+  assert lists_in(search(says(3, "Main.a"))) > 0
+}
+
+@test
+fn the_elements_of_a_list_that_is_written_out_need_no_list() {
+  chain = |body| fused(
+    sum(list("flat_map", [range(Num(0), Local(0)), Closure(3, [4], body, False)]), 7),
+  )
+  cons = |x, rest| Make(cons_shape(), [x, rest])
+  odd = Branch(less(Local(4), Num(5)), cons(Local(4), Num(0)), Num(0))
+  assert loops_in(chain(odd)) == 1 && lists_in(chain(odd)) == 0
+  # A range has a loop of its own.
+  inner = chain(range(Num(0), Local(4)))
+  assert loops_in(inner) == 2 && lists_in(inner) == 0
+  # Neither a place nor an early end goes through two loops.
+  spread = list(
+    "flat_map",
+    [range(Num(0), Local(0)), Closure(3, [4], range(Num(0), Local(4)), False)],
+  )
+  assert lists_in(fused(list("any", [spread, quiet(5)]))) > 0
+  assert lists_in(fused(list("each", [list("enumerate", [spread]), says(5, "Main.a")]))) > 0
+}
+
+## The locals that `e` binds.
+fn locals_of(e: Core) -> List[Int] {
+  Core.fold_all(e, from: [], f: |ns, x| {
+    x match {
+      Let(n, _, _)               -> [n, ..ns]
+      Select(_, cases)           -> List.append(List.flat_map(cases, |c| bound_in(c.pattern)), ns)
+      Closure(own, params, _, _) -> [own, ..List.append(params, ns)]
+      Repeat(_, starts, _)       -> List.append(List.map(starts, |(n, _)| n), ns)
+      _                          -> ns
+    }
+  })
+}
+
+@test
+fn every_local_is_bound_once() {
+  cons = |x, rest| Make(cons_shape(), [x, rest])
+  some = |x| Make(IrContract.some_shape(), [x])
+  source = range(Num(0), Local(0))
+  either = |a, b| Closure(3, [4], Branch(less(Local(4), Num(5)), a, b), False)
+  spread = |body| list("flat_map", [source, body])
+  chains = [
+    sum(list("map", [spread(either(cons(Local(4), Num(0)), cons(Num(1), Num(0)))), quiet(5)]), 7),
+    sum(list("map", [spread(either(cons(Num(2), cons(Num(3), Num(0))), Num(0))), quiet(5)]), 7),
+    sum(list("filter_map", [source, either(some(Local(4)), some(Num(1)))]), 7),
+    sum(list("map", [spread(either(range(Num(0), Local(4)), Num(0))), quiet(5)]), 7),
+    array(list("filter", [list("map", [source, quiet(3)]), quiet(5)])),
+    list("map", [list("enumerate", [list("filter", [source, quiet(3)])]), quiet(5)]),
+  ]
+  List.each(chains, |chain| {
+    ids = List.sort(locals_of(fused(chain)))
+    assert loops_in(fused(chain)) > 0
+    assert List.all(List.zip(ids, List.drop(ids, 1)), |(a, b)| a != b)
+  })
+}
+
+@test
+fn a_place_is_counted_where_elements_are_missing() {
+  numbered = |xs| fused(list("each", [list("enumerate", [xs]), says(5, "Main.a")]))
+  starts_in = |e: Core| Core.fold_all(e, from: 0, f: |n, x| {
+    x match {
+      Repeat(_, starts, _) -> n + List.length(starts)
+      _                    -> n
+    }
+  })
+  xs = range(Num(0), Local(0))
+  assert starts_in(numbered(xs)) == 1
+  assert starts_in(numbered(list("map", [xs, quiet(3)]))) == 1
+  assert starts_in(numbered(list("filter", [xs, quiet(3)]))) == 2
+}
+
+@test
+fn a_list_that_is_used_twice_is_made() {
+  xs = list("map", [range(Num(0), Local(0)), says(3, "Main.a")])
+  twice = fused(Let(9, xs, Prim("+", [sum(Local(9), 10), sum(Local(9), 13)])))
+  assert calls_of(twice, "Main.a") == 1
+  assert loops_in(twice) == 3
+}
+
+@test
+fn a_list_without_a_chain_is_left_as_it_is() {
+  assert stays(array(Local(0)))
+  assert stays(list("length", [Local(0)]))
+  assert stays(list("map", [Local(0), Local(1)]))
+  assert stays(sum(Local(0), 3)) == False
+  assert stays(list("fold", [Local(0), Num(0), Local(1)]))
+  assert stays(CallFn("Std.Array.map", [], [Local(0), quiet(3)], True))
+}
+
+@test
+fn other_libraries_and_other_profiles_are_left_as_they_are() {
+  chain = array(list("map", [range(Num(0), Local(0)), quiet(3)]))
+  program = program_of(chain)
+  # From the back
+  turned = CoreFn("List.range", [], [0, 1], range(Local(1), Local(0)), False, Table.empty())
+  other = Program(Table.insert(program.functions, turned.name, turned), program.consts)
+  result = fuse(other, True, LinuxArm64)
+  body = body_of(result.program, "Main.f") |> Option.or(Num(-1))
+  assert calls_of(body, "List.range") == 1
+  assert IrMeta.plans_of(result.meta, "List.range")
+    == [FastPathPlan(ListRange, Downgraded(BodyNotKnown))]
+  assert !List.any(
+    IrMeta.plans_of(result.meta, "Main.f"),
+    |p| p == FastPathPlan(ListRange, Adopted),
+  )
+  # Without the optimizer
+  assert body_of(fuse(program, False, LinuxArm64).program, "Main.f") == Some(chain)
+}
+
+@test
+fn a_function_that_another_contract_rests_on_keeps_its_body() {
+  List.each(Table.keys(IrContract.foundations()), |name| {
+    program = program_of(sum(range(Num(0), Local(0)), 3))
+    result = fuse(program, True, LinuxArm64).program
+    assert body_of(result, name) == body_of(program, name)
+  })
+}
+
+@test
+fn a_function_with_deep_recursion_gets_no_loop_where_it_would_end_that() {
+  again = CallFn("Main.f", [], [Local(0)], False)
+  xs = array(range(Num(0), Local(0)))
+  body = Seq(xs, Prim("+", [Num(1), again]))
+  assert fused_on(Js, body) == body && fused_on(Wasm, body) == body
+  assert fused_on(LinuxArm64, body) != body
+  # At its end, a call needs no other frame.
+  assert fused_on(Js, Seq(xs, Num(1))) != Seq(xs, Num(1))
+}
+
+@test
+fn a_function_has_room_for_so_many_loops() {
+  many = |n| List.fold(List.range(0, n), from: Num(0), f: |e, i| Let(10 + i, Num(i), e))
+  chain = array(range(Num(0), Local(0)))
+  assert fused(Seq(many(MOST_LOCALS - 1), chain)) != Seq(many(MOST_LOCALS - 1), chain)
+  assert fused(Seq(many(MOST_LOCALS), chain)) == Seq(many(MOST_LOCALS), chain)
+}
+
+@test
+fn functions_of_the_library_that_copy_arrays_fill_them() {
+  program = program_of(Num(0))
+  result = fuse(program, True, LinuxArm64)
+  List.each([ArrayConcat, ArrayReverse, ArraySlice], |c| {
+    name = IrContract.declaration(c)
+    body = body_of(result.program, name) |> Option.or(Num(-1))
+    assert loops_in(body) > 0 && calls_of(body, "Std.Array.to_list") == 0
+    assert IrMeta.plans_of(result.meta, name) == [FastPathPlan(c, Adopted)]
+  })
+}

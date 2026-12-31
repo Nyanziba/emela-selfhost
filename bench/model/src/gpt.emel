@@ -1,0 +1,246 @@
+# A small GPT of the kind of LLaMA (Touvron et al., 2023): token embeddings that are also the output
+# layer, blocks of attention with rotary positions (Su et al., 2021) and a gated feed-forward layer
+# (SwiGLU; Shazeer, 2020), and the root mean square normalization before each part. This is its
+# training on the tape. `GptRun` runs it.
+
+import Common.Flat
+import Common.Rng
+import GptText
+import GptText.{Bpe}
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Tape.{Constant, Normal, Op, Program, Tape, Tensor}
+import TapeLayers
+import TapeLoss
+import Training
+import Training.{Learner, Rule}
+
+## `context` is the longest sequence, and `hidden` the width of the feed-forward layer. The width
+## of a head, `width / heads`, is even.
+pub type Sizes(vocabulary: Int, width: Int, heads: Int, hidden: Int, layers: Int, context: Int)
+
+pub type Layer(
+  norm1: Tensor,
+  query: Tensor,
+  key: Tensor,
+  value: Tensor,
+  join: Tensor,
+  norm2: Tensor,
+  gate: Tensor,
+  up: Tensor,
+  down: Tensor,
+)
+
+pub type Gpt(sizes: Sizes, token: Tensor, layers: List[Layer], norm: Tensor)
+
+pub fn parameters(c: Sizes) -> (Tape, Gpt) {
+  start = Normal(1.0 / Math.sqrt(Float.from_int(c.width)))
+  # The layers that add to the main path start smaller, so that the sum does not grow with their
+  # number (Radford et al., 2019).
+  last = Normal(0.7 / Math.sqrt(Float.from_int(c.width * c.layers)))
+  (t, token) = Tape.parameter(Tape.empty(), c.vocabulary, c.width, start)
+  (t, layers) = List.range(0, c.layers).fold((t, []), |(t, layers), _| {
+    (t, norm1) = Tape.parameter(t, 1, c.width, Constant(1.0))
+    (t, query) = Tape.parameter(t, c.width, c.width, start)
+    (t, key) = Tape.parameter(t, c.width, c.width, start)
+    (t, value) = Tape.parameter(t, c.width, c.width, start)
+    (t, join) = Tape.parameter(t, c.width, c.width, last)
+    (t, norm2) = Tape.parameter(t, 1, c.width, Constant(1.0))
+    (t, gate) = Tape.parameter(t, c.width, c.hidden, start)
+    (t, up) = Tape.parameter(t, c.width, c.hidden, start)
+    (t, down) = Tape.parameter(t, c.hidden, c.width, last)
+    (t, [Layer(norm1:, query:, key:, value:, join:, norm2:, gate:, up:, down:), ..layers])
+  })
+  (t, norm) = Tape.parameter(t, 1, c.width, Constant(1.0))
+  (t, Gpt(sizes: c, token:, layers: List.reverse(layers), norm:))
+}
+
+## The cosines and sines of the rotary positions. The pair `i` of the numbers of a head turns by
+## `place / 10000^(i / half)`, and is at `place * half + i`, where `half` is the number of pairs.
+pub type Turns(cos: Array[Float], sin: Array[Float], half: Int)
+
+pub fn turns(context: Int, part: Int) -> Turns {
+  half = part / 2
+  angle = |e: Int| {
+    speed = Math.pow(10000.0, -Float.from_int(e % half) / Float.from_int(half))
+    Float.from_int(e / half) * speed
+  }
+  Turns(
+    cos: Flat.tabulate(context * half, |e| Math.cos(angle(e))),
+    sin: Flat.tabulate(context * half, |e| Math.sin(angle(e))),
+    half:,
+  )
+}
+
+## Turns the pairs of `x` by the places of the rows, which start again after each `length` rows.
+pub fn turned(t: Tape, x: Tensor, r: Turns, length: Int) -> (Tape, Tensor) {
+  (t, out) = Tape.room(t, x.rows, x.cols)
+  pairs = x.cols / 2
+  at = |i: Int, j: Int| i % length * r.half + j % r.half
+  op = Op(
+    forward: |v, _| {
+      loop go(i: 0, j: 0, v: v) {
+        if i == x.rows {
+          v
+        } else if j == pairs {
+          go(i + 1, 0, v)
+        } else {
+          (c, s) = (Flat.at(r.cos, at(i, j)), Flat.at(r.sin, at(i, j)))
+          p = i * x.cols + 2 * j
+          (a, b) = (Flat.at(v, x.at + p), Flat.at(v, x.at + p + 1))
+          v = Array.set(v, out.at + p, c * a - s * b)
+          go(i, j + 1, Array.set(v, out.at + p + 1, s * a + c * b))
+        }
+      }
+    },
+    backward: |_, _, g| {
+      loop go(i: 0, j: 0, g: g) {
+        if i == x.rows {
+          g
+        } else if j == pairs {
+          go(i + 1, 0, g)
+        } else {
+          (c, s) = (Flat.at(r.cos, at(i, j)), Flat.at(r.sin, at(i, j)))
+          p = i * x.cols + 2 * j
+          (a, b) = (Flat.at(g, out.at + p), Flat.at(g, out.at + p + 1))
+          g = Array.set(g, x.at + p, Flat.at(g, x.at + p) + c * a + s * b)
+          go(i, j + 1, Array.set(g, x.at + p + 1, Flat.at(g, x.at + p + 1) - s * a + c * b))
+        }
+      }
+    },
+  )
+  (Tape.record(t, op), out)
+}
+
+fn norm(t: Tape, x: Tensor, gain: Tensor) -> (Tape, Tensor) {
+  (t, y) = TapeLayers.rms_rows(t, x)
+  Tape.mul(t, y, gain)
+}
+
+fn block(t: Tape, m: Gpt, l: Layer, r: Turns, x: Tensor) -> (Tape, Tensor) {
+  c = m.sizes
+  (t, y) = norm(t, x, l.norm1)
+  (t, q) = Tape.matmul(t, y, l.query)
+  (t, q) = turned(t, q, r, c.context)
+  (t, k) = Tape.matmul(t, y, l.key)
+  (t, k) = turned(t, k, r, c.context)
+  (t, z) = Tape.matmul(t, y, l.value)
+  (t, y) = TapeLayers.attention(t, q, k, z, c.heads, c.context, True)
+  (t, y) = Tape.matmul(t, y, l.join)
+  (t, x) = Tape.add(t, x, y)
+  (t, y) = norm(t, x, l.norm2)
+  (t, gate) = Tape.matmul(t, y, l.gate)
+  (t, gate) = TapeLayers.silu(t, gate)
+  (t, up) = Tape.matmul(t, y, l.up)
+  (t, y) = Tape.mul(t, gate, up)
+  (t, y) = Tape.matmul(t, y, l.down)
+  Tape.add(t, x, y)
+}
+
+## The scores of the next token after each of the first `batch * context` tokens in `ids`.
+pub fn scores(t: Tape, m: Gpt, batch: Int) -> (Tape, Tensor) {
+  c = m.sizes
+  r = turns(c.context, c.width / c.heads)
+  (t, x) = TapeLoss.take_rows(t, m.token, 0, batch * c.context)
+  (t, x) = List.fold(m.layers, from: (t, x), f: |(t, x), l| block(t, m, l, r, x))
+  (t, x) = norm(t, x, m.norm)
+  Tape.matmul_rows(t, x, m.token)
+}
+
+## A model in training: `batch` sequences at a time, with the tokens and then the ones after them
+## in `ids`.
+pub type Trainer(model: Gpt, program: Program, out: Tensor, batch: Int)
+
+pub fn trainer(c: Sizes, batch: Int) -> Trainer {
+  (t, m) = parameters(c)
+  (t, out) = scores(t, m, batch)
+  (t, loss) = TapeLoss.cross_entropy(t, out, batch * c.context)
+  Trainer(model: m, program: Tape.program(t, loss), out:, batch:)
+}
+
+## Random windows of `text`, and the same windows one token later.
+pub fn windows(text: Array[Int], batch: Int, context: Int, s: Int) -> (Int, Array[Int]) {
+  n = batch * context
+  room = Array.size(text) - context
+  loop go(row: 0, s: s, ids: Array.repeat(0, 2 * n)) {
+    if row == batch {
+      (s, ids)
+    } else {
+      s = Rng.step(s)
+      from = Rng.below(s, room)
+      ids = loop put(i: 0, ids: ids) {
+        if i == context {
+          ids
+        } else {
+          ids = Array.set(ids, row * context + i, Flat.at(text, from + i))
+          put(i + 1, Array.set(ids, n + row * context + i, Flat.at(text, from + i + 1)))
+        }
+      }
+      go(row + 1, s, ids)
+    }
+  }
+}
+
+## Trains on random windows with AdamW, clipping at 1.0 and the cosine schedule.
+pub fn train(n: Trainer, text: Array[Int], steps: Int, rate: Float, seed: Int) -> Learner {
+  warm = Int.max(1, steps / 10)
+  loop go(i: 0, l: Training.learner(n.program, seed), s: Rng.seed(seed + 1)) {
+    if i == steps {
+      l
+    } else {
+      (s, ids) = windows(text, n.batch, n.model.sizes.context, s)
+      rate = Training.cosine_rate(i, warm, steps, rate, 0.1 * rate)
+      go(i + 1, Training.step(n.program, l, ids, Rule(rate:, decay: 0.01, limit: 1.0)), s)
+    }
+  }
+}
+
+## The mean loss for each token on `rounds` batches of random windows.
+pub fn mean_loss(n: Trainer, values: Array[Float], text: Array[Int], rounds: Int) -> Float {
+  loop go(i: 0, s: Rng.seed(77), v: values, sum: 0.0) {
+    if i == rounds {
+      sum / Float.from_int(rounds)
+    } else {
+      (s, ids) = windows(text, n.batch, n.model.sizes.context, s)
+      v = Tape.forward(n.program, v, ids)
+      go(i + 1, s, v, sum + Flat.at(v, n.program.loss.at))
+    }
+  }
+}
+
+## The loss for each token that no reader of the made-up sentences can get below, except by the
+## end of a window: a sentence is one of 256.
+pub fn least_loss(text: Array[Int], sentences: Int) -> Float {
+  Float.from_int(sentences) * Math.log(256.0) / Float.from_int(Array.size(text))
+}
+
+## The made-up sentences and their encoding. Every word is one token with 100 merges.
+pub fn lesson(sentences: Int, merges: Int) -> (Bpe, Array[Int]) {
+  text = GptText.story(sentences, 3)
+  b = GptText.train(text, GptText.bytes_of(text), merges)
+  (b, GptText.encode(b, text))
+}
+
+pub fn bench_train(steps: Int) -> List[String] {
+  small = steps < 100
+  (b, text) = if small { lesson(4, 0) } else { lesson(300, 100) }
+  words = GptText.vocabulary(b)
+  n = if small {
+    trainer(Sizes(vocabulary: words, width: 4, heads: 2, hidden: 4, layers: 1, context: 4), 1)
+  } else {
+    trainer(Sizes(vocabulary: words, width: 16, heads: 2, hidden: 32, layers: 2, context: 24), 4)
+  }
+  (_, ids) = windows(text, n.batch, n.model.sizes.context, Rng.seed(5))
+  start = Tape.initial(n.program, 1)
+  slope = Training.slope_error_along(n.program, start, ids, 2)
+  first = mean_loss(n, start, text, 1)
+  l = train(n, text, steps, if small { 0.005 } else { 0.02 }, 1)
+  last = mean_loss(n, l.values, text, if small { 1 } else { 8 })
+  [
+    "right: #{slope < 1.0e-8 && if small { last < first } else { last < 0.8 }}",
+    "loss: #{first} at first, #{last} at last, at least #{least_loss(text, if small { 4 } else { 300 })}",
+    "tokens: #{words}, parameters: #{n.program.learned}",
+  ]
+}

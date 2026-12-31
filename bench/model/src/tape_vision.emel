@@ -1,0 +1,141 @@
+# The layers of `VisionNet` on the tape: convolution, group normalization and bilinear enlargement.
+# A tensor of a picture has a row for each plane, and the `h * w` pixels of the plane in it.
+
+import Common.Flat
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Tape.{Constant, Normal, Op, Tape, Tensor}
+import TapeLayers
+import VisionNet
+import VisionNet.{Conv}
+
+## Which number of the picture goes to each place of the matrix of `VisionNet.im2col`, and -1 where
+## the kernel is outside.
+pub fn places(c: Conv) -> Array[Int] {
+  (oh, ow, k) = (VisionNet.out_h(c), VisionNet.out_w(c), c.kernel)
+  Flat.tabulate(c.inputs * k * k * oh * ow, |e| {
+    (row, y, u) = (e / (oh * ow), e / ow % oh, e % ow)
+    (iy, ix) = (y * c.stride + row / k % k - c.pad, u * c.stride + row % k - c.pad)
+    if iy < 0 || iy >= c.h || ix < 0 || ix >= c.w {
+      -1
+    } else {
+      (row / (k * k) * c.h + iy) * c.w + ix
+    }
+  })
+}
+
+## What each output pixel of the convolution sees, in the columns.
+pub fn patches(t: Tape, x: Tensor, c: Conv) -> (Tape, Tensor) {
+  if x.rows != c.inputs || x.cols != c.h * c.w { panic("a convolution of #{x}") }
+  (t, out) = Tape.room(t, c.inputs * c.kernel * c.kernel, VisionNet.out_h(c) * VisionNet.out_w(c))
+  (from, n) = (places(c), Tape.count(out))
+  op = Op(
+    forward: |v, _| {
+      loop go(e: 0, v: v) {
+        if e == n {
+          v
+        } else {
+          p = Flat.at(from, e)
+          go(e + 1, Array.set(v, out.at + e, if p < 0 { 0.0 } else { Flat.at(v, x.at + p) }))
+        }
+      }
+    },
+    backward: |_, _, g| {
+      loop go(e: 0, g: g) {
+        if e == n {
+          g
+        } else {
+          p = Flat.at(from, e)
+          if p < 0 {
+            go(e + 1, g)
+          } else {
+            sum = Flat.at(g, x.at + p) + Flat.at(g, out.at + e)
+            go(e + 1, Array.set(g, x.at + p, sum))
+          }
+        }
+      }
+    },
+  )
+  (Tape.record(t, op), out)
+}
+
+## A convolution with its parameters: a row of `weight` for each output.
+pub type Filter(conv: Conv, weight: Tensor, shift: Tensor)
+
+## The parameters. The weights start with the deviation `gain / sqrt(numbers that a pixel sees)`.
+pub fn filter(t: Tape, c: Conv, gain: Float) -> (Tape, Filter) {
+  seen = c.inputs * c.kernel * c.kernel
+  start = Normal(gain / Math.sqrt(Float.from_int(seen)))
+  (t, weight) = Tape.parameter(t, c.outputs, seen, start)
+  (t, shift) = Tape.parameter(t, c.outputs, 1, Constant(0.0))
+  (t, Filter(conv: c, weight:, shift:))
+}
+
+pub fn filtered(t: Tape, f: Filter, x: Tensor) -> (Tape, Tensor) {
+  (t, seen) = patches(t, x, f.conv)
+  (t, y) = Tape.matmul(t, f.weight, seen)
+  Tape.add(t, y, f.shift)
+}
+
+## A group normalization with a gain and a shift for each plane.
+pub type Groups(groups: Int, gain: Tensor, shift: Tensor)
+
+pub fn groups(t: Tape, planes: Int, groups: Int) -> (Tape, Groups) {
+  if planes % groups != 0 { panic("#{planes} planes in #{groups} groups") }
+  (t, gain) = Tape.parameter(t, planes, 1, Constant(1.0))
+  (t, shift) = Tape.parameter(t, planes, 1, Constant(0.0))
+  (t, Groups(groups:, gain:, shift:))
+}
+
+pub fn group_norm(t: Tape, n: Groups, x: Tensor) -> (Tape, Tensor) {
+  (t, z) = TapeLayers.standard_rows(t, Tape.reshape(x, n.groups, Tape.count(x) / n.groups))
+  (t, y) = Tape.mul(t, Tape.reshape(z, x.rows, x.cols), n.gain)
+  Tape.add(t, y, n.shift)
+}
+
+## The planes of `h` by `w` brought to `oh` by `ow` by bilinear interpolation.
+pub fn enlarged(t: Tape, x: Tensor, h: Int, w: Int, oh: Int, ow: Int) -> (Tape, Tensor) {
+  if x.cols != h * w { panic("#{x} as planes of #{h} by #{w}") }
+  (t, out) = Tape.room(t, x.rows, oh * ow)
+  n = Tape.count(out)
+  (top, bottom, down) = VisionNet.between(h, oh)
+  (left, right, across) = VisionNet.between(w, ow)
+  # The four pixels around output `e`, and how far it is from the first one.
+  around = |e: Int| {
+    (plane, y, u) = (x.at + e / (oh * ow) * x.cols, e / ow % oh, e % ow)
+    (a, b) = (plane + Flat.at(top, y) * w, plane + Flat.at(bottom, y) * w)
+    (l, r) = (Flat.at(left, u), Flat.at(right, u))
+    (a + l, a + r, b + l, b + r, Flat.at(down, y), Flat.at(across, u))
+  }
+  op = Op(
+    forward: |v, _| {
+      loop go(e: 0, v: v) {
+        if e == n {
+          v
+        } else {
+          (p, q, r, s, y, u) = around(e)
+          above = (1.0 - u) * Flat.at(v, p) + u * Flat.at(v, q)
+          below = (1.0 - u) * Flat.at(v, r) + u * Flat.at(v, s)
+          go(e + 1, Array.set(v, out.at + e, (1.0 - y) * above + y * below))
+        }
+      }
+    },
+    backward: |_, _, g| {
+      loop go(e: 0, g: g) {
+        if e == n {
+          g
+        } else {
+          (p, q, r, s, y, u) = around(e)
+          d = Flat.at(g, out.at + e)
+          g = Array.set(g, p, Flat.at(g, p) + (1.0 - y) * (1.0 - u) * d)
+          g = Array.set(g, q, Flat.at(g, q) + (1.0 - y) * u * d)
+          g = Array.set(g, r, Flat.at(g, r) + y * (1.0 - u) * d)
+          go(e + 1, Array.set(g, s, Flat.at(g, s) + y * u * d))
+        }
+      }
+    },
+  )
+  (Tape.record(t, op), out)
+}

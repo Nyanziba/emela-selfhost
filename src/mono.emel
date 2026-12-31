@@ -1,6 +1,7 @@
 # Selective monomorphization of type-sensitive polymorphic functions and consts (definitions whose
 # type parameters flow into `Compare`, `ShowOf`, `CallTrait`, or another type-sensitive function or
-# const), plus lowering of all `CallTrait` nodes to direct `CallFn` calls.
+# const), plus lowering of all `CallTrait` nodes to direct `CallFn` calls. All other generic functions
+# get copies only for types that can hold an array or a function (`Holders`).
 
 import Core.{
   Again,
@@ -34,6 +35,8 @@ import Core.{
   Ty,
   resolve,
 }
+import Holders
+import Holders.{HELD, PLAIN}
 import Infer.{assign, replace, satisfies_concrete}
 import Scope.{Globals, UNIT, impl_key}
 import Table.{Table}
@@ -42,6 +45,9 @@ pub error MonoError(message: String)
 
 const MAX_TYPE_DEPTH = 24
 const MAX_SPECS_PER_DEF = 512
+
+## After so many copies of a function, all other types that can hold an array share one.
+const MAX_COPIES_PER_DEF = 64
 
 type SpecJob(is_const: Bool, orig: String, type_args: List[Ty], mangled: String)
 
@@ -57,6 +63,8 @@ type MonoState(
   queued: Table[String, Bool],
   counts: Table[String, Int],
   err: Option[String],
+  ## The types that can hold an array or a function. It is empty if no function gets a copy for them.
+  holders: Table[String, Bool],
 )
 
 ## Canonical string key for a concrete type.
@@ -227,6 +235,11 @@ pub fn specialize(globals: Globals, program: Program) -> Program fails MonoError
   all_fns = Table.values(program.functions)
   all_consts = Table.values(program.consts)
   (sens_fns, sens_consts) = find_sensitive(all_fns, all_consts)
+  holders = if Holders.has_arrays(program.functions) {
+    Holders.of_types(globals.types)
+  } else {
+    Table.empty()
+  }
   st0 = MonoState(
     globals,
     sens_fns,
@@ -239,6 +252,7 @@ pub fn specialize(globals: Globals, program: Program) -> Program fails MonoError
     Table.empty(),
     Table.empty(),
     None,
+    holders,
   )
   # Rewrite all non-sensitive functions.
   st1 = List.fold(all_fns, from: st0, f: |st, f| {
@@ -260,8 +274,17 @@ pub fn specialize(globals: Globals, program: Program) -> Program fails MonoError
       MonoState(done_consts: Table.insert(st_next.done_consts, c.name, nc), ..st_next)
     }
   })
+  # Later passes can call these for the values of the other copies.
+  st3 = if List.is_empty(st2.queue) || Table.is_empty(holders) {
+    st2
+  } else {
+    List.fold(LATER_COPIES, from: st2, f: |st, (name, outlines)| {
+      (_, st) = enqueue_copy(st, False, name, outlines)
+      st
+    })
+  }
   # Drain specialization queue.
-  st_final = drain_queue(st2)
+  st_final = drain_queue(st3)
   st_final.err match {
     Some(msg) -> fail MonoError(msg)
     None      -> Program(st_final.done_fns, st_final.done_consts)
@@ -409,6 +432,72 @@ fn enqueue_spec(
   }
 }
 
+const LATER_COPIES: List[(String, List[Ty])] = [
+  ("List.reverse", [HELD]),
+  ("List.reverse_onto", [HELD]),
+  ("Std.Array.to_list", [HELD]),
+  ("Std.Map.to_list", [PLAIN, HELD]),
+  ("Std.Map.to_list", [HELD, PLAIN]),
+  ("Std.Map.to_list", [HELD, HELD]),
+]
+
+## The name of the function or const `name`, which does not depend on its types, for these ones.
+fn for_types(
+  types: Table[Int, Ty],
+  subst: Table[String, Ty],
+  st: MonoState,
+  is_const: Bool,
+  name: String,
+  type_args: List[Ty],
+) -> (String, MonoState) {
+  if List.is_empty(type_args) || Table.is_empty(st.holders) {
+    (name, st)
+  } else {
+    outlines = List.map(
+      type_args,
+      |t| Holders.outline(st.holders, finalize_ty(types, subst, t)),
+    )
+    if List.all(outlines, |t| t == PLAIN) {
+      (name, st)
+    } else {
+      enqueue_copy(st, is_const, name, outlines)
+    }
+  }
+}
+
+fn enqueue_copy(
+  st: MonoState,
+  is_const: Bool,
+  name: String,
+  outlines: List[Ty],
+) -> (String, MonoState) {
+  copy = Holders.copy_name(name, outlines)
+  if Table.contains(st.queued, copy) {
+    (copy, st)
+  } else if !Table.contains(if is_const { st.orig_consts } else { st.orig_fns }, name) {
+    (name, st)
+  } else {
+    counter = Holders.copy_name(name, [HELD])
+    count = Table.get(st.counts, counter) |> Option.or(0)
+    if count == MAX_COPIES_PER_DEF {
+      any = List.map(outlines, |t| if t == PLAIN { PLAIN } else { HELD })
+      with_copy(st, SpecJob(is_const, name, any, Holders.copy_name(name, any)))
+    } else {
+      st = MonoState(counts: Table.insert(st.counts, counter, count + 1), ..st)
+      with_copy(st, SpecJob(is_const, name, outlines, copy))
+    }
+  }
+}
+
+fn with_copy(st: MonoState, job: SpecJob) -> (String, MonoState) {
+  if Table.contains(st.queued, job.mangled) {
+    (job.mangled, st)
+  } else {
+    queued = Table.insert(st.queued, job.mangled, True)
+    (job.mangled, MonoState(queue: [job, ..st.queue], queued:, ..st))
+  }
+}
+
 fn rewrite_list(
   types: Table[Int, Ty],
   subst: Table[String, Ty],
@@ -464,7 +553,8 @@ fn rewrite(
         (mangled, st2) = enqueue_spec(st1, False, name, cargs)
         (CallFn(mangled, [], nargs, can_fail), st2)
       } else {
-        (CallFn(name, [], nargs, can_fail), st1)
+        (name, st2) = for_types(types, subst, st1, False, name, type_args)
+        (CallFn(name, [], nargs, can_fail), st2)
       }
     }
     CallTrait(trait_name:, method_name:, self_ty:, type_args:, args:, can_fail:) -> {
@@ -501,7 +591,8 @@ fn rewrite(
                     (mangled, st2) = enqueue_spec(st1, False, fname, all_targs)
                     (CallFn(mangled, [], nargs, actual_cf), st2)
                   } else {
-                    (CallFn(fname, [], nargs, actual_cf), st1)
+                    (fname, st2) = for_types(types, subst, st1, False, fname, all_targs)
+                    (CallFn(fname, [], nargs, actual_cf), st2)
                   }
                 }
                 None -> (
@@ -539,6 +630,7 @@ fn rewrite(
         (mangled, st1) = enqueue_spec(st, False, name, cargs)
         (FnValue(mangled, []), st1)
       } else {
+        (name, st) = for_types(types, subst, st, False, name, type_args)
         (FnValue(name, []), st)
       }
     }
@@ -548,6 +640,7 @@ fn rewrite(
         (mangled, st1) = enqueue_spec(st, True, name, cargs)
         (Global(mangled, []), st1)
       } else {
+        (name, st) = for_types(types, subst, st, True, name, type_args)
         (Global(name, []), st)
       }
     }

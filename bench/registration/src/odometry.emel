@@ -1,0 +1,256 @@
+# Where a moving lidar is, from its scans alone:
+#
+#   kiss_icp           Vizzo, Guadagnino, Mersch, Wiesmann, Behley and Stachniss 2023: point to
+#                      point with a guess from the last motion, scans without the distortion by that
+#                      motion, two sizes of voxels and a threshold that follows the errors
+#   scan_to_map_gicp   Generalized-ICP between a scan and the points of all scans before it, as in
+#                      small_gicp (Koide 2024)
+#
+# The pose of a scan is that at its end.
+
+import Common.Flat
+import Geom
+import Geom.{Sym3, ZERO3}
+import Gicp
+import Gicp.{Loss, Surface}
+import Lie.Se3
+import Lie.Se3.{Se3}
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Linalg.Vec6
+import Linalg.Vec6.{Vec6}
+import Math
+import PointMap
+import PointMap.{PointMap}
+import Scene.{Sweep}
+import Solve
+import Solve.{Fit, NOTHING, Sums}
+import Std.Array
+import Std.Array.{Array}
+import Voxel
+
+## The points as they would be seen from the pose at the end of the scan, if the sensor went by
+## `motion` with the same velocity all the time. Points farther than `reach` are left out.
+pub fn deskewed(sweep: Sweep, motion: Se3[Float], reach: Float) -> Array[Vec3[Float]] {
+  velocity = motion.log()
+  n = Array.size(sweep.points)
+  start = Se3.exp(velocity.scale(-1.0))
+  (out, count) = loop go(
+    i: 0,
+    time: 0.0,
+    r: start.rotation().to_matrix(),
+    t: start.translation(),
+    out: sweep.points,
+    count: 0,
+  ) {
+    if i >= n {
+      (out, count)
+    } else if Flat.at(sweep.times, i) != time {
+      time = Flat.at(sweep.times, i)
+      pose = Se3.exp(velocity.scale(time - 1.0))
+      go(i, time, pose.rotation().to_matrix(), pose.translation(), out, count)
+    } else {
+      p = Flat.at(sweep.points, i)
+      if p.norm_squared() >= reach * reach {
+        go(i + 1, time, r, t, out, count)
+      } else {
+        go(i + 1, time, r, t, Array.set(out, count, r.mul_vec(p).add(t)), count + 1)
+      }
+    }
+  }
+  Array.slice(out, 0, count)
+}
+
+## How far the guesses were from the poses that were found: the sum of the squares and their number.
+pub type Deviation(sum2: Float, count: Float)
+  derive Eq, Show
+
+const FIRST_DEVIATION = Deviation(4.0, 1.0)
+const LEAST_MOTION = 0.1
+
+## The deviation in metres for a point at `reach`. One that is less than `LEAST_MOTION` says nothing
+## and is not counted.
+pub fn with_deviation(d: Deviation, off: Se3[Float], reach: Float) -> Deviation {
+  angle = off.rotation().log().norm()
+  metres = 2.0 * reach * Math.sin(0.5 * angle) + off.translation().norm()
+  if metres > LEAST_MOTION { Deviation(d.sum2 + metres * metres, d.count + 1.0) } else { d }
+}
+
+pub fn sigma(d: Deviation) -> Float {
+  Math.sqrt(d.sum2 / d.count)
+}
+
+## Point to point with the weight `s^2 / (s + d^2)^2` of Geman and McClure, where `s` is `sigma`, as
+## the program of the paper has it, for pairs up to `3 sigma` apart.
+pub fn kiss_sums(
+  pose: Se3[Float],
+  map: PointMap,
+  source: Array[Vec3[Float]],
+  sigma: Float,
+  around: Array[Int],
+) -> Sums {
+  r = pose.rotation().to_matrix()
+  t = pose.translation()
+  n = Array.size(source)
+  limit2 = 9.0 * sigma * sigma
+  loop go(i: 0, s: NOTHING) {
+    if i >= n {
+      s
+    } else {
+      p = r.mul_vec(Flat.at(source, i))
+      q = p.add(t)
+      (j, d2) = PointMap.nearest(map, q, limit2, around)
+      if j < 0 {
+        go(i + 1, s)
+      } else {
+        root = sigma / (sigma + d2)
+        w = root * root
+        g = q.sub(Flat.at(map.points, j)).scale(w)
+        go(i + 1, Solve.with_point(s, p, Geom.scalar(w), g, w * d2))
+      }
+    }
+  }
+}
+
+# Gauss-Newton until a step is less than 0.0001 in metres and radians together.
+fn kiss_align(
+  start: Se3[Float],
+  map: PointMap,
+  source: Array[Vec3[Float]],
+  sigma: Float,
+  around: Array[Int],
+) -> (Se3[Float], Int) {
+  loop go(pose: start, round: 1) {
+    Solve.step(pose, kiss_sums(pose, map, source, sigma, around), 0.0) match {
+      None -> (pose, round)
+      Some(d) -> {
+        next = pose.retract(d)
+        if round == 500 || d.head.norm_squared() + d.tail.norm_squared() < 1.0e-8 {
+          (next, round)
+        } else {
+          go(next, round + 1)
+        }
+      }
+    }
+  }
+}
+
+## The poses of the scans, seen from the first one, the rounds for all of them, the last `sigma` and
+## the number of points in the map.
+pub type Track(poses: Array[Se3[Float]], rounds: Int, sigma: Float, points: Int)
+
+## `voxel` is the size of the cells of the map, and points farther than `reach` are forgotten.
+pub fn kiss_icp(sweeps: fn(Int) -> Sweep, count: Int, voxel: Float, reach: Float) -> Track {
+  around = Voxel.around(27)
+  loop go(
+    k: 0,
+    pose: Se3.identity(),
+    motion: Se3.identity(),
+    deviation: FIRST_DEVIATION,
+    map: PointMap.empty(voxel),
+    poses: Array.repeat(Se3.identity(), count),
+    rounds: 0,
+  ) {
+    if k >= count {
+      Track(poses, rounds, sigma(deviation), PointMap.point_count(map))
+    } else {
+      points = Voxel.firsts(deskewed(sweeps(k), motion, reach), 0.5 * voxel)
+      source = Voxel.firsts(points, 1.5 * voxel)
+      guess = pose.compose(motion)
+      (next, n) = if k == 0 {
+        (guess, 0)
+      } else {
+        kiss_align(guess, map, source, sigma(deviation), around)
+      }
+      map = PointMap.add_all(map, Scene.moved(points, next))
+      go(
+        k + 1,
+        next,
+        pose.between(next),
+        with_deviation(deviation, guess.between(next), reach),
+        PointMap.without_far(map, next.translation(), reach),
+        Array.set(poses, k, next),
+        rounds + n,
+      )
+    }
+  }
+}
+
+## The map with the points of `scan`, and their covariances at the same places.
+fn add_surface(
+  map: PointMap,
+  covariances: Array[Sym3],
+  scan: Surface,
+  pose: Se3[Float],
+) -> (PointMap, Array[Sym3]) {
+  r = pose.rotation().to_matrix()
+  t = pose.translation()
+  n = Array.size(scan.points)
+  loop go(i: 0, map: map, covariances: covariances) {
+    if i >= n {
+      (map, covariances)
+    } else {
+      (map, at) = PointMap.add(map, r.mul_vec(Flat.at(scan.points, i)).add(t))
+      missing = Array.size(map.points) - Array.size(covariances)
+      covariances = if missing > 0 {
+        Array.append(covariances, Array.repeat(Geom.scalar(1.0), missing))
+      } else {
+        covariances
+      }
+      if at < 0 {
+        go(i + 1, map, covariances)
+      } else {
+        turned = Geom.turned(Flat.at(scan.covariances, i), r)
+        go(i + 1, map, Array.set(covariances, at, turned))
+      }
+    }
+  }
+}
+
+## `fine` is the size of the voxels that thin a scan, `voxel` that of the cells of the map.
+pub fn scan_to_map_gicp(
+  sweeps: fn(Int) -> Sweep,
+  count: Int,
+  fine: Float,
+  voxel: Float,
+  reach: Float,
+) -> Track {
+  around = Voxel.around(7)
+  loop go(
+    k: 0,
+    pose: Se3.identity(),
+    motion: Se3.identity(),
+    map: PointMap.empty(voxel),
+    covariances: Array.repeat(Geom.scalar(1.0), 0),
+    poses: Array.repeat(Se3.identity(), count),
+    rounds: 0,
+  ) {
+    if k >= count {
+      Track(poses, rounds, 0.0, PointMap.point_count(map))
+    } else {
+      cloud = Gicp.cloud(Voxel.means(deskewed(sweeps(k), motion, reach), fine))
+      scan = Gicp.surface(cloud)
+      guess = pose.compose(motion)
+      find = |q: Vec3[Float]| {
+        (j, _) = PointMap.nearest(map, q, 1.0, around)
+        j
+      }
+      (next, n) = if k == 0 {
+        (guess, 0)
+      } else {
+        fit = Gicp.align(Surface(map.points, covariances), find, scan, guess, Loss.Squares, 20)
+        (fit.pose, fit.rounds)
+      }
+      (map, covariances) = add_surface(map, covariances, scan, next)
+      go(
+        k + 1,
+        next,
+        pose.between(next),
+        PointMap.without_far(map, next.translation(), reach),
+        covariances,
+        Array.set(poses, k, next),
+        rounds + n,
+      )
+    }
+  }
+}

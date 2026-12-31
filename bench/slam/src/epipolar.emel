@@ -1,0 +1,443 @@
+# Two views of a scene with known cameras: the essential matrix by eight points, the motion that it
+# holds, and points and planes seen from several places.
+#
+# A pair of matching points is four numbers, `x1 y1 x2 y2`, on the image planes at distance 1. The
+# motion takes points of the first camera to the second one, `p2 = r p1 + t`, and the essential
+# matrix `e = [t] r` gives `x2^T e x1 = 0`. The length of `t` cannot be seen, and is 1 here.
+
+import Common.Flat
+import Lie.Se3
+import Lie.Se3.{Se3}
+import Lie.So3
+import Linalg.Mat3
+import Linalg.Mat3.{Mat3}
+import Linalg.Matrix
+import Linalg.SymmetricEigen
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Mat
+import Math
+import Ransac
+import Rigid
+import Std.Array.{Array}
+
+## The unit vector that `a` makes the shortest: the solution of `a x = 0` by least squares.
+pub fn null_vector(a: Array[Float], rows: Int, columns: Int) -> Array[Float] {
+  if rows == columns - 1 {
+    Mat.null_space(a, rows, columns)
+  } else {
+    (h, _) = Mat.normal(a, Array.repeat(0.0, rows), rows, columns)
+    SymmetricEigen.factor(Matrix.from_array(columns, columns, h)) match {
+      None    -> Array.repeat(0.0, columns)
+      Some(e) -> Flat.tabulate(columns, |i| e.vectors().get(i, 0) |> Option.or(0.0))
+    }
+  }
+}
+
+## The shift and the scale that move the mean of the points at `at` of each pair to 0, and their
+## distance from it to the root of 2 on average (Hartley, 1997).
+fn conditioning(pairs: Array[Float], at: Int) -> Mat3[Float] {
+  n = Array.size(pairs) / 4
+  count = Float.from_int(n)
+  (sx, sy) = loop go(i: 0, sx: 0.0, sy: 0.0) {
+    if i == n {
+      (sx / count, sy / count)
+    } else {
+      go(i + 1, sx + Flat.at(pairs, 4 * i + at), sy + Flat.at(pairs, 4 * i + at + 1))
+    }
+  }
+  far = loop go(i: 0, sum: 0.0) {
+    if i == n {
+      sum / count
+    } else {
+      x = Flat.at(pairs, 4 * i + at) - sx
+      y = Flat.at(pairs, 4 * i + at + 1) - sy
+      go(i + 1, sum + Math.sqrt(x * x + y * y))
+    }
+  }
+  k = if far > 0.0 { Math.sqrt(2.0) / far } else { 1.0 }
+  Mat3.from_rows(
+    Vec3(x: k, y: 0.0, z: -k * sx),
+    Vec3(x: 0.0, y: k, z: -k * sy),
+    Vec3(x: 0.0, y: 0.0, z: 1.0),
+  )
+}
+
+fn conditioned(pairs: Array[Float], a: Mat3[Float], b: Mat3[Float]) -> Array[Float] {
+  Flat.tabulate(Array.size(pairs), |i| {
+    m = if i % 4 < 2 { a } else { b }
+    m.m00 * Flat.at(pairs, i) + if i % 2 == 0 { m.m02 } else { m.m12 }
+  })
+}
+
+pub fn pick(pairs: Array[Float], chosen: Array[Int]) -> Array[Float] {
+  Flat.tabulate(4 * Array.size(chosen), |i| Flat.at(pairs, 4 * Flat.at(chosen, i / 4) + i % 4))
+}
+
+## A row for each pair: the numbers that the elements of `e` have in `x2^T e x1`.
+pub fn epipolar_rows(pairs: Array[Float]) -> Array[Float] {
+  n = Array.size(pairs) / 4
+  Flat.tabulate(9 * n, |k| {
+    (i, j) = (k / 9 * 4, k % 9)
+    left = if j < 6 { Flat.at(pairs, i + 2 + j / 3) } else { 1.0 }
+    if j % 3 == 2 { left } else { left * Flat.at(pairs, i + j % 3) }
+  })
+}
+
+## The essential matrix of at least 8 pairs by the normalized eight-point algorithm (Longuet-Higgins
+## 1981, Hartley 1997), with the singular values set to 1, 1 and 0. Fails for points on a plane.
+pub fn eight_point(pairs: Array[Float]) -> Option[Mat3[Float]] {
+  n = Array.size(pairs) / 4
+  (a, b) = (conditioning(pairs, 0), conditioning(pairs, 2))
+  rows = epipolar_rows(conditioned(pairs, a, b))
+  e = b.transpose().mul(Mat.mat3(null_vector(rows, n, 9), 0)).mul(a)
+  Rigid.svd(e).map(|(u, _, v)| {
+    u.mul(Mat3.diagonal(Vec3(x: 1.0, y: 1.0, z: 0.0))).mul(v.transpose())
+  })
+}
+
+## The square of the distance of a pair from the nearest one that agrees with `e`, to first order
+## (Sampson, 1982).
+pub fn sampson(e: Mat3[Float], x1: Float, y1: Float, x2: Float, y2: Float) -> Float {
+  a = e.m00 * x1 + e.m01 * y1 + e.m02
+  b = e.m10 * x1 + e.m11 * y1 + e.m12
+  c = e.m20 * x1 + e.m21 * y1 + e.m22
+  d = e.m00 * x2 + e.m10 * y2 + e.m20
+  f = e.m01 * x2 + e.m11 * y2 + e.m21
+  r = x2 * a + y2 * b + c
+  r * r / (a * a + b * b + d * d + f * f)
+}
+
+fn distance2(e: Mat3[Float], pairs: Array[Float], i: Int) -> Float {
+  sampson(
+    e,
+    Flat.at(pairs, 4 * i),
+    Flat.at(pairs, 4 * i + 1),
+    Flat.at(pairs, 4 * i + 2),
+    Flat.at(pairs, 4 * i + 3),
+  )
+}
+
+## The sum of the squares of the distances of all pairs from the essential matrix of `pose`.
+pub fn sum_of_squares(pose: Se3[Float], pairs: Array[Float]) -> Float {
+  e = cross_of(pose.translation(), pose.rotation().to_matrix())
+  loop go(i: 0, sum: 0.0) {
+    if 4 * i >= Array.size(pairs) { sum } else { go(i + 1, sum + distance2(e, pairs, i)) }
+  }
+}
+
+fn agrees(e: Mat3[Float], pairs: Array[Float], i: Int, limit2: Float) -> Bool {
+  distance2(e, pairs, i) < limit2
+}
+
+## How many pairs are nearer than the root of `limit2` to `e`. Stops when they cannot be more than
+## `best`.
+pub fn count(e: Mat3[Float], pairs: Array[Float], limit2: Float, best: Int) -> Int {
+  n = Array.size(pairs) / 4
+  loop go(i: 0, found: 0) {
+    if i == n || found + n - i <= best {
+      found
+    } else {
+      go(i + 1, if agrees(e, pairs, i, limit2) { found + 1 } else { found })
+    }
+  }
+}
+
+pub fn cross_of(t: Vec3[Float], r: Mat3[Float]) -> Mat3[Float] {
+  Mat.cross(t).mul(r)
+}
+
+## The distances along the two rays of a pair where they come next to each other.
+pub fn depths(
+  r: Mat3[Float],
+  t: Vec3[Float],
+  x1: Float,
+  y1: Float,
+  x2: Float,
+  y2: Float,
+) -> (Float, Float) {
+  a = r.mul_vec(Vec3(x: x1, y: y1, z: 1.0))
+  b = Vec3(x: x2, y: y2, z: 1.0)
+  (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b))
+  (at, bt) = (a.dot(t), b.dot(t))
+  d = aa * bb - ab * ab
+  ((ab * bt - bb * at) / d, (aa * bt - ab * at) / d)
+}
+
+## The motion of an essential matrix. Of the four that give it, the one that puts the most pairs in
+## front of both cameras.
+pub fn motion(e: Mat3[Float], pairs: Array[Float]) -> Option[Se3[Float]] {
+  n = Array.size(pairs) / 4
+  Rigid.svd(e).map(|(u, _, v)| {
+    quarter = Mat3.from_rows(
+      Vec3(x: 0.0, y: -1.0, z: 0.0),
+      Vec3(x: 1.0, y: 0.0, z: 0.0),
+      Vec3(x: 0.0, y: 0.0, z: 1.0),
+    )
+    t = Vec3(x: u.m02, y: u.m12, z: u.m22)
+    proper = |r: Mat3[Float]| if r.determinant() < 0.0 { r.scale(-1.0) } else { r }
+    r1 = proper(u.mul(quarter).mul(v.transpose()))
+    r2 = proper(u.mul(quarter.transpose()).mul(v.transpose()))
+    candidates = [(r1, t), (r1, t.neg()), (r2, t), (r2, t.neg())]
+    (r, t, _) = candidates.fold((r1, t, -1), |best, (r, t)| {
+      (_, _, most) = best
+      front = loop go(i: 0, front: 0) {
+        if i == n {
+          front
+        } else {
+          (z1, z2) = depths(
+            r,
+            t,
+            Flat.at(pairs, 4 * i),
+            Flat.at(pairs, 4 * i + 1),
+            Flat.at(pairs, 4 * i + 2),
+            Flat.at(pairs, 4 * i + 3),
+          )
+          go(i + 1, if z1 > 0.0 && z2 > 0.0 { front + 1 } else { front })
+        }
+      }
+      if front > most { (r, t, front) } else { best }
+    })
+    Se3.from_parts(Rigid.from_matrix(r), t)
+  })
+}
+
+## Two directions at right angles to the unit vector `t` and to each other.
+pub fn tangents(t: Vec3[Float]) -> (Vec3[Float], Vec3[Float]) {
+  side = if Float.abs(t.x) < 0.6 {
+    Vec3(x: 1.0, y: 0.0, z: 0.0)
+  } else {
+    Vec3(x: 0.0, y: 1.0, z: 0.0)
+  }
+  a = t.cross(side)
+  a = a.scale(1.0 / a.norm())
+  (a, t.cross(a))
+}
+
+## The motion with the least sum of the squares of Sampson's distances, by Gauss-Newton steps from
+## `start`: three numbers for the rotation and two for the direction of `t`.
+pub fn refine(start: Se3[Float], pairs: Array[Float], rounds: Int) -> Se3[Float] {
+  n = Array.size(pairs) / 4
+  loop go(round: 0, pose: start) {
+    if round == rounds {
+      pose
+    } else {
+      r = pose.rotation().to_matrix()
+      t = pose.translation()
+      e = cross_of(t, r)
+      (across, up) = tangents(t)
+      back = r.transpose()
+      # The rows of the Jacobian with the distance after them.
+      (h, g) = loop pair(i: 0, h: Array.repeat(0.0, 25), g: Array.repeat(0.0, 5)) {
+        if i == n {
+          (h, g)
+        } else {
+          x1 = Vec3(x: Flat.at(pairs, 4 * i), y: Flat.at(pairs, 4 * i + 1), z: 1.0)
+          x2 = Vec3(x: Flat.at(pairs, 4 * i + 2), y: Flat.at(pairs, 4 * i + 3), z: 1.0)
+          line2 = e.mul_vec(x1)
+          line1 = e.transpose().mul_vec(x2)
+          k = 1.0
+            / Math.sqrt(
+              line1.x * line1.x + line1.y * line1.y + line2.x * line2.x + line2.y * line2.y,
+            )
+          # The distance is `x2 . line2 * k`. First the change of the product, then that of `k`.
+          far = k * x2.dot(line2)
+          (a, c) = (Vec3(z: 0.0, ..line2), Vec3(z: 0.0, ..line1))
+          turned = x1.cross(back.mul_vec(a.cross(t))).sub(line1.cross(c))
+          moved = r.mul_vec(x1).cross(a).add(r.mul_vec(c).cross(x2))
+          turn = x1.cross(line1).sub(turned.scale(far * k)).scale(k)
+          move = r.mul_vec(x1).cross(x2).sub(moved.scale(far * k)).scale(k)
+          row = Array.from_list([turn.x, turn.y, turn.z, move.dot(across), move.dot(up)])
+          filled = loop term(j: 0, h: h) {
+            if j == 5 {
+              h
+            } else {
+              term(j + 1, Mat.add_scaled(h, 5 * j, row, 0, 5, Flat.at(row, j)))
+            }
+          }
+          pair(i + 1, filled, Mat.add_scaled(g, 0, row, 0, 5, -far))
+        }
+      }
+      Mat.solve(h, 5, g) match {
+        None -> pose
+        Some(d) -> {
+          moved = t.add(across.scale(Flat.at(d, 3))).add(up.scale(Flat.at(d, 4)))
+          turned = pose.rotation().retract(Mat.vec3(d, 0))
+          go(round + 1, Se3.from_parts(turned, moved.scale(1.0 / moved.norm())))
+        }
+      }
+    }
+  }
+}
+
+## The motion between two views from pairs with false ones among them: RANSAC over samples of `size`
+## pairs, that `solve` turns into essential matrices. Then `refine` with all that agree, twice more
+## with those that agree with the better motion. `limit` is the largest distance of a good pair.
+## Gives also how many agree, and the rounds of the search.
+pub fn robust_motion(
+  pairs: Array[Float],
+  size: Int,
+  limit: Float,
+  solve: fn(Array[Float]) -> List[Mat3[Float]] fails {} uses {},
+) -> Option[(Se3[Float], Int, Int)] {
+  n = Array.size(pairs) / 4
+  limit2 = limit * limit
+  Ransac.search(
+    n,
+    size,
+    7,
+    |chosen| solve(pick(pairs, chosen)),
+    |e, best| count(e, pairs, limit2, best),
+  ).and_then(|c| {
+    agreeing = |e: Mat3[Float]| pick(pairs, Ransac.chosen(n, |i| agrees(e, pairs, i, limit2)))
+    first = agreeing(c.model)
+    motion(c.model, first).map(|pose| {
+      loop go(left: 2, pose: refine(pose, first, 5)) {
+        good = agreeing(cross_of(pose.translation(), pose.rotation().to_matrix()))
+        if left == 0 {
+          (pose, Array.size(good) / 4, c.rounds)
+        } else {
+          go(left - 1, refine(pose, good, 5))
+        }
+      }
+    })
+  })
+}
+
+## The homography `h` with `x2 ~ h x1` from at least 4 pairs, by the normalized direct linear
+## transform (Hartley and Zisserman 2004, algorithm 4.2). Its norm is 1.
+pub fn homography(pairs: Array[Float]) -> Option[Mat3[Float]] {
+  n = Array.size(pairs) / 4
+  (a, b) = (conditioning(pairs, 0), conditioning(pairs, 2))
+  q = conditioned(pairs, a, b)
+  rows = Flat.tabulate(18 * n, |k| {
+    (i, second, j) = (k / 18 * 4, k / 9 % 2, k % 9)
+    point = if j % 3 == 2 { 1.0 } else { Flat.at(q, i + j % 3) }
+    if j / 3 == second {
+      -point
+    } else if j / 3 == 2 {
+      point * Flat.at(q, i + 2 + second)
+    } else {
+      0.0
+    }
+  })
+  h = Mat.mat3(null_vector(rows, 2 * n, 9), 0)
+  b.inverse().map(|back| {
+    m = back.mul(h).mul(a)
+    m.scale(1.0 / Mat.norm(Mat.from_mat3(m)))
+  })
+}
+
+## Where `h` takes a point.
+pub fn mapped(h: Mat3[Float], x: Float, y: Float) -> (Float, Float) {
+  w = h.m20 * x + h.m21 * y + h.m22
+  ((h.m00 * x + h.m01 * y + h.m02) / w, (h.m10 * x + h.m11 * y + h.m12) / w)
+}
+
+## The square of the distance of the second point of a pair from where `h` takes the first one.
+pub fn transfer2(h: Mat3[Float], pairs: Array[Float], i: Int) -> Float {
+  (x, y) = mapped(h, Flat.at(pairs, 4 * i), Flat.at(pairs, 4 * i + 1))
+  dx = x - Flat.at(pairs, 4 * i + 2)
+  dy = y - Flat.at(pairs, 4 * i + 3)
+  dx * dx + dy * dy
+}
+
+## The homography of pairs with false ones among them, with how many agree and the rounds. As in
+## `robust_motion`, all that agree give a better one, and so on.
+pub fn robust_homography(pairs: Array[Float], limit: Float) -> Option[(Mat3[Float], Int, Int)] {
+  n = Array.size(pairs) / 4
+  limit2 = limit * limit
+  Ransac.search(
+    n,
+    4,
+    11,
+    |chosen| homography(pick(pairs, chosen)).map(|h| [h]).or([]),
+    |h, best| loop go(i: 0, found: 0) {
+      if i == n || found + n - i <= best {
+        found
+      } else {
+        go(i + 1, if transfer2(h, pairs, i) < limit2 { found + 1 } else { found })
+      }
+    },
+  ).and_then(|c| {
+    loop go(left: 3, h: c.model) {
+      good = pick(pairs, Ransac.chosen(n, |i| transfer2(h, pairs, i) < limit2))
+      if left == 0 {
+        Some((h, Array.size(good) / 4, c.rounds))
+      } else {
+        homography(good) match {
+          None     -> None
+          Some(h1) -> go(left - 1, h1)
+        }
+      }
+    }
+  })
+}
+
+## The sum of the squares of the distances in the images between `p` and where the cameras saw it.
+pub fn image_distance2(cameras: Array[Se3[Float]], seen: Array[Float], p: Vec3[Float]) -> Float {
+  loop go(i: 0, sum: 0.0) {
+    if i == Array.size(cameras) {
+      sum
+    } else {
+      q = Flat.at(cameras, i).inverse().act(p)
+      dx = q.x / q.z - Flat.at(seen, 2 * i)
+      dy = q.y / q.z - Flat.at(seen, 2 * i + 1)
+      go(i + 1, sum + dx * dx + dy * dy)
+    }
+  }
+}
+
+## The point that cameras with the poses `world_camera` see at `seen`, two numbers for each on the
+## image plane at distance 1. First the least squares of the linear equations (Hartley and Sturm,
+## 1997), then `rounds` steps of Gauss-Newton for the least squares of the distances in the images.
+pub fn triangulate(
+  cameras: Array[Se3[Float]],
+  seen: Array[Float],
+  rounds: Int,
+) -> Option[Vec3[Float]] {
+  n = Array.size(cameras)
+  loop go(round: -1, p: Vec3.zero()) {
+    if round == rounds {
+      Some(p)
+    } else {
+      (h, g) = loop view(i: 0, h: Mat3.zero(), g: Vec3.zero()) {
+        if i == n {
+          (h, g)
+        } else {
+          pose = Flat.at(cameras, i)
+          back = pose.rotation().to_matrix().transpose()
+          (r0, r1, r2) = (
+            Vec3(x: back.m00, y: back.m01, z: back.m02),
+            Vec3(x: back.m10, y: back.m11, z: back.m12),
+            Vec3(x: back.m20, y: back.m21, z: back.m22),
+          )
+          q = p.sub(pose.translation())
+          (u, v) = (Flat.at(seen, 2 * i), Flat.at(seen, 2 * i + 1))
+          # The linear equations are those of a step with every depth 1 and the seen direction.
+          (a, b, da, db) = if round < 0 {
+            (r0.sub(r2.scale(u)), r1.sub(r2.scale(v)), 0.0, 0.0)
+          } else {
+            z = r2.dot(q)
+            (x, y) = (r0.dot(q) / z, r1.dot(q) / z)
+            (r0.sub(r2.scale(x)).scale(1.0 / z), r1.sub(r2.scale(y)).scale(1.0 / z), u - x, v - y)
+          }
+          (da, db) = if round < 0 {
+            (a.dot(pose.translation()), b.dot(pose.translation()))
+          } else {
+            (da, db)
+          }
+          view(
+            i + 1,
+            h.add(Mat3.outer(a, a)).add(Mat3.outer(b, b)),
+            g.add(a.scale(da)).add(b.scale(db)),
+          )
+        }
+      }
+      h.inverse() match {
+        None      -> None
+        Some(inv) -> go(round + 1, p.add(inv.mul_vec(g)))
+      }
+    }
+  }
+}

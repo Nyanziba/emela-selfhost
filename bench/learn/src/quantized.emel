@@ -1,0 +1,324 @@
+# Fully connected layers on 8-bit integers, as they run in inference (Jacob et al., 2018, and their
+# library gemmlowp): inputs from 0 to 255 with a zero point, weights from -127 to 127 with a scale
+# for each output, sums in 32 bits, and a multiplication in fixed point back to 8 bits. No Float is
+# used between the input and the output.
+
+import Common.Flat
+import Gemm
+import Gemm.{Size}
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Vectors
+
+## The number `step * (q - zero)` is stored as `q`.
+pub type Scale(step: Float, zero: Int)
+
+## The weights are packed for the kernel: 4 outputs side by side. `bias` has the zero point of the
+## input in it. `factors` over 2^31 and `shifts` are the scale from a sum to the output.
+pub opaque type Layer(
+  inputs: Int,
+  outputs: Int,
+  weights: Array[Int],
+  bias: Array[Int],
+  factors: Array[Int],
+  shifts: Array[Int],
+  zero: Int,
+)
+
+## The scale for numbers from `low` to `high`. 0 is always one of the stored numbers, so that a
+## padding or a relu makes no error.
+pub fn scale_of(low: Float, high: Float) -> Scale {
+  low = Float.min(low, 0.0)
+  high = Float.max(high, 0.0)
+  step = if high > low { (high - low) / 255.0 } else { 1.0 }
+  Scale(step:, zero: Int.max(0, Int.min(255, Float.round(-low / step))))
+}
+
+pub fn range_of(x: Array[Float]) -> Scale {
+  n = Array.size(x)
+  loop go(i: 0, low: 0.0, high: 0.0) {
+    if i == n {
+      scale_of(low, high)
+    } else {
+      go(i + 1, Float.min(low, Flat.at(x, i)), Float.max(high, Flat.at(x, i)))
+    }
+  }
+}
+
+pub fn quantize(x: Array[Float], s: Scale) -> Array[Int] {
+  n = Array.size(x)
+  loop go(i: 0, q: Array.repeat(0, n)) {
+    if i == n {
+      q
+    } else {
+      v = Float.round(Flat.at(x, i) / s.step) + s.zero
+      go(i + 1, Array.set(q, i, Int.max(0, Int.min(255, v))))
+    }
+  }
+}
+
+pub fn real(q: Array[Int], s: Scale) -> Array[Float] {
+  n = Array.size(q)
+  loop go(i: 0, x: Array.repeat(0.0, n)) {
+    if i == n {
+      x
+    } else {
+      go(i + 1, Array.set(x, i, s.step * Float.from_int(Flat.at(q, i) - s.zero)))
+    }
+  }
+}
+
+# A positive factor below 1 as `m / 2^31 / 2^shift`, with `m` from 2^30 up to 2^31.
+fn fixed(x: Float) -> (Int, Int) {
+  if x >= 1.0 {
+    panic("the output of a quantized layer has finer steps than its sums")
+  }
+  loop go(x: x, shift: 0) {
+    if x < 0.5 && shift < 31 {
+      go(x * 2.0, shift + 1)
+    } else {
+      # The 31 bits in two parts, since a Float gives only numbers of 32 bits with a sign.
+      high = Float.truncate(x * 32768.0)
+      low = Float.round((x * 32768.0 - Float.from_int(high)) * 65536.0)
+      m = Int64.from_int(high) * 65536 + Int64.from_int(low)
+      (Int64.to_int(Int64.min(m, 2147483647)), shift)
+    }
+  }
+}
+
+## `x * factor / 2^31`, rounded to the nearest number, a half away from zero for a positive product
+## and towards zero for a negative one (`SaturatingRoundingDoublingHighMul` of gemmlowp, for a
+## positive `factor`).
+pub fn high_product(x: Int, factor: Int) -> Int {
+  product = Int64.from_int(x) * Int64.from_int(factor)
+  nudge: Int64 = if product >= 0 { 1073741824 } else { -1073741823 }
+  Int64.to_int((product + nudge) / 2147483648)
+}
+
+## `x / 2^by`, rounded to the nearest number, a half away from zero (`RoundingDivideByPOT`).
+pub fn rounded_shift(x: Int, by: Int) -> Int {
+  mask = Int.shift_left(1, by) - 1
+  rest = Int.bit_and(x, mask)
+  half = Int.shift_right(mask, 1) + (if x < 0 { 1 } else { 0 })
+  Int.shift_right(x, by) + (if rest > half { 1 } else { 0 })
+}
+
+## The step of each output for `weights` of `outputs` rows by `inputs`: the largest of a row is 127.
+pub fn weight_steps(weights: Array[Float], inputs: Int, outputs: Int) -> Array[Float] {
+  Flat.tabulate(outputs, |o| {
+    most = Vectors.largest(Array.slice(weights, o * inputs, (o + 1) * inputs))
+    if most > 0.0 { most / 127.0 } else { 1.0 }
+  })
+}
+
+## The layer for `weights` in rows, one for each output, for inputs and outputs in these scales.
+pub fn prepared(weights: Array[Float], bias: Array[Float], from: Scale, to: Scale) -> Layer {
+  outputs = Array.size(bias)
+  inputs = Array.size(weights) / outputs
+  steps = weight_steps(weights, inputs, outputs)
+  wide = (outputs + 3) / 4 * 4
+  (packed, sums) = loop go(
+    o: 0,
+    t: 0,
+    packed: Array.repeat(0, wide * inputs),
+    sums: Array.repeat(0, outputs),
+  ) {
+    if o == outputs {
+      (packed, sums)
+    } else if t == inputs {
+      go(o + 1, 0, packed, sums)
+    } else {
+      q = Float.round(Flat.at(weights, o * inputs + t) / Flat.at(steps, o))
+      place = o / 4 * 4 * inputs + t * 4 + o % 4
+      go(o, t + 1, Array.set(packed, place, q), Array.set(sums, o, Flat.at(sums, o) + q))
+    }
+  }
+  scales = Array.map(steps, |step| fixed(step * from.step / to.step))
+  Layer(
+    inputs:,
+    outputs:,
+    weights: packed,
+    bias: Flat.tabulate(outputs, |o| {
+      offset = Float.round(Flat.at(bias, o) / (Flat.at(steps, o) * from.step))
+      offset - from.zero * Flat.at(sums, o)
+    }),
+    factors: Array.map(scales, |(factor, _)| factor),
+    shifts: Array.map(scales, |(_, shift)| shift),
+    zero: to.zero,
+  )
+}
+
+# Four rows of `x` side by side from row `first`. Rows after the last one are 0.
+fn pack_rows(room: Array[Int], x: Array[Int], first: Int, batch: Int, inputs: Int) -> Array[Int] {
+  loop go(row: 0, t: 0, room: room) {
+    if row == 4 {
+      room
+    } else if t == inputs {
+      go(row + 1, 0, room)
+    } else {
+      v = if first + row < batch { Flat.at(x, (first + row) * inputs + t) } else { 0 }
+      go(row, t + 1, Array.set(room, t * 4 + row, v))
+    }
+  }
+}
+
+# The sum of output `o` for row `row` goes to 8 bits. What is not in the product is left out.
+fn put(y: Array[Int], l: Layer, batch: Int, row: Int, o: Int, sum: Int) -> Array[Int] {
+  if row >= batch || o >= l.outputs {
+    y
+  } else {
+    scaled = high_product(sum + Flat.at(l.bias, o), Flat.at(l.factors, o))
+    v = l.zero + rounded_shift(scaled, Flat.at(l.shifts, o))
+    Array.set(y, row * l.outputs + o, Int.max(0, Int.min(255, v)))
+  }
+}
+
+# Four rows by four outputs, with the 16 sums in registers.
+fn kernel(l: Layer, x: Array[Int], row: Int, o: Int, batch: Int, y: Array[Int]) -> Array[Int] {
+  end = l.inputs * 4
+  w = l.weights
+  from = o * l.inputs
+  loop go(
+    p: 0,
+    s00: 0,
+    s01: 0,
+    s02: 0,
+    s03: 0,
+    s10: 0,
+    s11: 0,
+    s12: 0,
+    s13: 0,
+    s20: 0,
+    s21: 0,
+    s22: 0,
+    s23: 0,
+    s30: 0,
+    s31: 0,
+    s32: 0,
+    s33: 0,
+  ) {
+    if p < end {
+      x0 = Flat.at(x, p)
+      x1 = Flat.at(x, p + 1)
+      x2 = Flat.at(x, p + 2)
+      x3 = Flat.at(x, p + 3)
+      w0 = Flat.at(w, from + p)
+      w1 = Flat.at(w, from + p + 1)
+      w2 = Flat.at(w, from + p + 2)
+      w3 = Flat.at(w, from + p + 3)
+      go(
+        p + 4,
+        s00 + x0 * w0,
+        s01 + x0 * w1,
+        s02 + x0 * w2,
+        s03 + x0 * w3,
+        s10 + x1 * w0,
+        s11 + x1 * w1,
+        s12 + x1 * w2,
+        s13 + x1 * w3,
+        s20 + x2 * w0,
+        s21 + x2 * w1,
+        s22 + x2 * w2,
+        s23 + x2 * w3,
+        s30 + x3 * w0,
+        s31 + x3 * w1,
+        s32 + x3 * w2,
+        s33 + x3 * w3,
+      )
+    } else {
+      y = put(y, l, batch, row, o, s00)
+      y = put(y, l, batch, row, o + 1, s01)
+      y = put(y, l, batch, row, o + 2, s02)
+      y = put(y, l, batch, row, o + 3, s03)
+      y = put(y, l, batch, row + 1, o, s10)
+      y = put(y, l, batch, row + 1, o + 1, s11)
+      y = put(y, l, batch, row + 1, o + 2, s12)
+      y = put(y, l, batch, row + 1, o + 3, s13)
+      y = put(y, l, batch, row + 2, o, s20)
+      y = put(y, l, batch, row + 2, o + 1, s21)
+      y = put(y, l, batch, row + 2, o + 2, s22)
+      y = put(y, l, batch, row + 2, o + 3, s23)
+      y = put(y, l, batch, row + 3, o, s30)
+      y = put(y, l, batch, row + 3, o + 1, s31)
+      y = put(y, l, batch, row + 3, o + 2, s32)
+      put(y, l, batch, row + 3, o + 3, s33)
+    }
+  }
+}
+
+## The outputs for the inputs in the rows of `x`. An output below the range becomes its lowest
+## number, which is a relu if the range starts at 0.
+pub fn apply(l: Layer, x: Array[Int]) -> Array[Int] {
+  batch = Array.size(x) / l.inputs
+  loop go(
+    row: 0,
+    o: 0,
+    room: Array.repeat(0, l.inputs * 4),
+    y: Array.repeat(0, batch * l.outputs),
+  ) {
+    if row >= batch {
+      y
+    } else if o >= l.outputs {
+      go(row + 4, 0, room, y)
+    } else {
+      room = if o == 0 { pack_rows(room, x, row, batch, l.inputs) } else { room }
+      go(row, o + 4, room, kernel(l, room, row, o, batch, y))
+    }
+  }
+}
+
+fn relu(x: Array[Float]) -> Array[Float] {
+  Array.map(x, |v| Float.max(0.0, v))
+}
+
+## The error of `found` against `exact`, and the error that rounding should make: a number that is
+## rounded to steps of `h` is off by `h / sqrt(12)` in the root of the mean square (Widrow, 1956). It
+## comes from the output, from each input times its weight, and from each weight times its input.
+pub fn errors(
+  s: Size,
+  weights: Array[Float],
+  x: Array[Float],
+  from: Scale,
+  to: Scale,
+  exact: Array[Float],
+  found: Array[Float],
+) -> (Float, Float) {
+  square = |a: Array[Float]| Vectors.dot(a, a) / Float.from_int(Array.size(a))
+  steps = weight_steps(weights, s.k, s.n)
+  noise = to.step * to.step
+    + Float.from_int(s.k) * (square(weights) * from.step * from.step + square(x) * square(steps))
+  off = Vectors.add_scaled(found, -1.0, exact)
+  (Math.sqrt(square(off)), Math.sqrt(noise / 12.0))
+}
+
+## A layer of `n` by `n` on `n` inputs, against the same layer in Float.
+pub fn bench(n: Int) -> List[String] {
+  size = Size(m: n, n:, k: n)
+  x = Vectors.uniform(n * n, -1.0, 1.0, 1)
+  weights = Vectors.uniform(n * n, -1.0, 1.0, 2)
+  bias = Vectors.uniform(n, -5.0, 5.0, 3)
+  exact = Gemm.add_product(
+    size,
+    x,
+    Gemm.rows(0, n),
+    weights,
+    Gemm.flipped(0, n),
+    Flat.tabulate(n * n, |p| Flat.at(bias, p % n)),
+    Gemm.rows(0, n),
+  )
+  (from, to) = (range_of(x), range_of(exact))
+  l = prepared(weights, bias, from, to)
+  q = quantize(x, from)
+  y = apply(l, q)
+  (found, expected) = errors(size, weights, x, from, to, exact, real(y, to))
+  # The layer twice more on its own output, only to have more to do.
+  total = Array.fold(apply(l, apply(l, y)), 0, |s, v| s * 31 + v)
+  ratio = found / expected
+  [
+    "right: #{ratio > 0.9 && ratio < 1.1}",
+    "error: #{found}",
+    "expected: #{expected}",
+    "hash: #{total}",
+  ]
+}

@@ -1,0 +1,1267 @@
+#!/usr/bin/env python3
+"""Builds the benchmarks with several compilers, runs them one at a time, and compares.
+
+Without an AREA it takes all of them. README.md in this folder says how to read the result.
+"""
+
+import argparse
+import collections
+import concurrent.futures
+import contextlib
+import fcntl
+import hashlib
+import itertools
+import json
+import math
+import os
+import platform
+import re
+import resource
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(HERE)
+WORK = os.path.join(ROOT, 'build', 'bench')
+
+# The commit before the optimizations. `before.patch` only makes it read the programs of today.
+BEFORE = 'f6e27c3b083bf54f51c8174bf5138abbec829713'
+
+PLATFORMS = {
+    ('Darwin', 'arm64'): 'macos-arm64',
+    ('Linux', 'aarch64'): 'linux-arm64',
+    ('Linux', 'x86_64'): 'linux-x86_64',
+}
+HOST = PLATFORMS.get((platform.system(), platform.machine()), 'unknown')
+TARGETS = [*PLATFORMS.values(), 'js', 'wasm']
+FILES = {'js': 'main.mjs', 'wasm': 'main.wasm'}
+TOOLS = {'js': 'node', 'wasm': 'wasmtime'}
+
+# Below this many seconds the start of the process is most of the time, and Linux counts too
+# coarsely.
+LEAST = 0.01
+
+# The benchmarks that do the same as a program of matz/spinel: the name of its file, and its size.
+RUBY = {
+    'compute': {
+        'fib': ('fib', 34), 'mandelbrot': ('so_mandelbrot', 600), 'matmul': ('matmul', 150),
+        'nqueens': ('nqueens', 10), 'sieve': ('sieve', 8192), 'sudoku': ('sudoku', 100),
+        'partial_sums': ('partial_sums', 2500000), 'life': ('life', 200),
+        'fannkuch': ('fannkuch', 7), 'fasta': ('fasta', 1000), 'ackermann': ('ackermann', 9),
+        'tarai': ('tarai', 12), 'tak': ('tak', 18),
+    },
+    'structures': {
+        'so_lists': ('so_lists', 10000), 'huffman': ('huffman', 200000),
+        'binary_trees': ('binary_trees', 10), 'linked_list': ('linked_list', 100000),
+        'splay': ('splay', 25000), 'gcbench': ('gcbench', 16), 'rbtree': ('rbtree', 10000),
+        'pidigits': ('pidigits', 27), 'str_concat': ('str_concat', 10240),
+        'bigint_fib': ('bigint_fib', 1000), 'ao_render': ('ao_render', 64),
+        'template': ('template', 50000), 'json_parse': ('json_parse', 10000),
+        'csv_process': ('csv_process', 5000), 'io_wordcount': ('io_wordcount', 5000),
+        'json_library': ('json_lib_parse', 100000),
+    },
+}
+
+
+class Refused(Exception):
+    """A compiler does not build a program. The text is the reason."""
+
+
+def stop(message):
+    """Ends the script because of how it was called, or because the machine lacks something."""
+    print(f'bench/run: {message}', file=sys.stderr)
+    sys.exit(2)
+
+
+def say(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def read(path):
+    with open(path, encoding='utf-8') as file:
+        return file.read()
+
+
+def unique(items):
+    return list(dict.fromkeys(items))
+
+
+def first_line(argv):
+    """The first line that a command prints, or None if it fails or is not there."""
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, errors='replace', timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = (done.stdout or done.stderr).strip().splitlines()
+    return lines[0].strip() if done.returncode == 0 and lines else None
+
+
+def sources_in(folder):
+    for at, folders, names in os.walk(folder):
+        folders[:] = sorted(set(folders) - {'.git', 'target'})
+        yield from (os.path.join(at, n) for n in sorted(names) if n.endswith(('.emel', '.toml')))
+
+
+def digest(paths):
+    """A hash of files, and of the sources in folders."""
+    total = hashlib.sha256()
+    for path in paths:
+        for file in sources_in(path) if os.path.isdir(path) else [path]:
+            with open(file, 'rb') as opened:
+                data = opened.read()
+            total.update(f'{os.path.relpath(file, path)} {len(data)}\n'.encode() + data)
+    return total.hexdigest()[:16]
+
+
+def at_once(jobs, calls):
+    """Makes calls (a function and its arguments) in threads, and gives the results as they come.
+    After an interrupt no further call starts."""
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        futures = [pool.submit(*call) for call in calls]
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                yield future.result()
+        finally:
+            for future in futures:
+                future.cancel()
+
+
+@contextlib.contextmanager
+def alone():
+    """Lets only one run of this script at a time build and measure in a checkout."""
+    os.makedirs(WORK, exist_ok=True)
+    with open(os.path.join(WORK, 'lock'), 'w') as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say('waiting for another run of this script in this checkout')
+            fcntl.flock(file, fcntl.LOCK_EX)
+        yield
+
+
+# ---- The areas and their lists ----
+
+
+def all_areas():
+    names = sorted(os.listdir(HERE))
+    areas = [n for n in names if os.path.exists(os.path.join(HERE, n, 'src', 'main.emel'))]
+    return areas or stop('there are no benchmarks next to this script')
+
+
+def listed(area):
+    """The benchmarks as the sources of the area list them, mostly in the main module: name, small
+    size, full size. Once a program is built, its own list takes the place of this one."""
+    main = os.path.join(HERE, area, 'src', 'main.emel')
+    found = {}
+    for file in unique([main, *sources_in(os.path.dirname(main))]):
+        for row in re.findall(r'\bBench\(\s*"([^"]+)",\s*([\d_]+),\s*([\d_]+),', read(file)):
+            found.setdefault(row[0], (row[0], int(row[1]), int(row[2])))
+    return list(found.values())
+
+
+def about(area):
+    """The first sentence of the main module of the area."""
+    lines = []
+    for line in read(os.path.join(HERE, area, 'src', 'main.emel')).splitlines():
+        if not line.startswith('#'):
+            break
+        lines.append(line.lstrip('# '))
+    return re.split(r'(?<=\.)\s', ' '.join(lines))[0]
+
+
+def selection(words, areas):
+    """The areas and names of the command line: `{area: names, or None for all}`."""
+    chosen = {}
+    for word in words or areas:
+        area, _, names = word.partition(':')
+        area = os.path.basename(area.rstrip('/'))
+        if area not in areas:
+            stop(f'there is no area {area}, only {", ".join(areas)}')
+        if names and chosen.get(area, ()) is not None:
+            chosen[area] = [*chosen.get(area, ()), *names.split(',')]
+        else:
+            chosen[area] = None
+    return chosen
+
+
+def selected(programs, chosen):
+    """The chosen benchmarks: area, name, small size, full size."""
+    rows = []
+    for area, names in chosen.items():
+        known = [bench[0] for bench in programs.lists[area]]
+        for name in names or ():
+            if name not in known:
+                stop(f'there is no benchmark {name} in {area}, only {", ".join(known)}')
+        rows += [(area, *b) for b in programs.lists[area] if names is None or b[0] in names]
+    return rows
+
+
+def show_list(programs, chosen, is_detailed):
+    if is_detailed:
+        for area, name, small, full in selected(programs, chosen):
+            print(f'{area + ":" + name:44}{small:>10}{full:>12}')
+    else:
+        for area in chosen:
+            print(f'{area:14}{len(programs.lists[area]):4}  {programs.titles[area]}')
+
+
+# ---- The compilers ----
+
+
+class Official:
+    """The compiler of the language. It makes native programs by way of C, and only for the machine
+    that it runs on."""
+
+    def __init__(self, path):
+        self.path = path
+        cc = first_line([*os.environ.get('EMELA_CC', 'cc').split(), '--version'])
+        parts = [first_line([path, '--version']), cc, os.environ.get('EMELA_CC_ARGS')]
+        self.version = self.key = ', '.join(part for part in parts if part)
+
+    def can_make(self, target):
+        return target in (HOST, 'js', 'wasm')
+
+    def build(self, project, target, folder):
+        name = 'native' if target == HOST else target
+        compile_with([self.path, 'pome', 'install'], project)
+        compile_with([self.path, 'build', '.', '--target', name, '--out-dir', folder], project)
+        if target == HOST:
+            for part in set(os.listdir(folder)) - {'main'}:
+                path = os.path.join(folder, part)
+                shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+
+
+class SelfHosted:
+    """A compiler of this repository. Its library is the folder `lib` next to it, or that of the
+    checkout."""
+
+    def __init__(self, path, version=None):
+        self.path = os.path.realpath(path)
+        if not os.path.isfile(self.path):
+            stop(f'there is no compiler {path}')
+        here = os.path.dirname(self.path)
+        places = [f'{here}/lib', f'{here}/../lib/emelac', f'{ROOT}/lib']
+        self.library = next(p for p in places if os.path.exists(f'{p}/prelude.emel'))
+        self.key = digest([self.path, self.library])
+        self.version = version or f'the file {os.path.basename(path)}, sha256 {digest([self.path])}'
+        if version is None and os.path.samefile(self.library, f'{ROOT}/lib'):
+            self.version += ', with the library of the checkout'
+
+    def can_make(self, target):
+        return True
+
+    def build(self, project, target, folder):
+        os.makedirs(folder)
+        out = os.path.join(folder, FILES.get(target, 'main'))
+        options = ['--lib', self.library, '--target', target, '-o', out]
+        compile_with([*command(self.path), 'build', project, *options], project)
+
+
+def compile_with(argv, folder):
+    try:
+        done = subprocess.run(argv, cwd=folder, capture_output=True, text=True, errors='replace',
+                              timeout=600)
+    except subprocess.TimeoutExpired:
+        raise Refused('the compiler takes longer than 600 seconds') from None
+    if done.returncode != 0:
+        lines = [line.strip() for line in (done.stderr + done.stdout).splitlines() if line.strip()]
+        reason = next((line for line in lines if 'error' in line or 'defect' in line), None)
+        raise Refused((reason or f'exit {done.returncode}: {" ".join(lines)}')[:200])
+
+
+def official():
+    path = shutil.which('emela') or os.path.expanduser('~/.emela/bin/emela')
+    return Official(path) if os.path.exists(path) else None
+
+
+def compilers_of(options):
+    """The compilers of the command line by the names that they have in the tables."""
+    found = {}
+    for word in options.compilers.split(','):
+        name = os.path.splitext(os.path.basename(word))[0]
+        if name in found:
+            stop(f'two compilers have the name {name}')
+        if word == 'official':
+            found[name] = official()
+        elif word == 'before':
+            found[name] = SelfHosted(options.before) if options.before else before()
+        elif word == 'now':
+            found[name] = SelfHosted(options.now) if options.now else now()
+        else:
+            found[name] = SelfHosted(word)
+    return {name: compiler for name, compiler in found.items() if compiler}
+
+
+def before():
+    """The compiler of the commit `BEFORE` with `before.patch`, made by the seed of that commit."""
+    patch = os.path.join(HERE, 'before.patch')
+
+    def make(folder):
+        archive = subprocess.run(['git', '-C', ROOT, 'archive', BEFORE], capture_output=True)
+        if archive.returncode != 0:
+            stop(f'this clone does not have the commit: git fetch origin {BEFORE}')
+        subprocess.run(['tar', 'xf', '-'], cwd=folder, input=archive.stdout, check=True)
+        # In a folder inside a repository git would take the paths of the patch from its root.
+        outside = {**os.environ, 'GIT_CEILING_DIRECTORIES': os.path.dirname(folder)}
+        subprocess.run(['git', 'apply', patch], cwd=folder, env=outside, check=True)
+        bootstrap(folder, folder, 1)
+
+    return kept('before', digest([patch]), make, f'commit {BEFORE[:7]} with bench/before.patch')
+
+
+def now():
+    """The compiler of the checkout as it is, made by itself."""
+    parts = [os.path.join(ROOT, part) for part in ('src', 'lib', 'seed/emelac.mjs')]
+
+    def make(folder):
+        shutil.copytree(os.path.join(ROOT, 'lib'), os.path.join(folder, 'lib'))
+        bootstrap(ROOT, folder, 2)
+
+    return kept('now', digest(parts), make, f'commit {commit()}')
+
+
+def commit():
+    name = first_line(['git', '-C', ROOT, 'describe', '--always', '--dirty', '--exclude', '*'])
+    return name or 'unknown'
+
+
+def bootstrap(sources, folder, stages):
+    """Makes `folder/emelac` from the sources: with the seed, and then with what that gave."""
+    made = os.path.join(sources, 'seed', 'emelac.mjs')
+    for stage in range(stages):
+        out = os.path.join(folder, f'stage{stage}')
+        options = ['--lib', os.path.join(sources, 'lib'), '--target', 'native', '-o', out]
+        try:
+            compile_with([*command(made), 'build', sources, *options], sources)
+        except Refused as reason:
+            stop(f'cannot build the compiler of {sources}: {reason}')
+        made = out
+    os.rename(made, os.path.join(folder, 'emelac'))
+
+
+def kept(name, key, make, version):
+    """The compiler that `make` puts in a folder, or the one of an earlier time with this key."""
+    place = os.path.join(WORK, 'compilers')
+    folder = os.path.join(place, f'{name}-{key}')
+    if not os.path.exists(folder):
+        say(f'building the compiler `{name}`')
+        os.makedirs(place, exist_ok=True)
+        with tempfile.TemporaryDirectory() as temporary:
+            make(temporary)
+            for old in os.listdir(place):
+                if old.startswith(f'{name}-'):
+                    shutil.rmtree(os.path.join(place, old))
+            clean = tempfile.mkdtemp(prefix=f'{name}-', dir=place)
+            for part in ('emelac', 'lib'):
+                shutil.move(os.path.join(temporary, part), os.path.join(clean, part))
+        os.rename(clean, folder)
+    return SelfHosted(os.path.join(folder, 'emelac'), version)
+
+
+# ---- The programs ----
+
+
+class Programs:
+    """The built programs and what is known about them. An archive holds the same."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.commit = None     # of the benchmarks
+        self.reference = None  # the version of the official compiler that made `outputs`
+        self.versions = {}     # of the compilers that are compared, by name
+        self.lists = {}        # by area: name, small size, full size
+        self.titles = {}       # by area
+        self.paths = {}        # by area, compiler and target, from `folder` on
+        self.refused = {}      # by area, compiler and target: the reason
+        self.outputs = {}      # by area, name and size: what the official program prints
+
+    def path(self, area, compiler, target):
+        path = self.paths.get((area, compiler, target))
+        return path and os.path.join(self.folder, path)
+
+    def official_output(self, area, name, size):
+        """What the native program of the official compiler prints, or None if it fails or there is
+        none."""
+        key = (area, name, size)
+        path = self.path(area, 'official', HOST)
+        if key not in self.outputs and path:
+            state, problem, out = judged(run_once([path, name, str(size)], 120))
+            if state != 'ok':
+                say(f'{area}:{name} {size}: the official program: {problem or "takes too long"}')
+            self.outputs[key] = out if state == 'ok' else None
+        return self.outputs.get(key)
+
+    def save(self, file):
+        data = {part: value for part, value in vars(self).items() if part != 'folder'}
+        for part in ('paths', 'refused', 'outputs'):
+            data[part] = [[*key, value] for key, value in data[part].items()]
+        with open(file, 'w', encoding='utf-8') as opened:
+            json.dump(data, opened)
+
+    @staticmethod
+    def load(folder):
+        file = os.path.join(folder, 'pack.json')
+        if not os.path.exists(file):
+            stop(f'there is no pack.json in {folder}')
+        programs = Programs(os.path.abspath(folder))
+        for part, value in json.loads(read(file)).items():
+            if part in ('paths', 'refused', 'outputs'):
+                value = {tuple(row[:-1]): row[-1] for row in value}
+            setattr(programs, part, value)
+        return programs
+
+
+def build_all(programs, areas, compilers, targets, jobs):
+    """Builds every area with every compiler for every target. The sources are copied first, so they
+    can change meanwhile. The native program of the official compiler is always built if there is
+    one, because it gives the right output."""
+    if not os.path.isdir(os.path.join(HERE, '.deps')):
+        stop('the libraries of the benchmarks are missing: bench/deps gets them')
+    libraries = digest([os.path.join(HERE, '.deps')])
+
+    def build(area, name, compiler):
+        project = os.path.join(sources, area, area)
+        state = digest([project, os.path.join(sources, area, 'common')])
+        wanted = targets if name in programs.versions else []
+        for target in unique([*wanted, *([HOST] if name == 'official' else [])]):
+            if compiler.can_make(target):
+                place = os.path.join(area, f'{name}.{target}')
+                key = f'{compiler.key} {libraries} {state}'
+                folder = os.path.join(programs.folder, place)
+                try:
+                    build_one(compiler, project, target, folder, key)
+                    file = os.path.join(place, FILES.get(target, 'main'))
+                    programs.paths[area, name, target] = file
+                except Refused as reason:
+                    programs.refused[area, name, target] = str(reason)
+        is_refused = any((area, name, target) in programs.refused for target in TARGETS)
+        return f'{area} with {name}{": refused" if is_refused else ""}'
+
+    with tempfile.TemporaryDirectory(dir=WORK) as sources:
+        for area in areas:
+            copy_sources(area, os.path.join(sources, area))
+        calls = [(build, area, *item) for area in areas for item in compilers.items()]
+        for count, done in enumerate(at_once(jobs, calls), 1):
+            say(f'built {done} ({count} of {len(calls)})')
+    for area in areas:
+        programs.lists[area] = list_from_program(programs, area) or programs.lists[area]
+
+
+def copy_sources(area, folder):
+    left = shutil.ignore_patterns('target', 'Pome.lock', 'test')
+    for part in (area, 'common'):
+        shutil.copytree(os.path.join(HERE, part), os.path.join(folder, part), ignore=left)
+    os.symlink(os.path.realpath(os.path.join(HERE, '.deps')), os.path.join(folder, '.deps'))
+
+
+def build_one(compiler, project, target, folder, key):
+    """Builds one program, if `folder` does not have it from an earlier time."""
+    note = os.path.join(folder, 'key')
+    if os.path.exists(note) and read(note) == key:
+        return
+    os.makedirs(os.path.dirname(folder), exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(folder)) as temporary:
+        fresh = os.path.join(temporary, 'program')
+        compiler.build(project, target, fresh)
+        with open(os.path.join(fresh, 'key'), 'w', encoding='utf-8') as file:
+            file.write(key)
+        shutil.rmtree(folder, ignore_errors=True)
+        os.rename(fresh, folder)
+
+
+def list_from_program(programs, area):
+    """The list that a program of the area prints, if one of them runs here."""
+    for of, compiler, target in programs.paths:
+        if of == area and target == HOST:
+            state, _, out = judged(run_once([programs.path(of, compiler, target)], 60))
+            if state == 'ok':
+                rows = [line.split() for line in out.splitlines()]
+                return [(name, int(small), int(full)) for name, small, full in rows]
+    return None
+
+
+# ---- Running ----
+
+
+def command(path):
+    """How a program is started, by the kind of its file."""
+    if path.endswith(('.mjs', '.js')):
+        return ['node', path]
+    if path.endswith('.wasm'):
+        return ['wasmtime', 'run', '-W', 'max-wasm-stack=67108864', path]
+    return [path]
+
+
+class Run:
+    """What one run of a program used and wrote. `code` is None if it went over the limit."""
+
+    def __init__(self, code, used, wall, out, err):
+        self.code, self.wall, self.out, self.err = code, wall, out, err
+        self.user, self.system = used.ru_utime, used.ru_stime
+        self.peak = used.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
+        # On Linux the peak of a process is at least that of this script, from which it started.
+        own = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+        self.is_peak_known = sys.platform == 'darwin' or self.peak > own
+
+
+def run_once(argv, limit):
+    """Runs a program, for at most `limit` seconds of user time."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, open(os.devnull) as null:
+        files = [(os.POSIX_SPAWN_DUP2, f.fileno(), at) for at, f in enumerate((null, out, err))]
+        start = time.monotonic()
+        pid = os.posix_spawnp(argv[0], argv, os.environ, file_actions=files)
+        done, over = threading.Event(), threading.Event()
+        threading.Thread(target=end_after, args=(pid, limit, done, over), daemon=True).start()
+        try:
+            _, status, used = os.wait4(pid, 0)
+        except KeyboardInterrupt:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+            raise
+        finally:
+            done.set()
+        wall = time.monotonic() - start
+        texts = []
+        for file in (out, err):
+            file.seek(0)
+            texts.append(file.read())
+    code = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+    return Run(None if over.is_set() else code, used, wall, *texts)
+
+
+def end_after(pid, limit, done, over):
+    """Ends a process that goes over the limit. On a busy machine it gets less than a second of user
+    time in a second, so it has six times as long by the clock."""
+    start, wait = time.monotonic(), limit
+    with contextlib.suppress(OSError):
+        while not done.wait(wait):
+            if user_time(pid) >= limit or time.monotonic() - start >= 6 * limit:
+                os.kill(pid, signal.SIGKILL)
+                over.set()
+                return
+            wait = 0.1
+
+
+def user_time(pid):
+    """The user time that a running process has had."""
+    if sys.platform == 'linux':
+        ticks = read(f'/proc/{pid}/stat').rsplit(')', 1)[1].split()[11]
+        return int(ticks) / os.sysconf('SC_CLK_TCK')
+    seconds = 0
+    for part in (first_line(['ps', '-o', 'utime=', '-p', str(pid)]) or '0').split(':'):
+        seconds = seconds * 60 + float(part)
+    return seconds
+
+
+def in_turns(commands, options):
+    """Runs each command once without counting it, and then up to `--runs` times. They take turns,
+    so that a change of the machine meets all of them."""
+    runs = {name: [] for name in commands}
+    for _ in range(options.runs + 1):
+        for name, argv in commands.items():
+            if not is_enough(runs[name], options):
+                runs[name].append(run_once(argv, options.limit))
+    return runs
+
+
+def is_enough(runs, options):
+    counted = runs[1:]
+    if runs and runs[-1].code != 0:
+        return True
+    return len(counted) >= 2 and sum(run.user for run in counted) >= options.enough
+
+
+# ---- The results ----
+
+
+def judged(run):
+    """The state of a run (`ok`, `over` the limit or `failed`), what is wrong with it, and what it
+    printed."""
+    out = run.out.decode(errors='replace')
+    if run.code is None:
+        return 'over', None, out
+    if run.code != 0:
+        how = signal.Signals(-run.code).name if run.code < 0 else f'exit {run.code}'
+        why = ' '.join(run.err.decode(errors='replace').split())[:200]
+        return 'failed', f'{how}: {why}' if why else how, out
+    return 'ok', None, out
+
+
+def answer_error(out):
+    """All checks must pass, including benchmarks that report several subproblems."""
+    checks = [s for s in out.splitlines() if re.match(r'^\s*right\s*:', s)]
+    if not checks:
+        return 'missing `right: True`'
+    for line in checks:
+        if line != 'right: True':
+            return f'failed check: `{line[:80]}`'
+    return None
+
+
+def compared(run, wanted, is_ruby):
+    """Require a valid Emela result even when both compilers print identical output."""
+    state, problem, out = judged(run)
+    if state != 'ok':
+        return state, problem
+    if not is_ruby:
+        error = answer_error(out)
+        if error:
+            return 'wrong', error
+    if wanted is None:
+        return state, problem
+    error = answer_error(wanted)
+    if error:
+        return 'wrong', f'reference: {error}'
+    if out == wanted:
+        return state, problem
+    if is_ruby:
+        same = is_same_as_ruby(wanted, run.out)
+        return ('ok', None) if same else ('wrong', 'the benchmark does not print the same')
+    return 'wrong', difference(out, wanted)
+
+
+def difference(out, wanted):
+    """The first line that is not right."""
+    def quoted(line):
+        return 'no further line' if line is None else f'`{line[:80]}`'
+
+    pairs = itertools.zip_longest(out.split('\n')[:-1], wanted.split('\n')[:-1])
+    first = next((pair for pair in pairs if pair[0] != pair[1]), None)
+    return ' and not '.join(map(quoted, first)) if first else 'the last line does not end'
+
+
+def is_same_as_ruby(out, ruby):
+    """A benchmark prints the lines of the Ruby program, or their length and hash (32-bit FNV-1a).
+    It also says whether the result is right."""
+    value = 2166136261
+    for byte in ruby:
+        value = (value ^ byte) * 16777619 % 2 ** 32
+    lines = [line for line in out.splitlines() if not line.startswith('right: ')]
+    numbers = [line.split(' ')[-1] for line in lines]
+    return ruby == b'' or lines == ruby.decode(errors='replace').splitlines() or (
+        numbers == [str(len(ruby)), str(value)])
+
+
+def record(runs, wanted, limit, is_ruby):
+    """The result of one program from all its runs."""
+    if wanted is None and not is_ruby and runs[0].code == 0:
+        wanted = judged(runs[0])[2]
+    states = [compared(run, wanted, is_ruby) for run in runs]
+    state, problem = next((one for one in states if one[0] != 'ok'), states[0])
+    counted = runs[1:] or runs
+    seconds, peak = min(run.user for run in counted), max(counted, key=lambda run: run.peak)
+    if state == 'over':
+        seconds = next(run.user for run in runs if run.code is None)
+    return {
+        'state': state, 'problem': problem,
+        'seconds': min(seconds, limit) if state == 'over' else seconds,
+        'peak_bytes': peak.peak, 'is_peak_known': peak.is_peak_known,
+        'user': [round(run.user, 6) for run in counted],
+        'system': [round(run.system, 6) for run in counted],
+        'wall': [round(run.wall, 6) for run in counted],
+    }
+
+
+def measure(programs, benches, options):
+    """Runs the benchmarks for one target after the other, and gives a row for each program."""
+    for target in options.targets:
+        for area, name, small, full in benches:
+            size = {'small': small, 'full': full}.get(options.size) or int(options.size)
+            where = {'target': target, 'area': area, 'name': name, 'size': size}
+            commands = commands_of(programs, area, name, size, target)
+            yield from compare(programs, where, commands, options)
+
+
+def measure_ruby(programs, benches, options):
+    """Runs the Ruby programs, and the native benchmarks at the sizes of those."""
+    if not shutil.which('ruby'):
+        say('ruby is not installed: nothing for --ruby')
+        return
+    rubies = {'ruby': ['ruby', '--disable-gems']}
+    if first_line(['ruby', '--yjit', '-e', 'p RubyVM::YJIT.enabled?']) == 'true':
+        rubies['ruby --yjit'] = ['ruby', '--yjit', '--disable-gems']
+    for area, name, _, _ in benches:
+        file, size = RUBY.get(area, {}).get(name, (None, None))
+        if file:
+            path = os.path.join(options.ruby, f'bm_{file}.rb')
+            where = {'target': 'ruby', 'area': area, 'name': name, 'size': size}
+            commands = commands_of(programs, area, name, size, HOST)
+            commands.update({ruby: [*start, path] for ruby, start in rubies.items()})
+            yield from compare(programs, where, commands, options)
+
+
+def commands_of(programs, area, name, size, target):
+    """The commands that run a benchmark, by compiler. None if the compiler refused the program."""
+    commands = {}
+    for compiler in programs.versions:
+        path = programs.path(area, compiler, target)
+        if path:
+            commands[compiler] = [*command(path), name, str(size)]
+        elif (area, compiler, target) in programs.refused:
+            commands[compiler] = None
+    return commands
+
+
+def compare(programs, where, commands, options):
+    """Runs a benchmark as each compiler built it, and gives the results."""
+    target, area, name, size = where.values()
+    wanted, source = right_output(programs, area, name, size)
+    runs = in_turns({who: argv for who, argv in commands.items() if argv}, options)
+    rows = []
+    for who in commands:
+        if who in runs:
+            row = record(runs[who], wanted, options.limit, who.startswith('ruby'))
+        else:
+            reason = programs.refused[area, who, HOST if target == 'ruby' else target]
+            row = {'state': 'refused', 'problem': reason}
+        rows.append({**where, 'compiler': who, 'compared_with': source, **row})
+        if wanted is None and row['state'] == 'ok' and not who.startswith('ruby'):
+            wanted, source = judged(runs[who][0])[2], who
+    times = ', '.join(f'{row["compiler"]} {seconds_of(row)}' for row in rows)
+    say(f'{target} {area}:{name} {size}: {times}')
+    return rows
+
+
+def right_output(programs, area, name, size):
+    """What a benchmark has to print, and who says so. Without the official compiler these are the
+    stored outputs, which there are only for the small sizes."""
+    out = programs.official_output(area, name, size)
+    if out is not None:
+        return out, 'official'
+    out = expected(area).get((name, size))
+    return out, 'stored' if out is not None else None
+
+
+# ---- The stored outputs of the small sizes ----
+
+
+def expected(area):
+    """The stored outputs of an area, by name and size."""
+    path = os.path.join(HERE, area, 'expected.txt')
+    return outputs_in(read(path)) if os.path.exists(path) else {}
+
+
+def outputs_in(text):
+    outputs, lines = {}, None
+    for line in text.split('\n')[:-1]:
+        if line.startswith('  ') or not line:
+            lines.append(line[2:] + '\n')
+        elif not line.startswith('#'):
+            name, size = line.split()
+            lines = outputs[name, int(size)] = []
+    return {key: ''.join(lines) for key, lines in outputs.items()}
+
+
+def write_expected(programs, areas):
+    """Writes `expected.txt` of each area from what the official programs print. An area where one
+    of them fails keeps the file that it has."""
+    version, is_complete = programs.reference.split(',')[0], True
+    for area in areas:
+        text = f'# What the benchmarks print at their small sizes, from {version}.\n'
+        text += '# Made by bench/run --write-expected.\n'
+        outputs = {(name, small): programs.official_output(area, name, small)
+                   for name, small, _ in programs.lists[area]}
+        invalid = [name for (name, _), out in outputs.items() if answer_error(out or '')]
+        if not outputs or invalid or len(outputs) != len(programs.lists[area]):
+            why = ', '.join(invalid) if invalid else 'empty or duplicate benchmark list'
+            say(f'did not write bench/{area}/expected.txt: invalid results for {why}')
+            is_complete = False
+            continue
+        for (name, small), out in outputs.items():
+            lines = (out or '').split('\n')[:-1]
+            text += f'{name} {small}\n' + ''.join(f'  {line}\n' if line else '\n' for line in lines)
+        if outputs_in(text) == outputs:
+            with open(os.path.join(HERE, area, 'expected.txt'), 'w', encoding='utf-8') as file:
+                file.write(text)
+            say(f'wrote bench/{area}/expected.txt with {len(outputs)} benchmarks')
+        else:
+            is_complete = False
+            why = programs.refused.get((area, 'official', HOST)) or 'not every program works'
+            say(f'did not write bench/{area}/expected.txt: {why}')
+    return 0 if is_complete else 1
+
+
+def check(programs, benches, options):
+    """Compares what the programs print at their small sizes with the stored outputs. No times."""
+    stored = {area: expected(area) for area in unique(bench[0] for bench in benches)}
+    problems = [f'{area}, {target}, `{compiler}`: refused: {reason}'
+                for (area, compiler, target), reason in programs.refused.items()]
+    for area, outputs in stored.items():
+        listed_now = [(name, small) for name, small, _ in programs.lists[area]]
+        for what, some, other in (('nothing is stored for', listed_now, outputs),
+                                  ('not in the list, but stored:', outputs, listed_now)):
+            odd = [f'{name} {size}' for name, size in some if (name, size) not in other]
+            if odd:
+                problems.append(f'{area}: {what} {", ".join(odd)}')
+
+    def look(area, name, size, target, compiler, argv):
+        state, problem = compared(run_once(argv, options.limit), stored[area][name, size], False)
+        if state == 'ok':
+            return None
+        return f'{area}:{name} {size}, {target}, `{compiler}`: {state}: {problem or "the limit"}'
+
+    calls = [(look, area, name, small, target, compiler, argv)
+             for target in options.targets for area, name, small, _ in benches
+             if (name, small) in stored[area]
+             for compiler, argv in commands_of(programs, area, name, small, target).items() if argv]
+    found = []
+    for count, problem in enumerate(at_once(options.jobs, calls), 1):
+        found += [problem] if problem else []
+        if count % 200 == 0:
+            say(f'ran {count} of {len(calls)} programs')
+    problems += sorted(found)
+    print('\n'.join([*problems, f'programs that ran: {len(calls)}, problems: {len(problems)}']))
+    return 1 if problems or not calls else 0
+
+
+# ---- The report ----
+
+
+def facts_of(programs, options, load):
+    """What one has to know about the machine to understand the numbers."""
+    tools = {'node': 'js', 'wasmtime': 'wasm', 'ruby': 'ruby'}
+    used = [*options.targets, *(['ruby'] if options.ruby else [])]
+    return {
+        'kind': 'facts', 'date': time.strftime('%Y-%m-%d %H:%M'),
+        'machine': processor(), 'cores': os.cpu_count(), 'system': system(), 'platform': HOST,
+        'tools': {t: first_line([t, '--version']) for t, target in tools.items() if target in used},
+        'compilers': programs.versions, 'reference': programs.reference, 'commit': programs.commit,
+        'size': options.size, 'runs': options.runs, 'enough': options.enough,
+        'limit': options.limit, 'load_before': load,
+    }
+
+
+def processor():
+    if sys.platform == 'darwin':
+        return first_line(['/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string'])
+    found = re.search(r'model name\s*:\s*(.*)', read('/proc/cpuinfo'))
+    return found.group(1) if found else platform.machine()
+
+
+def system():
+    if sys.platform == 'darwin':
+        return f'macOS {platform.mac_ver()[0]}'
+    file = '/etc/os-release'
+    found = re.search(r'PRETTY_NAME="(.*)"', read(file)) if os.path.exists(file) else None
+    return f'{found.group(1) if found else "Linux"}, kernel {platform.release()}'
+
+
+def is_busy(load, cores):
+    """This script alone is a load of one."""
+    return load > 1 + cores / 4
+
+
+def report(facts, rows):
+    """The result as Markdown."""
+    parts = ['# Benchmarks', *problems_of(rows), *map(facts_text, facts)]
+    for target in unique(row['target'] for row in rows):
+        parts += tables_of(target, [row for row in rows if row['target'] == target])
+    return '\n\n'.join(parts)
+
+
+def problems_of(rows):
+    """What went wrong, and with what the outputs were compared."""
+    groups = collections.defaultdict(list)
+    for row in rows:
+        if row['problem']:
+            key = (row['area'], row['target'], row['compiler'], row['state'], row['problem'])
+            groups[key].append(f'{row["name"]} {row["size"]}')
+    lines = []
+    for (area, target, compiler, state, problem), benches in groups.items():
+        which = area if state == 'refused' else f'{area}:{", ".join(benches)}'
+        lines.append(f'- {which}, {target}, `{compiler}`: {state}: {problem}')
+    unsure = unique(f'{r["area"]}:{r["name"]} {r["size"]}' for r in rows if r.get('says_wrong'))
+    if unsure:
+        lines.append(f'- say `right: False` themselves, with the official compiler too: '
+                     f'{", ".join(unsure)}')
+    count = collections.Counter(r['compared_with'] for r in rows if r['state'] in ('ok', 'wrong'))
+    kinds = [(count.pop('official', 0), 'those of the official compiler'),
+             (count.pop('stored', 0), 'the stored ones'), (sum(count.values()), 'only each other')]
+    said = '; '.join(f'{number} outputs were compared with {what}'
+                     for number, what in kinds if number)
+    parts = ['## Problems', '\n'.join(lines)] if lines else ['No problems.']
+    return parts + ([f'{said}.'] if said else [])
+
+
+def facts_text(facts):
+    # The load after is missing if something ended the script before the end of its JSON lines.
+    before_it, after = facts['load_before'], facts.get('load_after')
+    load = f'{before_it:.1f} before, {"not known" if after is None else f"{after:.1f}"} after'
+    lines = [f'{facts["date"]}, {facts["machine"]}, {facts["cores"]} cores, {facts["system"]}']
+    lines += [f'compiler `{name}`: {version}' for name, version in facts['compilers'].items()]
+    if facts['reference'] and 'official' not in facts['compilers']:
+        lines.append(f'the right outputs are from {facts["reference"]}')
+    lines += [f'{tool}: {version or "not installed"}' for tool, version in facts['tools'].items()]
+    lines += [
+        f'benchmarks: commit {facts["commit"]}, size {facts["size"]}',
+        f'times: user seconds of the process, the least of up to {facts["runs"]} runs after one '
+        f'that does not count, limit {facts["limit"]:g}',
+        f'load of the machine: {load}']
+    if is_busy(max(before_it, after or 0), facts['cores']):
+        lines.append('**the machine was busy: do not compare these times with others**')
+    return '\n'.join(f'- {line}' for line in lines)
+
+
+def tables_of(target, rows):
+    """The tables of one target: first all areas, then each of them."""
+    benches = collections.defaultdict(dict)
+    for row in rows:
+        benches[row['area'], row['name'], row['size']][row['compiler']] = row
+    compilers = unique(row['compiler'] for row in rows)
+    own = [name for name in compilers if not name.startswith('ruby')]
+    base = 'now' if 'now' in own else own[-1]
+    columns = compilers, base
+    areas = collections.defaultdict(list)
+    for (area, name, size), results in benches.items():
+        areas[area].append((name, size, results))
+
+    summary = [summary_row(area, group, *columns) for area, group in areas.items()]
+    if len(areas) > 1:
+        everything = [one for group in areas.values() for one in group]
+        summary.append(summary_row('all', everything, *columns))
+    ratios = [f'{c}/{base}' for c in compilers if c != base]
+    head = ['area', 'benchmarks', *ratios, 'over the limit']
+    title = {'ruby': 'native, sizes of the Ruby programs', 'js': 'js', 'wasm': 'wasm'}
+    title = title.get(target, f'native, {target}')
+    parts = [f'## {title}', table(head, summary)]
+    for area, group in areas.items():
+        parts += [f'### {area} ({title})', area_table(group, *columns)]
+    return parts
+
+
+def summary_row(label, group, compilers, base):
+    """The geometric means of the ratios, and how many programs went over the limit."""
+    results = [results for _, _, results in group]
+    over = {c: sum(r[c]['state'] == 'over' for r in results if c in r) for c in compilers}
+    return [label, str(len(group)), *means(results, compilers, base),
+            ', '.join(f'{name} {count}' for name, count in over.items() if count)]
+
+
+def area_table(group, compilers, base):
+    others = [name for name in compilers if name != base]
+    head = ['benchmark', 'size', *(f'{c} (s)' for c in compilers), *(f'{c}/{base}' for c in others),
+            *(f'{c} (MB)' for c in compilers)]
+    body = [[name, str(size), *(seconds_of(results.get(c)) for c in compilers),
+             *(shown(ratio(results.get(c), results.get(base))) for c in others),
+             *(megabytes_of(results.get(c)) for c in compilers)] for name, size, results in group]
+    if others:
+        empty = [''] * len(compilers)
+        ratios = means([results for _, _, results in group], compilers, base)
+        body.append(['geometric mean', '', *empty, *ratios, *empty])
+    return table(head, body)
+
+
+def table(head, body):
+    """A Markdown table that is also easy to read as text. Only the first column is at the left."""
+    widths = [max(len(row[at]) for row in [head, *body]) for at in range(len(head))]
+
+    def line(cells):
+        rest = [cell.rjust(width) for cell, width in zip(cells[1:], widths[1:])]
+        return f'| {" | ".join([cells[0].ljust(widths[0]), *rest])} |'
+
+    rule = '|'.join('-' * (width + 1) + (':' if at else '-') for at, width in enumerate(widths))
+    return '\n'.join([line(head), f'|{rule}|', *map(line, body)])
+
+
+# A time or a ratio is a pair of bounds: a time over the limit has only a lower one, a time that is
+# too short to measure only an upper one. For a number both are the same.
+
+
+def bounds(row):
+    """The bounds of the time of a program, or None if there is no time to speak of."""
+    if row is None or row['state'] not in ('ok', 'over'):
+        return None
+    if row['state'] == 'over':
+        return row['seconds'], math.inf
+    return (0, LEAST) if row['seconds'] < LEAST else (row['seconds'], row['seconds'])
+
+
+def ratio(row, base):
+    """How many times as long as `base` a program takes."""
+    time_, base_time = bounds(row), bounds(base)
+    if time_ is None or base_time is None:
+        return None
+    return time_[0] / base_time[1], time_[1] / base_time[0] if base_time[0] else math.inf
+
+
+def means(results, compilers, base):
+    """For each compiler but `base` the geometric mean of the ratios that are numbers, and how many
+    these are."""
+    cells = []
+    for name in compilers:
+        if name != base:
+            ratios = [ratio(one.get(name), one.get(base)) for one in results]
+            exact = [math.log(pair[0]) for pair in ratios if pair and pair[0] == pair[1]]
+            mean = f'{digits(math.exp(sum(exact) / len(exact)))} ({len(exact)})' if exact else ''
+            cells.append(mean)
+    return cells
+
+
+def shown(pair):
+    low, high = pair or (0, math.inf)
+    if low == high:
+        return digits(low)
+    if low > 0:
+        return f'> {low:.3g}'
+    return f'< {high:.3g}' if high < math.inf else ''
+
+
+def digits(value):
+    """Three digits, but at most three after the point."""
+    places = 0 if value >= 100 else 1 if value >= 10 else 2 if value >= 1 else 3
+    return f'{value:.{places}f}'
+
+
+def seconds_of(row):
+    return shown(bounds(row)) or (row['state'] if row else '')
+
+
+def megabytes_of(row):
+    if row is None or 'peak_bytes' not in row:
+        return ''
+    return ('' if row['is_peak_known'] else '< ') + f'{row["peak_bytes"] / 1e6:.1f}'
+
+
+# ---- Files ----
+
+
+def pack(programs, benches, options):
+    """Writes an archive with this script, the programs, and what they have to print. Its lists are
+    the chosen benchmarks."""
+    programs.lists = {area: [bench[1:] for bench in benches if bench[0] == area]
+                      for area in unique(bench[0] for bench in benches)}
+    keys = set()
+    for area, name, small, full in benches:
+        ruby = RUBY.get(area, {}).get(name, (None, small))[1]
+        keys |= {(area, name, size) for size in (small, full, ruby)}
+    say(f'running the official programs for {len(keys)} outputs')
+    calls = [(programs.official_output, *key) for key in sorted(keys)]
+    unknown = sum(out is None for out in at_once(options.jobs, calls))
+    if unknown:
+        say(f'{unknown} outputs are not known, so there is nothing to compare them with')
+    programs.paths = {key: p for key, p in programs.paths.items() if key[2] in options.targets}
+    known = {compiler for _, compiler, _ in [*programs.paths, *programs.refused]}
+    programs.versions = {name: v for name, v in programs.versions.items() if name in known}
+
+    def without_owner(info):
+        info.uid = info.gid = 0
+        info.uname = info.gname = ''
+        return None if os.path.basename(info.name) == 'key' else info
+
+    out = {'mode': 'w:gz', 'name': options.pack}
+    if options.pack == '-':
+        out = {'mode': 'w|gz', 'fileobj': sys.stdout.buffer}
+    with tempfile.TemporaryDirectory() as temporary, tarfile.open(**out) as archive:
+        facts = os.path.join(temporary, 'pack.json')
+        programs.save(facts)
+        archive.add(facts, 'emela-bench/pack.json', filter=without_owner)
+        archive.add(os.path.realpath(__file__), 'emela-bench/run', filter=without_owner)
+        for path in programs.paths.values():
+            folder = os.path.dirname(path)
+            place = os.path.join(programs.folder, folder)
+            archive.add(place, f'emela-bench/{folder}', filter=without_owner)
+    say(f'packed {len(programs.paths)} programs')
+
+
+def load_lines(files):
+    """The facts and rows of files that `--json` wrote. A later row takes the place of an earlier
+    one of the same program."""
+    facts, rows = [], {}
+    for file in files:
+        for line in read(file).splitlines():
+            row = json.loads(line)
+            if row['kind'] == 'facts':
+                facts.append(row)
+            elif row['kind'] == 'end':
+                facts[-1].update(row)
+            else:
+                key = tuple(row[part] for part in ('target', 'area', 'name', 'size', 'compiler'))
+                rows[key] = row
+    return facts, list(rows.values())
+
+
+def time_all(programs, benches, options, load):
+    """Measures, writes the JSON lines as they come, and prints the report. An interrupt ends the
+    measuring, not the report."""
+    if is_busy(load, os.cpu_count()):
+        say(f'the machine is busy, with a load of {load:.1f}: the times will be too long')
+    facts, rows = facts_of(programs, options, load), []
+    with open(options.json or os.devnull, 'w', encoding='utf-8') as file:
+        def write(line):
+            print(json.dumps(line), file=file, flush=True)
+
+        write(facts)
+        is_whole = True
+        try:
+            for row in measure(programs, benches, options):
+                rows.append({'kind': 'result', **row})
+                write(rows[-1])
+            for row in measure_ruby(programs, benches, options) if options.ruby else ():
+                rows.append({'kind': 'result', **row})
+                write(rows[-1])
+        except KeyboardInterrupt:
+            say('interrupted')
+            is_whole = False
+        end = {'kind': 'end', 'load_after': os.getloadavg()[0]}
+        write(end)
+    code = print_report([{**facts, **end}], rows)
+    return code if is_whole else 130
+
+
+def print_report(facts, rows):
+    if not rows:
+        stop('nothing was measured')
+    print(report(facts, rows))
+    return 1 if any(row['problem'] for row in rows) else 0
+
+
+# ---- The command line ----
+
+
+def arguments():
+    parser = argparse.ArgumentParser(prog='bench/run', description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('areas', nargs='*', metavar='AREA[:NAME,..]', help='what to run')
+    what = parser.add_argument_group('instead of measuring').add_mutually_exclusive_group()
+    what.add_argument('--list', action='store_true',
+                      help='show the areas, or the benchmarks and sizes of the given ones')
+    what.add_argument('--check', action='store_true',
+                      help='only compare the outputs at the small sizes with the stored ones')
+    what.add_argument('--write-expected', action='store_true',
+                      help='store the outputs of the official compiler at the small sizes')
+    what.add_argument('--pack', metavar='FILE',
+                      help='write the programs and this script to a .tar.gz for another machine')
+    what.add_argument('--table', action='store_true',
+                      help='print the report of files from --json, given in the place of areas')
+    how = parser.add_argument_group('settings')
+    how.add_argument('--targets', default='native,js,wasm', metavar='T,..',
+                     help=f'native (this machine) or {", ".join(TARGETS)}')
+    how.add_argument('--compilers', metavar='C,..',
+                     help='official, before, now, or files (default: official,before,now)')
+    how.add_argument('--before', metavar='FILE', help='use this compiler as `before`')
+    how.add_argument('--now', metavar='FILE', help='use this compiler as `now`')
+    how.add_argument('--size', default='full', help='full, small or a number (default: full)')
+    how.add_argument('--runs', type=int, default=5, metavar='N',
+                     help='runs that count (default: 5)')
+    how.add_argument('--enough', type=float, default=5, metavar='SECONDS',
+                     help='no more runs after two that took so long together (default: 5)')
+    how.add_argument('--limit', type=float, default=10, metavar='SECONDS',
+                     help='end a program after so much user time (default: 10)')
+    how.add_argument('--jobs', type=int, default=4, metavar='N',
+                     help='builds, and programs of --check, at the same time (default: 4)')
+    how.add_argument('--json', metavar='FILE', help='also write the results as JSON lines')
+    how.add_argument('--from', dest='archive', metavar='FOLDER',
+                     help='run the programs of an unpacked archive, and build nothing')
+    how.add_argument('--ruby', metavar='FOLDER',
+                     help='also time the programs bm_*.rb of matz/spinel, which are in this folder')
+    options = parser.parse_args()
+    if options.size not in ('full', 'small') and not options.size.isdecimal():
+        parser.error('--size takes full, small or a number')
+    if min(options.runs, options.limit, options.jobs) <= 0:
+        parser.error('--runs, --limit and --jobs take numbers above 0')
+    if options.ruby and not os.path.isdir(options.ruby):
+        parser.error(f'there is no folder {options.ruby}')
+    if options.archive is None and os.path.exists(os.path.join(HERE, 'pack.json')):
+        options.archive = HERE
+    return options
+
+
+def targets_of(options, has_to_run):
+    """The targets by their full names, without those for which this machine has no tool."""
+    targets = unique(HOST if name == 'native' else name for name in options.targets.split(','))
+    for target in list(targets):
+        if target not in TARGETS:
+            stop(f'there is no target {target}, only native, {", ".join(TARGETS)}')
+        if has_to_run and target in TOOLS and not shutil.which(TOOLS[target]):
+            say(f'{TOOLS[target]} is not installed: nothing for {target}')
+            targets.remove(target)
+        elif has_to_run and target not in (HOST, *TOOLS):
+            stop(f'programs for {target} do not run on this machine')
+    return targets
+
+
+def from_archive(options, load):
+    if options.check or options.pack or options.write_expected:
+        stop('an archive can only be measured')
+    programs = Programs.load(options.archive)
+    chosen = selection(options.areas, list(programs.lists))
+    if options.list:
+        show_list(programs, chosen, options.areas)
+        return 0
+    names = options.compilers.split(',') if options.compilers else list(programs.versions)
+    for name in names:
+        if name not in programs.versions:
+            stop(f'the archive has no compiler {name}, only {", ".join(programs.versions)}')
+    programs.versions = {name: programs.versions[name] for name in names}
+    packed = {target for _, _, target in programs.paths}
+    options.targets = targets_of(options, True)
+    for target in [target for target in options.targets if target not in packed]:
+        say(f'the archive has no programs for {target}')
+        options.targets.remove(target)
+    return time_all(programs, selected(programs, chosen), options, load)
+
+
+def from_sources(options, load):
+    programs = Programs(os.path.join(WORK, 'programs'))
+    programs.lists = {area: listed(area) for area in all_areas()}
+    programs.titles = {area: about(area) for area in programs.lists}
+    chosen = selection(options.areas, list(programs.lists))
+    selected(programs, chosen)
+    if options.list:
+        show_list(programs, chosen, options.areas)
+        return 0
+    with alone():
+        return build_and_use(programs, chosen, options, load)
+
+
+def build_and_use(programs, chosen, options, load):
+    everything = 'official,before,now'
+    options.compilers = options.compilers or ('now' if options.check else everything)
+    options.targets = targets_of(options, not options.pack)
+    compilers = {} if options.write_expected else compilers_of(options)
+    programs.versions = {name: compiler.version for name, compiler in compilers.items()}
+    programs.commit = commit()
+    reference = None if options.check else compilers.get('official') or official()
+    if reference:
+        compilers['official'], programs.reference = reference, reference.version
+    elif not options.check:
+        say('the official compiler is not installed')
+    build_all(programs, list(chosen), compilers, options.targets, options.jobs)
+    benches = selected(programs, chosen)
+    if options.write_expected:
+        return write_expected(programs, list(chosen))
+    if options.check:
+        return check(programs, benches, options)
+    if options.pack:
+        pack(programs, benches, options)
+        return 0
+    return time_all(programs, benches, options, load)
+
+
+def interrupt(*_):
+    """Makes the end by another process the same as an interrupt, so that the program that runs also
+    ends and the report is still written. `timeout` sends the signal twice."""
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    raise KeyboardInterrupt
+
+
+def main():
+    signal.signal(signal.SIGTERM, interrupt)
+    options, load = arguments(), os.getloadavg()[0]
+    if options.table:
+        return print_report(*load_lines(options.areas))
+    return from_archive(options, load) if options.archive else from_sources(options, load)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        say('interrupted')
+        sys.exit(130)

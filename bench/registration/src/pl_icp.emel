@@ -1,0 +1,353 @@
+# PL-ICP (Censi 2008, "An ICP variant using a point-to-line metric"), for scans in the plane.
+#
+# The nearest two points of the other scan make a line for each point. They are found without a tree
+# because a scan is sorted by the angle: the search goes up and down from the beam of the point, over
+# whole runs of beams that cannot be nearer, and stops where the angle alone is too far. The pose
+# with the least sum of the squared distances to the lines has a closed form.
+
+import Common.Flat
+import Geom.{Sym3}
+import Lie.Se2
+import Lie.Se2.{Se2}
+import Linalg.Vec2.{Vec2}
+import Linalg.Vec3.{Vec3}
+import Math
+import Plan
+import Plan.{FIRST_ANGLE, Scan}
+import RobustIcp
+import Std.Array
+import Std.Array.{Array}
+
+## For each beam how far the next one is whose range is larger, or smaller, going up or down.
+pub type Jumps(
+  up_larger: Array[Int],
+  up_smaller: Array[Int],
+  down_larger: Array[Int],
+  down_smaller: Array[Int],
+)
+
+fn jumps_along(ranges: Array[Float], direction: Int, larger: Bool) -> Array[Int] {
+  n = Array.size(ranges)
+  Flat.tabulate(n, |i| {
+    r = Flat.at(ranges, i)
+    loop go(j: i + direction) {
+      if j < 0 || j >= n {
+        j - i
+      } else {
+        other = Flat.at(ranges, j)
+        if other > 0.0 && (if larger { other > r } else { other < r }) {
+          j - i
+        } else {
+          go(j + direction)
+        }
+      }
+    }
+  })
+}
+
+pub fn jumps(scan: Scan) -> Jumps {
+  Jumps(
+    up_larger: jumps_along(scan.ranges, 1, True),
+    up_smaller: jumps_along(scan.ranges, 1, False),
+    down_larger: jumps_along(scan.ranges, -1, True),
+    down_smaller: jumps_along(scan.ranges, -1, False),
+  )
+}
+
+fn distance2(p: Vec2[Float], x: Float, y: Float) -> Float {
+  (dx, dy) = (p.x - x, p.y - y)
+  dx * dx + dy * dy
+}
+
+# The least square of the distance from a point at the range `r` to anything `angle` away.
+fn least2(r: Float, angle: Float) -> Float {
+  if angle >= 1.5707963267948966 {
+    r * r
+  } else {
+    d = r * Math.sin(angle)
+    d * d
+  }
+}
+
+## The beam in `scan` whose point is next to (`x`, `y`), and the square of the distance, which is
+## less than `limit2`, or -1.
+pub fn nearest(scan: Scan, jumps: Jumps, x: Float, y: Float, limit2: Float) -> (Int, Float) {
+  Jumps(up_larger:, up_smaller:, down_larger:, down_smaller:) = jumps
+  n = Array.size(scan.ranges)
+  r = Math.sqrt(x * x + y * y)
+  angle = Math.atan2(y, x)
+  start = Int.max(0, Int.min(n - 1, Float.round((angle - FIRST_ANGLE) / scan.step)))
+  walk = |from: Int, direction: Int, best: Int, best2: Float| {
+    (larger, smaller) = if direction > 0 {
+      (up_larger, up_smaller)
+    } else {
+      (down_larger, down_smaller)
+    }
+    loop go(j: from, best: best, best2: best2) {
+      if j < 0 || j >= n {
+        (best, best2)
+      } else {
+        away = Float.abs(FIRST_ANGLE + scan.step * Float.from_int(j) - angle)
+        if least2(r, away) > best2 {
+          (best, best2)
+        } else {
+          range = Flat.at(scan.ranges, j)
+          if range <= 0.0 {
+            go(j + direction, best, best2)
+          } else {
+            d2 = distance2(Flat.at(scan.points, j), x, y)
+            (best, best2) = if d2 < best2 { (j, d2) } else { (best, best2) }
+            # Farther along, a beam that is shorter than this one is also farther if this one is
+            # already too short, and the other way around.
+            jump = if range < r { Flat.at(larger, j) } else { Flat.at(smaller, j) }
+            go(j + jump, best, best2)
+          }
+        }
+      }
+    }
+  }
+  (best, best2) = walk(start, 1, -1, limit2)
+  walk(start - 1, -1, best, best2)
+}
+
+# The beam beside `j` with the nearer point.
+fn second(scan: Scan, j: Int, x: Float, y: Float) -> Int {
+  n = Array.size(scan.ranges)
+  far = |k: Int| {
+    if k < 0 || k >= n || Flat.at(scan.ranges, k) <= 0.0 {
+      1.0e300
+    } else {
+      distance2(Flat.at(scan.points, k), x, y)
+    }
+  }
+  (below, above) = (far(j - 1), far(j + 1))
+  if below >= 1.0e300 && above >= 1.0e300 {
+    -1
+  } else if below < above {
+    j - 1
+  } else {
+    j + 1
+  }
+}
+
+## A point `p` that has to lie on the line through `q` with the unit normal `n`.
+pub type Line(p: Vec2[Float], q: Vec2[Float], n: Vec2[Float])
+
+## The pose with the least sum of `((r p + t - q) . n)^2` (appendix of the paper). With the cosine
+## and the sine of the angle as two more unknowns this is a quadratic form, and that they are on the
+## unit circle gives a multiplier. The largest root of its equation, which is of degree 4 when
+## written out, is the least of all.
+pub fn fit_lines(lines: Array[Line], keep: fn(Int) -> Bool) -> Option[Se2[Float]] {
+  count = Array.size(lines)
+  # Rows are `[n.x, n.y, p . n, p x n]` for the unknowns `[x, y, cos, sin]`, and the right side is
+  # `q . n`. `a` is the block of x and y, `b` the mixed one, `d` that of the cosine and the sine.
+  (axx, axy, ayy, bxc, bxs, byc, bys, dcc, dcs, dss, gx, gy, gc, gs) = loop go(
+    i: 0,
+    axx: 0.0,
+    axy: 0.0,
+    ayy: 0.0,
+    bxc: 0.0,
+    bxs: 0.0,
+    byc: 0.0,
+    bys: 0.0,
+    dcc: 0.0,
+    dcs: 0.0,
+    dss: 0.0,
+    gx: 0.0,
+    gy: 0.0,
+    gc: 0.0,
+    gs: 0.0,
+  ) {
+    if i >= count {
+      (axx, axy, ayy, bxc, bxs, byc, bys, dcc, dcs, dss, gx, gy, gc, gs)
+    } else if !keep(i) {
+      go(i + 1, axx, axy, ayy, bxc, bxs, byc, bys, dcc, dcs, dss, gx, gy, gc, gs)
+    } else {
+      Line(p:, q:, n:) = Flat.at(lines, i)
+      c = p.x * n.x + p.y * n.y
+      s = p.x * n.y - p.y * n.x
+      e = q.x * n.x + q.y * n.y
+      go(
+        i + 1,
+        axx + n.x * n.x,
+        axy + n.x * n.y,
+        ayy + n.y * n.y,
+        bxc + n.x * c,
+        bxs + n.x * s,
+        byc + n.y * c,
+        bys + n.y * s,
+        dcc + c * c,
+        dcs + c * s,
+        dss + s * s,
+        gx + n.x * e,
+        gy + n.y * e,
+        gc + c * e,
+        gs + s * e,
+      )
+    }
+  }
+  determinant = axx * ayy - axy * axy
+  if determinant <= 1.0e-9 * (axx + ayy) * (axx + ayy) {
+    # All lines have one direction: nothing says where the scan is along it.
+    None
+  } else {
+    (ixx, ixy, iyy) = (ayy / determinant, -axy / determinant, axx / determinant)
+    # `a^-1 b` and `a^-1 g`.
+    (xc, yc) = (ixx * bxc + ixy * byc, ixy * bxc + iyy * byc)
+    (xs, ys) = (ixx * bxs + ixy * bys, ixy * bxs + iyy * bys)
+    (x0, y0) = (ixx * gx + ixy * gy, ixy * gx + iyy * gy)
+    # Without x and y: `(m + k) (cos, sin) = v` on the unit circle.
+    mcc = dcc - bxc * xc - byc * yc
+    mcs = dcs - bxc * xs - byc * ys
+    mss = dss - bxs * xs - bys * ys
+    vc = gc - bxc * x0 - byc * y0
+    vs = gs - bxs * x0 - bys * y0
+    (c, s) = on_circle(mcc, mcs, mss, vc, vs)
+    Some(Se2.from_xy_angle(x0 - xc * c - xs * s, y0 - yc * c - ys * s, Math.atan2(s, c)))
+  }
+}
+
+## The point of the unit circle with the least `u^T m u - 2 v . u`: `(m + k) u = v` for the `k` that
+## makes `u` a unit vector and `m + k` positive.
+pub fn on_circle(a: Float, b: Float, c: Float, x: Float, y: Float) -> (Float, Float) {
+  half = 0.5 * (a + c)
+  root = Math.sqrt(0.25 * (a - c) * (a - c) + b * b)
+  low = half - root
+  # In the axes of `m`, the length of `u` is `sum (v_i / (m_i + k))^2`, which falls with `k`.
+  (ex, ey) = if a <= c { (c - low, -b) } else { (-b, a - low) }
+  norm = Math.sqrt(ex * ex + ey * ey)
+  (ex, ey) = if norm > 0.0 { (ex / norm, ey / norm) } else { (1.0, 0.0) }
+  v0 = Float.abs(ex * x + ey * y)
+  v1 = Float.abs(ex * y - ey * x)
+  gap = 2.0 * root
+  # `k = shift - low`. With `shift` this small the length is at least 1. Newton's method on
+  # `1 / length` goes up to the root from there and never over it.
+  shift = loop go(i: 0, shift: Float.max(v0, Math.sqrt(v0 * v0 + v1 * v1) - gap)) {
+    if shift <= 0.0 {
+      0.0
+    } else {
+      (p, q) = (v0 / shift, v1 / (gap + shift))
+      l2 = p * p + q * q
+      l = Math.sqrt(l2)
+      next = shift + (l - 1.0) * l2 / (p * p / shift + q * q / (gap + shift))
+      if i >= 50 || Float.abs(next - shift) <= 1.0e-15 * shift { next } else { go(i + 1, next) }
+    }
+  }
+  k = shift - low
+  d = (a + k) * (c + k) - b * b
+  if d <= 0.0 {
+    (ex, ey)
+  } else {
+    (u, w) = (((c + k) * x - b * y) / d, ((a + k) * y - b * x) / d)
+    length = Math.sqrt(u * u + w * w)
+    (u / length, w / length)
+  }
+}
+
+## The part of the pairs that is kept, by the distance from the line, and how many times the
+## distance at the place `ORDER` may be more (the adaptive rule of the paper's program).
+const KEPT = 0.95
+const ORDER = 0.7
+const FACTOR = 2.0
+
+## The lines for the points of `source` at `pose`. Several points may not have the same pair but the
+## nearest of them.
+pub fn lines(
+  target: Scan,
+  jumps: Jumps,
+  source: Scan,
+  pose: Se2[Float],
+  limit: Float,
+) -> Array[Line] {
+  n = Array.size(source.points)
+  m = Array.size(target.points)
+  angle = pose.angle()
+  (c, s) = (Math.cos(angle), Math.sin(angle))
+  (tx, ty) = (pose.translation().x, pose.translation().y)
+  (pairs, d2s, taken) = loop go(
+    i: 0,
+    pairs: Array.repeat(-1, n),
+    d2s: Array.repeat(0.0, n),
+    taken: Array.repeat(-1, m),
+  ) {
+    if i >= n {
+      (pairs, d2s, taken)
+    } else if Flat.at(source.ranges, i) <= 0.0 {
+      go(i + 1, pairs, d2s, taken)
+    } else {
+      p = Flat.at(source.points, i)
+      (j, d2) = nearest(
+        target,
+        jumps,
+        c * p.x - s * p.y + tx,
+        s * p.x + c * p.y + ty,
+        limit * limit,
+      )
+      if j < 0 {
+        go(i + 1, pairs, d2s, taken)
+      } else {
+        other = Flat.at(taken, j)
+        if other >= 0 && Flat.at(d2s, other) <= d2 {
+          go(i + 1, pairs, d2s, taken)
+        } else {
+          pairs = if other >= 0 { Array.set(pairs, other, -1) } else { pairs }
+          go(i + 1, Array.set(pairs, i, j), Array.set(d2s, i, d2), Array.set(taken, j, i))
+        }
+      }
+    }
+  }
+  (found, count) = loop go(i: 0, found: Array.repeat(NO_LINE, n), count: 0) {
+    if i >= n {
+      (found, count)
+    } else {
+      j = Flat.at(pairs, i)
+      if j < 0 {
+        go(i + 1, found, count)
+      } else {
+        p = Flat.at(source.points, i)
+        k = second(target, j, c * p.x - s * p.y + tx, s * p.x + c * p.y + ty)
+        if k < 0 {
+          go(i + 1, found, count)
+        } else {
+          q = Flat.at(target.points, j)
+          d = Flat.at(target.points, k).sub(q)
+          length = d.norm()
+          line = Line(p, q, Vec2(-d.y / length, d.x / length))
+          go(i + 1, Array.set(found, count, line), count + 1)
+        }
+      }
+    }
+  }
+  Array.slice(found, 0, count)
+}
+
+const NO_LINE = Line(Vec2(0.0, 0.0), Vec2(0.0, 0.0), Vec2(0.0, 0.0))
+
+pub fn pl_icp(target: Scan, source: Scan, start: Se2[Float], rounds: Int) -> (Se2[Float], Int) {
+  jumps = jumps(target)
+  loop go(pose: start, round: 0) {
+    if round >= rounds {
+      (pose, round)
+    } else {
+      lines = lines(target, jumps, source, pose, 1.0)
+      count = Array.size(lines)
+      off = Array.map(lines, |line| {
+        d = pose.act(line.p).sub(line.q)
+        Float.abs(d.x * line.n.x + d.y * line.n.y)
+      })
+      place = |part: Float| Int.max(0, Float.truncate(part * Float.from_int(count)) - 1)
+      most = if count == 0 {
+        0.0
+      } else {
+        Float.min(RobustIcp.kth(off, place(KEPT)), FACTOR * RobustIcp.kth(off, place(ORDER)))
+      }
+      fit_lines(lines, |i| Flat.at(off, i) <= most) match {
+        None -> (pose, round)
+        Some(next) -> {
+          (dt, dr) = Plan.pose_error(next, pose)
+          if dt < 1.0e-5 && dr < 1.0e-6 { (next, round + 1) } else { go(next, round + 1) }
+        }
+      }
+    }
+  }
+}

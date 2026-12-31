@@ -1,0 +1,505 @@
+# Which callbacks have to stay functions of their own, so that a program can call as deep as it is
+# written.
+#
+# `IrKernel` puts the callback of a walk over an array in a loop, and with it the locals of both in
+# the function around them. Where every local takes a part of a small stack (`Policy.small_stack`),
+# this counts for a function that is on the stack many times. If it gets there again only through
+# the callback, the loop saves two calls each time, and that is more than its locals take. If there
+# is another way back, the callback has to stay out.
+#
+# The ways are those of a graph. Its nodes are the functions, the closures, and the parameters that
+# are called, which lead to the functions that they are given. One more node stands for all function
+# values that are not followed: those that are put in a record, for example, or come out of one. So
+# the graph can have ways that no call takes, and a callback then stays out for nothing.
+
+import Core
+import Core.{
+  Again,
+  Any,
+  Apply,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Core,
+  CoreFn,
+  FnValue,
+  Let,
+  Local,
+  Make,
+  Num,
+  Part,
+  Prim,
+  Program,
+  Repeat,
+  Rescue,
+  Select,
+  Seq,
+  Shape,
+}
+import IrContract
+import IrContract.{ArrayFold, Contract}
+import Scope
+import Table.{Table}
+
+## The node of the function values that are not followed.
+const ELSEWHERE = 0
+
+## How many numbers a function can have that calls in tail position lead back to. The frames of 500
+## such calls are on the stack at once (`JsCodegen`), and all of them have to fit.
+const MOST_IN_TAIL_CALLS = 100
+
+## A way to another node. The function that goes there `waits` on the stack, unless the call is the
+## last thing that it does.
+type Way(to: Int, waits: Bool)
+
+## A callback that is written in a call that `IrKernel` has a loop for: the function or const that
+## it is in, its number there, its node, and the node of the function or closure around the call.
+type Callback(home: String, own: Int, node: Int, around: Int)
+
+type Graph(ways: Table[Int, List[Way]], callbacks: List[Callback])
+
+## The nodes of the functions and consts. The local `n` of one has the node that is `n + 1` after
+## its own. `called` has the parameters that are called.
+type Names(nodes: Table[String, Int], params: Table[String, List[Int]], called: Table[Int, Bool])
+
+## An expression that is still to be read, in the function or closure with the node `around`.
+type Unread(e: Core, around: Int, is_last: Bool)
+
+## `values` has the locals of the function that are known to hold a function, with its node.
+type Reading(graph: Graph, values: Table[Int, Int], work: List[Unread])
+
+## The most numbers that a function or const can have with a callback of it put in, by its name and
+## the number of the callback. There is no such limit for a callback that is not in the table.
+pub fn limits(program: Program, known: Table[String, Contract]) -> Table[String, Table[Int, Int]] {
+  all = List.append(Table.values(program.functions), Table.values(program.consts))
+  has_none = |f: CoreFn| Core.all_in(f.body, |e| Option.is_none(callback_in(known, e)))
+  if List.all(all, has_none) { Table.empty() } else { limits_in(graph_of(all, known)) }
+}
+
+## The number of the callback that is written in the call `e`, if `IrKernel` has a loop for it.
+fn callback_in(known: Table[String, Contract], e: Core) -> Option[Int] {
+  e match {
+    CallFn(name, _, args, _) -> List.last(args) match {
+      Some(Closure(own:, ..)) -> Table.get(known, name) match {
+        Some(c) where IrContract.takes_callback(c) -> Some(own)
+        _                                          -> None
+      }
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+fn limits_in(graph: Graph) -> Table[String, Table[Int, Int]] {
+  group_of = groups(graph.ways)
+  group = |node| Table.at(group_of, node) |> Option.or(node)
+  back = List.fold(Table.keys(graph.ways), from: Table.empty(), f: |back, node| {
+    stays = List.filter(at(graph.ways, node), |way| group(way.to) == group(node))
+    if List.is_empty(stays) { back } else { Table.set(back, node, stays) }
+  })
+  # The groups with a function that waits for another one of the same group.
+  deep = List.fold(Table.keys(back), from: Table.empty(), f: |deep, node| {
+    if List.any(at(back, node), |way| way.waits) {
+      Table.set(deep, group(node), True)
+    } else {
+      deep
+    }
+  })
+  List.fold(graph.callbacks, from: Table.empty(), f: |limits, c| {
+    if List.any(at(back, c.around), |way| way.to != c.node) {
+      most = if has(deep, group(c.around)) { 0 } else { MOST_IN_TAIL_CALLS }
+      of_home = Table.get(limits, c.home) |> Option.or(Table.empty())
+      Table.insert(limits, c.home, Table.set(of_home, c.own, most))
+    } else {
+      limits
+    }
+  })
+}
+
+fn at[V](t: Table[Int, List[V]], key: Int) -> List[V] {
+  Table.at(t, key) |> Option.or([])
+}
+
+fn has(t: Table[Int, Bool], key: Int) -> Bool {
+  Table.at(t, key) |> Option.is_some
+}
+
+# ---- The graph ----
+
+fn graph_of(all: List[CoreFn], known: Table[String, Contract]) -> Graph {
+  names = names_of(all)
+  List.fold(all, from: Graph(Table.empty(), []), f: |graph, f| {
+    home = node_of(names, f.name)
+    values = List.fold(f.params, from: Table.empty(), f: |values, p| {
+      if has(names.called, home + 1 + p) { Table.set(values, p, home + 1 + p) } else { values }
+    })
+    loop go(r: Reading(graph, values, [Unread(f.body, home, True)])) {
+      r.work match {
+        []             -> r.graph
+        [next, ..rest] -> go(read(names, known, f.name, next, Reading(work: rest, ..r)))
+      }
+    }
+  })
+}
+
+fn names_of(all: List[CoreFn]) -> Names {
+  (nodes, params, _) = List.fold(
+    all,
+    from: (Table.empty(), Table.empty(), ELSEWHERE + 1),
+    f: |(nodes, params, next), f| {
+      highest = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max))
+      nodes = Table.insert(nodes, f.name, next)
+      (nodes, Table.insert(params, f.name, f.params), next + 1 + highest + 1)
+    },
+  )
+  names = Names(nodes, params, Table.empty())
+  Names(called: called_params(names, all), ..names)
+}
+
+fn node_of(names: Names, name: String) -> Int {
+  Table.get(names.nodes, name) |> Option.or(ELSEWHERE)
+}
+
+## The parameters that are called where they are, or handed on to one that is.
+fn called_params(names: Names, all: List[CoreFn]) -> Table[Int, Bool] {
+  (called, givers) = List.fold(all, from: ([], Table.empty()), f: |acc, f| {
+    home = node_of(names, f.name)
+    is_param = |n| List.any(f.params, |p| p == n)
+    Core.fold_all(f.body, from: acc, f: |(called, givers), e| {
+      e match {
+        Apply(Local(n), _, _) where is_param(n) -> ([home + 1 + n, ..called], givers)
+        CallFn(name, _, args, _) -> {
+          params = Table.get(names.params, name) |> Option.or([])
+          to = node_of(names, name) + 1
+          givers = List.fold(List.zip(args, params), from: givers, f: |givers, (arg, p)| {
+            arg match {
+              Local(n) where is_param(n) -> {
+                Table.set(givers, to + p, [home + 1 + n, ..at(givers, to + p)])
+              }
+              _ -> givers
+            }
+          })
+          (called, givers)
+        }
+        _                                       -> (called, givers)
+      }
+    })
+  })
+  loop go(work: called, found: Table.empty()) {
+    work match {
+      []          -> found
+      [n, ..rest] where has(found, n) -> go(rest, found)
+      [n, ..rest] -> go(List.append(at(givers, n), rest), Table.set(found, n, True))
+    }
+  }
+}
+
+fn read(
+  names: Names,
+  known: Table[String, Contract],
+  home: String,
+  next: Unread,
+  r: Reading,
+) -> Reading {
+  first = node_of(names, home) + 1
+  waits = !next.is_last
+  part = |r: Reading, e: Core| Reading(work: [Unread(e, next.around, False), ..r.work], ..r)
+  next.e match {
+    CallFn(name, _, args, _) -> {
+      to = node_of(names, name)
+      # A function that calls itself last goes back to its start.
+      r = if next.is_last && to == next.around { r } else { with_way(r, next.around, to, waits) }
+      r = callback_in(known, next.e) match {
+        Some(own) -> {
+          callbacks = [Callback(home, own, first + own, next.around), ..r.graph.callbacks]
+          Reading(graph: Graph(callbacks:, ..r.graph), ..r)
+        }
+        None -> r
+      }
+      Table.get(names.params, name) match {
+        None -> List.fold(args, from: r, f: part)
+        Some(params) -> List.fold(List.zip(args, params), from: r, f: |r, (arg, p)| {
+          if has(names.called, to + 1 + p) {
+            value = value_of(names, first, r.values, arg)
+            node = value |> Option.or(ELSEWHERE)
+            # What a function of the library is given, it calls while the caller waits. That the
+            # library has one function for all callers would else lead from each to all others.
+            r = if Scope.is_library(name) {
+              with_way(r, next.around, node, True)
+            } else {
+              with_way(r, to + 1 + p, node, False)
+            }
+            if Option.is_some(value) { opened(names, first, r, arg) } else { part(r, arg) }
+          } else {
+            part(r, arg)
+          }
+        })
+      }
+    }
+    Apply(callee, args, _) -> {
+      value = value_of(names, first, r.values, callee)
+      r = with_way(r, next.around, value |> Option.or(ELSEWHERE), waits)
+      r = if Option.is_some(value) { opened(names, first, r, callee) } else { part(r, callee) }
+      List.fold(args, from: r, f: part)
+    }
+    Let(id, bound, body) -> {
+      r = Reading(work: [Unread(body, next.around, next.is_last), ..r.work], ..r)
+      value_of(names, first, r.values, bound) match {
+        Some(node) -> opened(
+          names,
+          first,
+          Reading(values: Table.set(r.values, id, node), ..r),
+          bound,
+        )
+        None -> part(r, bound)
+      }
+    }
+    _ -> value_of(names, first, r.values, next.e) match {
+      Some(node) -> opened(names, first, with_way(r, ELSEWHERE, node, False), next.e)
+      None       -> Reading(work: parts_of(next, r.work), ..r)
+    }
+  }
+}
+
+## The node of the function that `e` is the value of, if it is known. `first` is the node of the
+## local 0.
+fn value_of(names: Names, first: Int, values: Table[Int, Int], e: Core) -> Option[Int] {
+  e match {
+    Closure(own:, ..) -> Some(first + own)
+    FnValue(name, _)  -> Some(node_of(names, name))
+    Local(n)          -> Table.at(values, n)
+    _                 -> None
+  }
+}
+
+fn with_way(r: Reading, from: Int, to: Int, waits: Bool) -> Reading {
+  ways = Table.set(r.graph.ways, from, [Way(to, waits), ..at(r.graph.ways, from)])
+  Reading(graph: Graph(ways:, ..r.graph), ..r)
+}
+
+## Goes on into the function value `e`, to which a way leads.
+fn opened(names: Names, first: Int, r: Reading, e: Core) -> Reading {
+  e match {
+    Closure(own, _, body, _) -> {
+      values = Table.set(r.values, own, first + own)
+      Reading(values:, work: [Unread(body, first + own, True), ..r.work], ..r)
+    }
+    # Whoever calls it from elsewhere gives it values that are not followed.
+    FnValue(name, _) -> {
+      node = node_of(names, name)
+      params = Table.get(names.params, name) |> Option.or([])
+      List.fold(params, from: r, f: |r, p| {
+        if has(names.called, node + 1 + p) {
+          with_way(r, node + 1 + p, ELSEWHERE, False)
+        } else {
+          r
+        }
+      })
+    }
+    _ -> r
+  }
+}
+
+## The parts of an expression, before `work`. The last thing that a function does is what
+## `JsCodegen` takes for it.
+fn parts_of(whole: Unread, work: List[Unread]) -> List[Unread] {
+  part = |e| Unread(e, whole.around, False)
+  last = |e| Unread(e, whole.around, whole.is_last)
+  whole.e match {
+    Seq(first, after)      -> [part(first), last(after), ..work]
+    Branch(c, yes, no)     -> [part(c), last(yes), last(no), ..work]
+    Select(_, cases)       -> cases_of(whole, cases, work)
+    Repeat(_, inits, body) -> {
+      List.fold(inits, from: [last(body), ..work], f: |work, (_, x)| [part(x), ..work])
+    }
+    Rescue(body, _, cases) -> [part(body), ..cases_of(whole, cases, work)]
+    _                      -> Core.fold_parts(whole.e, from: work, f: |work, x| [part(x), ..work])
+  }
+}
+
+fn cases_of(whole: Unread, cases: List[Case], work: List[Unread]) -> List[Unread] {
+  List.fold(cases, from: work, f: |work, c| {
+    work = c.guard match {
+      Some(g) -> [Unread(g, whole.around, False), ..work]
+      None    -> work
+    }
+    [Unread(c.body, whole.around, whole.is_last), ..work]
+  })
+}
+
+# ---- Nodes that lead to each other ----
+
+enum Step {
+  Enter(Int)
+  Leave(Int)
+}
+
+## A number for every node: the same one for two nodes if each of them leads to the other.
+fn groups(ways: Table[Int, List[Way]]) -> Table[Int, Int] {
+  comes_from = List.fold(Table.keys(ways), from: Table.empty(), f: |t, node| {
+    List.fold(at(ways, node), from: t, f: |t, way| Table.set(t, way.to, [node, ..at(t, way.to)]))
+  })
+  # What leads to the first of them, and has no group yet, is in the group of it.
+  List.fold(by_end(ways), from: Table.empty(), f: |group_of, root| {
+    loop go(work: [root], group_of: group_of) {
+      work match {
+        [] -> group_of
+        [n, ..rest] -> {
+          if Option.is_some(Table.at(group_of, n)) {
+            go(rest, group_of)
+          } else {
+            go(List.append(at(comes_from, n), rest), Table.set(group_of, n, root))
+          }
+        }
+      }
+    }
+  })
+}
+
+## The nodes in the order in which a walk along the ways is done with them, the last one first.
+fn by_end(ways: Table[Int, List[Way]]) -> List[Int] {
+  loop go(work: List.map(Table.keys(ways), Enter), seen: Table.empty(), order: []) {
+    work match {
+      []                 -> order
+      [Leave(n), ..rest] -> go(rest, seen, [n, ..order])
+      [Enter(n), ..rest] -> {
+        if has(seen, n) {
+          go(rest, seen, order)
+        } else {
+          work = List.fold(
+            at(ways, n),
+            from: [Leave(n), ..rest],
+            f: |work, w| [Enter(w.to), ..work],
+          )
+          go(work, Table.set(seen, n, True), order)
+        }
+      }
+    }
+  }
+}
+
+# ---- Tests ----
+
+fn function(name: String, params: List[Int], body: Core) -> CoreFn {
+  CoreFn(name, [], params, body, False, Table.empty())
+}
+
+fn call(name: String, args: List[Core]) -> Core {
+  CallFn(name, [], args, False)
+}
+
+fn plus(left: Core, right: Core) -> Core {
+  Prim("+", [left, right])
+}
+
+## A call of the library with the callback `own`, for which `IrKernel` has a loop.
+fn walk(own: Int, body: Core) -> Core {
+  call("Std.Array.fold", [Num(0), Num(0), Closure(own, [own + 1, own + 2], body, False)])
+}
+
+## The same without such a loop.
+fn visit(own: Int, body: Core) -> Core {
+  call("List.each", [Num(0), Closure(own, [own + 1], body, False)])
+}
+
+## The limits of the callbacks of `walk` in a program with the functions `fs`: the names of the
+## functions, the numbers of the callbacks, and the limits.
+fn limits_with(fs: List[CoreFn]) -> List[(String, Int, Int)] {
+  library = [
+    function("Std.Array.fold", [0, 1, 2], Apply(Local(2), [Local(1), Local(0)], False)),
+    function("List.each", [0, 1], Apply(Local(1), [Local(0)], False)),
+  ]
+  functions = List.fold(List.append(library, fs), from: Table.empty(), f: |t, f| {
+    Table.insert(t, f.name, f)
+  })
+  known = Table.insert(Table.empty(), "Std.Array.fold", ArrayFold)
+  found = limits(Program(functions, Table.empty()), known)
+  List.flat_map(fs, |f| {
+    of_f = Table.get(found, f.name) |> Option.or(Table.empty())
+    List.map(Table.keys(of_f), |own| (f.name, own, Table.at(of_f, own) |> Option.or(-1)))
+  })
+}
+
+@test
+fn a_function_that_comes_back_beside_its_callback_keeps_it() {
+  again = call("Main.f", [Local(0)])
+  f = |body| limits_with([function("Main.f", [0], body)])
+  assert f(walk(1, again)) == []
+  assert f(plus(Num(1), walk(1, again))) == []
+  assert f(plus(walk(1, Num(1)), again)) == [("Main.f", 1, 0)]
+  assert f(plus(walk(1, again), again)) == [("Main.f", 1, 0)]
+  assert List.length(f(plus(walk(1, again), walk(4, again)))) == 2
+  assert f(plus(walk(1, Num(1)), visit(4, again))) == [("Main.f", 1, 0)]
+  # Only the callback around the last call is on the way back.
+  assert f(walk(1, walk(4, again))) == []
+  assert f(plus(walk(1, walk(4, again)), walk(7, Num(1)))) == [("Main.f", 7, 0)]
+}
+
+@test
+fn calls_in_tail_position_leave_room_for_a_small_callback() {
+  to = |name| call(name, [Local(0)])
+  f = |body| function("Main.f", [0], body)
+  g = |body| function("Main.g", [0], body)
+  # A function that calls itself last is a loop.
+  after = |last| limits_with([f(Seq(walk(1, Num(1)), last))])
+  assert after(to("Main.f")) == []
+  assert after(Branch(Local(0), Num(0), to("Main.f"))) == []
+  assert after(Repeat(5, [(6, Num(0))], Select(6, [Case(Any, None, to("Main.f"))]))) == []
+  # An error of the call would come back here.
+  assert after(Rescue(to("Main.f"), 5, [Case(Any, None, Num(0))])) == [("Main.f", 1, 0)]
+  assert limits_with([f(Seq(walk(1, Num(1)), to("Main.g"))), g(to("Main.f"))])
+    == [("Main.f", 1, MOST_IN_TAIL_CALLS)]
+  assert limits_with([f(Seq(walk(1, Num(1)), to("Main.g"))), g(plus(Num(1), to("Main.f")))])
+    == [("Main.f", 1, 0)]
+  assert limits_with([f(Seq(walk(1, Num(1)), to("Main.g"))), g(Num(0))]) == []
+}
+
+@test
+fn a_way_back_can_go_through_function_values() {
+  # `Main.step` calls its parameter, and `Main.f` gives it a function that calls `Main.f`.
+  step = function("Main.step", [0], plus(walk(1, Num(1)), Apply(Local(0), [], False)))
+  f = function("Main.f", [0], call("Main.step", [Closure(1, [], call("Main.f", [Num(0)]), False)]))
+  assert limits_with([step, f]) == [("Main.step", 1, 0)]
+  assert limits_with([step]) == []
+  named = function("Main.f", [], call("Main.step", [FnValue("Main.f", [])]))
+  assert limits_with([step, named]) == [("Main.step", 1, 0)]
+  # Out of a record, where it can be any function that is put in one.
+  shape = Shape(0, 1, [(0, 1)])
+  held = |body| Make(shape, [Closure(5, [], body, False)])
+  taken = plus(walk(1, Num(1)), Apply(Part(Local(0), 0), [], False))
+  data = |body| [
+    function("Main.h", [0], taken),
+    function("Main.k", [], call("Main.h", [held(body)])),
+  ]
+  assert limits_with(data(call("Main.k", []))) == [("Main.h", 1, 0)]
+  assert limits_with(data(Num(1))) == []
+  # A named function in one can be given itself.
+  given = function("Main.g", [], Make(shape, [FnValue("Main.h", [])]))
+  h = function("Main.h", [0], plus(walk(1, Num(1)), Apply(Local(0), [Num(0)], False)))
+  assert limits_with([h, given]) == [("Main.h", 1, 0)] && limits_with([h]) == []
+  # What is handed on to the function that calls it is not any function.
+  hand = function("Main.hand", [0], call("Main.last", [Local(0)]))
+  last = function("Main.last", [0], Apply(Local(0), [], False))
+  user = function(
+    "Main.u",
+    [],
+    plus(walk(1, Num(1)), call("Main.hand", [Closure(4, [], Num(1), False)])),
+  )
+  assert limits_with([hand, last, user, function("Main.v", [], held(call("Main.u", [])))]) == []
+  # A local function that calls itself, also by another name.
+  itself = |n| Let(
+    5,
+    Closure(6, [], Let(7, Local(6), plus(walk(8, Num(1)), Apply(Local(n), [], False))), False),
+    Apply(Local(5), [], False),
+  )
+  assert limits_with([function("Main.f", [], itself(6))]) == [("Main.f", 8, 0)]
+  assert limits_with([function("Main.f", [], itself(7))]) == [("Main.f", 8, 0)]
+}
+
+@test
+fn functions_that_use_the_same_library_do_not_lead_to_each_other() {
+  g = function("Main.g", [], plus(walk(1, Num(1)), visit(4, Num(1))))
+  f = function("Main.f", [], visit(1, call("Main.g", [])))
+  assert limits_with([f, g]) == []
+}

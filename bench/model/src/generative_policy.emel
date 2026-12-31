@@ -1,0 +1,263 @@
+# A diffusion policy (Chi et al., 2023) for a robot in the plane that has to get around a pillar. It
+# learns from a controller that passes on the left or on the right by chance. The network makes the
+# next moves out of noise, given the place of the robot; the first ones are carried out, and then it
+# makes new ones (receding horizon). A network that is trained to give the mean move touches the
+# pillar much more often, because the mean of left and right goes straight into it.
+#
+# As a small network learns it faster, it tells the moves in the noise and not the noise, from which
+# the noise follows (one of the choices that the article's program has, too). The robot is pushed
+# around a little in the demonstrations, so that the network sees how the controller gets back.
+
+import Common.Flat
+import Common.Rng
+import Generative
+import Generative.{Field, Schedule}
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Training
+
+## The radius of the pillar at the origin, and the longest move in one step.
+const PILLAR: Float = 0.3
+const REACH: Float = 0.12
+
+## The goal is at (0, 1), and the robot starts near (0, -1.2).
+const GOAL: Float = 1.0
+
+## The network makes `AHEAD` moves, and the robot carries out `DONE` of them.
+const AHEAD: Int = 8
+const DONE: Int = 4
+
+## The steps of a demonstration, the deviation of the push in each, and the steps that a policy may
+## take.
+const STEPS: Int = 28
+const PUSH: Float = 0.03
+const PATIENCE: Int = 32
+
+fn distance(x: Float, y: Float) -> Float {
+  Math.sqrt(x * x + y * y)
+}
+
+## The move of the controller on its way by the side `side` (-1 or 1), towards a point next to the
+## pillar and then towards the goal.
+pub fn expert(x: Float, y: Float, side: Float) -> (Float, Float) {
+  (dx, dy) = if y < 0.0 { (0.7 * side - x, 0.0 - y) } else { (0.0 - x, GOAL - y) }
+  far = distance(dx, dy)
+  if far > REACH { (dx * REACH / far, dy * REACH / far) } else { (dx, dy) }
+}
+
+pub fn start(s: Int) -> (Int, Float, Float) {
+  s = Rng.step(s)
+  x = Rng.between(s, -0.1, 0.1)
+  s = Rng.step(s)
+  (s, x, Rng.between(s, -1.3, -1.1))
+}
+
+## The places of the robot in `n` demonstrations of `STEPS` steps, each as x, y and the side.
+pub fn demonstrations(n: Int, seed: Int) -> Array[Float] {
+  loop go(i: 0, s: Rng.seed(seed), all: Array.repeat(0.0, n * STEPS * 3)) {
+    if i == n {
+      all
+    } else {
+      (s, x, y) = start(s)
+      s = Rng.step(s)
+      side = if Rng.below(s, 2) == 0 { -1.0 } else { 1.0 }
+      (s, all) = loop walk(k: 0, x: x, y: y, s: s, all: all) {
+        if k == STEPS {
+          (s, all)
+        } else {
+          p = (i * STEPS + k) * 3
+          all = Array.set(Array.set(Array.set(all, p, x), p + 1, y), p + 2, side)
+          (dx, dy) = expert(x, y, side)
+          s = Rng.step(s)
+          push = PUSH * Rng.normal(s)
+          s = Rng.step(Rng.step(s))
+          walk(k + 1, x + dx + push, y + dy + PUSH * Rng.normal(s), Rng.step(s), all)
+        }
+      }
+      go(i + 1, s, all)
+    }
+  }
+}
+
+## Random places of the demonstrations as what is given, with the next moves of the controller as
+## the target, in parts of the longest one. With a schedule, the input is the noisy moves.
+pub fn put_moves(
+  v: Array[Float],
+  f: Field,
+  c: Option[Schedule],
+  all: Array[Float],
+  s: Int,
+) -> (Int, Array[Float]) {
+  dims = 2 * AHEAD
+  loop go(i: 0, s: s, v: v) {
+    if i == f.input.rows {
+      (s, v)
+    } else {
+      s = Rng.step(s)
+      place = Rng.below(s, Array.size(all) / 3) * 3
+      (x, y, side) = (Flat.at(all, place), Flat.at(all, place + 1), Flat.at(all, place + 2))
+      s = Rng.step(s)
+      (time, keep, blur) = c match {
+        Some(c) -> {
+          t = 1 + Rng.below(s, c.steps)
+          left = Flat.at(c.left, t)
+          (Generative.time_of(c, t), Math.sqrt(left), Math.sqrt(1.0 - left))
+        }
+        None -> (0.0, 0.0, 0.0)
+      }
+      (row, to) = (f.input.at + i * f.input.cols, f.target.at + i * dims)
+      (s, v) = loop put(k: 0, x: x, y: y, s: s, v: v) {
+        if k == AHEAD {
+          (s, v)
+        } else {
+          (dx, dy) = expert(x, y, side)
+          (a, b) = (dx / REACH, dy / REACH)
+          s = Rng.step(s)
+          v = Array.set(v, row + 2 * k, keep * a + blur * Rng.normal(s))
+          s = Rng.step(Rng.step(s))
+          v = Array.set(v, row + 2 * k + 1, keep * b + blur * Rng.normal(s))
+          v = Array.set(Array.set(v, to + 2 * k, a), to + 2 * k + 1, b)
+          put(k + 1, x + dx, y + dy, Rng.step(s), v)
+        }
+      }
+      v = Array.set(Array.set(v, row + dims, x), row + dims + 1, y)
+      go(i + 1, s, Generative.put_time(v, f, i, time))
+    }
+  }
+}
+
+## The noise in `x` at step `t`, by the moves that the network sees in it.
+fn noise_by(
+  f: Field,
+  v: Array[Float],
+  c: Schedule,
+  places: Array[Float],
+  x: Array[Float],
+  t: Int,
+) -> Array[Float] {
+  moves = Generative.ask(f, v, x, places, Generative.time_of(c, t))
+  left = Flat.at(c.left, t)
+  (keep, blur) = (Math.sqrt(left), Math.sqrt(1.0 - left))
+  Flat.tabulate(Array.size(x), |i| (Flat.at(x, i) - keep * Flat.at(moves, i)) / blur)
+}
+
+pub fn policy(batch: Int, width: Int) -> Field {
+  Generative.field(batch, 2 * AHEAD, 2, width)
+}
+
+## How the robots did: how many got to the goal without touching the pillar, how many of these
+## passed it on the right, how many touched it, and the mean distance from the goal at the end.
+pub type Report(good: Int, right: Int, hit: Int, away: Float)
+
+## Lets a policy lead one robot for each row of `places`. `moves(places, i)` gives the moves for all
+## robots in round `i`.
+pub fn drive(places: Array[Float], moves: fn(Array[Float], Int) -> Array[Float]) -> Report {
+  n = Array.size(places) / 2
+  empty = Array.repeat(0.0, n)
+  (places, near, side) = loop go(
+    step: 0,
+    places: places,
+    plan: [],
+    near: Array.repeat(9.0, n),
+    side: empty,
+  ) {
+    if step == PATIENCE {
+      (places, near, side)
+    } else {
+      plan = if step % DONE == 0 { [moves(places, step / DONE)] } else { plan }
+      all = List.head(plan) |> Option.or(Array.empty())
+      (places, near, side) = loop each(i: 0, places: places, near: near, side: side) {
+        if i == n {
+          (places, near, side)
+        } else {
+          p = i * 2 * AHEAD + step % DONE * 2
+          y0 = Flat.at(places, 2 * i + 1)
+          x = Flat.at(places, 2 * i) + REACH * Flat.at(all, p)
+          y = y0 + REACH * Flat.at(all, p + 1)
+          near = Array.set(near, i, Float.min(Flat.at(near, i), distance(x, y)))
+          side = if y0 < 0.0 { Array.set(side, i, x) } else { side }
+          each(i + 1, Array.set(Array.set(places, 2 * i, x), 2 * i + 1, y), near, side)
+        }
+      }
+      go(step + 1, places, plan, near, side)
+    }
+  }
+  List.range(0, n).fold(Report(good: 0, right: 0, hit: 0, away: 0.0), |r, i| {
+    away = distance(Flat.at(places, 2 * i), Flat.at(places, 2 * i + 1) - GOAL)
+    hit = Flat.at(near, i) < PILLAR
+    good = !hit && away < 0.2
+    one = |b: Bool| if b { 1 } else { 0 }
+    Report(
+      good: r.good + one(good),
+      right: r.right + one(good && Flat.at(side, i) > 0.0),
+      hit: r.hit + one(hit),
+      away: r.away + away / Float.from_int(n),
+    )
+  })
+}
+
+pub fn starts(n: Int, seed: Int) -> Array[Float] {
+  (_, places) = List.range(0, n).fold((Rng.seed(seed), Array.repeat(0.0, 2 * n)), |(s, p), i| {
+    (s, x, y) = start(s)
+    (s, Array.set(Array.set(p, 2 * i, x), 2 * i + 1, y))
+  })
+  places
+}
+
+## Drives with moves out of noise in `jumps` steps.
+pub fn drive_by_noise(f: Field, v: Array[Float], c: Schedule, jumps: Int, seed: Int) -> Report {
+  n = f.input.rows
+  drive(starts(n, seed), |places, i| {
+    (_, x) = Generative.normal_numbers(n * 2 * AHEAD, Rng.seed(1000 * seed + i))
+    Generative.sample_ddim(c, x, jumps, |x, t| noise_by(f, v, c, places, x, t))
+  })
+}
+
+## Drives with the mean moves of a network that learned without noise.
+pub fn drive_by_mean(f: Field, v: Array[Float], seed: Int) -> Report {
+  n = f.input.rows
+  drive(starts(n, seed), |places, _| {
+    Generative.ask(f, v, Array.repeat(0.0, n * 2 * AHEAD), places, 0.0)
+  })
+}
+
+## The reports of `rounds` batches of robots together.
+pub fn together(rounds: Int, round: fn(Int) -> Report) -> Report {
+  List.range(0, rounds).fold(Report(good: 0, right: 0, hit: 0, away: 0.0), |a, i| {
+    b = round(i)
+    Report(
+      good: a.good + b.good,
+      right: a.right + b.right,
+      hit: a.hit + b.hit,
+      away: a.away + b.away / Float.from_int(rounds),
+    )
+  })
+}
+
+pub fn bench_policy(steps: Int) -> List[String] {
+  small = steps < 100
+  f = if small { policy(1, 3) } else { policy(16, 40) }
+  c = Generative.schedule(if small { 5 } else { 50 })
+  all = demonstrations(if small { 1 } else { 400 }, 5)
+  (_, start) = put_moves(Tape.initial(f.program, 1), f, Some(c), all, Rng.seed(9))
+  slope = Training.slope_error_along(f.program, start, Array.empty(), 3)
+  learn = |way| {
+    Training.train(f.program, steps, 0.01, |v, s| put_moves(v, f, way, all, s)).values
+  }
+  (by_noise, by_mean) = (learn(Some(c)), learn(None))
+  rounds = if small { 1 } else { 6 }
+  r = together(rounds, |i| drive_by_noise(f, by_noise, c, if small { 1 } else { 10 }, i))
+  m = together(rounds, |i| drive_by_mean(f, by_mean, i))
+  n = rounds * f.input.rows
+  # Both ways have to be there, as in the demonstrations.
+  ways = Int.min(r.right, r.good - r.right)
+  well = r.good * 10 >= n * 8 && ways * 4 > n && m.hit > 2 * r.hit
+  [
+    "right: #{slope < 1.0e-8 && (small || well)}",
+    "at the goal: #{r.good} of #{n}, #{r.right} on the right, #{r.hit} touched the pillar",
+    "distance from the goal: #{r.away}",
+    "with the mean move: #{m.good} at the goal, #{m.hit} touched the pillar",
+  ]
+}

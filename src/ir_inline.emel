@@ -1,0 +1,712 @@
+# Puts small functions in the place of their calls, so that `IrReduce` can go on with what they
+# are given and what they give.
+#
+# The functions are taken in an order where the ones that a function calls come before it. So what
+# goes in the place of a call has been through all of this itself. A function on a cycle of calls
+# never goes in the place of a call: it could go on for ever.
+#
+# A function that ends with a call of itself, and has no other, becomes a loop first. That way a
+# walk over a list can go to where its callback is written.
+
+import Core
+import Core.{
+  Again,
+  Apply,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Core,
+  CoreFn,
+  FloatVal,
+  FnValue,
+  Global,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Num64,
+  NumU32,
+  Part,
+  Prim,
+  Program,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  Shape,
+  Str,
+  Tagged,
+}
+import IrOrder
+import IrProof
+import IrReduce
+import IrReduce.{Called, Context, Info, Name, Read, Survey, Taken, ToCall, ToOpen, Wish}
+import IrTrees
+import OptPolicy
+import OptPolicy.{Balanced, Limits, Policy, Speed}
+import Scope.{INT, tuple_shape}
+import SelfRec
+import Table.{Table}
+import Target.{Js, MacOsArm64, Target, Wasm}
+
+pub fn inline(program: Program, policy: Policy, target: Target, entry: String) -> Program {
+  if policy.optimize { inline_all(program, policy.inline_limits, target, entry) } else { program }
+}
+
+## The limits in a function that calls itself. The engines that run js and wasm have a small stack,
+## and a frame has a place for every local: with more of them a recursion gets less far.
+fn in_recursion(limits: Limits) -> Limits {
+  Limits(leaf: limits.small, opened: 0, called: 0, only: 0, ..limits)
+}
+
+# ---- The order of the functions ----
+
+## The functions and consts that the program needs, so that those that one calls come before it.
+## `cyclic` has the ones that a chain of calls leads back to.
+type Order(
+  names: List[String],
+  cyclic: Table[String, Bool],
+  places: Table[String, Int],
+  surveys: Table[String, Survey],
+)
+
+## The state of the search by Tarjan.
+type Search(
+  marks: Table[String, Mark],
+  stack: List[String],
+  next: Int,
+  ## The names in the reverse of the order.
+  done: List[String],
+  cyclic: Table[String, Bool],
+  places: Table[String, Int],
+  surveys: Table[String, Survey],
+)
+
+## The number of a name, the lowest number that it leads to on the stack, and whether it is on the
+## stack.
+type Mark(number: Int, low: Int, is_open: Bool)
+
+fn order_of(program: Program, roots: List[String]) -> Order {
+  empty = Search(Table.empty(), [], 0, [], Table.empty(), Table.empty(), Table.empty())
+  s = List.fold(roots, from: empty, f: |s, name| visit(program, s, name))
+  Order(List.reverse(s.done), s.cyclic, s.places, s.surveys)
+}
+
+fn body_of(program: Program, name: String) -> Option[CoreFn] {
+  Table.get(program.functions, name) match {
+    Some(f) -> Some(f)
+    None    -> Table.get(program.consts, name)
+  }
+}
+
+fn visit(program: Program, s: Search, name: String) -> Search {
+  if Table.contains(s.marks, name) {
+    s
+  } else {
+    body_of(program, name) match {
+      None    -> s
+      Some(f) -> visit_body(program, s, name, f)
+    }
+  }
+}
+
+fn visit_body(program: Program, s: Search, name: String, f: CoreFn) -> Search {
+  number = s.next
+  survey = IrReduce.survey(f.body)
+  (names, places) = names_in(name, survey, s.places)
+  s = Search(
+    marks: Table.insert(s.marks, name, Mark(number, number, True)),
+    stack: [name, ..s.stack],
+    next: number + 1,
+    places:,
+    surveys: Table.insert(s.surveys, name, survey),
+    ..s,
+  )
+  (s, low) = List.fold(names, from: (s, number), f: |acc, other| {
+    (s, low) = acc
+    Table.get(s.marks, other) match {
+      Some(mark) where other == name -> (
+        Search(cyclic: Table.insert(s.cyclic, name, True), ..s),
+        low,
+      )
+      Some(mark) -> (s, if mark.is_open { Int.min(low, mark.number) } else { low })
+      None -> {
+        s = visit(program, s, other)
+        Table.get(s.marks, other) match {
+          Some(mark) where mark.is_open -> (s, Int.min(low, mark.low))
+          _                             -> (s, low)
+        }
+      }
+    }
+  })
+  if low == number {
+    closed(s, name)
+  } else {
+    Search(marks: Table.insert(s.marks, name, Mark(number, low, True)), ..s)
+  }
+}
+
+fn number_in(t: Table[String, Int], name: String) -> Int {
+  Table.get(t, name) |> Option.or(0)
+}
+
+## Takes the names of one cycle from the stack, down to `name`.
+fn closed(s: Search, name: String) -> Search {
+  is_single = s.stack match {
+    [top, ..] -> top == name
+    []        -> True
+  }
+  loop go(s: s) {
+    s.stack match {
+      [] -> s
+      [top, ..stack] -> {
+        cyclic = if is_single { s.cyclic } else { Table.insert(s.cyclic, top, True) }
+        marks = Table.insert(s.marks, top, Mark(0, 0, False))
+        s = Search(stack:, cyclic:, marks:, done: [top, ..s.done], ..s)
+        if top == name { s } else { go(s) }
+      }
+    }
+  }
+}
+
+## The functions and consts in the survey. A function that is used as a value counts as one with
+## several calls: nobody knows how often it is called. The calls that the function `own` makes of
+## itself do not count.
+fn names_in(
+  own: String,
+  s: Survey,
+  places: Table[String, Int],
+) -> (List[String], Table[String, Int]) {
+  List.fold(s.names, from: ([], places), f: |acc, x| {
+    (names, places) = acc
+    x match {
+      Called(name) where name == own -> ([name, ..names], places)
+      Called(name) -> ([name, ..names], Table.insert(places, name, number_in(places, name) + 1))
+      Taken(name)  -> ([name, ..names], Table.insert(places, name, number_in(places, name) + 2))
+      Read(name)   -> ([name, ..names], places)
+    }
+  })
+}
+
+# ---- All functions ----
+
+fn inline_all(program: Program, limits: Limits, target: Target, entry: String) -> Program {
+  order = order_of(
+    program,
+    [
+      entry,
+      ..List.filter(Table.keys(program.functions), |n| {
+        String.starts_with(n, "Prelude.panic")
+      }),
+    ],
+  )
+  can_fail = List.fold(Table.values(program.functions), from: Table.empty(), f: |t, f| {
+    Table.insert(t, f.name, f.can_fail)
+  })
+  cx = Context(Table.empty(), Table.empty(), can_fail, limits, False, True)
+  takes_apart = target == Js || target == Wasm
+  (program, _) = List.fold(order.names, from: (program, cx), f: |acc, name| {
+    (program, cx) = acc
+    (Table.get(program.functions, name), Table.get(order.surveys, name)) match {
+      (Some(f), Some(s)) -> {
+        is_cyclic = Table.contains(order.cyclic, name)
+        is_taken_apart = takes_apart && is_cyclic && SelfRec.is_candidate(f)
+        limits = if is_cyclic && takes_apart { in_recursion(cx.limits) } else { cx.limits }
+        g = improved(Context(limits:, ..cx), f, s, is_cyclic, is_taken_apart)
+        places = number_in(order.places, name)
+        (g, ends) = if places > 1 && !is_cyclic { with_ends_apart(cx, g) } else { (g, []) }
+        (functions, infos) = List.fold(ends, from: (program.functions, cx.infos), f: |acc, end| {
+          (functions, infos) = acc
+          info = Info(end.f, end.survey, 0, 2, True, False, False, [])
+          (Table.insert(functions, end.f.name, end.f), Table.insert(infos, end.f.name, info))
+        })
+        info = info_of(Context(infos:, ..cx), g, places, is_cyclic)
+        functions = Table.insert(functions, name, g.f)
+        (Program(functions, program.consts), Context(infos: Table.insert(infos, name, info), ..cx))
+      }
+      (None, Some(s)) -> Table.get(program.consts, name) match {
+        Some(c) -> {
+          c = improved(cx, c, s, False, False).f
+          consts = if is_constant(c.body) {
+            Table.insert(cx.consts, name, c.body)
+          } else {
+            cx.consts
+          }
+          (
+            Program(program.functions, Table.insert(program.consts, name, c)),
+            Context(consts:, ..cx),
+          )
+        }
+        None -> acc
+      }
+      _ -> acc
+    }
+  })
+  program
+}
+
+## True for a constant, and for an object of constants.
+fn is_constant(e: Core) -> Bool {
+  e match {
+    Make(_, fields) -> List.all(fields, is_atom)
+    _               -> is_atom(e)
+  }
+}
+
+fn is_atom(e: Core) -> Bool {
+  e match {
+    Num(_)         -> True
+    NumU32(_)      -> True
+    Num64(_, _, _) -> True
+    FloatVal(_, _) -> True
+    Str(_)         -> True
+    Make(_, [])    -> True
+    _              -> False
+  }
+}
+
+## A function after `IrReduce`. `is_end` is whether it never comes back, and `reads` the number of
+## its reads without a proof.
+type Improved(f: CoreFn, survey: Survey, is_end: Bool, reads: Int)
+
+## A function with more locals than this stays as it is. The backends refuse a frame that is much
+## larger.
+const MOST_LOCALS = 3000
+
+## The function with calls and known values gone. `is_taken_apart` is whether `SelfRec` has to be
+## able to take it apart afterwards too.
+fn improved(cx: Context, f: CoreFn, s: Survey, is_cyclic: Bool, is_taken_apart: Bool) -> Improved {
+  (source, s) = if is_cyclic && !is_taken_apart { as_loop(f, s) } else { (f, s) }
+  if !has_chance(cx, s) {
+    as_it_is(cx, source, s)
+  } else {
+    cx = Context(is_numeric: is_numeric(cx, s), takes_loops: !is_taken_apart, ..cx)
+    made = IrReduce.reduce(cx, source, s)
+    if made.next > MOST_LOCALS {
+      as_it_is(cx, source, s)
+    } else {
+      body = IrTrees.trees(made.params, IrOrder.late_changes(made.body))
+      g = CoreFn(params: made.params, body:, ..f)
+      after = IrReduce.survey(g.body)
+      reads = if after.has_unchecked { reads_after(source, g) } else { 0 }
+      if reads >= 0 && (!is_taken_apart || SelfRec.is_candidate(g)) {
+        Improved(g, after, made.is_end, reads)
+      } else {
+        as_it_is(cx, source, s)
+      }
+    }
+  }
+}
+
+fn as_it_is(cx: Context, f: CoreFn, s: Survey) -> Improved {
+  Improved(f, s, IrReduce.gives_nothing(cx, f.body), reads_in(f, s))
+}
+
+## True if the function, or one that it calls, works on arrays or on numbers of type `Float`.
+fn is_numeric(cx: Context, s: Survey) -> Bool {
+  (
+    s.is_numeric
+      || List.any(s.names, |x| {
+        called(cx, x) match {
+          Some(info) -> info.survey.is_numeric
+          None       -> False
+        }
+      })
+  )
+}
+
+fn called(cx: Context, x: Name) -> Option[Info] {
+  x match {
+    Called(name) -> Table.get(cx.infos, name)
+    _            -> None
+  }
+}
+
+## True if there may be something to do in the function: a call that can go, a loop, or a const that
+## is known.
+fn has_chance(cx: Context, s: Survey) -> Bool {
+  (
+    s.has_more
+      || List.any(s.names, |x| {
+        x match {
+          Read(name) -> Table.contains(cx.consts, name)
+          Taken(_)   -> False
+          Called(name) -> Table.get(cx.infos, name) match {
+            Some(info) -> (
+              info.is_end
+                || info.can_move
+                  && (
+                    info.places == 1
+                      || info.size <= cx.limits.small + List.length(info.f.params)
+                      || info.is_leaf && info.size <= cx.limits.leaf + List.length(info.f.params)
+                      || List.any(info.wishes, |w| w != IrReduce.Nothing)
+                  )
+            )
+            None -> False
+          }
+        }
+      })
+  )
+}
+
+fn reads_in(f: CoreFn, s: Survey) -> Int {
+  if s.has_unchecked { IrProof.search(f.body).reads } else { 0 }
+}
+
+## The number of the reads without a proof in `g`, or -1 if something needs one that had it in `f`.
+fn reads_after(f: CoreFn, g: CoreFn) -> Int {
+  after = IrProof.search(g.body)
+  if !List.is_empty(after.wrong) || after.reads > 0 && after.reads > IrProof.search(f.body).reads {
+    -1
+  } else {
+    after.reads
+  }
+}
+
+fn info_of(cx: Context, g: Improved, places: Int, is_cyclic: Bool) -> Info {
+  most = most_that_moves(cx, g.f)
+  size = Core.size_up_to(g.f.body, most + 1)
+  can_move = !g.is_end
+    && size <= most
+    && g.reads == 0
+    && (!is_cyclic || !calls_itself(g.f, g.survey))
+  wishes = if can_move { wishes_of(cx, g.f) } else { [] }
+  is_leaf = can_move
+    && List.all(g.survey.names, |x| {
+      called(cx, x) match {
+        Some(info) -> info.is_end
+        None       -> False
+      }
+    })
+  Info(g.f, g.survey, size, places, g.is_end, can_move, is_leaf, wishes)
+}
+
+## The size of the largest function that can take the place of a call.
+fn most_that_moves(cx: Context, f: CoreFn) -> Int {
+  limits = cx.limits
+  List.fold(
+    [limits.only, limits.called, limits.opened],
+    from: limits.leaf + List.length(f.params),
+    f: Int.max,
+  )
+}
+
+fn calls_itself(f: CoreFn, s: Survey) -> Bool {
+  List.any(s.names, |x| {
+    x match {
+      Called(name) -> name == f.name
+      Taken(name)  -> name == f.name
+      Read(_)      -> False
+    }
+  })
+}
+
+## What the function does with each of its parameters.
+fn wishes_of(cx: Context, f: CoreFn) -> List[Wish] {
+  found = Core.fold_all(f.body, from: Table.empty(), f: |t, x| {
+    x match {
+      Apply(Local(p), _, _) -> Table.set(t, p, ToCall)
+      Select(p, _)          -> opened(t, p)
+      Part(Local(p), _)     -> opened(t, p)
+      CallFn(name:, args:, ..) -> Table.get(cx.infos, name) match {
+        Some(info) -> List.fold(List.zip(args, info.wishes), from: t, f: |t, pair| {
+          pair match {
+            (Local(p), ToCall) -> Table.set(t, p, ToCall)
+            (Local(p), ToOpen) -> opened(t, p)
+            _                  -> t
+          }
+        })
+        None -> t
+      }
+      _                     -> t
+    }
+  })
+  List.map(f.params, |p| Table.at(found, p) |> Option.or(IrReduce.Nothing))
+}
+
+fn opened(t: Table[Int, Wish], p: Int) -> Table[Int, Wish] {
+  Table.at(t, p) match {
+    Some(_) -> t
+    None    -> Table.set(t, p, ToOpen)
+  }
+}
+
+# ---- The ends of a function ----
+
+## The function with a call in the place of each piece of code that makes a message and ends with a
+## defect. Without them, many functions are small and call nothing.
+fn with_ends_apart(cx: Context, g: Improved) -> (Improved, List[Improved]) {
+  if g.is_end || List.is_empty(g.survey.names) {
+    (g, [])
+  } else {
+    (body, ends) = ends_apart(cx, g.f, g.f.body, [])
+    if (
+      List.is_empty(ends)
+        || Core.size_up_to(body, most_that_moves(cx, g.f) + 1) > most_that_moves(cx, g.f)
+    ) {
+      (g, [])
+    } else {
+      (Improved(CoreFn(body:, ..g.f), IrReduce.survey(body), False, g.reads), ends)
+    }
+  }
+}
+
+fn ends_apart(cx: Context, f: CoreFn, e: Core, ends: List[Improved]) -> (Core, List[Improved]) {
+  e match {
+    Let(id, value, body) -> {
+      (body, ends) = ends_apart(cx, f, body, ends)
+      (Let(id, value, body), ends)
+    }
+    Seq(first, after) -> {
+      (after, ends) = ends_apart(cx, f, after, ends)
+      (Seq(first, after), ends)
+    }
+    Branch(test, yes, no) -> {
+      (yes, ends) = end_apart(cx, f, yes, ends)
+      (no, ends) = end_apart(cx, f, no, ends)
+      (Branch(test, yes, no), ends)
+    }
+    Select(id, cases) -> {
+      (rev, ends) = List.fold(cases, from: ([], ends), f: |acc, c| {
+        (rev, ends) = acc
+        (body, ends) = end_apart(cx, f, c.body, ends)
+        ([Case(body:, ..c), ..rev], ends)
+      })
+      (Select(id, List.reverse(rev)), ends)
+    }
+    _ -> (e, ends)
+  }
+}
+
+fn end_apart(cx: Context, f: CoreFn, e: Core, ends: List[Improved]) -> (Core, List[Improved]) {
+  if !IrReduce.gives_nothing(cx, e) {
+    ends_apart(cx, f, e, ends)
+  } else {
+    free_in(e) match {
+      Some(free) where List.length(free) <= 6 && Core.size_up_to(e, 99) > List.length(free) + 3 -> {
+        name = "#{f.name}.end#{List.length(ends)}"
+        end = CoreFn(name:, params: free, body: e, can_fail: False, ..f)
+        call = CallFn(name, [], List.map(free, |id| Local(id)), False)
+        (call, [Improved(end, IrReduce.survey(e), True, 0), ..ends])
+      }
+      _ -> (e, ends)
+    }
+  }
+}
+
+## The locals from outside that `e` uses. None if `e` could do something that has to stay in its
+## function: a turn of a loop, an error, or something that needs a proof.
+fn free_in(e: Core) -> Option[List[Int]] {
+  found = Core.fold_all(e, from: Some(([], [])), f: |acc, x| {
+    acc match {
+      None -> None
+      Some((used, bound)) -> x match {
+        Local(id)             -> Some((added(used, id), bound))
+        Let(id, _, _)         -> Some((used, [id, ..bound]))
+        CallFn(can_fail:, ..) -> if can_fail { None } else { acc }
+        Prim(name, _)         -> if IrReduce.needs_proof(name) { None } else { acc }
+        Seq(_, _)             -> acc
+        Branch(_, _, _)       -> acc
+        Join(_)               -> acc
+        Part(_, _)            -> acc
+        Compare(..)           -> acc
+        _                     -> if is_atom(x) { acc } else { None }
+      }
+    }
+  })
+  Option.map(found, |pair| {
+    (used, bound) = pair
+    List.filter(used, |id| !is_in(bound, id))
+  })
+}
+
+fn added(ids: List[Int], id: Int) -> List[Int] {
+  if is_in(ids, id) { ids } else { [id, ..ids] }
+}
+
+fn is_in(ids: List[Int], id: Int) -> Bool {
+  List.any(ids, |x| x == id)
+}
+
+# ---- Loops ----
+
+## The function as a loop, if all its calls of itself are the last thing that it does.
+fn as_loop(f: CoreFn, s: Survey) -> (CoreFn, Survey) {
+  if List.is_empty(f.params) || !calls_itself(f, s) {
+    (f, s)
+  } else {
+    next = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+    params = List.range(next + 1, next + 1 + List.length(f.params))
+    inits = List.map(List.zip(f.params, params), |(p, n)| (p, Local(n)))
+    g = CoreFn(params:, body: Repeat(next, inits, with_turns(f.name, next, f.body)), ..f)
+    after = IrReduce.survey(g.body)
+    if calls_itself(g, after) { (f, s) } else { (g, after) }
+  }
+}
+
+## `e` with a turn of the loop in the place of the last call of `name`.
+fn with_turns(name: String, label: Int, e: Core) -> Core {
+  e match {
+    CallFn(name: other, args:, ..) where other == name -> Again(label, args)
+    Let(id, value, body) -> Let(id, value, with_turns(name, label, body))
+    Seq(first, after)    -> Seq(first, with_turns(name, label, after))
+    Branch(test, yes, no) -> {
+      Branch(test, with_turns(name, label, yes), with_turns(name, label, no))
+    }
+    Select(id, cases) -> {
+      Select(id, List.map(cases, |c| Case(body: with_turns(name, label, c.body), ..c)))
+    }
+    _                    -> e
+  }
+}
+
+# ---- Tests ----
+
+fn function(name: String, n: Int, body: Core) -> CoreFn {
+  CoreFn(name, [], List.range(0, n), body, False, Table.empty())
+}
+
+fn call(name: String, args: List[Core]) -> Core {
+  CallFn(name, [], args, False)
+}
+
+fn plus(a: Core, b: Core) -> Core {
+  Prim("+", [a, b])
+}
+
+fn is_zero(e: Core) -> Core {
+  Compare("==", INT, e, Num(0))
+}
+
+## A program of these functions. The first one is where it starts.
+fn program_of(functions: List[CoreFn]) -> Program {
+  table = List.fold(functions, from: Table.empty(), f: |t, f| Table.insert(t, f.name, f))
+  Program(table, Table.empty())
+}
+
+## The function `Main.main` of this program with `profile`.
+fn main_after(functions: List[CoreFn], target: Target, profile: String) -> Core {
+  preset = Option.or(OptPolicy.parse_preset(profile), OptPolicy.default_preset(target))
+  program = inline(program_of(functions), OptPolicy.derive(preset, target), target, "Main.main")
+  body_in(program, "Main.main")
+}
+
+fn body_in(program: Program, name: String) -> Core {
+  Table.get(program.functions, name) match {
+    Some(f) -> f.body
+    None    -> panic("there is no #{name}")
+  }
+}
+
+@test
+fn a_function_goes_through_all_that_it_calls() {
+  main = function("Main.main", 1, call("Main.a", [Local(0)]))
+  a = function("Main.a", 1, call("Main.b", [Local(0)]))
+  b = function("Main.b", 1, plus(Local(0), Num(1)))
+  assert main_after([main, a, b], MacOsArm64, "balanced") == plus(Local(0), Num(1))
+  assert main_after([main, a, b], MacOsArm64, "size") == plus(Local(0), Num(1))
+  assert main_after([main, a, b], MacOsArm64, "dev") == main.body
+}
+
+@test
+fn functions_that_call_each_other_stay() {
+  main = function("Main.main", 1, call("Main.even", [Local(0)]))
+  side = |other, end| {
+    Branch(is_zero(Local(0)), Num(end), plus(Num(1), call(other, [plus(Local(0), Num(-1))])))
+  }
+  even = function("Main.even", 1, side("Main.odd", 1))
+  odd = function("Main.odd", 1, side("Main.even", 0))
+  assert main_after([main, even, odd], MacOsArm64, "speed") == main.body
+}
+
+@test
+fn a_function_that_ends_with_a_call_of_itself_is_a_loop() {
+  main = function("Main.main", 1, call("Main.sum", [Local(0), Num(0)]))
+  again = |last| Branch(is_zero(Local(0)), Local(1), last)
+  next = call("Main.sum", [plus(Local(0), Num(-1)), plus(Local(1), Local(0))])
+  sum = function("Main.sum", 2, again(next))
+  main_after([main, sum], MacOsArm64, "balanced") match {
+    Repeat(_, [_, _], Branch(_, _, Again(_, [_, _]))) -> ()
+    _                                                 -> panic("the loop is not in its place")
+  }
+  # Here something is left to do after the call.
+  deep = function("Main.sum", 2, again(plus(Num(1), next)))
+  assert main_after([main, deep], MacOsArm64, "balanced") == main.body
+}
+
+@test
+fn a_function_that_a_stack_of_its_own_can_run_stays_one() {
+  # js and wasm run such a recursion without their own stack (`SelfRec`). A loop in it, or a
+  # function value, would end that.
+  main = function("Main.main", 1, call("Main.deep", [Local(0)]))
+  below = call("Main.deep", [plus(Local(0), Num(-1))])
+  body = Branch(is_zero(Local(0)), Num(0), plus(call("Main.count", [Local(0)]), below))
+  deep = function("Main.deep", 1, body)
+  again = call("Main.count", [plus(Local(0), Num(-1))])
+  count = function("Main.count", 1, Branch(is_zero(Local(0)), Num(0), again))
+  assert SelfRec.is_candidate(deep)
+  after = inline(program_of([main, deep, count]), OptPolicy.derive(Speed, Js), Js, "Main.main")
+  assert SelfRec.is_candidate(function("Main.deep", 1, body_in(after, "Main.deep")))
+}
+
+@test
+fn the_end_with_a_defect_gets_a_function_of_its_own() {
+  (array, index) = (Local(0), Local(1))
+  size = Prim("Std.Array.size", [array])
+  message = Join([Str("no "), call("Main.text", [index]), Str(" in "), call("Main.text", [size])])
+  is_inside = Branch(Compare("<=", INT, Num(0), index), Compare("<", INT, index, size), Num(0))
+  item = Prim("Std.Array.item_at", [array, index])
+  stop = function("Main.stop", 1, Prim("Prelude.exit", [Num(101)]))
+  text = function("Main.text", 1, Prim("Int.to_string", [Local(0)]))
+  read = call("Main.at", [array, index])
+  main = function("Main.main", 2, Prim("Float.+", [read, call("Main.at", [array, Num(0)])]))
+  is_apart = |body, text| {
+    after = inline(
+      program_of([main, function("Main.at", 2, body), stop, text]),
+      OptPolicy.derive(Balanced, MacOsArm64),
+      MacOsArm64,
+      "Main.main",
+    )
+    end = CallFn("Main.at.end0", [], [array, index], False)
+    body_in(after, "Main.at") == Branch(is_inside, item, end)
+      && Core.all_in(body_in(after, "Main.main"), |e| {
+        e match {
+          CallFn(name:, ..) -> name == "Main.at.end0"
+          _                 -> True
+        }
+      })
+  }
+  assert is_apart(Branch(is_inside, item, call("Main.stop", [message])), text)
+  # With an `Option` between the test and the two ways. A loop makes the text, but not in here.
+  shapes = [(0, 0), (1, 1)]
+  (none, some) = (Shape(0, 0, shapes), Shape(1, 1, shapes))
+  cases = [
+    Case(Tagged(some, [Bound(3)]), None, Local(3)),
+    Case(Tagged(none, []), None, call("Main.stop", [message])),
+  ]
+  found = Branch(is_inside, Make(some, [item]), Make(none, []))
+  again = call("Main.text", [plus(Local(0), Num(-1))])
+  text = function("Main.text", 1, Branch(is_zero(Local(0)), Str(""), again))
+  assert is_apart(Let(2, found, Select(2, cases)), text)
+}
+
+@test
+fn a_const_that_is_an_object_of_constants_is_known() {
+  whole = Make(tuple_shape(2), [Num(3), Num(4)])
+  read = |i| Part(Global("Main.size", []), i)
+  main = function("Main.main", 0, plus(read(0), read(1)))
+  consts = Table.insert(Table.empty(), "Main.size", function("Main.size", 0, whole))
+  functions = Table.insert(Table.empty(), "Main.main", main)
+  after = inline(
+    Program(functions, consts),
+    OptPolicy.derive(Balanced, MacOsArm64),
+    MacOsArm64,
+    "Main.main",
+  )
+  assert body_in(after, "Main.main") == Num(7)
+}

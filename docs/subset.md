@@ -7,21 +7,29 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
 ## Declarations
 
 - `import A.B` and `import A.B.{item, ..}`.
-- `fn`, with type parameters and single or multiple trait bounds (`[A: Bound1 + Bound2]`),
-  optional return type (defaults to `-> ()`), `fails E1 | E2` (including on `main`), and optional
-  `uses {}`. At most 8 parameters.
+- `fn`, with any number of parameters, type parameters and single or multiple trait bounds
+  (`[A: Bound1 + Bound2]`), optional return type (defaults to `-> ()`), and `fails E1 | E2`
+  (including on `main`). `fails E` with a type parameter `E` stands for one error type, which the
+  call gives (`Option.or_fail`).
+- `uses` with what a function takes from its caller: `Args`, `Stdout`, `Stderr`, `Console`, or a type
+  parameter `R` (`fn(A) -> B uses { R }`). `uses {}` is a function without effects. The caller has to
+  be in a `with` that gives them, or to have them in its own `uses`. `main`, tests and trait methods
+  cannot have a `uses` with a name in it.
 - `trait` declarations (`[pub] trait Name [: Super1 + Super2] { ... }`) with `self` methods,
   associated functions, optional default bodies, supertraits (with cycle detection and transitive
   satisfaction), and `fails` / `uses` clauses.
 - `impl` declarations (`impl Type[Params]: Trait { ... }`) with coherence checking (duplicate,
   orphan, `derive` collision, built-in auto-trait rejection for `Pure`/`Immediate`/`Capability`),
-  supertrait verification, pattern parameters, `fn name by expr` delegation (method references,
+  supertrait verification, pattern parameters (also in the place of `self`), `fn name by expr`
+  delegation (method references,
   capability operations, and function values with bare-`self` validation), and custom `Eq`, `Ord`,
   and `Show` implementations (including generic impls, propagated through `List`, `Option`, `Result`,
   tuples, `inspect`/`dbg`, and derived types).
 - `type` (records) and `error` with named fields (with optional `@key("...")` field annotations,
   with or without `derive Show`), and `enum`, where fields may have no name and variants may carry
-  `@tag("...")` annotations. `derive`, `pub` and `opaque`.
+  `@tag("...")` annotations. `derive`, `pub` and `opaque`. Types and constructors have separate names.
+- `derive` of `Eq`, `Ord` and `Show`, and of the traits of the library when the module imports them:
+  `Encode`, `Decode` and `ObjectKey` of `Std.Dynamic`, and `Shaped` of `Std.Shape`.
 - `const`, with optional type annotation (inferred and generalized for unannotated consts).
   Consts are lazily evaluated and memoized on first access, support forward references, reject
   unconditional dependency cycles at compile time (E2113), detect conditional recursive cycles at
@@ -52,17 +60,17 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
   fields, defining-module functions, and visible traits with ambiguity detection),
   `Trait.method(..)`, `Trait.assoc(..)`, and `|>` (including `x |> y.f(a)` and `x |> y.f`).
 - Higher-order `fails` flow and polymorphism: function types `fn(T1, T2) -> R [fails E1 | E2 | {}]
-  [uses {}]`, first-class failing functions, failing lambdas and local functions, polymorphic error
+  [uses {} | uses { R }]`, first-class failing functions, failing lambdas and local functions, polymorphic error
   propagation through higher-order functions (e.g. `List.map`), rigid hidden error-set soundness,
   and uniform indirect-call error propagation across all 5 targets.
 - `Record(field: v, ..base)` and `record.field`.
 - `&& || !`.
 - Blocks, bindings with patterns, local functions, `|x| body` and typed `|x: T| body`, `if`,
-  `match` with `where`, `loop name(p: v) { .. }`, `fail`, `escape` (including wildcard `_ -> ...`
+  `match` with `where` or `if`, `loop name(p: v) { .. }`, `fail`, `escape` (including wildcard `_ -> ...`
   and tail calls / `loop` self-calls in `escape` arm bodies while keeping the `escape` target
   non-tail), and `assert`.
-- `with` of `Process`, `SystemArgs`, `SystemStdout` and `SystemStderr`, and `args <- Args`,
-  `out <- Stdout`, `err <- Stderr`.
+- `with` of `Process`, `SystemArgs`, `SystemStdout`, `SystemStderr` and `SystemConsole`, and
+  `args <- Args`, `out <- Stdout`, `err <- Stderr`, `console <- Console`.
 
 ## Patterns
 
@@ -73,8 +81,19 @@ to cover every value.
 ## Library
 
 `Bool`, `Eq`, `Float`, `Int`, `Int64`, `List`, `Option`, `Ord`, `Prelude`, `Result`, `Show`,
-`String`, `UInt`, `UInt64`, `UInt8`, `Std.Array`, `Std.Bytes`, `Std.Fs`, `Std.Map` and
-`Std.Process`, in `lib/`.
+`String`, `UInt`, `UInt64`, `UInt8`, `Std.Array`, `Std.Bytes`, `Std.Cause`, `Std.Console`,
+`Std.Duration`, `Std.Dynamic`, `Std.Dynamic.Number`, `Std.Dynamic.Presence`, `Std.Exit`, `Std.Fs`,
+`Std.Instant`, `Std.Json`, `Std.Map`, `Std.Path`, `Std.Process`, `Std.Set` and `Std.Shape`, in `lib/`.
+A module of `Std` is in a program only if something imports it.
+
+Those of `Std` but `Std.Fs` are modules of the official library, with the public names that they have
+in 0.29.2, except for `Cause.raise`, the standard input, and the handlers for tests (`TestConsole`,
+`TestStdout`, ..). `Duration`, `Dynamic` with `Number` and `Presence`, `Instant`, `Json`, `Path`, `Set`
+and `Shape` are the official files (Apache License 2.0, `lib/APACHE-LICENSE.txt`). The compiler makes
+the body of `Exit.attempt` (`src/attempt.emel`).
+
+`String.length`, `String.chars` and `String.split` with `""` go by grapheme clusters, by the rules and
+the data of Unicode 17 (`lib/std/graphemes.emel`, `lib/UNICODE-LICENSE.txt`).
 
 `Std.Fs` provides direct file I/O using native macOS ARM64, Linux ARM64, and Linux x86_64 syscalls
 (and `node:fs` on `--target js`): `read_bytes`, `read_text`, `write_bytes`, `write_executable`,
@@ -83,13 +102,51 @@ On `--target wasm` (WASI preview1), `Std.Fs` operations are stubbed and return `
 
 `Std.Process` additionally provides `program_path()` (`argv[0]`).
 
+## Dependencies
+
+A project (`Pome.toml`) can depend on others by the path of their source. The compiler does not
+fetch them: `[replace]` of the project that is built has the directory of each, also of those that
+only a dependency needs. The version does not matter.
+
+```toml
+[dependencies]
+"github.com/Nyanziba/emath/linalg" = "v0.1.0"
+
+[replace]
+"github.com/Nyanziba/emath/linalg" = { path = "../.deps/emath/linalg" }
+```
+
+- `src/lib.emel` of a dependency is its root module, and the others are below it: `Linalg` and
+  `Linalg.Matrix`. The name of the root is the last segment of the path (`linear-algebra` is
+  `LinearAlgebra`, a major version such as `v2` does not count), the `module` in `[pome]` of the
+  dependency, or the one that `{ version = "..", module = "Name" }` gives it. A module `Main` of a
+  dependency cannot be imported.
+- A module sees only what its own `Pome.toml` names. `test` also reads `test/` and
+  `[dev-dependencies]`.
+- `{ path = ".." }` in `[dependencies]` takes the modules of a directory by their own names, as if
+  they were in the project. Only this compiler reads that.
+
+A dependency may have declarations that this compiler cannot build: `effect`, `handler`, `layer`,
+`suspend fn`, `@external`, and what uses them or a missing module. They are taken out of its module,
+and the error comes only where the program reaches one:
+
+```
+error: Main:3:13: `Dep.now` cannot be used: Dep:6:23: there is no module `Std.Clock`
+```
+
 ## Left out
 
-User-defined `effect`, `handler`, `layer` and non-empty `uses`, `suspend` and fibers, general FFI
-`@external` beyond the test print hook, and `derive` rules inside `trait` bodies.
+In the program itself: `effect`, `handler`, `layer`, other names in `uses`, `suspend` and fibers,
+general FFI `@external` beyond the test print hook, and `derive` rules inside `trait` bodies. Also
+`x?`, `x!`, `ensure`, Float patterns, and `Record(field: v, ..base)` that changes a type parameter.
 
 ## Differences
 
+- `uses` is not inferred: a function that takes the output, or calls one that does, has to say so. A
+  local function without `uses` takes it from the `with` around it.
+- A closure that has the output of a `with` can be called after the end of that `with`.
+- Words that Emela keeps for later (`mod`, ..) can be names, and what is experimental in the library (the
+  bits of a Float, in `Float` and `Std.Bytes`) needs no `[experimental]` in `Pome.toml`.
 - A failed `assert` writes `defect: assertion failed`, without the expression and its values.
 - On native targets, recursion depth is limited by a stack of 1 GiB rather than the 8 MiB system
   stack. On `--target js` and `--target wasm`, tail calls run in constant stack space and deep

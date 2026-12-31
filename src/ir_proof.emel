@@ -1,0 +1,420 @@
+# Proves on the code that a backend gets that the operations without a check of their own are safe.
+#
+# `IrVerify` does that for what `IrOpt` made, where the code has the form that `IrKernel` gives it.
+# After `IrInline` the same operations are in other functions, with other code around them. So the
+# proofs here go along the code in the order in which it runs, and take what the tests on the way
+# say about indices, sizes and arrays:
+#
+# - an element is read or written at an index that is at least 0 and less than the size of the array
+# - an array is only written into as long as nothing else can have seen it
+# - a division or a shift without a check has a number on its right that needs none
+#
+# The library checks some of its indices in other ways. Its reads without a proof stay where they
+# are: `IrInline` moves no function that has one.
+
+import Core
+import Core.{
+  Again,
+  Branch,
+  CallFn,
+  Closure,
+  Compare,
+  Core,
+  Let,
+  Local,
+  Num,
+  NumU32,
+  Prim,
+  Repeat,
+  Rescue,
+  Select,
+  Seq,
+}
+import Scope.{INT}
+
+## The number of the reads without a proof, and what is wrong.
+pub type Found(reads: Int, wrong: List[String])
+  derive Eq
+
+## What holds where an expression is.
+type Facts(
+  ## Locals that are at least 0.
+  low: List[Int],
+  ## The first value is less than the second.
+  less: List[(Core, Core)],
+  ## An array, and a value that is its size.
+  sizes: List[(Int, Core)],
+  ## Arrays that nothing else can have seen.
+  hidden: List[Int],
+  ## Locals that have the value of a test.
+  tests: List[(Int, Core)],
+)
+
+pub fn search(e: Core) -> Found {
+  loop go(work: [(e, Facts([], [], [], [], []))], found: Found(0, [])) {
+    work match {
+      [] -> found
+      [(x, facts), ..rest] -> {
+        found = x match {
+          Prim(name, args) -> judge(name, args, facts, found)
+          _                -> found
+        }
+        go(parts_with_facts(x, facts, rest), found)
+      }
+    }
+  }
+}
+
+fn judge(name: String, args: List[Core], facts: Facts, found: Found) -> Found {
+  if name == "Std.Array.item_at" {
+    if has_element(args, facts) { found } else { Found(reads: found.reads + 1, ..found) }
+  } else if !String.starts_with(name, "$ir.") || is_safe(name, args, facts) {
+    found
+  } else {
+    Found(wrong: ["#{name} without a proof that it is safe", ..found.wrong], ..found)
+  }
+}
+
+fn is_safe(name: String, args: List[Core], facts: Facts) -> Bool {
+  args match {
+    [_]            -> name == "$ir.array_copy"
+    [_, Num(n)] -> name match {
+      "$ir.array_fill"           -> True
+      "$ir.div_unchecked"        -> n != 0 && n != -1
+      "$ir.rem_unchecked"        -> n != 0 && n != -1
+      "$ir.shl_in_range"         -> n >= 0 && n < 32
+      "$ir.shr_arith_in_range"   -> n >= 0 && n < 32
+      "$ir.shr_logical_in_range" -> n >= 0 && n < 32
+      "$ir.ushl_in_range"        -> n >= 0 && n < 32
+      "$ir.ushr_in_range"        -> n >= 0 && n < 32
+      _                          -> False
+    }
+    [_, NumU32(n)] -> n != 0 && (name == "$ir.udiv_unchecked" || name == "$ir.urem_unchecked")
+    [_, _]         -> name == "$ir.array_fill"
+    [Local(array), index, _] -> {
+      name == "$ir.array_put"
+        && List.any(facts.hidden, |n| n == array)
+        && has_element([Local(array), index], facts)
+    }
+    _              -> False
+  }
+}
+
+## True if the array has an element at the index.
+fn has_element(args: List[Core], facts: Facts) -> Bool {
+  args match {
+    [Local(array), index] -> is_low(index, facts)
+      && {
+        own = size_of(array)
+        is_size = |n| n == own || List.any(facts.sizes, |(a, m)| a == array && m == n)
+        (
+          List.any(facts.less, |(i, n)| i == index && is_size(n))
+            || (index match {
+              Num(i) -> List.any(facts.sizes, |(a, m)| {
+                a == array
+                  && (m match {
+                    Num(n) -> i < n
+                    _      -> False
+                  })
+              })
+              _ -> False
+            })
+        )
+      }
+    _ -> False
+  }
+}
+
+fn size_of(array: Int) -> Core {
+  Prim("Std.Array.size", [Local(array)])
+}
+
+fn is_low(e: Core, facts: Facts) -> Bool {
+  e match {
+    Num(n)   -> n >= 0
+    Local(i) -> List.any(facts.low, |n| n == i)
+    _        -> False
+  }
+}
+
+# ---- What holds in the parts ----
+
+## The parts of `e` with what holds in each, before `rest`.
+fn parts_with_facts(e: Core, facts: Facts, rest: List[(Core, Facts)]) -> List[(Core, Facts)] {
+  e match {
+    Let(id, value, body) -> {
+      [(value, facts), (body, after_let(id, value, still_hidden(facts, value))), ..rest]
+    }
+    Seq(first, after)      -> [(first, facts), (after, still_hidden(facts, first)), ..rest]
+    Branch(test, yes, no) -> {
+      after = still_hidden(facts, test)
+      [(test, facts), (yes, given(test, True, after)), (no, given(test, False, after)), ..rest]
+    }
+    Select(_, cases) -> List.fold(cases, from: rest, f: |work, c| {
+      after = c.guard match {
+        Some(g) -> given(g, True, still_hidden(facts, g))
+        None    -> facts
+      }
+      work = [(c.body, after), ..work]
+      c.guard match {
+        Some(g) -> [(g, facts), ..work]
+        None    -> work
+      }
+    })
+    Closure(_, _, body, _) -> [(body, Facts(hidden: [], ..facts)), ..rest]
+    Repeat(label, inits, body) -> {
+      hidden = List.filter(facts.hidden, |a| {
+        List.all(inits, |(_, x)| only_written(a, x)) && only_leaves(a, body)
+      })
+      low = List.filter_map(List.enumerate(inits), |(at, (id, start))| {
+        if is_low(start, facts) && goes_up(label, at, id, body) { Some(id) } else { None }
+      })
+      inside = Facts(hidden:, low: List.append(low, facts.low), ..facts)
+      List.fold(inits, from: [(body, inside), ..rest], f: |work, (_, x)| [(x, facts), ..work])
+    }
+    Rescue(body:, cases:, ..) -> {
+      after = still_hidden(facts, body)
+      List.fold(cases, from: [(body, facts), ..rest], f: |work, c| {
+        work = [(c.body, after), ..work]
+        c.guard match {
+          Some(g) -> [(g, after), ..work]
+          None    -> work
+        }
+      })
+    }
+    _ -> {
+      # The operands are evaluated one after the other.
+      facts = still_hidden(facts, e)
+      Core.fold_parts(e, from: rest, f: |work, x| [(x, facts), ..work])
+    }
+  }
+}
+
+fn after_let(id: Int, value: Core, facts: Facts) -> Facts {
+  value match {
+    Prim("Std.Array.size", [Local(array)]) -> {
+      Facts(sizes: [(array, Local(id)), ..facts.sizes], low: [id, ..facts.low], ..facts)
+    }
+    Prim("$ir.array_fill", [_, size]) -> {
+      Facts(sizes: [(id, size), ..facts.sizes], hidden: [id, ..facts.hidden], ..facts)
+    }
+    Prim("$ir.array_copy", [Local(array)]) -> {
+      same = List.filter_map(facts.sizes, |(a, n)| if a == array { Some((id, n)) } else { None })
+      sizes = [(id, size_of(array)), ..List.append(same, facts.sizes)]
+      Facts(sizes:, hidden: [id, ..facts.hidden], ..facts)
+    }
+    Compare(_, _, _, _) -> Facts(tests: [(id, value), ..facts.tests], ..facts)
+    Branch(_, _, _)     -> Facts(tests: [(id, value), ..facts.tests], ..facts)
+    _                   -> facts
+  }
+}
+
+## What holds as well where `test` is True (or False).
+fn given(test: Core, side: Bool, facts: Facts) -> Facts {
+  test match {
+    Compare(op, ty, a, b) where ty == INT -> (op, side) match {
+      ("<", True)   -> with_less(a, b, facts)
+      (">=", False) -> with_less(a, b, facts)
+      (">", True)   -> with_less(b, a, facts)
+      ("<=", False) -> with_less(b, a, facts)
+      ("<=", True)  -> with_most(a, b, facts)
+      (">", False)  -> with_most(a, b, facts)
+      (">=", True)  -> with_most(b, a, facts)
+      ("<", False)  -> with_most(b, a, facts)
+      _             -> facts
+    }
+    Branch(a, b, Num(0)) where side  -> given(b, True, given(a, True, facts))
+    Branch(a, Num(1), b) where !side -> given(b, False, given(a, False, facts))
+    Branch(a, Num(0), b) where side  -> given(b, True, given(a, False, facts))
+    Branch(a, b, Num(1)) where !side -> given(b, False, given(a, True, facts))
+    Prim("not", [a])                 -> given(a, !side, facts)
+    Local(id) -> List.find(facts.tests, |(n, _)| n == id) match {
+      Some((_, known)) -> given(known, side, facts)
+      None             -> facts
+    }
+    _                                -> facts
+  }
+}
+
+## `a < b` holds.
+fn with_less(a: Core, b: Core, facts: Facts) -> Facts {
+  low = (a, b) match {
+    (Num(n), Local(id)) where n >= -1 -> [id, ..facts.low]
+    _                                 -> facts.low
+  }
+  Facts(less: [(a, b), ..facts.less], low:, ..facts)
+}
+
+## `a <= b` holds.
+fn with_most(a: Core, b: Core, facts: Facts) -> Facts {
+  (a, b) match {
+    (Num(n), Local(id)) where n >= 0 -> Facts(low: [id, ..facts.low], ..facts)
+    _                                -> facts
+  }
+}
+
+## True if every turn of the loop goes on with the parameter `id`, the one with the number `at`, as
+## it is, or with one more where it is less than something. So it never gets below its first value.
+fn goes_up(label: Int, at: Int, id: Int, body: Core) -> Bool {
+  loop go(work: [(body, False)]) {
+    work match {
+      [] -> True
+      [(x, has_room), ..rest] -> x match {
+        Again(l, args) where l == label -> List.get(args, at) match {
+          Some(Local(n)) where n == id                                  -> go(rest)
+          Some(Prim("+", [Local(n), Num(1)])) where n == id && has_room -> go(rest)
+          _                                                             -> False
+        }
+        Branch(test, yes, no) -> {
+          below = |side| has_room || is_below(id, given(test, side, Facts([], [], [], [], [])))
+          go([(test, has_room), (yes, below(True)), (no, below(False)), ..rest])
+        }
+        _ -> go(Core.fold_parts(x, from: rest, f: |work, part| [(part, has_room), ..work]))
+      }
+    }
+  }
+}
+
+fn is_below(id: Int, facts: Facts) -> Bool {
+  List.any(facts.less, |(a, _)| a == Local(id))
+}
+
+# ---- Arrays that nothing else can have seen ----
+
+## The facts after `e` was evaluated.
+fn still_hidden(facts: Facts, e: Core) -> Facts {
+  if List.is_empty(facts.hidden) {
+    facts
+  } else {
+    Facts(hidden: List.filter(facts.hidden, |a| only_written(a, e)), ..facts)
+  }
+}
+
+## True if `e`, the body of a loop, only gives `array` away where it does not go on with a turn.
+fn only_leaves(array: Int, e: Core) -> Bool {
+  e match {
+    Local(_)            -> True
+    Let(_, value, body) -> only_written(array, value) && only_leaves(array, body)
+    Seq(first, after)   -> only_written(array, first) && only_leaves(array, after)
+    Branch(test, yes, no) -> {
+      only_written(array, test) && only_leaves(array, yes) && only_leaves(array, no)
+    }
+    Select(id, cases) -> id != array
+      && List.all(cases, |c| {
+        only_leaves(array, c.body)
+          && (c.guard match {
+            Some(g) -> only_written(array, g)
+            None    -> True
+          })
+      })
+    _                   -> only_written(array, e)
+  }
+}
+
+## True if nothing but the array itself gets to know it in `e`.
+fn only_written(array: Int, e: Core) -> Bool {
+  loop go(work: [e]) {
+    work match {
+      [] -> True
+      [x, ..rest] -> x match {
+        Local(n)               -> if n == array { False } else { go(rest) }
+        Select(n, _) where n == array -> False
+        # A function could still run after the array is out.
+        Closure(_, _, body, _) -> if Core.mentions(body, array) { False } else { go(rest) }
+        Prim("$ir.array_put", [Local(_), index, value]) -> go([index, value, ..rest])
+        Prim("Std.Array.size", [Local(_)]) -> go(rest)
+        Prim("Std.Array.item_at", [Local(_), index]) -> go([index, ..rest])
+        _                      -> go(Core.fold_parts(x, from: rest, f: |work, part| [part, ..work]))
+      }
+    }
+  }
+}
+
+# ---- Tests ----
+
+fn at_most(a: Core, b: Core) -> Core {
+  Compare("<=", INT, a, b)
+}
+
+fn less(a: Core, b: Core) -> Core {
+  Compare("<", INT, a, b)
+}
+
+fn both(a: Core, b: Core) -> Core {
+  Branch(a, b, Num(0))
+}
+
+## A read of the array 0.
+fn read(index: Core) -> Core {
+  Prim("Std.Array.item_at", [Local(0), index])
+}
+
+fn put(array: Int, index: Core) -> Core {
+  Prim("$ir.array_put", [Local(array), index, Num(7)])
+}
+
+fn is_proved(e: Core) -> Bool {
+  search(e) == Found(0, [])
+}
+
+fn is_wrong(e: Core) -> Bool {
+  !List.is_empty(search(e).wrong)
+}
+
+@test
+fn a_read_needs_both_ends_of_the_index() {
+  inside = both(at_most(Num(0), Local(1)), less(Local(1), size_of(0)))
+  assert is_proved(Branch(inside, read(Local(1)), Num(0)))
+  assert is_proved(Let(5, inside, Branch(Local(5), read(Local(1)), Num(0))))
+  assert is_proved(Branch(Prim("not", [inside]), Num(0), read(Local(1))))
+  outside = Branch(less(Local(1), Num(0)), Num(1), at_most(size_of(0), Local(1)))
+  assert is_proved(Branch(outside, Num(0), read(Local(1))))
+  assert search(Branch(less(Local(1), size_of(0)), read(Local(1)), Num(0))).reads == 1
+  assert search(Branch(at_most(Num(0), Local(1)), read(Local(1)), Num(0))).reads == 1
+  assert search(Branch(inside, Num(0), read(Local(1)))).reads == 1
+  assert search(Branch(inside, read(Local(2)), Num(0))).reads == 1
+  # The size of another array says nothing.
+  other = both(at_most(Num(0), Local(1)), less(Local(1), size_of(2)))
+  assert search(Branch(other, read(Local(1)), Num(0))).reads == 1
+}
+
+@test
+fn a_loop_that_counts_up_from_zero_stays_at_zero_or_above() {
+  counted = |start, next| {
+    turn = Seq(read(Local(4)), Again(3, [next]))
+    Let(2, size_of(0), Repeat(3, [(4, start)], Branch(less(Local(4), Local(2)), turn, Num(0))))
+  }
+  up = |n| Prim("+", [Local(4), Num(n)])
+  assert is_proved(counted(Num(0), up(1)))
+  assert search(counted(Num(-1), up(1))).reads == 1
+  assert search(counted(Num(0), up(-1))).reads == 1
+  # Two at a time can go past the largest number.
+  assert search(counted(Num(0), up(2))).reads == 1
+}
+
+@test
+fn an_array_is_only_written_into_as_long_as_nobody_else_has_it() {
+  with_copy = |body| Let(5, Prim("$ir.array_copy", [Local(0)]), body)
+  index = Local(1)
+  inside = both(at_most(Num(0), index), less(index, size_of(0)))
+  within = |body| Branch(inside, with_copy(body), Num(0))
+  give = |e| CallFn("Main.give", [], [e], False)
+  assert is_proved(within(Seq(put(5, index), Local(5))))
+  assert is_proved(within(Seq(put(5, index), Seq(put(5, index), give(Local(5))))))
+  assert is_wrong(within(Seq(give(Local(5)), Seq(put(5, index), Local(5)))))
+  assert is_wrong(within(Let(6, Closure(7, [8], Local(5), False), Seq(put(5, index), Local(6)))))
+  assert is_wrong(Branch(inside, put(0, index), Num(0)))
+  assert is_wrong(with_copy(Seq(put(5, index), Local(5))))
+}
+
+@test
+fn an_operation_without_a_check_needs_a_number_that_needs_none() {
+  assert is_proved(Prim("$ir.div_unchecked", [Local(0), Num(3)]))
+  assert is_wrong(Prim("$ir.div_unchecked", [Local(0), Num(0)]))
+  assert is_wrong(Prim("$ir.rem_unchecked", [Local(0), Num(-1)]))
+  assert is_wrong(Prim("$ir.div_unchecked", [Local(0), Local(1)]))
+  assert is_proved(Prim("$ir.shl_in_range", [Local(0), Num(31)]))
+  assert is_wrong(Prim("$ir.shl_in_range", [Local(0), Num(32)]))
+  assert is_wrong(Prim("$ir.udiv_unchecked", [Local(0), NumU32(0)]))
+  assert is_wrong(Prim("$ir.something_else", [Local(0), Num(1)]))
+}

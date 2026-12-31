@@ -1,0 +1,393 @@
+# Model predictive path integral control of the quadruped as one rigid body (Williams et al., "Model
+# Predictive Path Integral Control: From Theory to Parallel Computation", 2017).
+#
+# - The forces of the feet that stand are sampled, clipped to the pyramid of friction, and put on
+#   the body for 12 steps of 30 ms. The cost of each rollout is the distance from the path that is
+#   wanted.
+# - The forces of the next plan are the average of the samples, each with the weight
+#   exp(-(S - min S) / lambda). After one step the plan is moved along by one step (warm start).
+# - The controller is run on the body with all its terms, without noise in the state.
+
+import Body
+import Body.{Command, GRAVITY, State, Trunk}
+import Common.Flat
+import Common.Rng
+import ConvexMpc
+import ConvexMpc.{RULES, Rules}
+import Gait
+import Gait.{Gait}
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Math.{PI}
+import Spatial
+import Std.Array
+import Std.Array.{Array}
+
+pub const HORIZON = 12
+pub const DT = 0.03
+pub const FRICTION = 0.5
+pub const MOST = 150.0
+pub const NOISE = 6.0
+pub const LAMBDA = 30.0
+pub const WIDTH = 12
+
+fn clamp(x: Float, low: Float, high: Float) -> Float {
+  Float.max(low, Float.min(high, x))
+}
+
+## `force` cut down to the pyramid of friction and the largest normal force.
+pub fn clipped(force: Vec3[Float], friction: Float, most: Float) -> Vec3[Float] {
+  z = clamp(force.z, 0.0, most)
+  wide = friction * z
+  Vec3(clamp(force.x, -wide, wide), clamp(force.y, -wide, wide), z)
+}
+
+# The cost of a state at `time` against the path that the command wants.
+pub fn shortfall(c: Command, time: Float, s: State) -> Float {
+  goal = Body.target(c, time)
+  place = s.place
+  (dx, dy, dz) = (
+    place.x - Flat.at(goal, 3),
+    place.y - Flat.at(goal, 4),
+    place.z - Flat.at(goal, 5),
+  )
+  speed = s.speed
+  (vx, vy, vz) = (
+    speed.x - Flat.at(goal, 9),
+    speed.y - Flat.at(goal, 10),
+    speed.z - Flat.at(goal, 11),
+  )
+  angles = Body.angles(s.turn)
+  (roll, pitch) = (angles.x - Flat.at(goal, 0), angles.y - Flat.at(goal, 1))
+  yaw = ConvexMpc.unwound(angles.z, Flat.at(goal, 2))
+  turn = yaw - Flat.at(goal, 2)
+  spin = s.spin
+  # Height and speed are held most, then the place on the path, then the turn.
+  1000.0 * dz * dz
+    + 5.0 * (dx * dx + dy * dy)
+    + 60.0 * (vx * vx + vy * vy)
+    + 20.0 * vz * vz
+    + 100.0 * (roll * roll + pitch * pitch)
+    + 20.0 * turn * turn
+    + 2.0 * (spin.x * spin.x + spin.y * spin.y + spin.z * spin.z)
+}
+
+# The places of the feet for each step of a plan from the walk `w`. A foot that stands stays where
+# it is; a foot that lands is put at the foothold of the command at that step.
+pub fn foot_plan(
+  t: Trunk,
+  r: Rules,
+  g: Gait,
+  c: Command,
+  w: ConvexMpc.Walk,
+  horizon: Int,
+) -> Array[Float] {
+  time = r.dt * Float.from_int(g.down)
+  # The feet go along with where the robot is now, as far from the path as it is.
+  start = Body.target(c, r.dt * Float.from_int(w.step))
+  off = w.state.place.sub(Spatial.vec3(start, 3))
+  loop go(k: 0, plan: Array.repeat(0.0, WIDTH * horizon)) {
+    if k == horizon {
+      plan
+    } else {
+      step = w.step + k
+      goal = Body.target(c, r.dt * Float.from_int(step))
+      place = Spatial.vec3(goal, 3).add(off)
+      plan = loop leg_go(leg: 0, plan: plan) {
+        if leg == 4 {
+          plan
+        } else if !Gait.stands(g, leg, step) {
+          leg_go(leg + 1, plan)
+        } else {
+          foot = if k == 0 {
+            Spatial.vec3(w.feet, 3 * leg)
+          } else if Gait.stands(g, leg, step - 1) {
+            Spatial.vec3(plan, WIDTH * (k - 1) + 3 * leg)
+          } else {
+            speed = Spatial.vec3(goal, 9)
+            Gait.foothold(Body.under(t, place, Flat.at(goal, 2), leg), speed, speed, time)
+          }
+          leg_go(leg + 1, Spatial.put3(plan, WIDTH * k + 3 * leg, foot))
+        }
+      }
+      go(k + 1, plan)
+    }
+  }
+}
+
+# One step of the body with the 12 numbers of the forces at step `step` of the gait.
+fn pushed_once(
+  t: Trunk,
+  s: State,
+  feet: Array[Float],
+  g: Gait,
+  step: Int,
+  controls: Array[Float],
+  dt: Float,
+) -> State {
+  forces = Flat.tabulate(WIDTH, |j| {
+    if Gait.stands(g, j / 3, step) { Flat.at(controls, j) } else { 0.0 }
+  })
+  (force, torque) = Body.wrench(s.place, feet, forces)
+  Body.pushed(t, s, force, torque, dt)
+}
+
+# The state after `horizon` steps with the controls `u` and the foot places `plan`.
+pub fn simulate(
+  t: Trunk,
+  s: State,
+  plan: Array[Float],
+  g: Gait,
+  step0: Int,
+  u: Array[Float],
+  horizon: Int,
+  dt: Float,
+) -> State {
+  loop go(k: 0, s: s) {
+    if k == horizon {
+      s
+    } else {
+      feet = Array.slice(plan, WIDTH * k, WIDTH * (k + 1))
+      controls = Array.slice(u, WIDTH * k, WIDTH * (k + 1))
+      go(k + 1, pushed_once(t, s, feet, g, step0 + k, controls, dt))
+    }
+  }
+}
+
+# The cost of a plan and the state at its end.
+pub fn scored(
+  t: Trunk,
+  s: State,
+  plan: Array[Float],
+  g: Gait,
+  c: Command,
+  step0: Int,
+  u: Array[Float],
+  horizon: Int,
+  dt: Float,
+) -> (State, Float) {
+  loop go(k: 0, s: s, sum: 0.0) {
+    if k == horizon {
+      (s, sum)
+    } else {
+      feet = Array.slice(plan, WIDTH * k, WIDTH * (k + 1))
+      controls = Array.slice(u, WIDTH * k, WIDTH * (k + 1))
+      s = pushed_once(t, s, feet, g, step0 + k, controls, dt)
+      time = dt * Float.from_int(step0 + k + 1)
+      # The last step counts twice.
+      grow = if k + 1 == horizon { 2.0 } else { 1.0 }
+      go(k + 1, s, sum + grow * shortfall(c, time, s))
+    }
+  }
+}
+
+# The plan of standing still: each standing foot carries its part of the weight.
+pub fn hovering(t: Trunk, g: Gait, step0: Int, horizon: Int) -> Array[Float] {
+  Flat.tabulate(WIDTH * horizon, |i| {
+    k = i / WIDTH
+    leg = i % WIDTH / 3
+    part = i % 3
+    up = Gait.stands(g, leg, step0 + k)
+    if up && part == 2 { t.mass * GRAVITY / 2.0 } else { 0.0 }
+  })
+}
+
+# The samples with their noise put on the standing feet, cut to the pyramid. Every foot draws three
+# numbers in the same order, whether it stands or not.
+pub fn noisy(
+  g: Gait,
+  step0: Int,
+  plan: Array[Float],
+  horizon: Int,
+  seed: Int,
+  size: Float,
+) -> Array[Float] {
+  # Each foot keeps the same small push during the twelve steps.
+  loop go(leg: 0, s: seed, out: Array.repeat(0.0, WIDTH * horizon)) {
+    if leg == 4 {
+      out
+    } else {
+      x = Rng.normal(s)
+      s = Rng.step(Rng.step(s))
+      y = Rng.normal(s)
+      s = Rng.step(Rng.step(s))
+      z = Rng.normal(s)
+      s = Rng.step(Rng.step(s))
+      out = loop steps(k: 0, out: out) {
+        if k == horizon {
+          out
+        } else {
+          at = WIDTH * k + 3 * leg
+          out = if Gait.stands(g, leg, step0 + k) {
+            base = Vec3(Flat.at(plan, at), Flat.at(plan, at + 1), Flat.at(plan, at + 2))
+            f = clipped(
+              Vec3(base.x + size * x, base.y + size * y, base.z + size * z),
+              FRICTION,
+              MOST,
+            )
+            Array.set(Array.set(Array.set(out, at, f.x), at + 1, f.y), at + 2, f.z)
+          } else {
+            out
+          }
+          steps(k + 1, out)
+        }
+      }
+      go(leg + 1, s, out)
+    }
+  }
+}
+
+# A plan from the samples together with the mean cost of the samples.
+pub fn weighted(
+  t: Trunk,
+  s: State,
+  feet: Array[Float],
+  nominal: Array[Float],
+  g: Gait,
+  c: Command,
+  step0: Int,
+  horizon: Int,
+  dt: Float,
+  n: Int,
+  lambda: Float,
+  base: Int,
+) -> (Array[Float], Float) {
+  costs = loop go(m: 0, seen: Array.repeat(0.0, n)) {
+    if m == n {
+      seen
+    } else {
+      seed = Rng.seed(base + m * 7919 + step0 * 104729)
+      u = noisy(g, step0, nominal, horizon, seed, NOISE)
+      (_, cost) = scored(t, s, feet, g, c, step0, u, horizon, dt)
+      go(m + 1, Array.set(seen, m, cost))
+    }
+  }
+  least = loop go(m: 0, low: Flat.at(costs, 0)) {
+    if m == n {
+      low
+    } else {
+      go(m + 1, Float.min(low, Flat.at(costs, m)))
+    }
+  }
+  total = loop go(m: 0, out: Array.repeat(0.0, WIDTH * horizon), sum: 0.0, mean: 0.0) {
+    if m == n {
+      (out, sum, mean)
+    } else {
+      seed = Rng.seed(base + m * 7919 + step0 * 104729)
+      u = noisy(g, step0, nominal, horizon, seed, NOISE)
+      w = Math.exp(-(Flat.at(costs, m) - least) / lambda)
+      out = loop put(j: 0, out: out) {
+        if j == WIDTH * horizon {
+          out
+        } else {
+          put(j + 1, Array.set(out, j, Flat.at(out, j) + w * Flat.at(u, j)))
+        }
+      }
+      go(m + 1, out, sum + w, mean + w * Flat.at(costs, m))
+    }
+  }
+  (out, sum, mean) = total
+  (out.map(|x| x / sum), mean / sum)
+}
+
+# What the run of the controller was like.
+pub type Report(height: Float, speed: Float, heading: Float, cost: Float, away: Float, seed: Int)
+
+# The forces of the next plan, moved one step along and filled where a foot begins to stand.
+pub fn warmed(t: Trunk, g: Gait, step0: Int, plan: Array[Float], horizon: Int) -> Array[Float] {
+  shifted = Flat.tabulate(WIDTH * horizon, |i| {
+    k = i / WIDTH
+    next = if k + 1 < horizon { k + 1 } else { k }
+    leg = i % WIDTH / 3
+    if Gait.stands(g, leg, step0 + k) { Flat.at(plan, WIDTH * next + i % WIDTH) } else { 0.0 }
+  })
+  Flat.tabulate(WIDTH * horizon, |i| {
+    k = i / WIDTH
+    leg = i % WIDTH / 3
+    part = i % 3
+    if part == 2 && Gait.stands(g, leg, step0 + k) && Flat.at(shifted, i) < 1.0 {
+      t.mass * GRAVITY / 2.0
+    } else {
+      Flat.at(shifted, i)
+    }
+  })
+}
+
+# `steps` steps of the controller. It starts with the plan of standing still.
+pub fn control(
+  t: Trunk,
+  c: Command,
+  g: Gait,
+  w: ConvexMpc.Walk,
+  steps: Int,
+  n: Int,
+  lambda: Float,
+  base: Int,
+) -> (ConvexMpc.Walk, Report) {
+  start = hovering(t, g, w.step, HORIZON)
+  loop go(i: 0, w: w, plan: start, height: 0.0, speed: 0.0, heading: 0.0, cost: 0.0, away: 0.0) {
+    if i == steps {
+      (w, Report(height:, speed:, heading:, cost:, away:, seed: base))
+    } else {
+      w = ConvexMpc.landed(t, RULES, g, c, w)
+      feet = foot_plan(t, RULES, g, c, w, HORIZON)
+      (found, mean) = weighted(
+        t,
+        w.state,
+        feet,
+        plan,
+        g,
+        c,
+        w.step,
+        HORIZON,
+        DT,
+        n,
+        lambda,
+        base + i,
+      )
+      forces = Array.slice(found, 0, WIDTH)
+      (force, torque) = Body.wrench(w.state.place, w.feet, forces)
+      state = Body.pushed(t, w.state, force, torque, DT)
+      goal = Body.target(c, DT * Float.from_int(w.step + 1))
+      angles = Body.angles(state.turn)
+      far = Float.abs(state.place.z - c.height)
+      drift = Vec3(state.speed.x - Flat.at(goal, 9), state.speed.y - Flat.at(goal, 10), 0.0).norm()
+      turn = Float.abs(angles.x)
+        + Float.abs(angles.y)
+        + Float.abs(ConvexMpc.unwound(angles.z, Flat.at(goal, 2)) - Flat.at(goal, 2))
+      next = ConvexMpc.Walk(state:, feet: w.feet, step: w.step + 1)
+      # The first 4 steps are the start from rest; the errors are kept after them.
+      count = i >= 4
+      go(
+        i + 1,
+        next,
+        warmed(t, g, w.step + 1, found, HORIZON),
+        if count { Float.max(height, far) } else { height },
+        if count { Float.max(speed, drift) } else { speed },
+        if count { Float.max(heading, turn) } else { heading },
+        cost + mean,
+        state.place.sub(Spatial.vec3(goal, 3)).norm(),
+      )
+    }
+  }
+}
+
+## The quadruped trots forward for 1 s with `n` rollouts at each step, and with half of them too.
+pub fn mppi(n: Int) -> List[String] {
+  t = Body.quadruped()
+  c = Command(speed: 0.3, turning: 0.0, height: 0.29)
+  w = ConvexMpc.at_rest(t, c.height)
+  steps = 34
+  (_, small) = control(t, c, Gait.trot(), w, steps, Int.max(1, n / 2), LAMBDA, 31)
+  (_, report) = control(t, c, Gait.trot(), w, steps, n, LAMBDA, 31)
+  near = report.height < 0.03 && report.speed < 0.2
+  better = report.cost / Float.from_int(steps) <= small.cost / Float.from_int(steps)
+  [
+    "right: #{near && better}",
+    "height: #{report.height}",
+    "speed: #{report.speed}",
+    "heading: #{report.heading}",
+    "cost: #{report.cost} of #{small.cost}",
+    "away: #{report.away}",
+  ]
+}

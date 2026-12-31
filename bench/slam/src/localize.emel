@@ -1,0 +1,289 @@
+# Monte Carlo localization with an adaptive number of particles: the odometry motion model
+# (Thrun, Probabilistic Robotics, table 5.6), the likelihood field measurement model (table 6.3),
+# low-variance resampling (table 4.4) and the KLD bound on the number of particles (Fox 2003).
+#
+# Particles are kept in one flat array, `(x, y, theta)` for each. The measurement is a fan of ranges
+# at the bearing offsets `offsets`, in the frame of the robot. Each particle is weighted by the
+# product of the likelihood field at the endpoints of those ranges; the logarithm is summed so that
+# many beams do not underflow. Resampling draws particles until the KLD bound for the number of
+# occupied bins is met, and never more than `cfg.max_particles`.
+#
+# The noise of each particle comes from a stream of its own, seeded by the step's state and the
+# particle's index, so the particles can be moved and weighted without an array written in place.
+# The resampling is the systematic low-variance draw of table 4.4, stopped early at the KLD count.
+# Simplified: the likelihood field is not smoothed further, and the KLD bins are counted by a small
+# linear list, which is enough for a few hundred occupied bins.
+
+import Common.Flat
+import Common.Rng
+import GridMap
+import GridMap.{Field}
+import Linalg.Vec3.{Vec3}
+import Math
+import Math.{PI}
+import Std.Array.{Array}
+
+pub type Config(
+  alpha1: Float,
+  alpha2: Float,
+  alpha3: Float,
+  alpha4: Float,
+  min_particles: Int,
+  max_particles: Int,
+  kld_e: Float,
+  kld_z: Float,
+  bin_xy: Float,
+  bin_theta: Float,
+)
+  derive Eq, Show
+
+## The heading in minus pi to pi.
+pub fn wrap(a: Float) -> Float {
+  Math.atan2(Math.sin(a), Math.cos(a))
+}
+
+## The number of particles for `k` occupied bins: the KLD bound of Fox (2003).
+pub fn kld_count(k: Int, e: Float, z: Float) -> Int {
+  if k <= 1 {
+    1
+  } else {
+    kk = Float.from_int(k - 1)
+    root = Math.sqrt(2.0 / (9.0 * kk))
+    scale = 1.0 - 2.0 / (9.0 * kk) + root * z
+    n = kk / (2.0 * e) * scale * scale * scale
+    Float.truncate(n) + 1
+  }
+}
+
+# The state of particle `i` in the step with state `state`.
+fn stream(state: Int, i: Int) -> Int {
+  Rng.step(Rng.seed(Int.bit_xor(state, i * 73856093)))
+}
+
+## `count` particles spread over the free space `free` (pairs of x, y) and all headings. Uniform
+## over the free cells and over the circle of headings.
+pub fn scattered(free: Array[Float], count: Int, state: Int) -> (Array[Float], Int) {
+  cells = Array.size(free) / 2
+  list = List.range(0, count).flat_map(|i| {
+    s = stream(state, i)
+    c = Rng.below(s, cells)
+    th = -PI + 2.0 * PI * Rng.unit(Rng.step(s))
+    [Flat.at(free, 2 * c), Flat.at(free, 2 * c + 1), th]
+  })
+  (Array.from_list(list), Rng.step(state))
+}
+
+## The odometry motion model of table 5.6. `odom0` and `odom1` are the odometry poses before and
+## after the motion, `(x, y, theta)`.
+pub fn motion(
+  particles: Array[Float],
+  count: Int,
+  odom0: Vec3[Float],
+  odom1: Vec3[Float],
+  cfg: Config,
+  state: Int,
+) -> (Array[Float], Int) {
+  (dx, dy) = (odom1.x - odom0.x, odom1.y - odom0.y)
+  c0 = Math.cos(odom0.z)
+  s0 = Math.sin(odom0.z)
+  forward = c0 * dx + s0 * dy
+  left = -s0 * dx + c0 * dy
+  turn = wrap(odom1.z - odom0.z)
+  delta_rot1 = Math.atan2(left, forward)
+  delta_trans = Math.sqrt(forward * forward + left * left)
+  delta_rot2 = wrap(turn - delta_rot1)
+  v1 = cfg.alpha1 * delta_rot1 * delta_rot1 + cfg.alpha2 * delta_trans * delta_trans
+  v2 = cfg.alpha3 * delta_trans * delta_trans
+    + cfg.alpha4 * (delta_rot1 * delta_rot1 + delta_rot2 * delta_rot2)
+  v3 = cfg.alpha1 * delta_rot2 * delta_rot2 + cfg.alpha2 * delta_trans * delta_trans
+  list = List.range(0, count).flat_map(|i| {
+    s = stream(state, i)
+    (n1, s1) = gaussian(s, v1)
+    (n2, s2) = gaussian(s1, v2)
+    (n3, _) = gaussian(s2, v3)
+    r1 = delta_rot1 - n1
+    tr = delta_trans - n2
+    r2 = delta_rot2 - n3
+    (x, y, th) = (
+      Flat.at(particles, 3 * i),
+      Flat.at(particles, 3 * i + 1),
+      Flat.at(particles, 3 * i + 2),
+    )
+    th1 = th + r1
+    [x + tr * Math.cos(th1), y + tr * Math.sin(th1), wrap(th1 + r2)]
+  })
+  (Array.from_list(list), Rng.step(state))
+}
+
+# One normal draw with variance `v`, or no noise when `v` is zero.
+fn gaussian(state: Int, v: Float) -> (Float, Int) {
+  if v <= 0.0 {
+    (0.0, state)
+  } else {
+    (Math.sqrt(v) * Rng.normal(state), Rng.step(Rng.step(state)))
+  }
+}
+
+## The normalized weights of the particles under the likelihood field, from the logarithms of the
+## beam endpoint probabilities.
+pub fn weights(
+  particles: Array[Float],
+  count: Int,
+  ranges: Array[Float],
+  offsets: Array[Float],
+  field: Field,
+) -> Array[Float] {
+  beams = Array.size(ranges)
+  logs = Flat.tabulate(count, |i| {
+    (x, y, th) = (
+      Flat.at(particles, 3 * i),
+      Flat.at(particles, 3 * i + 1),
+      Flat.at(particles, 3 * i + 2),
+    )
+    loop beam(b: 0, sum: 0.0) {
+      if b == beams {
+        sum
+      } else {
+        r = Flat.at(ranges, b)
+        ang = th + Flat.at(offsets, b)
+        p = GridMap.probability(field, x + r * Math.cos(ang), y + r * Math.sin(ang))
+        beam(b + 1, sum + Math.log(Float.max(p, 1.0e-300)))
+      }
+    }
+  })
+  best = loop go(i: 1, best: Flat.at(logs, 0)) {
+    if i == count {
+      best
+    } else {
+      go(i + 1, Float.max(best, Flat.at(logs, i)))
+    }
+  }
+  raw = Flat.tabulate(count, |i| Math.exp(Flat.at(logs, i) - best))
+  sum = loop go(i: 0, s: 0.0) {
+    if i == count { s } else { go(i + 1, s + Flat.at(raw, i)) }
+  }
+  if sum <= 0.0 {
+    Array.repeat(1.0 / Float.from_int(Int.max(1, count)), count)
+  } else {
+    Array.map(raw, |w| w / sum)
+  }
+}
+
+## The weighted mean pose: the mean x and y, and the heading by the circular mean.
+pub fn estimate(particles: Array[Float], weights: Array[Float], count: Int) -> Vec3[Float] {
+  loop go(i: 0, x: 0.0, y: 0.0, c: 0.0, s: 0.0) {
+    if i == count {
+      Vec3(x: x, y: y, z: Math.atan2(s, c))
+    } else {
+      w = Flat.at(weights, i)
+      th = Flat.at(particles, 3 * i + 2)
+      go(
+        i + 1,
+        x + w * Flat.at(particles, 3 * i),
+        y + w * Flat.at(particles, 3 * i + 1),
+        c + w * Math.cos(th),
+        s + w * Math.sin(th),
+      )
+    }
+  }
+}
+
+# The KLD bin of a particle, an exact code of its cell in the (x, y, theta) binning.
+fn bin_of(pose_x: Float, pose_y: Float, theta: Float, cfg: Config) -> Int {
+  bx = Float.floor((pose_x + 100.0) / cfg.bin_xy)
+  by = Float.floor((pose_y + 100.0) / cfg.bin_xy)
+  bt = Float.floor((wrap(theta) + PI) / cfg.bin_theta)
+  (bx * 400 + by) * 400 + bt
+}
+
+# Draws `target` particles by systematic low-variance resampling (table 4.4), counts the occupied
+# KLD bins, and asks for more if the bound says so. Each round covers the whole cumulative mass, so
+# stopping after a round does not bias the draw.
+fn resample_round(
+  particles: Array[Float],
+  cumulative: Array[Float],
+  count: Int,
+  cfg: Config,
+  offset: Float,
+  target: Int,
+) -> (Array[Float], Int) {
+  loop draw(j: 0, i: 0, acc: [], seen: [], bins: 0) {
+    u = (offset + Float.from_int(j)) / Float.from_int(target)
+    i1 = loop advance(k: i) {
+      if k + 1 < count && Flat.at(cumulative, k) < u { advance(k + 1) } else { k }
+    }
+    (x, y, th) = (
+      Flat.at(particles, 3 * i1),
+      Flat.at(particles, 3 * i1 + 1),
+      Flat.at(particles, 3 * i1 + 2),
+    )
+    key = bin_of(x, y, th, cfg)
+    has = List.any(seen, |s| s == key)
+    seen1 = if has { seen } else { [key, ..seen] }
+    bins1 = if has { bins } else { bins + 1 }
+    acc1 = [th, y, x, ..acc]
+    if j + 1 == target {
+      (Array.from_list(List.reverse(acc1)), bins1)
+    } else {
+      draw(j + 1, i1, acc1, seen1, bins1)
+    }
+  }
+}
+
+## Low-variance resampling (table 4.4) with an adaptive number of particles (Fox 2003). `weights`
+## are normalized. Each round draws a systematic sample; if the KLD bound for the occupied bins is
+## larger than the number drawn, a larger sample is drawn from the same cumulative distribution.
+## The returned count lies between the configured limits.
+pub fn resample(
+  particles: Array[Float],
+  weights: Array[Float],
+  count: Int,
+  cfg: Config,
+  state: Int,
+) -> (Array[Float], Int, Int) {
+  sums = List.range(0, count).fold(([], 0.0), |(acc, sum), i| {
+    s1 = sum + Flat.at(weights, i)
+    ([s1, ..acc], s1)
+  })
+  cumulative = Array.from_list(
+    List.reverse(
+      sums match {
+        (a, _) -> a
+      },
+    ),
+  )
+  s0 = Rng.step(state)
+  offset = Rng.unit(s0)
+  loop adapt(target: cfg.min_particles, tries: 0) {
+    (drawn, bins) = resample_round(particles, cumulative, count, cfg, offset, target)
+    need = Int.min(
+      cfg.max_particles,
+      Int.max(cfg.min_particles, kld_count(bins, cfg.kld_e, cfg.kld_z)),
+    )
+    if need <= target || tries >= 8 {
+      (drawn, target, s0)
+    } else {
+      adapt(need, tries + 1)
+    }
+  }
+}
+
+## One step of the filter: move the particles, weight them, estimate the pose from the weighted
+## cloud, and resample. Returns the new particles, their count, the estimate and the RNG state.
+pub fn step(
+  particles: Array[Float],
+  count: Int,
+  odom0: Vec3[Float],
+  odom1: Vec3[Float],
+  ranges: Array[Float],
+  offsets: Array[Float],
+  field: Field,
+  cfg: Config,
+  state: Int,
+) -> (Array[Float], Int, Vec3[Float], Int) {
+  (moved, s1) = motion(particles, count, odom0, odom1, cfg, state)
+  w = weights(moved, count, ranges, offsets, field)
+  pose = estimate(moved, w, count)
+  (fresh, n, s2) = resample(moved, w, count, cfg, s1)
+  (fresh, n, pose, s2)
+}

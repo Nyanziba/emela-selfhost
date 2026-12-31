@@ -1,0 +1,672 @@
+# One transformer block (Vaswani et al., 2017) over a short row of tokens: token and position
+# embeddings, layer norm (Ba, Kiros and Hinton, 2016), two-head self attention, layer norm, relu
+# feed-forward, layer norm and a dense output, with the backward pass of every part.
+
+import Common.Flat
+import Common.Rng
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Vectors
+
+const EPS: Float = 1.0e-5
+
+## Vocabulary, row length, width, heads and feed-forward width of the block.
+pub type Attn(v: Int, t: Int, d: Int, heads: Int, f: Int)
+
+## Where every parameter starts in the flat array.
+pub type Layout(
+  e: Int,
+  p: Int,
+  g1: Int,
+  b1: Int,
+  wq: Int,
+  wk: Int,
+  wv: Int,
+  wo: Int,
+  g2: Int,
+  b2: Int,
+  w1: Int,
+  fb1: Int,
+  w2: Int,
+  fb2: Int,
+  g3: Int,
+  b3: Int,
+  wout: Int,
+  bout: Int,
+  total: Int,
+)
+
+pub fn layout(c: Attn) -> Layout {
+  d = c.d
+  e = 0
+  p = e + c.v * d
+  g1 = p + c.t * d
+  b1 = g1 + d
+  wq = b1 + d
+  wk = wq + d * d
+  wv = wk + d * d
+  wo = wv + d * d
+  g2 = wo + d * d
+  b2 = g2 + d
+  w1 = b2 + d
+  fb1 = w1 + c.f * d
+  w2 = fb1 + c.f
+  fb2 = w2 + d * c.f
+  g3 = fb2 + d
+  b3 = g3 + d
+  wout = b3 + d
+  bout = wout + c.v * d
+  total = bout + c.v
+  Layout(
+    e:,
+    p:,
+    g1:,
+    b1:,
+    wq:,
+    wk:,
+    wv:,
+    wo:,
+    g2:,
+    b2:,
+    w1:,
+    fb1:,
+    w2:,
+    fb2:,
+    g3:,
+    b3:,
+    wout:,
+    bout:,
+    total:,
+  )
+}
+
+pub fn linear_seq(
+  p: Array[Float],
+  woff: Int,
+  rows: Int,
+  cols: Int,
+  steps: Int,
+  input: Array[Float],
+) -> Array[Float] {
+  Flat.tabulate(steps * rows, |q| {
+    t = q / rows
+    r = q % rows
+    loop go(j: 0, acc: 0.0) {
+      if j == cols {
+        acc
+      } else {
+        go(j + 1, acc + Flat.at(p, woff + r * cols + j) * Flat.at(input, t * cols + j))
+      }
+    }
+  })
+}
+
+fn linear_seq_back(
+  p: Array[Float],
+  woff: Int,
+  rows: Int,
+  cols: Int,
+  steps: Int,
+  dout: Array[Float],
+) -> Array[Float] {
+  Flat.tabulate(steps * cols, |q| {
+    t = q / cols
+    j = q % cols
+    loop go(r: 0, acc: 0.0) {
+      if r == rows {
+        acc
+      } else {
+        go(r + 1, acc + Flat.at(p, woff + r * cols + j) * Flat.at(dout, t * rows + r))
+      }
+    }
+  })
+}
+
+fn add_array(g: Array[Float], off: Int, a: Array[Float]) -> Array[Float] {
+  Vectors.add_scaled_at(g, off, 1.0, a, 0, Array.size(a))
+}
+
+fn add_weight_grad(
+  g: Array[Float],
+  off: Int,
+  rows: Int,
+  cols: Int,
+  steps: Int,
+  dout: Array[Float],
+  input: Array[Float],
+) -> Array[Float] {
+  loop go(p: 0, g: g) {
+    if p == rows * cols {
+      g
+    } else {
+      r = p / cols
+      j = p % cols
+      s = loop go(t: 0, acc: 0.0) {
+        if t == steps {
+          acc
+        } else {
+          go(t + 1, acc + Flat.at(dout, t * rows + r) * Flat.at(input, t * cols + j))
+        }
+      }
+      go(p + 1, Array.set(g, off + p, Flat.at(g, off + p) + s))
+    }
+  }
+}
+
+fn add_bias_grad(
+  g: Array[Float],
+  off: Int,
+  dim: Int,
+  steps: Int,
+  dout: Array[Float],
+) -> Array[Float] {
+  loop go(d: 0, g: g) {
+    if d == dim {
+      g
+    } else {
+      s = loop go(t: 0, acc: 0.0) {
+        if t == steps { acc } else { go(t + 1, acc + Flat.at(dout, t * dim + d)) }
+      }
+      go(d + 1, Array.set(g, off + d, Flat.at(g, off + d) + s))
+    }
+  }
+}
+
+pub fn ln_forward(
+  x: Array[Float],
+  gamma: Array[Float],
+  beta: Array[Float],
+  steps: Int,
+  dim: Int,
+) -> (Array[Float], Array[Float], Array[Float]) {
+  mean = Flat.tabulate(steps, |t| {
+    loop go(j: 0, acc: 0.0) {
+      if j == dim { acc / Float.from_int(dim) } else { go(j + 1, acc + Flat.at(x, t * dim + j)) }
+    }
+  })
+  variance = Flat.tabulate(steps, |t| {
+    m = Flat.at(mean, t)
+    loop go(j: 0, acc: 0.0) {
+      if j == dim {
+        acc / Float.from_int(dim)
+      } else {
+        v = Flat.at(x, t * dim + j) - m
+        go(j + 1, acc + v * v)
+      }
+    }
+  })
+  inv = Flat.tabulate(steps, |t| 1.0 / Math.sqrt(Flat.at(variance, t) + EPS))
+  y = Flat.tabulate(steps * dim, |q| {
+    t = q / dim
+    j = q % dim
+    z = (Flat.at(x, q) - Flat.at(mean, t)) * Flat.at(inv, t)
+    z * Flat.at(gamma, j) + Flat.at(beta, j)
+  })
+  (y, mean, inv)
+}
+
+fn ln_backward(
+  dy: Array[Float],
+  x: Array[Float],
+  gamma: Array[Float],
+  beta: Array[Float],
+  mean: Array[Float],
+  inv: Array[Float],
+  steps: Int,
+  dim: Int,
+) -> (Array[Float], Array[Float], Array[Float]) {
+  z = Flat.tabulate(steps * dim, |q| {
+    t = q / dim
+    (Flat.at(x, q) - Flat.at(mean, t)) * Flat.at(inv, t)
+  })
+  dgamma = Flat.tabulate(dim, |j| {
+    loop go(t: 0, acc: 0.0) {
+      if t == steps {
+        acc
+      } else {
+        go(t + 1, acc + Flat.at(dy, t * dim + j) * Flat.at(z, t * dim + j))
+      }
+    }
+  })
+  dbeta = Flat.tabulate(dim, |j| {
+    loop go(t: 0, acc: 0.0) {
+      if t == steps {
+        acc
+      } else {
+        go(t + 1, acc + Flat.at(dy, t * dim + j))
+      }
+    }
+  })
+  # The two sums over a row are made once, and then used by every element of that row.
+  dx = loop go(t: 0, out: Array.repeat(0.0, steps * dim)) {
+    if t == steps {
+      out
+    } else {
+      (a, b) = loop sum(k: 0, a: 0.0, b: 0.0) {
+        if k == dim {
+          (a, b)
+        } else {
+          w = Flat.at(dy, t * dim + k) * Flat.at(gamma, k)
+          sum(k + 1, a + w, b + w * Flat.at(z, t * dim + k))
+        }
+      }
+      scale = Flat.at(inv, t) / Float.from_int(dim)
+      row = loop fill(j: 0, out: out) {
+        if j == dim {
+          out
+        } else {
+          dz = Flat.at(dy, t * dim + j) * Flat.at(gamma, j)
+          v = scale * (Float.from_int(dim) * dz - a - Flat.at(z, t * dim + j) * b)
+          fill(j + 1, Array.set(out, t * dim + j, v))
+        }
+      }
+      go(t + 1, row)
+    }
+  }
+  (dx, dgamma, dbeta)
+}
+
+pub fn softmax_rows(
+  steps: Int,
+  cols: Int,
+  scores: Array[Float],
+) -> (Array[Float], Array[Float], Array[Float]) {
+  mx = Flat.tabulate(steps, |t| {
+    loop go(s: 0, best: -1.0e300) {
+      if s == cols {
+        best
+      } else {
+        go(s + 1, Float.max(best, Flat.at(scores, t * cols + s)))
+      }
+    }
+  })
+  sm = Flat.tabulate(steps, |t| {
+    loop go(s: 0, acc: 0.0) {
+      if s == cols {
+        acc
+      } else {
+        go(s + 1, acc + Math.exp(Flat.at(scores, t * cols + s) - Flat.at(mx, t)))
+      }
+    }
+  })
+  p = Flat.tabulate(steps * cols, |q| {
+    Math.exp(Flat.at(scores, q) - Flat.at(mx, q / cols)) / Flat.at(sm, q / cols)
+  })
+  (p, mx, sm)
+}
+
+## The forward pass of the block on one row of `tokens` that starts at `off` in the token array.
+## It gives every intermediate value that the backward pass needs, and the probabilities at each
+## position.
+pub type Forward(
+  x: Array[Float],
+  xn1: Array[Float],
+  qm: Array[Float],
+  km: Array[Float],
+  vm: Array[Float],
+  att: Array[Float],
+  ctx: Array[Float],
+  x1: Array[Float],
+  xn2: Array[Float],
+  z1: Array[Float],
+  hrel: Array[Float],
+  x2: Array[Float],
+  xn3: Array[Float],
+  probs: Array[Float],
+  mean1: Array[Float],
+  inv1: Array[Float],
+  mean2: Array[Float],
+  inv2: Array[Float],
+  mean3: Array[Float],
+  inv3: Array[Float],
+)
+
+pub fn forward(c: Attn, p: Array[Float], tokens: Array[Int], off: Int) -> Forward {
+  lay = layout(c)
+  len = c.t
+  dim = c.d
+  dh = dim / c.heads
+  inv_scale = 1.0 / Math.sqrt(Float.from_int(dh))
+  x = Flat.tabulate(len * dim, |q| {
+    t = q / dim
+    d = q % dim
+    tok = Flat.at(tokens, off + t)
+    Flat.at(p, lay.e + tok * dim + d) + Flat.at(p, lay.p + q)
+  })
+  g1 = Array.slice(p, lay.g1, lay.g1 + dim)
+  b1 = Array.slice(p, lay.b1, lay.b1 + dim)
+  (xn1, mean1, inv1) = ln_forward(x, g1, b1, len, dim)
+  qm = linear_seq(p, lay.wq, dim, dim, len, xn1)
+  km = linear_seq(p, lay.wk, dim, dim, len, xn1)
+  vm = linear_seq(p, lay.wv, dim, dim, len, xn1)
+  scores = Flat.tabulate(c.heads * len * len, |q| {
+    h = q / (len * len)
+    rem = q % (len * len)
+    t = rem / len
+    s = rem % len
+    inv_scale
+      * loop go(r: 0, acc: 0.0) {
+        if r == dh {
+          acc
+        } else {
+          go(r + 1, acc + Flat.at(qm, t * dim + h * dh + r) * Flat.at(km, s * dim + h * dh + r))
+        }
+      }
+  })
+  (att, _, _) = softmax_rows(c.heads * len, len, scores)
+  ctx = Flat.tabulate(len * dim, |q| {
+    t = q / dim
+    d = q % dim
+    h = d / dh
+    loop go(s: 0, acc: 0.0) {
+      if s == len {
+        acc
+      } else {
+        go(s + 1, acc + Flat.at(att, h * len * len + t * len + s) * Flat.at(vm, s * dim + d))
+      }
+    }
+  })
+  attn_out = linear_seq(p, lay.wo, dim, dim, len, ctx)
+  x1 = Flat.tabulate(len * dim, |q| Flat.at(x, q) + Flat.at(attn_out, q))
+  g2 = Array.slice(p, lay.g2, lay.g2 + dim)
+  b2 = Array.slice(p, lay.b2, lay.b2 + dim)
+  (xn2, mean2, inv2) = ln_forward(x1, g2, b2, len, dim)
+  z1 = Flat.tabulate(len * c.f, |q| {
+    t = q / c.f
+    r = q % c.f
+    acc0 = Flat.at(p, lay.fb1 + r)
+    loop go(j: 0, acc: acc0) {
+      if j == dim {
+        acc
+      } else {
+        go(j + 1, acc + Flat.at(p, lay.w1 + r * dim + j) * Flat.at(xn2, t * dim + j))
+      }
+    }
+  })
+  hrel = Flat.tabulate(len * c.f, |q| Float.max(0.0, Flat.at(z1, q)))
+  yff = Flat.tabulate(len * dim, |q| {
+    t = q / dim
+    d = q % dim
+    acc0 = Flat.at(p, lay.fb2 + d)
+    loop go(r: 0, acc: acc0) {
+      if r == c.f {
+        acc
+      } else {
+        go(r + 1, acc + Flat.at(p, lay.w2 + d * c.f + r) * Flat.at(hrel, t * c.f + r))
+      }
+    }
+  })
+  x2 = Flat.tabulate(len * dim, |q| Flat.at(x1, q) + Flat.at(yff, q))
+  g3 = Array.slice(p, lay.g3, lay.g3 + dim)
+  b3 = Array.slice(p, lay.b3, lay.b3 + dim)
+  (xn3, mean3, inv3) = ln_forward(x2, g3, b3, len, dim)
+  logits = Flat.tabulate(len * c.v, |q| {
+    t = q / c.v
+    cls = q % c.v
+    acc0 = Flat.at(p, lay.bout + cls)
+    loop go(d: 0, acc: acc0) {
+      if d == dim {
+        acc
+      } else {
+        go(d + 1, acc + Flat.at(p, lay.wout + cls * dim + d) * Flat.at(xn3, t * dim + d))
+      }
+    }
+  })
+  (probs, _, _) = softmax_rows(len, c.v, logits)
+  Forward(
+    x:,
+    xn1:,
+    qm:,
+    km:,
+    vm:,
+    att:,
+    ctx:,
+    x1:,
+    xn2:,
+    z1:,
+    hrel:,
+    x2:,
+    xn3:,
+    probs:,
+    mean1:,
+    inv1:,
+    mean2:,
+    inv2:,
+    mean3:,
+    inv3:,
+  )
+}
+
+## Cross entropy of `n` rows of tokens, without the gradient.
+pub fn attn_loss(
+  c: Attn,
+  p: Array[Float],
+  tokens: Array[Int],
+  targets: Array[Int],
+  n: Int,
+) -> Float {
+  len = c.t
+  loop go(si: 0, loss: 0.0) {
+    if si == n {
+      loss / Float.from_int(n * len)
+    } else {
+      off = si * len
+      f = forward(c, p, tokens, off)
+      losses = loop go(t: 0, acc: 0.0) {
+        if t == len {
+          acc
+        } else {
+          tgt = Flat.at(targets, off + t)
+          prob = Float.max(1.0e-300, Flat.at(f.probs, t * c.v + tgt))
+          go(t + 1, acc - Math.log(prob))
+        }
+      }
+      go(si + 1, loss + losses)
+    }
+  }
+}
+
+## Cross entropy of `n` rows of tokens and its gradient.
+pub fn attn_loss_grad(
+  c: Attn,
+  p: Array[Float],
+  tokens: Array[Int],
+  targets: Array[Int],
+  n: Int,
+) -> (Float, Array[Float]) {
+  lay = layout(c)
+  len = c.t
+  dim = c.d
+  dh = dim / c.heads
+  inv_scale = 1.0 / Math.sqrt(Float.from_int(dh))
+  scale = 1.0 / Float.from_int(n * len)
+  g1 = Array.slice(p, lay.g1, lay.g1 + dim)
+  b1 = Array.slice(p, lay.b1, lay.b1 + dim)
+  g2 = Array.slice(p, lay.g2, lay.g2 + dim)
+  b2 = Array.slice(p, lay.b2, lay.b2 + dim)
+  g3 = Array.slice(p, lay.g3, lay.g3 + dim)
+  b3 = Array.slice(p, lay.b3, lay.b3 + dim)
+  loop sample(si: 0, loss: 0.0, g: Array.repeat(0.0, lay.total)) {
+    if si == n {
+      (loss * scale, Vectors.scale(g, scale))
+    } else {
+      off = si * len
+      f = forward(c, p, tokens, off)
+      losses = loop go(t: 0, acc: 0.0) {
+        if t == len {
+          acc
+        } else {
+          tgt = Flat.at(targets, off + t)
+          prob = Float.max(1.0e-300, Flat.at(f.probs, t * c.v + tgt))
+          go(t + 1, acc - Math.log(prob))
+        }
+      }
+      dlogits = Flat.tabulate(len * c.v, |q| {
+        t = q / c.v
+        cls = q % c.v
+        tgt = Flat.at(targets, off + t)
+        Flat.at(f.probs, q) - (if cls == tgt { 1.0 } else { 0.0 })
+      })
+      gg1 = add_bias_grad(g, lay.bout, c.v, len, dlogits)
+      gg2 = add_weight_grad(gg1, lay.wout, c.v, dim, len, dlogits, f.xn3)
+      dxn3 = linear_seq_back(p, lay.wout, c.v, dim, len, dlogits)
+      (dx2_ln, dg3, db3) = ln_backward(dxn3, f.x2, g3, b3, f.mean3, f.inv3, len, dim)
+      gg3 = add_array(gg2, lay.g3, dg3)
+      gg4 = add_array(gg3, lay.b3, db3)
+      gg5 = add_bias_grad(gg4, lay.fb2, dim, len, dx2_ln)
+      gg6 = add_weight_grad(gg5, lay.w2, dim, c.f, len, dx2_ln, f.hrel)
+      dhrel = linear_seq_back(p, lay.w2, dim, c.f, len, dx2_ln)
+      dz1 = Flat.tabulate(len * c.f, |q| {
+        if Flat.at(f.z1, q) > 0.0 { Flat.at(dhrel, q) } else { 0.0 }
+      })
+      gg7 = add_bias_grad(gg6, lay.fb1, c.f, len, dz1)
+      gg8 = add_weight_grad(gg7, lay.w1, c.f, dim, len, dz1, f.xn2)
+      dxn2 = linear_seq_back(p, lay.w1, c.f, dim, len, dz1)
+      (dx1_ln, dg2, db2) = ln_backward(dxn2, f.x1, g2, b2, f.mean2, f.inv2, len, dim)
+      gg9 = add_array(gg8, lay.g2, dg2)
+      gg10 = add_array(gg9, lay.b2, db2)
+      dx1 = Flat.tabulate(len * dim, |q| Flat.at(dx2_ln, q) + Flat.at(dx1_ln, q))
+      gg11 = add_weight_grad(gg10, lay.wo, dim, dim, len, dx1, f.ctx)
+      dctx = linear_seq_back(p, lay.wo, dim, dim, len, dx1)
+      da = Flat.tabulate(c.heads * len * len, |q| {
+        h = q / (len * len)
+        rem = q % (len * len)
+        t = rem / len
+        s = rem % len
+        loop go(r: 0, acc: 0.0) {
+          if r == dh {
+            acc
+          } else {
+            go(
+              r + 1,
+              acc + Flat.at(dctx, t * dim + h * dh + r) * Flat.at(f.vm, s * dim + h * dh + r),
+            )
+          }
+        }
+      })
+      dots = Flat.tabulate(c.heads * len, |q| {
+        h = q / len
+        t = q % len
+        loop go(s: 0, acc: 0.0) {
+          if s == len {
+            acc
+          } else {
+            go(
+              s + 1,
+              acc
+                + Flat.at(f.att, h * len * len + t * len + s)
+                  * Flat.at(da, h * len * len + t * len + s),
+            )
+          }
+        }
+      })
+      ds = Flat.tabulate(c.heads * len * len, |q| {
+        h = q / (len * len)
+        t = (q % (len * len)) / len
+        aq = Flat.at(f.att, q)
+        aq * (Flat.at(da, q) - Flat.at(dots, h * len + t)) * inv_scale
+      })
+      dq = Flat.tabulate(len * dim, |q| {
+        t = q / dim
+        d = q % dim
+        h = d / dh
+        loop go(s: 0, acc: 0.0) {
+          if s == len {
+            acc
+          } else {
+            go(s + 1, acc + Flat.at(ds, h * len * len + t * len + s) * Flat.at(f.km, s * dim + d))
+          }
+        }
+      })
+      dk = Flat.tabulate(len * dim, |q| {
+        s = q / dim
+        d = q % dim
+        h = d / dh
+        loop go(t: 0, acc: 0.0) {
+          if t == len {
+            acc
+          } else {
+            go(t + 1, acc + Flat.at(ds, h * len * len + t * len + s) * Flat.at(f.qm, t * dim + d))
+          }
+        }
+      })
+      dv = Flat.tabulate(len * dim, |q| {
+        s = q / dim
+        d = q % dim
+        h = d / dh
+        loop go(t: 0, acc: 0.0) {
+          if t == len {
+            acc
+          } else {
+            go(
+              t + 1,
+              acc + Flat.at(f.att, h * len * len + t * len + s) * Flat.at(dctx, t * dim + d),
+            )
+          }
+        }
+      })
+      gg12 = add_weight_grad(gg11, lay.wq, dim, dim, len, dq, f.xn1)
+      gg13 = add_weight_grad(gg12, lay.wk, dim, dim, len, dk, f.xn1)
+      gg14 = add_weight_grad(gg13, lay.wv, dim, dim, len, dv, f.xn1)
+      dxn1q = linear_seq_back(p, lay.wq, dim, dim, len, dq)
+      dxn1k = linear_seq_back(p, lay.wk, dim, dim, len, dk)
+      dxn1v = linear_seq_back(p, lay.wv, dim, dim, len, dv)
+      dxn1 = Flat.tabulate(len * dim, |q| Flat.at(dxn1q, q) + Flat.at(dxn1k, q) + Flat.at(dxn1v, q))
+      (dx_ln, dg1, db1) = ln_backward(dxn1, f.x, g1, b1, f.mean1, f.inv1, len, dim)
+      gg15 = add_array(gg14, lay.g1, dg1)
+      gg16 = add_array(gg15, lay.b1, db1)
+      dx = Flat.tabulate(len * dim, |q| Flat.at(dx1, q) + Flat.at(dx_ln, q))
+      gg17 = loop go(t: 0, d: 0, grad: gg16) {
+        if t == len {
+          grad
+        } else if d == dim {
+          go(t + 1, 0, grad)
+        } else {
+          tok = Flat.at(tokens, off + t)
+          idx = lay.e + tok * dim + d
+          go(t, d + 1, Array.set(grad, idx, Flat.at(grad, idx) + Flat.at(dx, t * dim + d)))
+        }
+      }
+      gg18 = loop go(q: 0, grad: gg17) {
+        if q == len * dim {
+          grad
+        } else {
+          go(q + 1, Array.set(grad, lay.p + q, Flat.at(grad, lay.p + q) + Flat.at(dx, q)))
+        }
+      }
+      sample(si + 1, loss + losses, gg18)
+    }
+  }
+}
+
+pub fn init_attn(c: Attn, seed: Int) -> Array[Float] {
+  lay = layout(c)
+  d = c.d
+  loop go(i: 0, st: Rng.seed(seed), out: Array.repeat(0.0, lay.total)) {
+    if i == lay.total {
+      out
+    } else {
+      is_gamma = (i >= lay.g1 && i < lay.g1 + d) && True
+      is_gamma2 = (i >= lay.g2 && i < lay.g2 + d) && True
+      is_gamma3 = (i >= lay.g3 && i < lay.g3 + d) && True
+      gamma_all = is_gamma || is_gamma2 || is_gamma3
+      is_bias = (i >= lay.b1 && i < lay.b1 + d) && True
+      is_bias2 = (i >= lay.fb1 && i < lay.fb1 + c.f) && True
+      is_bias3 = (i >= lay.fb2 && i < lay.fb2 + d) && True
+      is_bias4 = (i >= lay.b2 && i < lay.b2 + d) && True
+      is_bias5 = (i >= lay.b3 && i < lay.b3 + d) && True
+      is_bias6 = (i >= lay.bout && i < lay.bout + c.v) && True
+      bias_all = is_bias || is_bias2 || is_bias3 || is_bias4 || is_bias5 || is_bias6
+      if gamma_all {
+        go(i + 1, st, Array.set(out, i, 1.0))
+      } else if bias_all {
+        go(i + 1, st, out)
+      } else {
+        e = Rng.normal(st) * 0.2
+        st2 = Rng.step(Rng.step(st))
+        go(i + 1, st2, Array.set(out, i, e))
+      }
+    }
+  }
+}

@@ -1,0 +1,1549 @@
+# `Array.set` without a copy where no program can tell the difference.
+#
+# An array never changes, so `Array.set` gives another one. If nobody looks at the old one again, the
+# element can be written into it all the same. This pass makes that so with three operations that no
+# program can name:
+#
+#   $ir.array_set(array, index, value)  writes into the array, or into a copy if it has the mark
+#   $ir.share(value)                    gives the value, with the mark on it
+#   $ir.share_if(object, value)         does so if the object has the mark
+#
+# The mark is a bit in the header of an object. It says that something else may have the object too.
+# There are no counts, and a mark is never taken away. So this has to hold for every object that is
+# an array that can be changed, or holds one: as long as it has no mark, it has one owner, and
+# whoever else can read it has done so for the last time when the owner gives it away. An owner is a
+# local, a field of an object, an element of an array, a function value, or a const.
+#
+# - A value that is taken (`IrTakes`) gets the mark if anything still needs it afterwards, on any
+#   way through the program. If not, it is moved: the owner is now another one.
+# - A local can be another name for a part of a value, or for something that holds the value. A use
+#   of the one is a use of the other.
+# - A part can be moved out of an object. If the object has the mark, the part gets it too.
+# - Elements of arrays, consts, and what a function value uses from outside have the mark put on them
+#   whenever they are taken: the array, the const and the function value go on having them.
+#
+# The size of an array, the constructor of an object and its fields never change. So reading only
+# those needs nothing, and a place counts as needed only if an array in it is read.
+#
+# The operands of a node are evaluated from the first to the last, and `$ir.array_set` looks at the
+# mark after all of its own. A backend may not evaluate something that reads an array later than it
+# stands, unless there is no `$ir.array_set` and no call in between.
+
+import Core
+import Core.{
+  Again,
+  Apply,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Core,
+  CoreFn,
+  FloatVal,
+  FnValue,
+  Global,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Num64,
+  NumU32,
+  Part,
+  Prim,
+  Program,
+  Raise,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  Shape,
+  Str,
+  Tagged,
+}
+import IrClasses
+import IrContract
+import IrContract.{ArraySet}
+import IrKernel
+import IrTakes
+import IrTakes.{Change, Mode, Read, Size, Take, Takes}
+import Scope.{cons_shape}
+import Table.{Table}
+
+## A local that has a value for itself, and the keys of the fields that lead from there to a part of
+## the value.
+type Place(root: Int, steps: List[Int])
+
+## Places by their roots. None of them is a part of another one.
+type Places(count: Int, by_root: Table[Int, List[List[Int]]])
+
+## The root for all that a function value uses from outside.
+const OUTSIDE = -1
+
+## Whose value a local has.
+enum Kind {
+  ## What is at a place. That is the local itself if it has the value for itself.
+  At(Place)
+  ## It can be what is at these places, or hold it. It is only read.
+  Lent(Places)
+  ## Something else can have it too, at any time.
+  Shared
+  ## It is shared, and from outside of the function value that the code is in.
+  Outside
+}
+
+## What is known where an expression is.
+type Here(
+  takes: Takes,
+  ## For a result that nobody takes: which arguments it can be, or hold something of, by their
+  ## positions. `OUTSIDE` is among them if it can be something that a function value has from outside.
+  lent: Table[Int, List[Int]],
+  ## Where the numbers of the function start in `IrClasses`.
+  base: Int,
+  ## How many function values the code is in.
+  depth: Int,
+  ## The locals that matter, with the depth where they are bound.
+  names: Table[Int, (Int, Kind)],
+  ## For a local with a new object: the locals whose values went into it, with the keys that lead to
+  ## them.
+  inside: Table[Int, List[(Int, List[Int])]],
+  ## What the next turns of a loop need, by its label, and what is needed after the loop.
+  turns: Table[Int, (Places, List[Places])],
+  ## What the escape arms and the code after them may still need.
+  after_error: List[Places],
+)
+
+## An expression after this pass, what it needs, and the next free number for a local.
+type Done(e: Core, uses: Places, next: Int)
+
+## Every function that can run is changed. A program that changes no array stays as it is.
+pub fn mark(program: Program, entry_name: String) -> Program {
+  if Table.contains(program.functions, IrContract.declaration(ArraySet)) {
+    program_in_use = in_use(program, entry_name)
+    fns = Table.values(program_in_use.functions)
+    consts = Table.values(program_in_use.consts)
+    if List.any(fns, |f| has_prim(f.body, "$ir.array_set")) {
+      marked(program, fns, consts)
+    } else {
+      program
+    }
+  } else {
+    program
+  }
+}
+
+fn marked(program: Program, fns: List[CoreFn], consts: List[CoreFn]) -> Program {
+  classes = IrClasses.of_program(List.append(fns, consts))
+  takes = IrTakes.of_program(fns, consts, classes)
+  lent = lent_by_results(List.append(fns, consts), takes)
+  changed = |f: CoreFn, mode: Mode| {
+    home = IrClasses.home(classes, f.name)
+    here = List.fold(f.params, from: start(takes, lent, home.base), f: |here, p| {
+      named(here, p, kind_of_param(takes, home.base + p, p))
+    })
+    done = go(here, f.body, mode, [], home.locals)
+    CoreFn(body: done.e, ..f)
+  }
+  functions = List.fold(fns, from: program.functions, f: |t, f| {
+    result = IrClasses.home(classes, f.name).result
+    Table.insert(t, f.name, changed(f, mode_for(takes, result)))
+  })
+  Program(
+    functions,
+    List.fold(consts, from: program.consts, f: |t, c| {
+      Table.insert(t, c.name, changed(c, Take))
+    }),
+  )
+}
+
+fn start(takes: Takes, lent: Table[Int, List[Int]], base: Int) -> Here {
+  Here(takes, lent, base, 0, Table.empty(), Table.empty(), Table.empty(), [])
+}
+
+fn mode_for(takes: Takes, n: Int) -> Mode {
+  if IrTakes.is_taken(takes, n) { Take } else { Read }
+}
+
+fn is_kept(mode: Mode) -> Bool {
+  mode == Take || mode == Change
+}
+
+# ---- What the pass works on ----
+
+## The functions and consts that can run, in the form that this pass knows.
+fn in_use(program: Program, entry_name: String) -> Program {
+  starts = [entry_name, "Prelude.panic", "Prelude.panic_neg_shift", "Prelude.panic_const_cycle"]
+  loop go(work: starts, used: Program(Table.empty(), Table.empty())) {
+    work match {
+      [] -> used
+      [name, ..rest] -> {
+        if Table.contains(used.functions, name) || Table.contains(used.consts, name) {
+          go(rest, used)
+        } else {
+          Table.get(program.functions, name) match {
+            Some(f) -> {
+              f = prepared(program, f)
+              functions = Table.insert(used.functions, name, f)
+              go(names_in(f.body, rest), Program(functions:, ..used))
+            }
+            None -> Table.get(program.consts, name) match {
+              Some(c) -> {
+                c = prepared(program, c)
+                go(
+                  names_in(c.body, rest),
+                  Program(consts: Table.insert(used.consts, name, c), ..used),
+                )
+              }
+              None -> go(rest, used)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn names_in(e: Core, rest: List[String]) -> List[String] {
+  Core.fold_all(e, from: rest, f: |names, x| {
+    x match {
+      CallFn(name:, ..)  -> [name, ..names]
+      FnValue(name:, ..) -> [name, ..names]
+      Global(name:, ..)  -> [name, ..names]
+      _                  -> names
+    }
+  })
+}
+
+fn has_prim(e: Core, name: String) -> Bool {
+  !Core.all_in(e, |x| {
+    x match {
+      Prim(other, _) -> other != name
+      _              -> True
+    }
+  })
+}
+
+## A copy of an array that is written into becomes one `$ir.array_set`, and a function that is called
+## gets a local if it has none.
+fn prepared(program: Program, f: CoreFn) -> CoreFn {
+  body = if IrContract.is_about(ArraySet, f.name) && IrContract.keeps(program, ArraySet) {
+    IrKernel.body_for(ArraySet, f) |> Option.or(f.body)
+  } else {
+    f.body
+  }
+  is_ready = Core.all_in(body, |x| {
+    x match {
+      Prim("$ir.array_copy", _) -> False
+      Apply(callee, _, _)       -> Option.is_some(IrTakes.path_of(callee))
+      _                         -> True
+    }
+  })
+  if is_ready {
+    CoreFn(body:, ..f)
+  } else {
+    next = Core.highest_id(body, List.fold(f.params, from: -1, f: Int.max)) + 1
+    (body, _) = Core.rewrite(body, next, enter: |e, next| (e, next), leave: with_array_set)
+    CoreFn(body:, ..f)
+  }
+}
+
+fn with_array_set(e: Core, next: Int) -> (Core, Int) {
+  e match {
+    Let(
+      copy,
+      Prim("$ir.array_copy", [array]),
+      Seq(Prim("$ir.array_put", [Local(written), index, value]), after),
+    ) where written == copy && !Core.mentions(index, copy) && !Core.mentions(value, copy) -> {
+      changed = Prim("$ir.array_set", [array, index, value])
+      if after == Local(copy) { (changed, next) } else { (Let(copy, changed, after), next) }
+    }
+    Apply(callee, args, can_fail) where Option.is_none(IrTakes.path_of(callee)) -> {
+      (Let(next, callee, Apply(Local(next), args, can_fail)), next + 1)
+    }
+    _ -> (e, next)
+  }
+}
+
+# ---- Places ----
+
+fn no_places() -> Places {
+  Places(0, Table.empty())
+}
+
+fn one(p: Place) -> Places {
+  Places(1, Table.set(Table.empty(), p.root, [p.steps]))
+}
+
+fn with_place(ps: Places, p: Place) -> Places {
+  known = Table.at(ps.by_root, p.root) |> Option.or([])
+  if List.any(known, |steps| starts_with(p.steps, steps)) {
+    ps
+  } else {
+    others = List.filter(known, |steps| !starts_with(steps, p.steps))
+    Places(ps.count + 1, Table.set(ps.by_root, p.root, [p.steps, ..others]))
+  }
+}
+
+fn starts_with(steps: List[Int], first: List[Int]) -> Bool {
+  (steps, first) match {
+    (_, [])                      -> True
+    ([a, ..steps], [b, ..first]) -> a == b && starts_with(steps, first)
+    _                            -> False
+  }
+}
+
+## True if what `steps` lead to can be a part of what `first` lead to, or the same.
+fn can_be_in(steps: List[Int], first: List[Int]) -> Bool {
+  (steps, first) match {
+    (_, [])                      -> True
+    ([a, ..steps], [b, ..first]) -> IrClasses.can_be_same(a, b) && can_be_in(steps, first)
+    _                            -> False
+  }
+}
+
+fn all_of(ps: Places) -> List[Place] {
+  List.flat_map(Table.keys(ps.by_root), |root| {
+    List.map(Table.at(ps.by_root, root) |> Option.or([]), |steps| Place(root, steps))
+  })
+}
+
+fn join(a: Places, b: Places) -> Places {
+  (many, few) = if a.count < b.count { (b, a) } else { (a, b) }
+  if few.count == 0 { many } else { List.fold(all_of(few), from: many, f: with_place) }
+}
+
+## True if one of the places is `p`, is in it, or has it in it.
+fn overlaps(ps: Places, p: Place) -> Bool {
+  Table.at(ps.by_root, p.root) match {
+    Some(known) -> List.any(known, |steps| can_be_in(steps, p.steps) || can_be_in(p.steps, steps))
+    None        -> False
+  }
+}
+
+## True if one of the places has `p` in it, and is not `p` itself.
+fn has_around(ps: Places, p: Place) -> Bool {
+  Table.at(ps.by_root, p.root) match {
+    Some(known) -> List.any(known, |steps| can_be_in(p.steps, steps) && steps != p.steps)
+    None        -> False
+  }
+}
+
+fn is_needed(live: List[Places], p: Place) -> Bool {
+  List.any(live, |ps| overlaps(ps, p))
+}
+
+# ---- Whose value a local has ----
+
+fn named(here: Here, id: Int, kind: Kind) -> Here {
+  if IrClasses.is_tracked(here.takes.classes, here.base + id) {
+    Here(names: Table.set(here.names, id, (here.depth, kind)), ..here)
+  } else {
+    here
+  }
+}
+
+fn kind_of_param(takes: Takes, n: Int, id: Int) -> Kind {
+  if IrTakes.is_taken(takes, n) { At(Place(id, [])) } else { Lent(one(Place(id, []))) }
+}
+
+fn kind_at(here: Here, root: Int, steps: List[Int]) -> Kind {
+  Table.at(here.names, root) match {
+    Some((depth, kind)) -> kind match {
+      At(p) -> if depth < here.depth {
+        Outside
+      } else {
+        At(Place(p.root, List.append(p.steps, steps)))
+      }
+      Lent(_) -> if depth < here.depth { Lent(one(Place(OUTSIDE, []))) } else { kind }
+      _       -> kind
+    }
+    None -> Outside
+  }
+}
+
+fn class_at(here: Here, root: Int, steps: List[Int]) -> Int {
+  IrTakes.class_at(here.takes.classes, here.base, root, steps)
+}
+
+## The places of what is at a path, if it can hold an array that is changed.
+fn places_at(here: Here, root: Int, steps: List[Int]) -> Places {
+  if IrClasses.is_tracked(here.takes.classes, class_at(here, root, steps)) {
+    kind_at(here, root, steps) match {
+      At(p)    -> one(p)
+      Lent(ps) -> ps
+      Shared   -> no_places()
+      Outside  -> one(Place(OUTSIDE, []))
+    }
+  } else {
+    no_places()
+  }
+}
+
+fn with_let(here: Here, id: Int, bound: Core) -> Here {
+  if IrClasses.is_tracked(here.takes.classes, here.base + id) {
+    IrTakes.path_of(bound) match {
+      Some((root, steps)) -> named(here, id, kind_at(here, root, steps))
+      None -> {
+        if IrTakes.is_shared_from_the_start(bound) {
+          named(here, id, Shared)
+        } else if IrTakes.is_taken(here.takes, here.base + id) {
+          moved_in(named(here, id, At(Place(id, []))), id, bound)
+        } else {
+          named(here, id, Lent(held_by(here, bound)))
+        }
+      }
+    }
+  } else {
+    here
+  }
+}
+
+## How deep in a new object a value is looked for. A list that is written out has no limit.
+const MOST_KEYS = 4
+
+## A value that goes into a new object is at a place in there from then on. So it can still be read by
+## its old name, without a mark, until somebody takes the object.
+fn moved_in(here: Here, id: Int, made: Core) -> Here {
+  loop go(work: [(made, [])], here: here, inside: []) {
+    work match {
+      [] -> {
+        if List.is_empty(inside) {
+          here
+        } else {
+          Here(inside: Table.set(here.inside, id, inside), ..here)
+        }
+      }
+      [(Make(shape, args), keys), ..rest] where List.length(keys) < MOST_KEYS -> {
+        fields = List.map(List.enumerate(args), |(i, x)| (x, [IrClasses.key_of(shape, i), ..keys]))
+        go(List.append(fields, rest), here, inside)
+      }
+      [(Local(n), keys), ..rest] -> kind_at(here, n, []) match {
+        At(_) -> {
+          steps = List.reverse(keys)
+          go(rest, named(here, n, At(Place(id, steps))), [(n, steps), ..inside])
+        }
+        _ -> go(rest, here, inside)
+      }
+      [_, ..rest] -> go(rest, here, inside)
+    }
+  }
+}
+
+fn with_pattern(here: Here, id: Int, c: Case) -> Here {
+  List.fold(IrTakes.bound_by(c.pattern), from: here, f: |inside, (n, steps)| {
+    named(inside, n, kind_at(here, id, steps))
+  })
+}
+
+fn within(here: Here, own: Int, params: List[Int]) -> Here {
+  inside = Here(depth: here.depth + 1, turns: Table.empty(), after_error: [], ..here)
+  inside = named(inside, own, Outside)
+  List.fold(List.enumerate(params), from: inside, f: |inside, (i, p)| {
+    n = IrTakes.param_of_class(here.takes.classes, here.base + own, i)
+    named(inside, p, kind_of_param(here.takes, n, p))
+  })
+}
+
+## A read-only loop parameter may borrow from another parameter on a later turn. For
+## example, a list reversal moves elements from the initial list into an empty accumulator.
+## Keep every borrowed initial value and the values captured by the loop live for a result
+## that can come from a changing parameter. A parameter passed through unchanged only borrows
+## its own initial value.
+fn in_loop(here: Here, label: Int, inits: List[(Int, Core)], body: Core) -> Here {
+  (inside, borrowed, changing) = List.fold(
+    List.enumerate(inits),
+    from: (here, no_places(), []),
+    f: |(inside, borrowed, changing), (i, (id, first))| {
+      if !IrClasses.is_tracked(here.takes.classes, here.base + id) {
+        (inside, borrowed, changing)
+      } else if IrTakes.is_taken(here.takes, here.base + id) {
+        (named(inside, id, At(Place(id, []))), borrowed, changing)
+      } else {
+        from_start = held_by(here, first)
+        borrowed = join(borrowed, from_start)
+        if stays(label, i, id, body) {
+          (named(inside, id, Lent(from_start)), borrowed, changing)
+        } else {
+          (inside, borrowed, [id, ..changing])
+        }
+      }
+    },
+  )
+  if List.is_empty(changing) {
+    inside
+  } else {
+    sources = join(borrowed, places_of(here, mentioned(here, body)))
+    List.fold(changing, from: inside, f: |inside, id| named(inside, id, Lent(sources)))
+  }
+}
+
+## True if every turn of the loop passes on the parameter `id` at `index` as it is.
+fn stays(label: Int, index: Int, id: Int, body: Core) -> Bool {
+  Core.all_in(body, |x| {
+    x match {
+      Again(l, args) where l == label -> List.get(args, index) == Some(Local(id))
+      _                               -> True
+    }
+  })
+}
+
+## The places that the value of `e` can be at, or hold something of, if nobody takes it.
+fn held_by(here: Here, e: Core) -> Places {
+  found = loop go(work: [(here, e)], found: no_places()) {
+    work match {
+      [] -> found
+      [(inside, x), ..rest] -> IrTakes.path_of(x) match {
+        Some((root, steps)) -> go(rest, join(found, places_at(inside, root, steps)))
+        None -> x match {
+          Closure(body:, ..) -> go(rest, join(found, places_of(inside, mentioned(inside, body))))
+          _                  -> go(origins(inside, x, rest), found)
+        }
+      }
+    }
+  }
+  # A local of `e` itself has gone away with it, and nothing can change its value any more.
+  List.fold(all_of(found), from: no_places(), f: |ps, p| {
+    if p.root == OUTSIDE || Option.is_some(Table.at(here.names, p.root)) {
+      with_place(ps, p)
+    } else {
+      ps
+    }
+  })
+}
+
+## The expressions that the value of `e` can come from, before `rest`.
+fn origins(here: Here, e: Core, rest: List[(Here, Core)]) -> List[(Here, Core)] {
+  e match {
+    Part(record, _)            -> [(here, record), ..rest]
+    Make(_, args)              -> List.fold(args, from: rest, f: |rest, x| [(here, x), ..rest])
+    Let(id, bound, body)       -> [(with_let(here, id, bound), body), ..rest]
+    Seq(_, after)              -> [(here, after), ..rest]
+    Branch(_, yes, no)         -> [(here, yes), (here, no), ..rest]
+    Select(id, cases) -> List.fold(cases, from: rest, f: |rest, c| {
+      [(with_pattern(here, id, c), c.body), ..rest]
+    })
+    Repeat(label, inits, body) -> [(in_loop(here, label, inits, body), body), ..rest]
+    Rescue(body, caught, cases) -> {
+      inside = named(here, caught, At(Place(caught, [])))
+      List.fold(cases, from: [(here, body), ..rest], f: |rest, c| {
+        [(with_pattern(inside, caught, c), c.body), ..rest]
+      })
+    }
+    RescueDefect(body:, on_defect:, ..) -> [(here, body), (here, on_defect), ..rest]
+    CallFn(name:, args:, ..) -> {
+      home = IrClasses.home(here.takes.classes, name)
+      lent_args(here, home.result, home.params, args, rest)
+    }
+    Apply(callee, args, _) -> {
+      classes = here.takes.classes
+      class = IrTakes.class_of_callee(classes, here.base, callee)
+      result = IrTakes.result_of_class(classes, class)
+      params = List.map(List.enumerate(args), |(i, _)| IrTakes.param_of_class(classes, class, i))
+      rest = lent_args(here, result, params, args, rest)
+      if has_outside(here, result) { [(here, callee), ..rest] } else { rest }
+    }
+    _                          -> rest
+  }
+}
+
+## The arguments that a result can be, or hold something of. If the result is taken, or the
+## argument, then nobody else has it without a mark.
+fn lent_args(
+  here: Here,
+  result: Int,
+  params: List[Int],
+  args: List[Core],
+  rest: List[(Here, Core)],
+) -> List[(Here, Core)] {
+  lent = Table.at(here.lent, result) |> Option.or([])
+  if List.is_empty(lent) {
+    rest
+  } else {
+    List.fold(List.enumerate(List.zip(params, args)), from: rest, f: |rest, (i, (p, x))| {
+      if List.any(lent, |n| n == i) && !IrTakes.is_taken(here.takes, p) {
+        [(here, x), ..rest]
+      } else {
+        rest
+      }
+    })
+  }
+}
+
+fn has_outside(here: Here, result: Int) -> Bool {
+  List.any(Table.at(here.lent, result) |> Option.or([]), |n| n == OUTSIDE)
+}
+
+## All that `e` can read of the locals that are known here: the locals themselves with the fields
+## that `e` reads, and not the places that they stand for.
+fn mentioned(here: Here, e: Core) -> Places {
+  with_path = |found, root, steps| {
+    is_known = Option.is_some(Table.at(here.names, root))
+    if is_known && IrClasses.is_tracked(here.takes.classes, class_at(here, root, steps)) {
+      with_place(found, Place(root, steps))
+    } else {
+      found
+    }
+  }
+  loop go(work: [e], found: no_places()) {
+    work match {
+      [] -> found
+      [x, ..rest] -> IrTakes.path_of(x) match {
+        Some((root, steps)) -> go(rest, with_path(found, root, steps))
+        None -> {
+          found = x match {
+            Select(id, cases) -> List.fold(cases, from: found, f: |found, c| {
+              List.fold(IrTakes.bound_by(c.pattern), from: found, f: |found, (_, steps)| {
+                with_path(found, id, steps)
+              })
+            })
+            _ -> found
+          }
+          go(Core.fold_parts(x, from: rest, f: |work, part| [part, ..work]), found)
+        }
+      }
+    }
+  }
+}
+
+## The places that the locals in `paths` stand for.
+fn places_of(here: Here, paths: Places) -> Places {
+  List.fold(all_of(paths), from: no_places(), f: |ps, p| join(ps, places_at(here, p.root, p.steps)))
+}
+
+fn path(p: Place) -> Core {
+  List.fold(p.steps, from: Local(p.root), f: |e, key| Part(e, IrClasses.index_of(key)))
+}
+
+# ---- What a result can be ----
+
+## The code of a function or a function value, with the numbers of `IrTakes` for its result. `outside`
+## are the locals that a function value has from outside.
+type Body(base: Int, outside: List[Int], params: List[Int], e: Core, result: Int)
+
+## For every result that nobody takes, the arguments that it can be, or hold something of. That
+## depends on other results, so it starts with nothing, and goes on until nothing is added.
+fn lent_by_results(fns: List[CoreFn], takes: Takes) -> Table[Int, List[Int]] {
+  bodies = List.flat_map(fns, |f| bodies_in(takes, f))
+  names = List.map(takes.classes.named, |(class, name)| {
+    result = IrTakes.result_of_class(takes.classes, class)
+    (IrClasses.home(takes.classes, name).result, result)
+  })
+  loop go(lent: Table.empty()) {
+    (lent, is_more) = List.fold(bodies, from: (lent, False), f: |(lent, is_more), b| {
+      here = start(takes, lent, b.base)
+      here = List.fold(b.outside, from: here, f: |here, n| named(here, n, Outside))
+      here = List.fold(b.params, from: here, f: |here, p| {
+        named(here, p, Lent(one(Place(p, []))))
+      })
+      held = held_by(here, b.e)
+      positions = List.filter_map(List.enumerate(b.params), |(i, p)| {
+        if overlaps(held, Place(p, [])) { Some(i) } else { None }
+      })
+      positions = if overlaps(held, Place(OUTSIDE, [])) {
+        [OUTSIDE, ..positions]
+      } else {
+        positions
+      }
+      with_positions(lent, is_more, b.result, positions)
+    })
+    (lent, is_more) = List.fold(names, from: (lent, is_more), f: |(lent, is_more), (from, to)| {
+      with_positions(lent, is_more, to, Table.at(lent, from) |> Option.or([]))
+    })
+    if is_more { go(lent) } else { lent }
+  }
+}
+
+fn with_positions(
+  lent: Table[Int, List[Int]],
+  is_more: Bool,
+  result: Int,
+  positions: List[Int],
+) -> (Table[Int, List[Int]], Bool) {
+  known = Table.at(lent, result) |> Option.or([])
+  List.filter(positions, |n| !List.any(known, |k| k == n)) match {
+    []    -> (lent, is_more)
+    added -> (Table.set(lent, result, List.append(added, known)), True)
+  }
+}
+
+## The locals that `e` uses and does not make, without `params`. No two locals of a function have the
+## same number.
+fn from_outside(params: List[Int], e: Core) -> List[Int] {
+  with_all = |t, ids| List.fold(ids, from: t, f: |t, n| Table.set(t, n, True))
+  made = with_all(Table.empty(), params)
+  (made, used) = Core.fold_all(e, from: (made, Table.empty()), f: |(made, used), x| {
+    used = x match {
+      Local(n)     -> Table.set(used, n, True)
+      Select(n, _) -> Table.set(used, n, True)
+      _            -> used
+    }
+    (with_all(made, Core.locals_made(x)), used)
+  })
+  List.filter(Table.keys(used), |n| Option.is_none(Table.at(made, n)))
+}
+
+## The code whose result can hold an array that is changed, and is only read.
+fn bodies_in(takes: Takes, f: CoreFn) -> List[Body] {
+  classes = takes.classes
+  home = IrClasses.home(classes, f.name)
+  with_body = |bodies, class, b: Body| {
+    if IrClasses.is_tracked(classes, class) && !IrTakes.is_taken(takes, b.result) {
+      [b, ..bodies]
+    } else {
+      bodies
+    }
+  }
+  own = with_body([], home.result, Body(home.base, [], f.params, f.body, home.result))
+  Core.fold_all(f.body, from: own, f: |bodies, x| {
+    x match {
+      Closure(own, params, body, _) -> {
+        class = home.base + own
+        result = IrTakes.result_of_class(classes, class)
+        outside = from_outside(params, body)
+        body = Body(home.base, outside, params, body, result)
+        with_body(bodies, IrClasses.result(classes, class), body)
+      }
+      _ -> bodies
+    }
+  })
+}
+
+# ---- The marks ----
+
+## Puts the mark on the value of `e`, or makes a copy for an operation that would do that anyway. So
+## the array itself needs no mark, and can still be changed later.
+fn shared(e: Core, mode: Mode) -> Core {
+  if mode == Change { Prim("$ir.array_copy", [e]) } else { Prim("$ir.share", [e]) }
+}
+
+## `e`, which is at the place `p`, for something that takes it while a part of it is still needed. If
+## all that is needed went into it from other locals, the mark goes only on that.
+fn shared_from(here: Here, live: List[Places], p: Place, e: Core, mode: Mode) -> Core {
+  inside = if p.steps == [] { Table.at(here.inside, p.root) |> Option.or([]) } else { [] }
+  needed = List.flat_map(live, |ps| Table.at(ps.by_root, p.root) |> Option.or([]))
+  if (!List.is_empty(inside)
+    && List.all(needed, |steps| List.any(inside, |(_, first)| starts_with(steps, first)))) {
+    List.fold(inside, from: e, f: |e, (n, first)| {
+      if holds_at(here, Place(n, [])) && List.any(needed, |steps| starts_with(steps, first)) {
+        Seq(shared(Local(n), Take), e)
+      } else {
+        e
+      }
+    })
+  } else {
+    shared(e, mode)
+  }
+}
+
+## `e`, which is at the place `p`, with the mark if one of the objects around it has it.
+fn tested(p: Place, e: Core) -> Core {
+  loop go(object: Local(p.root), steps: p.steps, e: e) {
+    steps match {
+      [] -> e
+      [key, ..rest] -> {
+        go(Part(object, IrClasses.index_of(key)), rest, Prim("$ir.share_if", [object, e]))
+      }
+    }
+  }
+}
+
+## The value at a path for something that takes it, with the place that it is moved out of, if it is
+## a part of something.
+fn handed_on(
+  here: Here,
+  e: Core,
+  root: Int,
+  steps: List[Int],
+  mode: Mode,
+  live: List[Places],
+) -> (Core, Option[Place]) {
+  class = class_at(here, root, steps)
+  if IrClasses.is_tracked(here.takes.classes, class) {
+    holds = IrClasses.holds(here.takes.classes, class)
+    kind_at(here, root, steps) match {
+      Lent(_) -> panic("internal error: a value is taken that `IrTakes` says is only read")
+      At(p) where !is_needed(live, p) -> {
+        if holds && p.steps != [] { (tested(p, e), Some(p)) } else { (e, None) }
+      }
+      At(p)   -> (if holds { shared_from(here, live, p, e, mode) } else { e }, None)
+      _       -> (if holds { shared(e, mode) } else { e }, None)
+    }
+  } else {
+    (e, None)
+  }
+}
+
+fn holds_at(here: Here, p: Place) -> Bool {
+  IrClasses.holds(here.takes.classes, class_at(here, p.root, p.steps))
+}
+
+## False if the value of `e` surely holds no array that is changed.
+fn can_hold(here: Here, e: Core) -> Bool {
+  class_of(here, e) match {
+    Some(class) -> IrClasses.holds(here.takes.classes, class)
+    None        -> True
+  }
+}
+
+fn class_of(here: Here, e: Core) -> Option[Int] {
+  classes = here.takes.classes
+  e match {
+    Local(n)          -> Some(here.base + n)
+    Part(record, i)   -> class_of(here, record) |> Option.map(|c| IrClasses.field(classes, c, i))
+    Global(name:, ..) -> Some(IrClasses.home(classes, name).result)
+    CallFn(name:, ..) -> Some(IrClasses.home(classes, name).result)
+    Prim("Std.Array.item_at", [array, _]) -> {
+      class_of(here, array) |> Option.map(|c| IrClasses.element(classes, c))
+    }
+    _                 -> None
+  }
+}
+
+# ---- The walk ----
+
+## `mode` says what happens to the value of `e`, and `live` what is needed after it. The parts of an
+## expression are done from the last to the first.
+fn go(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Done {
+  e match {
+    Num(_)         -> Done(e, no_places(), next)
+    NumU32(_)      -> Done(e, no_places(), next)
+    Num64(_, _, _) -> Done(e, no_places(), next)
+    FloatVal(_, _) -> Done(e, no_places(), next)
+    Str(_)         -> Done(e, no_places(), next)
+    FnValue(_, _)  -> Done(e, no_places(), next)
+    Make(_, [])    -> Done(e, no_places(), next)
+    Global(_, _)   -> Done(taken_from_outside(here, e, e, mode), no_places(), next)
+    Local(_)       -> go_path(here, e, mode, live, next)
+    Part(_, _) -> IrTakes.path_of(e) match {
+      Some(_) -> go_path(here, e, mode, live, next)
+      None    -> go_part(here, e, mode, live, next)
+    }
+    CallFn(name, types, args, can_fail) -> {
+      ops = operands(here, args, modes_of_call(here, name), live, next)
+      finished(ops, CallFn(name, types, ops.args, can_fail))
+    }
+    Prim(name, args) -> {
+      ops = operands(here, args, IrTakes.modes_of(name, args), live, next)
+      made = Prim(name, ops.args)
+      made = if name == "Std.Array.item_at" {
+        taken_from_outside(here, e, made, mode)
+      } else {
+        made
+      }
+      finished(ops, made)
+    }
+    Apply(callee, args, can_fail) -> {
+      classes = here.takes.classes
+      class = IrTakes.class_of_callee(classes, here.base, callee)
+      modes = List.map(List.enumerate(args), |(i, _)| {
+        mode_for(here.takes, IrTakes.param_of_class(classes, class, i))
+      })
+      ops = operands(here, [callee, ..args], [Read, ..modes], live, next)
+      ops.args match {
+        [callee, ..args] -> finished(ops, Apply(callee, args, can_fail))
+        []               -> finished(ops, e)
+      }
+    }
+    Make(_, _) -> {
+      leaves = leaves_of(e)
+      mode = if is_kept(mode) { Take } else { Read }
+      ops = operands(here, leaves, List.map(leaves, |_| mode), live, next)
+      finished(ops, with_leaves(e, ops.args))
+    }
+    Let(_, _, _)   -> go_chain(here, e, mode, live, next)
+    Seq(_, _)      -> go_chain(here, e, mode, live, next)
+    Branch(c, yes, no) -> {
+      no = go(here, no, mode, live, next)
+      yes = go(here, yes, mode, live, no.next)
+      uses = join(yes.uses, no.uses)
+      c = go(here, c, Read, [uses, ..live], yes.next)
+      Done(Branch(c.e, yes.e, no.e), join(c.uses, uses), c.next)
+    }
+    Select(id, cases) -> {
+      (cases, uses, next) = go_cases(here, id, cases, mode, live, live, next)
+      Done(Select(id, cases), uses, next)
+    }
+    Closure(own, params, body, can_fail) -> {
+      result = IrTakes.result_of_class(here.takes.classes, here.base + own)
+      body_mode = mode_for(here.takes, result)
+      done = go(within(here, own, params), body, body_mode, [], next)
+      used = mentioned(here, body)
+      made = Closure(own, params, done.e, can_fail)
+      made = if is_kept(mode) || IrTakes.is_taken(here.takes, here.base + own) {
+        with_marks(here, used, live, made)
+      } else {
+        made
+      }
+      Done(made, places_of(here, used), done.next)
+    }
+    Repeat(label, inits, body) -> go_loop(here, label, inits, body, mode, live, next)
+    Again(label, args) -> {
+      params = IrClasses.params_of_loop(here.takes.classes, here.base + label)
+      # What is around it in the loop does not go on after the jump. But an operand can fail before.
+      (turns, after) = Table.at(here.turns, label) |> Option.or((no_places(), live))
+      modes = List.map(params, |p| mode_for(here.takes, p))
+      ops = operands(here, args, modes, [turns, ..List.append(here.after_error, after)], next)
+      # The next iteration also reads captured values that do not appear in `args`. Carry
+      # them back through all preceding expressions, including the right side of a let.
+      done = finished(ops, Again(label, ops.args))
+      Done(uses: join(turns, done.uses), ..done)
+    }
+    Compare(op, ty, left, right) -> {
+      ops = operands(here, [left, right], [Read, Read], live, next)
+      ops.args match {
+        [left, right] -> finished(ops, Compare(op, ty, left, right))
+        _             -> finished(ops, e)
+      }
+    }
+    Join(parts) -> {
+      ops = operands(here, parts, List.map(parts, |_| Read), live, next)
+      finished(ops, Join(ops.args))
+    }
+    Raise(value) -> {
+      done = go(here, value, Take, here.after_error, next)
+      Done(Raise(done.e), done.uses, done.next)
+    }
+    Rescue(body, caught, cases) -> {
+      whole = Place(caught, [])
+      inside = named(here, caught, At(whole))
+      # An error that no case takes goes on to the next handler.
+      (cases, uses, next) = go_cases(inside, caught, cases, mode, live, [one(whole), ..live], next)
+      # Taking a field from a caught error must not change an alias used after the escape.
+      done = go(Here(after_error: [uses, ..live], ..here), body, mode, [uses, ..live], next)
+      Done(Rescue(done.e, caught, cases), join(done.uses, uses), done.next)
+    }
+    RescueDefect(body, caught, on_defect) -> {
+      after = go(here, on_defect, mode, live, next)
+      done = go(here, body, mode, [after.uses, ..live], after.next)
+      Done(RescueDefect(done.e, caught, after.e), join(done.uses, after.uses), done.next)
+    }
+    _              -> panic("internal error: an expression of the checker is left in the program")
+  }
+}
+
+fn modes_of_call(here: Here, name: String) -> List[Mode] {
+  is_set = IrContract.is_about(ArraySet, name)
+  params = IrClasses.home(here.takes.classes, name).params
+  List.map(List.enumerate(params), |(i, p)| {
+    mode = mode_for(here.takes, p)
+    if is_set && i == 0 && mode == Take { Change } else { mode }
+  })
+}
+
+## `made`, which is `e` after this pass, and an element of an array or a const.
+fn taken_from_outside(here: Here, e: Core, made: Core, mode: Mode) -> Core {
+  if is_kept(mode) && can_hold(here, e) { shared(made, mode) } else { made }
+}
+
+fn go_path(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Done {
+  ops = operands(here, [e], [mode], live, next)
+  Done(List.head(ops.args) |> Option.or(e), ops.uses, ops.next)
+}
+
+## A part of a value that has no local. If the part is taken, the value gets one, to look at its mark.
+fn go_part(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Done {
+  if is_kept(mode) && !IrTakes.is_shared_from_the_start(e) && can_hold(here, e) {
+    (value, steps) = loop outwards(e: e, steps: []) {
+      e match {
+        Part(record, i) -> outwards(record, [i, ..steps])
+        _               -> (e, steps)
+      }
+    }
+    done = go(here, value, Take, live, next + 1)
+    p = Place(next, steps)
+    Done(Let(next, done.e, tested(p, path(p))), done.uses, done.next)
+  } else {
+    e match {
+      Part(record, i) -> {
+        done = go(here, record, Read, live, next)
+        Done(taken_from_outside(here, e, Part(done.e, i), mode), done.uses, done.next)
+      }
+      _ -> go(here, e, mode, live, next)
+    }
+  }
+}
+
+## A step on the way down through `Let`s and `Seq`s. `here` is what is known before it.
+enum Step {
+  Bind(id: Int, bound: Core, here: Here)
+  Before(first: Core, here: Here)
+}
+
+## Goes through the statements of a block, whose number has no limit.
+fn go_chain(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Done {
+  loop down(here: here, e: e, steps: []) {
+    e match {
+      Let(id, bound, body) -> down(
+        with_let(here, id, bound),
+        body,
+        [Bind(id, bound, here), ..steps],
+      )
+      Seq(first, after) -> down(here, after, [Before(first, here), ..steps])
+      _                 -> go_up(go(here, e, mode, live, next), steps, live)
+    }
+  }
+}
+
+fn go_up(last: Done, steps: List[Step], live: List[Places]) -> Done {
+  loop up(after: last, steps: steps) {
+    steps match {
+      [] -> after
+      [Before(first, here), ..rest] -> {
+        done = go(here, first, Read, [after.uses, ..live], after.next)
+        up(Done(Seq(done.e, after.e), join(done.uses, after.uses), done.next), rest)
+      }
+      [Bind(id, bound, here), ..rest] -> {
+        # Another name for something needs nothing. Its uses count where they are.
+        if Option.is_some(IrTakes.path_of(bound)) {
+          up(Done(Let(id, bound, after.e), after.uses, after.next), rest)
+        } else {
+          n = here.base + id
+          has_owner = IrClasses.is_tracked(here.takes.classes, n)
+            && !IrTakes.is_shared_from_the_start(bound)
+          mode = if has_owner { mode_for(here.takes, n) } else { Read }
+          done = go(here, bound, mode, [after.uses, ..live], after.next)
+          up(Done(Let(id, done.e, after.e), join(done.uses, after.uses), done.next), rest)
+        }
+      }
+    }
+  }
+}
+
+## `after_all` is what is needed if a guard is False and none of the other cases fits.
+fn go_cases(
+  here: Here,
+  id: Int,
+  cases: List[Case],
+  mode: Mode,
+  live: List[Places],
+  after_all: List[Places],
+  next: Int,
+) -> (List[Case], Places, Int) {
+  List.fold(List.reverse(cases), from: ([], no_places(), next), f: |(done, others, next), c| {
+    inside = with_pattern(here, id, c)
+    body = go(inside, c.body, mode, live, next)
+    c.guard match {
+      Some(guard) -> {
+        guard = go(inside, guard, Read, [body.uses, others, ..after_all], body.next)
+        uses = join(join(guard.uses, body.uses), others)
+        ([Case(c.pattern, Some(guard.e), body.e), ..done], uses, guard.next)
+      }
+      None -> ([Case(c.pattern, None, body.e), ..done], join(body.uses, others), body.next)
+    }
+  })
+}
+
+fn go_loop(
+  here: Here,
+  label: Int,
+  inits: List[(Int, Core)],
+  body: Core,
+  mode: Mode,
+  live: List[Places],
+  next: Int,
+) -> Done {
+  # Whatever the loop uses from outside is needed again in the next turn.
+  turns = places_of(here, mentioned(here, body))
+  inside = in_loop(here, label, inits, body)
+  inside = Here(turns: Table.set(here.turns, label, (turns, live)), ..inside)
+  body = go(inside, body, mode, live, next)
+  (ids, firsts) = List.unzip(inits)
+  modes = List.map(ids, |id| mode_for(here.takes, here.base + id))
+  ops = operands(here, firsts, modes, [body.uses, ..live], body.next)
+  done = finished(ops, Repeat(label, List.zip(ids, ops.args), body.e))
+  Done(uses: join(done.uses, body.uses), ..done)
+}
+
+## `made` is a function value that is kept, so it is another owner of all that it uses.
+fn with_marks(here: Here, used: Places, live: List[Places], made: Core) -> Core {
+  List.fold(all_of(used), from: made, f: |made, p| {
+    kind_at(here, p.root, p.steps) match {
+      Lent(_) -> panic("internal error: a function value keeps what `IrTakes` says is only read")
+      At(place) where is_needed(live, place) && holds_at(here, p) -> {
+        Seq(shared_from(here, live, place, path(p), Take), made)
+      }
+      _       -> made
+    }
+  })
+}
+
+# ---- Operands ----
+
+## The operands of a node after this pass. Those in `first` have to be evaluated before the node, and
+## are in the locals with these numbers.
+type Operands(args: List[Core], first: List[(Int, Core)], uses: Places, next: Int)
+
+## `before` is what the operands before this one still need when it is evaluated or taken: for a
+## local or a part of one, those that are one too, and for others the values that are waiting.
+type Operand(e: Core, mode: Mode, path: Option[(Int, List[Int])], before: Places)
+
+fn finished(ops: Operands, e: Core) -> Done {
+  Done(List.fold(ops.first, from: e, f: |e, (id, x)| Let(id, x, e)), ops.uses, ops.next)
+}
+
+## Locals and their parts count as used by the node itself, after all its other operands. So one that
+## is moved is not needed by any other operand.
+fn operands(
+  here: Here,
+  args: List[Core],
+  modes: List[Mode],
+  live: List[Places],
+  next: Int,
+) -> Operands {
+  if List.length(args) != List.length(modes) {
+    panic("internal error: #{List.length(modes)} modes for #{List.length(args)} operands")
+  }
+  (rev, direct, held) = List.fold(
+    List.zip(args, modes),
+    from: ([], no_places(), no_places()),
+    f: |(rev, direct, held), (e, mode)| {
+      path = IrTakes.path_of(e)
+      path match {
+        Some((root, steps)) -> {
+          own = if mode == Size { no_places() } else { places_at(here, root, steps) }
+          ([Operand(e, mode, path, direct), ..rev], join(direct, own), held)
+        }
+        None -> {
+          own = if mode == Read { held_by(here, e) } else { no_places() }
+          ([Operand(e, mode, path, held), ..rev], direct, join(held, own))
+        }
+      }
+    },
+  )
+  (args, later, _, is_late, next) = List.fold(
+    rev,
+    from: ([], no_places(), no_places(), False, next),
+    f: |(args, later, after, is_late, next), x| {
+      x.path match {
+        Some((root, steps)) -> {
+          (e, moved) = if is_kept(x.mode) {
+            handed_on(here, x.e, root, steps, x.mode, [x.before, after, held, ..live])
+          } else {
+            (x.e, None)
+          }
+          own = if x.mode == Size { no_places() } else { places_at(here, root, steps) }
+          # The mark of an object is looked at too early if a later operand can still put it there.
+          is_late = (
+            is_late
+              || (moved match {
+                Some(p) -> has_around(later, p)
+                None    -> False
+              })
+          )
+          ([e, ..args], later, join(after, own), is_late, next)
+        }
+        None -> {
+          done = go(here, x.e, x.mode, [later, direct, x.before, ..live], next)
+          ([done.e, ..args], join(later, done.uses), after, is_late, done.next)
+        }
+      }
+    },
+  )
+  uses = join(direct, later)
+  if is_late {
+    are_paths = List.map(List.reverse(rev), |x| Option.is_some(x.path))
+    in_locals(List.zip(args, are_paths), uses, next)
+  } else {
+    Operands(args, [], uses, next)
+  }
+}
+
+## Evaluates the operands that do something before the locals and their parts are read.
+fn in_locals(args: List[(Core, Bool)], uses: Places, next: Int) -> Operands {
+  (rev, first, next) = List.fold(args, from: ([], [], next), f: |(rev, first, next), (e, is_path)| {
+    if is_path || is_constant(e) {
+      ([e, ..rev], first, next)
+    } else {
+      ([Local(next), ..rev], [(next, e), ..first], next + 1)
+    }
+  })
+  Operands(List.reverse(rev), first, uses, next)
+}
+
+fn is_constant(e: Core) -> Bool {
+  e match {
+    Num(_)         -> True
+    NumU32(_)      -> True
+    Num64(_, _, _) -> True
+    FloatVal(_, _) -> True
+    Str(_)         -> True
+    Make(_, [])    -> True
+    _              -> False
+  }
+}
+
+# ---- Constructors in constructors ----
+
+## The operands of a constructor and of the constructors in it, from the first to the last. A list
+## that is written out is one node this way, however long it is.
+fn leaves_of(e: Core) -> List[Core] {
+  loop go(work: [e], rev: []) {
+    work match {
+      []                               -> List.reverse(rev)
+      [Make(_, [x, ..others]), ..rest] -> go([x, ..List.append(others, rest)], rev)
+      [x, ..rest]                      -> go(rest, [x, ..rev])
+    }
+  }
+}
+
+enum Building {
+  Open(Core)
+  Close(shape: Shape, count: Int)
+}
+
+## `e` with other leaves.
+fn with_leaves(e: Core, leaves: List[Core]) -> Core {
+  loop go(work: [Open(e)], leaves: leaves, done: []) {
+    (work, leaves) match {
+      ([Open(Make(shape, [x, ..others])), ..rest], _) -> {
+        args = [x, ..others]
+        inner = List.fold(
+          List.reverse(args),
+          from: [Close(shape, List.length(args)), ..rest],
+          f: |work, x| {
+            [Open(x), ..work]
+          },
+        )
+        go(inner, leaves, done)
+      }
+      ([Open(_), ..rest], [leaf, ..leaves]) -> go(rest, leaves, [leaf, ..done])
+      ([Close(shape, count), ..rest], _) -> {
+        args = List.reverse(List.take(done, count))
+        go(rest, leaves, [Make(shape, args), ..List.drop(done, count)])
+      }
+      _                                     -> List.head(done) |> Option.or(e)
+    }
+  }
+}
+
+# ---- Tests ----
+
+const PAIR = Shape(0, 2, [(0, 2)])
+
+const BAD = Shape(0, 1, [(0, 1)])
+
+fn function(name: String, params: List[Int], body: Core) -> CoreFn {
+  CoreFn(name, [], params, body, False, Table.empty())
+}
+
+fn call(name: String, args: List[Core]) -> Core {
+  CallFn(name, [], args, False)
+}
+
+fn change(array: Core) -> Core {
+  Prim("$ir.array_set", [array, Num(0), Num(1)])
+}
+
+fn read(array: Core) -> Core {
+  Prim("Std.Array.item_at", [array, Num(0)])
+}
+
+fn pair(a: Core, b: Core) -> Core {
+  Make(PAIR, [a, b])
+}
+
+fn both_changed(e: Core) -> Core {
+  pair(read(change(Part(e, 0))), read(change(Part(e, 1))))
+}
+
+fn copied(array: Core) -> Core {
+  shared(array, Change)
+}
+
+fn with_mark(e: Core) -> Core {
+  shared(e, Take)
+}
+
+## The body of `Main.f` after the pass. Its parameters 0 and 1 are arrays. `Main.uses` and
+## `Main.both` change what they get, and `Main.keeps` puts it in a pair, whose fields both get changed.
+fn after_pass(body: Core) -> Core {
+  numbers = Prim("$ir.array_fill", [Num(0), Num(3)])
+  uses = |e| Seq(call("Main.uses", [e]), Num(0))
+  main = Let(
+    0,
+    numbers,
+    Seq(
+      call("Main.f", [Local(0), Local(0)]),
+      Let(1, call("Main.keeps", [Local(0)]), Seq(uses(Part(Local(1), 0)), uses(Part(Local(1), 1)))),
+    ),
+  )
+  fns = [
+    function("Main.f", [0, 1], body),
+    function("Main.uses", [0], change(Local(0))),
+    function("Main.keeps", [0], pair(Local(0), Local(0))),
+    function("Main.same", [0], Local(0)),
+    function("Main.first", [0], Part(Local(0), 0)),
+    function("Main.first_changed", [0], change(Part(Local(0), 0))),
+    function("Main.given", [0], both_changed(Local(0))),
+    function("Main.both", [0, 1], pair(read(change(Local(0))), read(change(Local(1))))),
+    function("Main.main", [], main),
+  ]
+  functions = List.fold(fns, from: Table.empty(), f: |t, f| Table.insert(t, f.name, f))
+  done = marked(Program(functions, Table.empty()), fns, [])
+  Table.get(done.functions, "Main.f") match {
+    Some(f) -> f.body
+    None    -> body
+  }
+}
+
+@test
+fn an_array_that_nobody_needs_again_is_changed_in_place() {
+  assert after_pass(change(Local(0))) == change(Local(0))
+  assert after_pass(change(change(Local(0)))) == change(change(Local(0)))
+  then = |array, after| Let(2, change(array), after)
+  assert after_pass(then(Local(0), read(Local(2)))) == then(Local(0), read(Local(2)))
+  assert after_pass(then(Local(0), read(Local(1)))) == then(Local(0), read(Local(1)))
+  assert after_pass(then(Local(0), read(Local(0)))) == then(copied(Local(0)), read(Local(0)))
+  # The size of the array stays the same.
+  size = Prim("Std.Array.size", [Local(0)])
+  assert after_pass(then(Local(0), size)) == then(Local(0), size)
+  # A function that changes its parameter gets the mark with it.
+  given = |array| Seq(read(call("Main.uses", [array])), read(Local(0)))
+  assert after_pass(given(Local(0))) == given(with_mark(Local(0)))
+}
+
+@test
+fn a_field_is_that_of_its_own_constructor() {
+  all = [(0, 1), (1, 1)]
+  (left, right) = (Shape(0, 1, all), Shape(1, 1, all))
+  either = Branch(Num(1), Make(left, [Local(0)]), Make(right, [Local(1)]))
+  of = |shape, id, body| Case(Tagged(shape, [Bound(id)]), None, body)
+  then = |array, after| {
+    first = Select(2, [of(left, 3, read(change(array))), of(right, 4, Num(0))])
+    Let(2, either, Seq(first, after))
+  }
+  moved = tested(Place(2, [IrClasses.key_of(left, 0)]), Local(3))
+  again = |shape, other| Select(2, [of(shape, 5, read(Local(5))), of(other, 6, Num(0))])
+  assert after_pass(then(Local(3), again(left, right)))
+    == then(copied(Local(3)), again(left, right))
+  assert after_pass(then(Local(3), again(right, left))) == then(moved, again(right, left))
+  # A part that is read without its constructor can be the one of each.
+  part = read(Part(Local(2), 0))
+  assert after_pass(then(Local(3), part)) == then(copied(Local(3)), part)
+}
+
+@test
+fn one_of_two_ways_can_need_the_array() {
+  either = |array| Let(2, change(array), Branch(Num(1), read(Local(0)), Num(0)))
+  assert after_pass(either(Local(0))) == either(copied(Local(0)))
+  # The other way goes on without it.
+  apart = Branch(Num(1), read(change(Local(0))), read(Local(0)))
+  assert after_pass(apart) == apart
+}
+
+@test
+fn another_name_for_the_array_needs_it_too() {
+  alias = |array| Let(2, Local(0), Let(3, change(array), read(Local(0))))
+  assert after_pass(alias(Local(2))) == alias(copied(Local(2)))
+  # What a function gives can be its argument, or be in it.
+  result = |array| Let(2, call("Main.same", [Local(0)]), Let(3, change(array), read(Local(2))))
+  assert after_pass(result(Local(0))) == result(copied(Local(0)))
+  part = |array| {
+    held = Let(3, call("Main.first", [Local(2)]), Let(4, change(array), read(Local(3))))
+    Let(2, pair(Local(0), Local(1)), held)
+  }
+  e = tested(Place(2, [0]), Part(Local(2), 0))
+  assert after_pass(part(Part(Local(2), 0))) == part(copied(Part(Local(2), 0)))
+  # If the pair is not needed again, only its own mark counts.
+  moved = |array| Let(2, pair(Local(0), Local(1)), Let(3, change(array), read(Part(Local(2), 1))))
+  assert after_pass(moved(Part(Local(2), 0))) == moved(e)
+}
+
+@test
+fn a_pattern_gives_names_to_the_parts() {
+  taken_apart = |array, after| {
+    case = Case(Tagged(PAIR, [Bound(3), Bound(4)]), None, Let(5, change(array), after))
+    Let(2, pair(Local(0), Local(1)), Select(2, [case]))
+  }
+  tested_first = Prim("$ir.share_if", [Local(2), Local(3)])
+  assert after_pass(taken_apart(Local(3), read(Local(4))))
+    == taken_apart(tested_first, read(Local(4)))
+  again = read(Part(Local(2), 0))
+  assert after_pass(taken_apart(Local(3), again)) == taken_apart(copied(Local(3)), again)
+}
+
+@test
+fn a_guard_can_leave_the_value_for_the_next_case() {
+  guarded = |array, last| {
+    Select(0, [Case(Bound(2), Some(read(change(array))), Num(0)), Case(Bound(3), None, last)])
+  }
+  assert after_pass(guarded(Local(2), read(Local(3)))) == guarded(copied(Local(2)), read(Local(3)))
+  assert after_pass(guarded(Local(2), read(Local(1)))) == guarded(Local(2), read(Local(1)))
+  in_case = |array| {
+    Select(
+      0,
+      [Case(Bound(2), Some(read(change(array))), read(Local(2))), Case(Bound(3), None, Num(0))],
+    )
+  }
+  assert after_pass(in_case(Local(2))) == in_case(copied(Local(2)))
+}
+
+@test
+fn an_array_from_outside_is_shared() {
+  assert after_pass(change(read(Local(0)))) == change(copied(read(Local(0))))
+  given = |e| read(call("Main.uses", [e]))
+  assert after_pass(given(read(Local(0)))) == given(with_mark(read(Local(0))))
+  # A function value can be called again.
+  made = |array| Closure(2, [3], change(array), False)
+  assert after_pass(made(Local(0))) == made(copied(Local(0)))
+  own = Closure(2, [3], change(Local(3)), False)
+  assert after_pass(Let(4, own, Apply(Local(4), [Local(0)], False)))
+    == Let(4, own, Apply(Local(4), [Local(0)], False))
+}
+
+@test
+fn a_function_value_that_is_kept_has_what_it_uses() {
+  reader = Closure(2, [3], read(Local(0)), False)
+  kept = |made, after| Let(4, call("Main.keeps", [made]), after)
+  assert after_pass(kept(reader, read(change(Local(0)))))
+    == kept(Seq(with_mark(Local(0)), reader), read(change(Local(0))))
+  assert after_pass(kept(reader, Num(0))) == kept(reader, Num(0))
+  # One that is only called needs it until the last call.
+  called = Apply(Local(4), [Num(0)], False)
+  between = |array| Let(4, reader, Seq(read(change(array)), called))
+  assert after_pass(between(Local(0))) == between(copied(Local(0)))
+  after = Let(4, reader, Seq(called, read(change(Local(0)))))
+  assert after_pass(after) == after
+}
+
+@test
+fn a_function_value_can_give_what_it_has_from_outside() {
+  # The function value 6 comes out of another one, and has the array 0.
+  maker = Closure(2, [5], Closure(3, [4], read(Local(0)), False), False)
+  then = |array| {
+    given = Apply(Local(8), [Num(1)], False)
+    changed = Let(7, change(array), Apply(Local(6), [Num(0)], False))
+    Let(8, maker, Let(6, given, changed))
+  }
+  assert after_pass(then(Local(0))) == then(copied(Local(0)))
+  # A loop in it hands on the array 0 from the second turn on. In the first one it is the argument.
+  turns = Repeat(9, [(3, Local(5))], Branch(Num(1), Again(9, [Local(0)]), Local(3)))
+  then = |array| {
+    given = Apply(Local(8), [Local(1)], False)
+    Let(8, Closure(2, [5], turns, False), Let(6, given, Let(7, change(array), read(Local(6)))))
+  }
+  assert after_pass(then(Local(0))) == then(copied(Local(0)))
+  assert after_pass(then(Local(1))) == then(copied(Local(1)))
+}
+
+@test
+fn the_next_turn_of_a_loop_needs_what_is_outside() {
+  turns = |body| Repeat(9, [(2, Num(0))], Branch(Local(2), Seq(body, Again(9, [Num(0)])), Num(0)))
+  assert after_pass(turns(read(change(Local(0))))) == turns(read(change(copied(Local(0)))))
+  assert after_pass(turns(read(call("Main.uses", [Local(0)]))))
+    == turns(read(call("Main.uses", [with_mark(Local(0))])))
+  # What is made in the turn is not needed in the next one.
+  fresh = turns(Let(3, Prim("$ir.array_fill", [Num(0), Num(3)]), read(change(Local(3)))))
+  assert after_pass(fresh) == fresh
+}
+
+@test
+fn a_parameter_of_a_loop_can_be_changed_in_every_turn() {
+  turns = |args, done| Repeat(
+    9,
+    [(2, Local(0)), (3, Local(1))],
+    Branch(Num(1), Again(9, args), done),
+  )
+  one_array = turns([change(Local(2)), Local(3)], read(Local(2)))
+  assert after_pass(one_array) == one_array
+  change_places = turns([Local(3), change(Local(2))], pair(Local(2), Local(3)))
+  assert after_pass(change_places) == change_places
+  # Both would have the same array.
+  both = |a, b| turns([a, b], pair(change(Local(2)), change(Local(3))))
+  assert after_pass(both(Local(2), Local(2))) == both(with_mark(Local(2)), with_mark(Local(2)))
+  assert after_pass(both(Local(2), change(Local(2)))) == both(Local(2), change(copied(Local(2))))
+}
+
+@test
+fn a_jump_leaves_what_is_around_it_in_the_loop() {
+  jumps = |array, around| {
+    inner = Repeat(8, [(3, Num(0))], Branch(Local(3), Again(9, [change(array)]), Num(0)))
+    Repeat(9, [(2, Local(0))], around(inner))
+  }
+  read_after = |inner| Seq(inner, read(Local(2)))
+  assert after_pass(jumps(Local(2), read_after)) == jumps(Local(2), read_after)
+  # The change itself can fail, and what is needed then is still needed.
+  rescued = |inner| Rescue(inner, 4, [Case(Tagged(BAD, [Bound(5)]), None, read(Local(2)))])
+  assert after_pass(jumps(Local(2), rescued)) == jumps(copied(Local(2)), rescued)
+}
+
+@test
+fn what_is_in_an_object_can_be_read_until_somebody_takes_it() {
+  uses = |e| Seq(call("Main.given", [e]), Num(0))
+  made = |array, after| Let(2, pair(array, Local(1)), after)
+  before = Seq(read(Local(0)), uses(Local(2)))
+  assert after_pass(made(Local(0), before)) == made(Local(0), before)
+  # A turn of a loop that goes on has not taken it.
+  turn = |first| {
+    way = Branch(Local(3), Seq(read(Local(0)), Again(9, [Num(0)])), uses(first))
+    Repeat(9, [(3, Num(1))], way)
+  }
+  assert after_pass(made(Local(0), turn(Local(2)))) == made(Local(0), turn(Local(2)))
+  # Somebody takes all of it, but only one part is needed.
+  taken = |e| Seq(call("Main.given", [e]), read(Local(0)))
+  assert after_pass(made(Local(0), taken(Local(2))))
+    == made(Local(0), taken(Seq(with_mark(Local(0)), Local(2))))
+  # With another name for a part that is needed.
+  other = |e| Seq(call("Main.given", [e]), read(Part(Local(2), 1)))
+  assert after_pass(made(Local(0), other(Local(2))))
+    == made(Local(0), other(Seq(with_mark(Local(1)), Local(2))))
+  # The parameter is needed by its own name.
+  both = Let(4, Local(0), made(Local(0), Seq(uses(Local(2)), read(Local(4)))))
+  assert after_pass(both)
+    == Let(4, Local(0), made(with_mark(Local(0)), Seq(uses(Local(2)), read(Local(4)))))
+}
+
+@test
+fn an_error_can_take_an_array_that_is_needed_after_it() {
+  fails = |array| Branch(Num(1), Raise(Make(BAD, [array])), Num(0))
+  rescued = |array, on_error, after| {
+    Let(4, Rescue(fails(array), 2, [Case(Tagged(BAD, [Bound(3)]), None, on_error)]), after)
+  }
+  on_error = read(change(Prim("$ir.share_if", [Local(2), Local(3)])))
+  assert after_pass(rescued(Local(0), read(change(Local(3))), Num(0)))
+    == rescued(Local(0), on_error, Num(0))
+  # After the whole expression.
+  assert after_pass(rescued(Local(0), read(change(Local(3))), read(Local(0))))
+    == rescued(with_mark(Local(0)), on_error, read(Local(0)))
+  # In the case that takes the error.
+  reads_too = |changed| Seq(changed, read(Local(0)))
+  assert after_pass(rescued(Local(0), reads_too(read(change(Local(3)))), Num(0)))
+    == rescued(with_mark(Local(0)), reads_too(on_error), Num(0))
+  # A defect gives no array, but can come after the change.
+  defect = |array| RescueDefect(read(change(array)), 2, read(Local(0)))
+  assert after_pass(defect(Local(0))) == defect(copied(Local(0)))
+}
+
+@test
+fn an_operand_can_need_what_another_one_changes() {
+  assert after_pass(pair(read(change(Local(0))), read(Local(0))))
+    == pair(read(change(copied(Local(0)))), read(Local(0)))
+  assert after_pass(pair(read(Local(0)), read(change(Local(0)))))
+    == pair(read(Local(0)), read(change(Local(0))))
+  # The node reads its locals after all operands that do something.
+  assert after_pass(pair(change(Local(0)), Local(0))) == pair(change(copied(Local(0))), Local(0))
+  both = |a, b| Seq(call("Main.both", [a, b]), Num(0))
+  assert after_pass(both(Local(0), Local(1))) == both(Local(0), Local(1))
+  assert after_pass(both(Local(0), Local(0))) == both(with_mark(Local(0)), with_mark(Local(0)))
+}
+
+@test
+fn a_function_that_never_comes_back_gets_free_numbers_for_its_locals() {
+  pair_of = |e| call("Main.keeps", [e])
+  gives = |e| Seq(call("Main.uses", [e]), Prim("Prelude.exit", [Num(1)]))
+  part = tested(Place(2, [0]), Part(Local(2), 0))
+  assert after_pass(gives(Part(pair_of(Local(0)), 0))) == gives(Let(2, pair_of(Local(0)), part))
+}
+
+@test
+fn the_mark_of_a_pair_is_looked_at_after_all_that_can_put_it_there() {
+  whole = |e| Let(2, call("Main.keeps", [Local(0)]), Seq(e, Num(0)))
+  given = |e| call("Main.first_changed", [e])
+  used = whole(call("Main.both", [Part(Local(2), 0), given(Local(2))]))
+  part = tested(Place(2, [0]), Part(Local(2), 0))
+  assert after_pass(used)
+    == whole(Let(3, given(with_mark(Local(2))), call("Main.both", [part, Local(3)])))
+}

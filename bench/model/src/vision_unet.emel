@@ -1,0 +1,237 @@
+# A small u-net (Ronneberger, Fischer and Brox, 2015) in the form that diffusion models use (Ho, Jain
+# and Abbeel, 2020): residual blocks with group normalization and SiLU that are told the time, a way
+# down by a convolution with stride 2, a way up by bilinear enlargement, and the planes of the way
+# down put next to those of the way up. It learns to tell the noise in pictures of a light spot.
+#
+# Simplified: two sizes of pictures, no attention, and a cosine schedule (Nichol and Dhariwal, 2021)
+# without the offset at its start.
+
+import Common.Flat
+import Common.Rng
+import Math
+import Math.{PI}
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Tape.{Program, Tape, Tensor}
+import TapeLayers
+import TapeNets
+import TapeNets.{Dense}
+import TapeVision
+import TapeVision.{Filter, Groups}
+import Training
+import Training.{Learner, Rule}
+import VisionNet.{Conv}
+
+const SPOT: Float = 1.2
+const TIMES: Int = 6
+
+## `x + second(silu(norm(first(silu(norm(x))) + told(time))))`, with a 1 by 1 convolution on `x` if
+## the numbers of planes differ.
+type Residual(
+  norm1: Groups,
+  first: Filter,
+  told: Dense,
+  norm2: Groups,
+  second: Filter,
+  side: Option[Filter],
+)
+
+fn residual(t: Tape, side: Int, inputs: Int, outputs: Int, times: Int) -> (Tape, Residual) {
+  c = Conv(h: side, w: side, inputs:, outputs:, kernel: 3, stride: 1, pad: 1)
+  (t, norm1) = TapeVision.groups(t, inputs, 2)
+  (t, first) = TapeVision.filter(t, c, 1.0)
+  (t, told) = TapeNets.dense(t, times, outputs, 1.0)
+  (t, norm2) = TapeVision.groups(t, outputs, 2)
+  (t, second) = TapeVision.filter(t, Conv(inputs: outputs, ..c), 0.3)
+  (t, side) = if inputs == outputs {
+    (t, None)
+  } else {
+    (t, f) = TapeVision.filter(t, Conv(kernel: 1, pad: 0, ..c), 1.0)
+    (t, Some(f))
+  }
+  (t, Residual(norm1:, first:, told:, norm2:, second:, side:))
+}
+
+fn silu_filter(t: Tape, n: Groups, f: Filter, x: Tensor) -> (Tape, Tensor) {
+  (t, y) = TapeVision.group_norm(t, n, x)
+  (t, y) = TapeLayers.silu(t, y)
+  TapeVision.filtered(t, f, y)
+}
+
+fn through_residual(t: Tape, r: Residual, x: Tensor, time: Tensor) -> (Tape, Tensor) {
+  (t, y) = silu_filter(t, r.norm1, r.first, x)
+  (t, told) = TapeNets.through(t, r.told, time)
+  (t, y) = Tape.add(t, y, Tape.reshape(told, told.cols, 1))
+  (t, y) = silu_filter(t, r.norm2, r.second, y)
+  (t, x) = r.side match {
+    Some(f) -> TapeVision.filtered(t, f, x)
+    None    -> (t, x)
+  }
+  Tape.add(t, y, x)
+}
+
+## The net for one picture of `side` by `side`: it sees `x` and `time`, a row of `TIMES` numbers, and
+## `out` has to be `y`.
+pub type Unet(program: Program, side: Int, x: Tensor, time: Tensor, y: Tensor, out: Tensor)
+
+## The net with `planes` planes at the full size and twice as many at half of it.
+pub fn unet(side: Int, planes: Int) -> Unet {
+  (half, more, times) = (side / 2, 2 * planes, 2 * planes)
+  c = Conv(h: side, w: side, inputs: 1, outputs: planes, kernel: 3, stride: 1, pad: 1)
+  (t, clock) = TapeNets.dense(Tape.empty(), TIMES, times, 1.0)
+  (t, enter) = TapeVision.filter(t, c, 1.0)
+  (t, first) = residual(t, side, planes, planes, times)
+  (t, down) = TapeVision.filter(t, Conv(inputs: planes, outputs: more, stride: 2, ..c), 1.0)
+  (t, middle) = residual(t, half, more, more, times)
+  (t, up) = TapeVision.filter(t, Conv(inputs: more, outputs: planes, ..c), 1.0)
+  (t, last) = residual(t, side, more, planes, times)
+  (t, norm) = TapeVision.groups(t, planes, 2)
+  (t, leave) = TapeVision.filter(t, Conv(inputs: planes, outputs: 1, ..c), 0.3)
+  (t, x) = Tape.room(t, 1, side * side)
+  (t, time) = Tape.room(t, 1, TIMES)
+  (t, y) = Tape.room(t, 1, side * side)
+  (t, told) = TapeNets.through(t, clock, time)
+  (t, told) = TapeLayers.silu(t, told)
+  (t, z) = TapeVision.filtered(t, enter, x)
+  (t, kept) = through_residual(t, first, z, told)
+  (t, z) = TapeVision.filtered(t, down, kept)
+  (t, z) = through_residual(t, middle, z, told)
+  (t, z) = TapeVision.enlarged(t, z, half, half, side, side)
+  (t, z) = TapeVision.filtered(t, up, z)
+  (t, z) = Tape.stack(t, [z, kept])
+  (t, z) = through_residual(t, last, z, told)
+  (t, out) = silu_filter(t, norm, leave, z)
+  (t, loss) = Tape.mean_square(t, out, y)
+  Unet(program: Tape.program(t, loss), side:, x:, time:, y:, out:)
+}
+
+## A spot in the middle of (cx, cy), from -1 to 1.
+fn light(side: Int, e: Int, cx: Float, cy: Float) -> Float {
+  (dx, dy) = (Float.from_int(e % side) - cx, Float.from_int(e / side) - cy)
+  2.0 * Math.exp((dx * dx + dy * dy) / (-2.0 * SPOT * SPOT)) - 1.0
+}
+
+## The shares of the picture and of the noise at the time `u` from 0 to 1.
+fn shares(u: Float) -> (Float, Float) {
+  (Math.cos(0.5 * PI * u), Math.sin(0.5 * PI * u))
+}
+
+## The middle of a spot is this far from the edges of the picture.
+const EDGE: Float = 1.5
+
+## A picture of a spot with noise in `x`, its time, and the noise alone in `y`.
+pub fn put_picture(v: Array[Float], n: Unet, s: Int) -> (Int, Array[Float]) {
+  end = Float.from_int(n.side - 1) - EDGE
+  s = Rng.step(s)
+  cx = Rng.between(s, EDGE, end)
+  s = Rng.step(s)
+  cy = Rng.between(s, EDGE, end)
+  s = Rng.step(s)
+  u = Rng.between(s, 0.05, 0.95)
+  (keep, noise) = shares(u)
+  v = loop go(k: 0, v: v) {
+    if k == TIMES {
+      v
+    } else {
+      angle = 0.5 * PI * u * Float.from_int(k / 2 + 1)
+      z = if k % 2 == 0 { Math.cos(angle) } else { Math.sin(angle) }
+      go(k + 1, Array.set(v, n.time.at + k, z))
+    }
+  }
+  (s, v) = Tape.scatter(v, n.y, 1.0, s)
+  loop go(e: 0, v: v) {
+    if e == n.x.cols {
+      (s, v)
+    } else {
+      z = keep * light(n.side, e, cx, cy) + noise * Flat.at(v, n.y.at + e)
+      go(e + 1, Array.set(v, n.x.at + e, z))
+    }
+  }
+}
+
+## The error of the best answer there is, which is the mean noise over all spots that could be in the
+## picture. The integral over their places is a sum over a grid of `GRID` by `GRID`.
+fn least_error(v: Array[Float], n: Unet) -> Float {
+  (keep, noise) = (Flat.at(v, n.time.at), Flat.at(v, n.time.at + 1))
+  pixels = n.side * n.side
+  place = |i: Int| {
+    wide = Float.from_int(n.side - 1) - 2.0 * EDGE
+    EDGE + wide * (Float.from_int(i) + 0.5) / Float.from_int(GRID)
+  }
+  (cells, spot) = (GRID * GRID, |k: Int, e: Int| light(n.side, e, place(k % GRID), place(k / GRID)))
+  scores = Flat.tabulate(cells, |k| {
+    sum = loop go(e: 0, sum: 0.0) {
+      if e == pixels {
+        sum
+      } else {
+        d = Flat.at(v, n.x.at + e) - keep * spot(k, e)
+        go(e + 1, sum + d * d)
+      }
+    }
+    sum / (-2.0 * noise * noise)
+  })
+  chances = TapeLayers.softmax_at(scores, 0, 0, cells)
+  loop go(e: 0, sum: 0.0) {
+    if e == pixels {
+      sum / Float.from_int(pixels)
+    } else {
+      mean = loop add(k: 0, mean: 0.0) {
+        if k == cells { mean } else { add(k + 1, mean + Flat.at(chances, k) * spot(k, e)) }
+      }
+      d = (Flat.at(v, n.x.at + e) - keep * mean) / noise - Flat.at(v, n.y.at + e)
+      go(e + 1, sum + d * d)
+    }
+  }
+}
+
+const GRID: Int = 14
+
+## `batch` pictures, each with its own run, and one update.
+fn step(n: Unet, l: Learner, batch: Int, rule: Rule, s: Int) -> (Int, Learner) {
+  loop go(i: 0, l: l, s: s) {
+    if i == batch {
+      (s, Training.update(n.program, l, rule, batch))
+    } else {
+      Learner(values:, slopes:, first:, second:, updates:) = l
+      (s, values) = put_picture(values, n, s)
+      l = Learner(values, slopes, first, second, updates)
+      go(i + 1, Training.gather(n.program, l, Array.empty()), s)
+    }
+  }
+}
+
+## The mean error over `count` new pictures, and that of the best answers.
+fn errors(n: Unet, v: Array[Float], count: Int) -> (Float, Float) {
+  loop go(i: 0, v: v, s: Rng.seed(77), found: 0.0, least: 0.0) {
+    if i == count {
+      (found / Float.from_int(count), least / Float.from_int(count))
+    } else {
+      (s, v) = put_picture(v, n, s)
+      v = Tape.forward(n.program, v, Array.empty())
+      go(i + 1, v, s, found + Flat.at(v, n.program.loss.at), least + least_error(v, n))
+    }
+  }
+}
+
+pub fn bench_unet(steps: Int) -> List[String] {
+  small = steps < 20
+  (n, batch) = if small { (unet(4, 2), 1) } else { (unet(8, 8), 8) }
+  (_, start) = put_picture(Tape.initial(n.program, 1), n, Rng.seed(9))
+  slope = Training.slope_error_along(n.program, start, Array.empty(), 3)
+  l = loop go(i: 0, l: Training.learner(n.program, 1), s: Rng.seed(2)) {
+    if i == steps {
+      l
+    } else {
+      rate = Training.cosine_rate(i, 10, steps, 0.01, 0.0002)
+      (s, l) = step(n, l, batch, Rule(rate:, decay: 0.0, limit: 1.0), s)
+      go(i + 1, l, s)
+    }
+  }
+  (found, least) = errors(n, l.values, if small { 1 } else { 64 })
+  [
+    "right: #{slope < 1.0e-8 && (small || found < 0.2)}",
+    "#{n.program.learned} parameters",
+    "error: #{found}, of the best answers: #{least}",
+  ]
+}

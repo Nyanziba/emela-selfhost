@@ -1,0 +1,699 @@
+# First-order optimizers and L-BFGS on one problem: multinomial logistic regression with a penalty
+# on the weights (not the intercepts). Batch gradients are matrix products with `Gemm`; the steps of
+# momentum (Polyak, 1964; Nesterov, 1983), RMSprop (Tieleman and Hinton, 2012) and Adam (Kingma and
+# Ba, 2014) change the weights and their state in place. L-BFGS (Liu and Nocedal, 1989) uses the
+# strong Wolfe line search (Nocedal and Wright, 2006, algorithms 3.5 and 3.6).
+
+import Common.Flat
+import Common.Rng
+import Data
+import Gemm
+import Gemm.{Size}
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tensor
+import Vectors
+
+## How softmax regression with stochastic gradient descent is trained.
+pub type Plan(epochs: Int, batch: Int, rate: Float, penalty: Float, seed: Int)
+
+## `x` with a last column of ones, so that the intercepts are weights too.
+pub fn augmented(x: Array[Float], n: Int, d: Int) -> Array[Float] {
+  width = d + 1
+  loop go(q: 0, out: Array.repeat(0.0, n * width)) {
+    if q == n * width {
+      out
+    } else {
+      col = q % width
+      v = if col == d { 1.0 } else { Flat.at(x, (q / width) * d + col) }
+      go(q + 1, Array.set(out, q, v))
+    }
+  }
+}
+
+# The probabilities of `n` rows from their scores, row by row.
+fn row_losses(probs: Array[Float], y: Array[Int], n: Int, k: Int) -> Float {
+  loop go(i: 0, loss: 0.0) {
+    if i == n {
+      loss
+    } else {
+      p = Float.max(1.0e-300, Flat.at(probs, i * k + Flat.at(y, i)))
+      go(i + 1, loss - Math.log(p))
+    }
+  }
+}
+
+## The loss and the gradient of the mean cross entropy plus half `penalty` times the squared weights
+## of the multinomial logistic model with `k` classes and `d` features (intercepts unpenalized).
+## `xa` is `x` from `augmented`; `theta` has `k` rows of `d + 1` numbers.
+pub fn softmax_loss_grad_aug(
+  xa: Array[Float],
+  theta: Array[Float],
+  y: Array[Int],
+  n: Int,
+  d: Int,
+  k: Int,
+  penalty: Float,
+) -> (Float, Array[Float]) {
+  width = d + 1
+  size = k * width
+  scores = Gemm.add_product(
+    Size(m: n, n: k, k: width),
+    xa,
+    Gemm.rows(0, width),
+    theta,
+    Gemm.flipped(0, width),
+    Array.repeat(0.0, n * k),
+    Gemm.rows(0, k),
+  )
+  probs = Tensor.softmax(n, k, scores)
+  raw_loss = row_losses(probs, y, n, k)
+  dz = loop go(i: 0, dz: Array.repeat(0.0, n * k)) {
+    if i == n {
+      dz
+    } else {
+      label = Flat.at(y, i)
+      dz2 = loop fill(c: 0, dz: dz) {
+        if c == k {
+          dz
+        } else {
+          p = Flat.at(probs, i * k + c)
+          v = p - (if c == label { 1.0 } else { 0.0 })
+          fill(c + 1, Array.set(dz, i * k + c, v))
+        }
+      }
+      go(i + 1, dz2)
+    }
+  }
+  dz = Vectors.scale(dz, 1.0 / Float.from_int(n))
+  grad = Gemm.add_product(
+    Size(m: k, n: width, k: n),
+    dz,
+    Gemm.flipped(0, k),
+    xa,
+    Gemm.rows(0, width),
+    Array.repeat(0.0, size),
+    Gemm.rows(0, width),
+  )
+  (loss, wsq, grad) = loop go(c: 0, j: 0, wsq: 0.0, grad: grad) {
+    if c == k {
+      (raw_loss / Float.from_int(n), wsq, grad)
+    } else if j == d {
+      go(c + 1, 0, wsq, grad)
+    } else {
+      idx = c * width + j
+      w = Flat.at(theta, idx)
+      go(c, j + 1, wsq + w * w, Array.set(grad, idx, Flat.at(grad, idx) + penalty * w))
+    }
+  }
+  (loss + 0.5 * penalty * wsq, grad)
+}
+
+## The same loss only, without the gradient.
+pub fn softmax_loss_aug(
+  xa: Array[Float],
+  theta: Array[Float],
+  y: Array[Int],
+  n: Int,
+  d: Int,
+  k: Int,
+  penalty: Float,
+) -> Float {
+  width = d + 1
+  scores = Gemm.add_product(
+    Size(m: n, n: k, k: width),
+    xa,
+    Gemm.rows(0, width),
+    theta,
+    Gemm.flipped(0, width),
+    Array.repeat(0.0, n * k),
+    Gemm.rows(0, k),
+  )
+  probs = Tensor.softmax(n, k, scores)
+  wsq = loop go(c: 0, j: 0, acc: 0.0) {
+    if c == k {
+      acc
+    } else if j == d {
+      go(c + 1, 0, acc)
+    } else {
+      w = Flat.at(theta, c * width + j)
+      go(c, j + 1, acc + w * w)
+    }
+  }
+  row_losses(probs, y, n, k) / Float.from_int(n) + 0.5 * penalty * wsq
+}
+
+## The same for `x` without the column of ones.
+pub fn softmax_loss_grad(
+  x: Array[Float],
+  theta: Array[Float],
+  y: Array[Int],
+  n: Int,
+  d: Int,
+  k: Int,
+  penalty: Float,
+) -> (Float, Array[Float]) {
+  softmax_loss_grad_aug(augmented(x, n, d), theta, y, n, d, k, penalty)
+}
+
+## Softmax regression by mini-batch stochastic gradient descent with Polyak averaging of the second
+## half of the steps (Polyak and Juditsky, 1992). The rate falls as `rate / (1 + rate penalty t)`
+## (Bottou, 2012) and the rows are shuffled every epoch. Class `c` has `d` weights and then an
+## intercept from `c * (d + 1)`.
+pub fn softmax_sgd(x: Array[Float], y: Array[Int], d: Int, k: Int, plan: Plan) -> Array[Float] {
+  n = Array.size(y)
+  size = k * (d + 1)
+  width = d + 1
+  per_epoch = (n + plan.batch - 1) / plan.batch
+  steps = plan.epochs * per_epoch
+  half = steps / 2
+  loop go(
+    step: 0,
+    s: Rng.seed(plan.seed),
+    order: Array.from_list(List.range(0, n)),
+    theta: Array.repeat(0.0, size),
+    mean: Array.repeat(0.0, size),
+  ) {
+    if step == steps {
+      mean
+    } else {
+      turn = step % per_epoch
+      (s, order) = if turn == 0 { Vectors.shuffle(order, s) } else { (s, order) }
+      first = turn * plan.batch
+      last = Int.min(n, first + plan.batch)
+      bs = last - first
+      xb = loop go(q: 0, xb: Array.repeat(0.0, bs * width)) {
+        if q == bs * width {
+          xb
+        } else {
+          col = q % width
+          row = q / width
+          idx = Flat.at(order, first + row)
+          v = if col == d { 1.0 } else { Flat.at(x, idx * d + col) }
+          go(q + 1, Array.set(xb, q, v))
+        }
+      }
+      yb = loop go(r: 0, yb: Array.repeat(0, bs)) {
+        if r == bs {
+          yb
+        } else {
+          go(r + 1, Array.set(yb, r, Flat.at(y, Flat.at(order, first + r))))
+        }
+      }
+      (_, g) = softmax_loss_grad_aug(xb, theta, yb, bs, d, k, plan.penalty)
+      rate = plan.rate / (1.0 + plan.rate * plan.penalty * Float.from_int(step))
+      theta = Vectors.add_scaled(theta, -rate, g)
+      mean = if step < half {
+        mean
+      } else {
+        Vectors.add_scaled(mean, 1.0 / Float.from_int(steps - half), theta)
+      }
+      go(step + 1, s, order, theta, mean)
+    }
+  }
+}
+
+## One step of gradient descent with momentum 0.9, in place in `x` and `v`.
+pub fn momentum_step(
+  x: Array[Float],
+  v: Array[Float],
+  g: Array[Float],
+  lr: Float,
+) -> (Array[Float], Array[Float]) {
+  n = Array.size(x)
+  loop go(i: 0, x: x, v: v) {
+    if i == n {
+      (x, v)
+    } else {
+      vi = 0.9 * Flat.at(v, i) + Flat.at(g, i)
+      go(i + 1, Array.set(x, i, Flat.at(x, i) - lr * vi), Array.set(v, i, vi))
+    }
+  }
+}
+
+## One step with momentum 0.9 and Nesterov's correction, in place in `x` and `v`.
+pub fn nesterov_step(
+  x: Array[Float],
+  v: Array[Float],
+  g: Array[Float],
+  lr: Float,
+) -> (Array[Float], Array[Float]) {
+  n = Array.size(x)
+  loop go(i: 0, x: x, v: v) {
+    if i == n {
+      (x, v)
+    } else {
+      gi = Flat.at(g, i)
+      vi = 0.9 * Flat.at(v, i) + gi
+      go(i + 1, Array.set(x, i, Flat.at(x, i) - lr * (gi + 0.9 * vi)), Array.set(v, i, vi))
+    }
+  }
+}
+
+## One step of RMSprop with decay 0.99 and epsilon 1e-8, in place in `x` and `s`.
+pub fn rmsprop_step(
+  x: Array[Float],
+  s: Array[Float],
+  g: Array[Float],
+  lr: Float,
+) -> (Array[Float], Array[Float]) {
+  n = Array.size(x)
+  loop go(i: 0, x: x, s: s) {
+    if i == n {
+      (x, s)
+    } else {
+      gi = Flat.at(g, i)
+      si = 0.99 * Flat.at(s, i) + 0.01 * gi * gi
+      step = lr * gi / (Math.sqrt(si) + 1.0e-8)
+      go(i + 1, Array.set(x, i, Flat.at(x, i) - step), Array.set(s, i, si))
+    }
+  }
+}
+
+## One step of Adam with betas 0.9 and 0.999, epsilon 1e-8, and step number `t` from 1, in place in
+## `x`, `m` and `v`.
+pub fn adam_step(
+  x: Array[Float],
+  m: Array[Float],
+  v: Array[Float],
+  g: Array[Float],
+  lr: Float,
+  t: Int,
+) -> (Array[Float], Array[Float], Array[Float]) {
+  n = Array.size(x)
+  c1 = 1.0 - Math.pow_int(0.9, t)
+  c2 = 1.0 - Math.pow_int(0.999, t)
+  loop go(i: 0, x: x, m: m, v: v) {
+    if i == n {
+      (x, m, v)
+    } else {
+      gi = Flat.at(g, i)
+      mi = 0.9 * Flat.at(m, i) + 0.1 * gi
+      vi = 0.999 * Flat.at(v, i) + 0.001 * gi * gi
+      mh = mi / c1
+      vh = vi / c2
+      step = lr * mh / (Math.sqrt(vh) + 1.0e-8)
+      go(i + 1, Array.set(x, i, Flat.at(x, i) - step), Array.set(m, i, mi), Array.set(v, i, vi))
+    }
+  }
+}
+
+## Gradient descent with momentum 0.9 for `steps` steps.
+pub fn momentum(
+  x0: Array[Float],
+  grad: fn(Array[Float]) -> Array[Float],
+  lr: Float,
+  steps: Int,
+) -> Array[Float] {
+  loop go(step: 0, x: x0, v: Array.repeat(0.0, Array.size(x0))) {
+    if step == steps {
+      x
+    } else {
+      (x2, v2) = momentum_step(x, v, grad(x), lr)
+      go(step + 1, x2, v2)
+    }
+  }
+}
+
+## Gradient descent with momentum 0.9 and Nesterov's correction for `steps` steps.
+pub fn nesterov(
+  x0: Array[Float],
+  grad: fn(Array[Float]) -> Array[Float],
+  lr: Float,
+  steps: Int,
+) -> Array[Float] {
+  loop go(step: 0, x: x0, v: Array.repeat(0.0, Array.size(x0))) {
+    if step == steps {
+      x
+    } else {
+      (x2, v2) = nesterov_step(x, v, grad(x), lr)
+      go(step + 1, x2, v2)
+    }
+  }
+}
+
+## RMSprop with decay 0.99 and epsilon 1e-8 for `steps` steps.
+pub fn rmsprop(
+  x0: Array[Float],
+  grad: fn(Array[Float]) -> Array[Float],
+  lr: Float,
+  steps: Int,
+) -> Array[Float] {
+  loop go(step: 0, x: x0, s: Array.repeat(0.0, Array.size(x0))) {
+    if step == steps {
+      x
+    } else {
+      (x2, s2) = rmsprop_step(x, s, grad(x), lr)
+      go(step + 1, x2, s2)
+    }
+  }
+}
+
+## RMSprop with a rate that falls in a straight line from `lr` to 0 over `steps` steps.
+pub fn rmsprop_annealed(
+  x0: Array[Float],
+  grad: fn(Array[Float]) -> Array[Float],
+  lr: Float,
+  steps: Int,
+) -> Array[Float] {
+  loop go(step: 0, x: x0, s: Array.repeat(0.0, Array.size(x0))) {
+    if step == steps {
+      x
+    } else {
+      rate = lr * Float.from_int(steps - step) / Float.from_int(Int.max(1, steps))
+      (x2, s2) = rmsprop_step(x, s, grad(x), rate)
+      go(step + 1, x2, s2)
+    }
+  }
+}
+
+## Adam with a rate that falls in a straight line from `lr` to 0 over `steps` steps.
+pub fn adam_annealed(
+  x0: Array[Float],
+  grad: fn(Array[Float]) -> Array[Float],
+  lr: Float,
+  steps: Int,
+) -> Array[Float] {
+  loop go(
+    step: 1,
+    x: x0,
+    m: Array.repeat(0.0, Array.size(x0)),
+    v: Array.repeat(0.0, Array.size(x0)),
+  ) {
+    if step > steps {
+      x
+    } else {
+      rate = lr * Float.from_int(steps - step + 1) / Float.from_int(Int.max(1, steps))
+      (x2, m2, v2) = adam_step(x, m, v, grad(x), rate, step)
+      go(step + 1, x2, m2, v2)
+    }
+  }
+}
+
+## Adam with betas 0.9 and 0.999 and epsilon 1e-8 for `steps` steps.
+pub fn adam(
+  x0: Array[Float],
+  grad: fn(Array[Float]) -> Array[Float],
+  lr: Float,
+  steps: Int,
+) -> Array[Float] {
+  loop go(
+    step: 1,
+    x: x0,
+    m: Array.repeat(0.0, Array.size(x0)),
+    v: Array.repeat(0.0, Array.size(x0)),
+  ) {
+    if step > steps {
+      x
+    } else {
+      (x2, m2, v2) = adam_step(x, m, v, grad(x), lr, step)
+      go(step + 1, x2, m2, v2)
+    }
+  }
+}
+
+## Adam on a function that gives the loss and its gradient together.
+pub fn adam_minimize(
+  x0: Array[Float],
+  lr: Float,
+  steps: Int,
+  loss_grad: fn(Array[Float]) -> (Float, Array[Float]),
+) -> Array[Float] {
+  adam(
+    x0,
+    |x| {
+      (_, g) = loss_grad(x)
+      g
+    },
+    lr,
+    steps,
+  )
+}
+
+# Adds `a` times `d` to `x`, in a new array.
+fn add_scaled(x: Array[Float], d: Array[Float], a: Float) -> Array[Float] {
+  Flat.tabulate(Array.size(x), |i| Flat.at(x, i) + a * Flat.at(d, i))
+}
+
+# The strong Wolfe line search from `x` along `d`, with `c1 = 1e-4` and `c2 = 0.9` (Nocedal and
+# Wright, algorithms 3.5 and 3.6). It tries `alpha0` first and doubles while the curvature condition
+# fails, then halves inside the bracket. Gives the new point, its gradient and whether it succeeded.
+fn strong_wolfe(
+  x: Array[Float],
+  d: Array[Float],
+  fx: Float,
+  gd0: Float,
+  f: fn(Array[Float]) -> Float,
+  grad: fn(Array[Float]) -> Array[Float],
+  alpha0: Float,
+) -> (Array[Float], Array[Float], Bool) {
+  c1 = 1.0e-4
+  c2 = 0.9
+  loop go(i: 0, expanding: True, alpha: alpha0, lo: 0.0, hi: 0.0, phi_lo: fx, attempts: 0) {
+    if attempts == 80 {
+      (x, grad(x), False)
+    } else {
+      a = if expanding { alpha } else { 0.5 * (lo + hi) }
+      if !expanding && Float.abs(hi - lo) <= 1.0e-14 * Float.max(1.0, Float.abs(a)) {
+        (x, grad(x), False)
+      } else {
+        xa = add_scaled(x, d, a)
+        phi = f(xa)
+        ga = grad(xa)
+        dphi = Vectors.dot(ga, d)
+        # The small allowance keeps rounding from hiding a decrease near the minimum.
+        armijo = phi <= fx + c1 * a * gd0 + 1.0e-15 * Float.max(1.0, Float.abs(fx))
+        if armijo && Float.abs(dphi) <= -c2 * gd0 {
+          (xa, ga, True)
+        } else if expanding {
+          if !armijo || (i > 0 && phi >= phi_lo) || dphi >= 0.0 {
+            go(i + 1, False, 0.0, lo, a, phi_lo, attempts + 1)
+          } else {
+            go(i + 1, True, Float.min(a * 2.0, 1.0e3), a, 0.0, phi, attempts + 1)
+          }
+        } else if !armijo || phi >= phi_lo || dphi >= 0.0 {
+          go(i + 1, False, 0.0, lo, a, phi_lo, attempts + 1)
+        } else {
+          go(i + 1, False, 0.0, a, hi, phi, attempts + 1)
+        }
+      }
+    }
+  }
+}
+
+## L-BFGS with `history` pairs, the two-loop recursion (Liu and Nocedal, 1989) and the strong Wolfe
+## line search. It stops early when the norm of the gradient is below 1e-9.
+pub fn lbfgs(
+  x0: Array[Float],
+  f: fn(Array[Float]) -> Float,
+  grad: fn(Array[Float]) -> Array[Float],
+  iterations: Int,
+  history: Int,
+) -> Array[Float] {
+  g0 = grad(x0)
+  loop go(iter: 0, x: x0, g: g0, past: []) {
+    if iter == iterations || Vectors.norm(g) < 1.0e-9 {
+      x
+    } else {
+      # First loop: from the newest pair to the oldest.
+      (entries, q) = List.fold(past, from: ([], g), f: |(done, q), (s, y)| {
+        rho = 1.0 / Vectors.dot(y, s)
+        a = rho * Vectors.dot(s, q)
+        (done.append([(s, y, a)]), add_scaled(q, y, -a))
+      })
+      gamma = past match {
+        [(s, y), ..] -> Vectors.dot(s, y) / Vectors.dot(y, y)
+        []           -> 1.0
+      }
+      r0 = add_scaled(Array.repeat(0.0, Array.size(x)), q, gamma)
+      r = List.fold(entries.reverse(), from: r0, f: |r, (s, y, a)| {
+        beta = Vectors.dot(y, r) / Vectors.dot(y, s)
+        add_scaled(r, s, a - beta)
+      })
+      raw = Vectors.scale(r, -1.0)
+      gd = Vectors.dot(g, raw)
+      d = if gd >= 0.0 {
+        Flat.tabulate(Array.size(g), |i| -Flat.at(g, i))
+      } else {
+        raw
+      }
+      gd2 = Vectors.dot(g, d)
+      fx = f(x)
+      alpha0 = past match {
+        [] -> Float.min(1.0, 1.0 / Float.max(1.0, Vectors.norm(g)))
+        _  -> 1.0
+      }
+      (x_new, g_new, ok) = strong_wolfe(x, d, fx, gd2, f, grad, alpha0)
+      if ok {
+        s = Flat.tabulate(Array.size(x), |i| Flat.at(x_new, i) - Flat.at(x, i))
+        y = Flat.tabulate(Array.size(x), |i| Flat.at(g_new, i) - Flat.at(g, i))
+        new_past = if Vectors.dot(s, y) > 1.0e-12 {
+          List.take([(s, y), ..past], Int.max(1, history))
+        } else {
+          past
+        }
+        go(iter + 1, x_new, g_new, new_past)
+      } else {
+        go(iterations, x, g, past)
+      }
+    }
+  }
+}
+
+## The extended Rosenbrock function of `x`.
+pub fn rosenbrock(x: Array[Float]) -> Float {
+  n = Array.size(x)
+  loop go(i: 0, acc: 0.0) {
+    if i == n - 1 {
+      acc
+    } else {
+      a = Flat.at(x, i + 1) - Flat.at(x, i) * Flat.at(x, i)
+      b = 1.0 - Flat.at(x, i)
+      go(i + 1, acc + 100.0 * a * a + b * b)
+    }
+  }
+}
+
+## The gradient of `rosenbrock`.
+pub fn rosenbrock_grad(x: Array[Float]) -> Array[Float] {
+  n = Array.size(x)
+  Flat.tabulate(n, |i| {
+    xi = Flat.at(x, i)
+    from_next = if i < n - 1 {
+      nx = Flat.at(x, i + 1)
+      -400.0 * xi * (nx - xi * xi) - 2.0 * (1.0 - xi)
+    } else {
+      0.0
+    }
+    from_prev = if i > 0 {
+      px = Flat.at(x, i - 1)
+      200.0 * (xi - px * px)
+    } else {
+      0.0
+    }
+    from_next + from_prev
+  })
+}
+
+const D: Int = 20
+const K: Int = 5
+const PENALTY: Float = 0.05
+const DATA: Int = 60
+
+# The same problem for every benchmark: the rows with ones, the labels, loss and gradient.
+fn problem() -> (Array[Float], Array[Float], Array[Int]) {
+  (x, y) = Data.classes(DATA, D, K, 1)
+  (augmented(x, DATA, D), x, y)
+}
+
+# The largest error of the gradient at `theta` against central differences on four rows.
+fn four_row_error(
+  xa: Array[Float],
+  theta: Array[Float],
+  y: Array[Int],
+  d: Int,
+  k: Int,
+  penalty: Float,
+) -> Float {
+  width = d + 1
+  xa4 = Array.slice(xa, 0, 4 * width)
+  y4 = Array.slice(y, 0, 4)
+  loss = |q: Array[Float]| softmax_loss_aug(xa4, q, y4, 4, d, k, penalty)
+  (_, g) = softmax_loss_grad_aug(xa4, theta, y4, 4, d, k, penalty)
+  Vectors.slope_error(loss, theta, g, 1.0e-5)
+}
+
+fn report(
+  theta: Array[Float],
+  xa: Array[Float],
+  y: Array[Int],
+  n: Int,
+  small: Bool,
+  converged: Bool,
+) -> List[String] {
+  (loss, g) = softmax_loss_grad_aug(xa, theta, y, n, D, K, PENALTY)
+  gn = Vectors.norm(g)
+  gerr = four_row_error(xa, theta, y, D, K, PENALTY)
+  ok = gerr < 1.0e-7 && (if small { True } else { converged && gn < 1.0e-3 })
+  [
+    "right: #{ok}",
+    "loss: #{loss}",
+    "grad: #{gn}",
+    "step-error: #{gerr}",
+    "size: #{Vectors.norm(theta)}",
+  ]
+}
+
+pub fn bench_sgd(steps: Int) -> List[String] {
+  (xa, x, y) = problem()
+  n = Array.size(y)
+  batch = 16
+  per_epoch = (n + batch - 1) / batch
+  epochs = Int.max(1, (steps + per_epoch - 1) / per_epoch)
+  plan = Plan(epochs:, batch:, rate: 0.5, penalty: PENALTY, seed: 2)
+  theta = softmax_sgd(x, y, D, K, plan)
+  report(theta, xa, y, n, steps < 100, True)
+}
+
+pub fn bench_momentum(steps: Int) -> List[String] {
+  (xa, x, y) = problem()
+  n = Array.size(y)
+  theta = momentum(
+    Array.repeat(0.0, K * (D + 1)),
+    |t| {
+      (_, g) = softmax_loss_grad_aug(xa, t, y, n, D, K, PENALTY)
+      g
+    },
+    0.05,
+    steps,
+  )
+  report(theta, xa, y, n, steps < 100, True)
+}
+
+pub fn bench_rmsprop(steps: Int) -> List[String] {
+  (xa, x, y) = problem()
+  n = Array.size(y)
+  theta = rmsprop_annealed(
+    Array.repeat(0.0, K * (D + 1)),
+    |t| {
+      (_, g) = softmax_loss_grad_aug(xa, t, y, n, D, K, PENALTY)
+      g
+    },
+    0.01,
+    steps,
+  )
+  report(theta, xa, y, n, steps < 100, True)
+}
+
+pub fn bench_adam(steps: Int) -> List[String] {
+  (xa, x, y) = problem()
+  n = Array.size(y)
+  theta = adam_annealed(
+    Array.repeat(0.0, K * (D + 1)),
+    |t| {
+      (_, g) = softmax_loss_grad_aug(xa, t, y, n, D, K, PENALTY)
+      g
+    },
+    0.05,
+    steps,
+  )
+  report(theta, xa, y, n, steps < 100, True)
+}
+
+pub fn bench_lbfgs(iterations: Int) -> List[String] {
+  (xa, x, y) = problem()
+  n = Array.size(y)
+  loss = |t: Array[Float]| softmax_loss_aug(xa, t, y, n, D, K, PENALTY)
+  theta = lbfgs(
+    Array.repeat(0.0, K * (D + 1)),
+    loss,
+    |t| {
+      (_, g) = softmax_loss_grad_aug(xa, t, y, n, D, K, PENALTY)
+      g
+    },
+    iterations,
+    10,
+  )
+  report(theta, xa, y, n, iterations < 100, True)
+}

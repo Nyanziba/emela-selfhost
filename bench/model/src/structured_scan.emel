@@ -1,0 +1,297 @@
+# The selective state space scan of Mamba (Gu and Dao, 2023) with an operation of its own on the
+# tape. For each step t, input row i and state k:
+#
+#   e = exp(step[t,i] * a[i,k])
+#   h[t,i,k] = e * h[t-1,i,k] + step[t,i] * b[t,k] * u[t,i]
+#   y[t,i] = sum_k c[t,k] * h[t,i,k]
+#
+# with h[-1] = 0, step > 0 and a < 0. The backward pass walks from the last step to the first and
+# accumulates the slopes by u, step, a, b and c. The term for b at step t is the input one, as in
+# Mamba's code: exact for a and Euler for b. On a net of a dense layer, SiLU, the scan, a gate of a
+# second dense layer with SiLU and a last dense layer, it learns which token of a sequence came
+# first, read at the last row.
+
+import Common.Flat
+import Common.Rng
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Tape.{Constant, Normal, Op, Program, Tape, Tensor}
+import TapeLayers
+import TapeLoss
+import TapeNets
+import Training
+import Training.{Learner}
+
+fn shape_of(u: Tensor, a: Tensor) -> ScanShape {
+  if a.rows != u.cols { panic("a scan with a of #{a} and u of #{u}") }
+  ScanShape(length: u.rows, width: u.cols, states: a.cols)
+}
+
+type ScanShape(length: Int, width: Int, states: Int)
+type ScanT(u: Tensor, step: Tensor, a: Tensor, b: Tensor, c: Tensor, y: Tensor, h: Tensor)
+
+## The softplus of every number, with the logistic function as its slope.
+pub fn softplus(t: Tape, x: Tensor) -> (Tape, Tensor) {
+  Tape.each(
+    t,
+    x,
+    |a| {
+      if a > 0.0 {
+        a + Math.log1p(Math.exp(-a))
+      } else {
+        Math.log1p(Math.exp(a))
+      }
+    },
+    |a, _| TapeLayers.logistic(a),
+  )
+}
+
+## The scan over the rows of `u`, `step`, `b` and `c`, with `a` shared by all rows. The result `y`
+## has the same shape as `u`, and every `h[t]` is kept for the backward pass.
+pub fn scan(t: Tape, u: Tensor, step: Tensor, a: Tensor, b: Tensor, c: Tensor) -> (Tape, Tensor) {
+  sh = shape_of(u, a)
+  if step.rows != sh.length || step.cols != sh.width || b.rows != sh.length || b.cols != sh.states {
+    panic("a scan with mismatched inputs")
+  }
+  if c.rows != sh.length || c.cols != sh.states { panic("a scan with mismatched c") }
+  (t, y) = Tape.room(t, sh.length, sh.width)
+  (t, h) = Tape.room(t, sh.length, sh.width * sh.states)
+  ts = ScanT(u:, step:, a:, b:, c:, y:, h:)
+  op = Op(forward: |v, _| scan_forward(v, ts, sh), backward: |v, _, g| scan_backward(v, g, ts, sh))
+  (Tape.record(t, op), y)
+}
+
+fn scan_forward(v: Array[Float], ts: ScanT, sh: ScanShape) -> Array[Float] {
+  len = sh.length
+  d = sh.width
+  n = sh.states
+  loop go_t(t: 0, v: v) {
+    if t == len {
+      v
+    } else {
+      v = loop go_i(i: 0, v: v) {
+        if i == d {
+          v
+        } else {
+          st = Flat.at(v, ts.step.at + t * d + i)
+          ui = Flat.at(v, ts.u.at + t * d + i)
+          (v, sum) = loop go_k(k: 0, v: v, sum: 0.0) {
+            if k == n {
+              (v, sum)
+            } else {
+              ak = Flat.at(v, ts.a.at + i * n + k)
+              e = Math.exp(st * ak)
+              prev = if t == 0 { 0.0 } else { Flat.at(v, ts.h.at + (t - 1) * d * n + i * n + k) }
+              hv = e * prev + st * Flat.at(v, ts.b.at + t * n + k) * ui
+              v = Array.set(v, ts.h.at + t * d * n + i * n + k, hv)
+              go_k(k + 1, v, sum + Flat.at(v, ts.c.at + t * n + k) * hv)
+            }
+          }
+          go_i(i + 1, Array.set(v, ts.y.at + t * d + i, sum))
+        }
+      }
+      go_t(t + 1, v)
+    }
+  }
+}
+
+fn scan_backward(v: Array[Float], g: Array[Float], ts: ScanT, sh: ScanShape) -> Array[Float] {
+  len = sh.length
+  d = sh.width
+  n = sh.states
+  loop down(t: len - 1, g: g, lnext: Array.repeat(0.0, d * n)) {
+    if t < 0 {
+      g
+    } else {
+      lcur = loop over_i(i: 0, lcur: Array.repeat(0.0, d * n)) {
+        if i == d {
+          lcur
+        } else {
+          gyi = Flat.at(g, ts.y.at + t * d + i)
+          lcur = loop over_k(k: 0, lcur: lcur) {
+            if k == n {
+              lcur
+            } else {
+              en = if t + 1 == len {
+                0.0
+              } else {
+                Math.exp(Flat.at(v, ts.step.at + (t + 1) * d + i) * Flat.at(v, ts.a.at + i * n + k))
+              }
+              l = gyi * Flat.at(v, ts.c.at + t * n + k) + Flat.at(lnext, i * n + k) * en
+              over_k(k + 1, Array.set(lcur, i * n + k, l))
+            }
+          }
+          over_i(i + 1, lcur)
+        }
+      }
+      g = loop add_i(i: 0, g: g) {
+        if i == d {
+          g
+        } else {
+          gyi = Flat.at(g, ts.y.at + t * d + i)
+          st = Flat.at(v, ts.step.at + t * d + i)
+          ui = Flat.at(v, ts.u.at + t * d + i)
+          next = loop add_k(k: 0, g: g) {
+            if k == n {
+              g
+            } else {
+              l = Flat.at(lcur, i * n + k)
+              ak = Flat.at(v, ts.a.at + i * n + k)
+              e = Math.exp(st * ak)
+              prev = if t == 0 { 0.0 } else { Flat.at(v, ts.h.at + (t - 1) * d * n + i * n + k) }
+              hk = Flat.at(v, ts.h.at + t * d * n + i * n + k)
+              bk = Flat.at(v, ts.b.at + t * n + k)
+              g = Array.set(g, ts.c.at + t * n + k, Flat.at(g, ts.c.at + t * n + k) + gyi * hk)
+              g = Array.set(g, ts.b.at + t * n + k, Flat.at(g, ts.b.at + t * n + k) + l * st * ui)
+              g = Array.set(g, ts.u.at + t * d + i, Flat.at(g, ts.u.at + t * d + i) + l * st * bk)
+              g = Array.set(
+                g,
+                ts.a.at + i * n + k,
+                Flat.at(g, ts.a.at + i * n + k) + l * st * e * prev,
+              )
+              g = Array.set(
+                g,
+                ts.step.at + t * d + i,
+                Flat.at(g, ts.step.at + t * d + i) + l * (ak * e * prev + bk * ui),
+              )
+              add_k(k + 1, g)
+            }
+          }
+          add_i(i + 1, next)
+        }
+      }
+      down(t - 1, g, lcur)
+    }
+  }
+}
+
+## The sizes of the selective scan net: sequences of `length` one-hot tokens out of `tokens`, a
+## width of `width` and `states` state rows, `batch` sequences at once.
+pub type Sizes(length: Int, tokens: Int, width: Int, states: Int, batch: Int)
+
+## `x` holds the one-hot tokens, `last` the scores at the last row of each sequence, and `out`
+## all scores of all rows.
+pub type Net(program: Program, sizes: Sizes, x: Tensor, last: Tensor, out: Tensor)
+
+pub fn network(z: Sizes) -> Net {
+  rows = z.batch * z.length
+  cols = z.tokens + z.length
+  (t, embed) = TapeNets.dense(Tape.empty(), cols, z.width, 1.0)
+  (t, step_dense) = TapeNets.dense(t, z.width, z.width, 1.0)
+  (t, b_dense) = TapeNets.dense(t, z.width, z.states, 1.0)
+  (t, c_dense) = TapeNets.dense(t, z.width, z.states, 1.0)
+  (t, a_log) = Tape.parameter(t, z.width, z.states, Constant(-3.0))
+  (t, gate_dense) = TapeNets.dense(t, cols, z.width, 1.0)
+  (t, head) = TapeNets.dense(t, z.width, z.tokens, 0.1)
+  (t, x) = Tape.room(t, rows, cols)
+  (t, u) = TapeNets.through(t, embed, x)
+  (t, u) = TapeLayers.silu(t, u)
+  (t, step) = TapeNets.through(t, step_dense, u)
+  (t, step) = softplus(t, step)
+  (t, b) = TapeNets.through(t, b_dense, u)
+  (t, c) = TapeNets.through(t, c_dense, u)
+  (t, a) = TapeLayers.exp(t, a_log)
+  (t, a) = Tape.scale(t, a, -1.0)
+  (t, gate) = TapeNets.through(t, gate_dense, x)
+  (t, gate) = TapeLayers.silu(t, gate)
+  (t, parts) = List.range(0, z.batch).fold((t, []), |(t, done), bi| {
+    from = bi * z.length
+    to = from + z.length
+    (t, yi) = scan(
+      t,
+      Tape.part(u, from, to),
+      Tape.part(step, from, to),
+      a,
+      Tape.part(b, from, to),
+      Tape.part(c, from, to),
+    )
+    (t, [yi, ..done])
+  })
+  (t, y) = Tape.stack(t, List.reverse(parts))
+  (t, y) = Tape.mul(t, y, gate)
+  (t, logits) = TapeNets.through(t, head, y)
+  (t, last) = TapeLoss.take_rows(t, logits, 0, z.batch)
+  (t, loss) = TapeLoss.cross_entropy(t, last, z.batch)
+  Net(program: Tape.program(t, loss), sizes: z, x:, last:, out: logits)
+}
+
+## New random sequences into `v`, and the ids: the number of the last row of each sequence, then
+## the label of each, which is its first token.
+pub fn put_batch(v: Array[Float], n: Net, s: Int) -> (Int, Array[Float], Array[Int]) {
+  z = n.sizes
+  ids = Array.repeat(0, 2 * z.batch)
+  v = Tape.fill(v, n.x, 0.0)
+  loop go(b: 0, s: s, v: v, ids: ids) {
+    if b == z.batch {
+      (s, v, ids)
+    } else {
+      ids = Array.set(ids, b, b * z.length + z.length - 1)
+      (s, v, label) = loop seq(r: 0, s: s, v: v, label: 0) {
+        if r == z.length {
+          (s, v, label)
+        } else {
+          s = Rng.step(s)
+          token = Rng.below(s, z.tokens)
+          row = n.x.at + (b * z.length + r) * (z.tokens + z.length)
+          v = Array.set(v, row + token, 1.0)
+          v = Array.set(v, row + z.tokens + r, 1.0)
+          seq(r + 1, s, v, if r == 0 { token } else { label })
+        }
+      }
+      go(b + 1, s, v, Array.set(ids, z.batch + b, label))
+    }
+  }
+}
+
+fn right_ones(n: Net, v: Array[Float], ids: Array[Int]) -> Int {
+  z = n.sizes
+  List.length(
+    List.range(0, z.batch).filter(|b| {
+      TapeNets.largest(v, n.last.at + b * z.tokens, z.tokens) == Flat.at(ids, z.batch + b)
+    }),
+  )
+}
+
+pub fn bench_state(steps: Int) -> List[String] {
+  small = steps < 20
+  z = if small {
+    Sizes(length: 4, tokens: 3, width: 4, states: 2, batch: 1)
+  } else {
+    Sizes(length: 16, tokens: 4, width: 8, states: 4, batch: 8)
+  }
+  n = network(z)
+  p = n.program
+  (_, start, first_ids) = put_batch(Tape.initial(p, 1), n, Rng.seed(3))
+  slope = Training.slope_error_along(p, start, first_ids, 3)
+  l = loop go(i: 0, l: Training.learner(p, 1), s: Rng.seed(2)) {
+    if i == steps {
+      l
+    } else {
+      Learner(values:, slopes:, first:, second:, updates:) = l
+      (s, values, ids) = put_batch(values, n, s)
+      warm = if steps < 20 { 1 } else { 20 }
+      rate = Training.cosine_rate(i, warm, steps, 0.02, 0.0004)
+      rule = Training.Rule(rate:, decay: 0.01, limit: 1.0)
+      l = Training.step(p, Learner(values:, slopes:, first:, second:, updates:), ids, rule)
+      go(i + 1, l, s)
+    }
+  }
+  rounds = if small { 1 } else { 32 }
+  (_, _, hits, sum) = List.range(0, rounds).fold(
+    (l.values, Rng.seed(50), 0, 0.0),
+    |(v, s, hits, sum), _| {
+      (s, v, ids) = put_batch(v, n, s)
+      v = Tape.forward(p, v, ids)
+      (v, s, hits + right_ones(n, v, ids), sum + Flat.at(v, p.loss.at))
+    },
+  )
+  all = rounds * z.batch
+  [
+    "right: #{slope < 1.0e-8 && (small || hits * 100 >= all * 95)}",
+    "hits: #{hits} of #{all}",
+    "loss: #{sum / Float.from_int(rounds)}",
+    "parameters: #{p.learned}",
+  ]
+}

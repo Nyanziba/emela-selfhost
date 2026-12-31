@@ -1,0 +1,2844 @@
+# Evaluates the body of a function as far as it is known before the program runs.
+#
+# The result of every operation gets a local, in the order of the evaluation, and what is known of
+# these locals is used further on:
+#
+# - a call of a function that `IrInline` allows, or of a function value whose code is known, is
+#   replaced by the body
+# - a field of an object that was made here is the value that was put in it, so the object is only
+#   made if something needs it as a whole
+# - a match on a value whose constructor is known goes on with its case, also if the value comes
+#   from one of several ways: each way goes on with its own case then
+# - a comparison that follows from one that was made before is not made again
+#
+# What the program does stays in its order and happens as often as before: an argument is
+# evaluated once and before the body, also if nothing uses it. Only values that nothing uses, and
+# that do nothing else, are left out.
+#
+# The result has an atom (a local or a constant) for every operand. `IrTrees` makes expressions of
+# that again.
+
+import Core
+import Core.{
+  Again,
+  Any,
+  Apply,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Core,
+  CoreFn,
+  FloatVal,
+  FnValue,
+  Global,
+  Int64Is,
+  IntIs,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Num64,
+  NumU32,
+  Part,
+  Pat,
+  Prim,
+  Raise,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  Shape,
+  Str,
+  Tagged,
+  TextIs,
+  UIntIs,
+}
+import IrEffect
+import IrOpt
+import IrTrees
+import IrTrees.{Acts, Free}
+import OptPolicy.{Limits}
+import Scope.{INT}
+import Table.{Table}
+
+# ---- What the code around knows ----
+
+## What there is to know of a body before it is evaluated.
+pub type Survey(
+  ## How often every local is used. A loop that hands a parameter on as it is does not use it.
+  uses: Table[Int, Int],
+  ## How many of these uses only look into an object, or hand it on to the next turn of a loop.
+  opened: Table[Int, Int],
+  ## The parameters of every loop, and whether the loop changes them.
+  loops: Table[Int, List[(Int, Bool)]],
+  ## The functions and consts that it names, the last one first.
+  names: List[Name],
+  ## True if it has a loop, a function value, or an `escape`.
+  has_more: Bool,
+  ## True if it has an operation that needs a proof (`IrProof`).
+  has_unchecked: Bool,
+  ## True if it works on arrays or on numbers of type `Float`.
+  is_numeric: Bool,
+)
+
+pub enum Name {
+  Called(String)
+  ## A function that is used as a value.
+  Taken(String)
+  Read(String)
+}
+
+## A function that calls can be replaced with.
+pub type Info(
+  f: CoreFn,
+  survey: Survey,
+  ## The number of its expressions, as far as it matters.
+  size: Int,
+  ## The number of the calls in the program.
+  places: Int,
+  ## True if it does not come back.
+  is_end: Bool,
+  ## True if it may take the place of a call.
+  can_move: Bool,
+  ## True if it calls nothing that comes back.
+  is_leaf: Bool,
+  ## For each parameter, whether the function calls it, and whether it looks into it.
+  wishes: List[Wish],
+)
+
+pub enum Wish {
+  Nothing
+  ToCall
+  ToOpen
+}
+  derive Eq
+
+pub type Context(
+  infos: Table[String, Info],
+  ## The consts that are a constant, or an object of constants.
+  consts: Table[String, Core],
+  can_fail: Table[String, Bool],
+  limits: Limits,
+  ## True if the function in hand works on arrays or on `Float`.
+  is_numeric: Bool,
+  ## False if no loop and no function value may come into the function (`SelfRec` takes no function
+  ## with them apart).
+  takes_loops: Bool,
+)
+
+## Where a piece of code comes from.
+type Env(
+  ## What its locals are in the result.
+  values: Table[Int, Core],
+  loops: Table[Int, Target],
+  survey: Survey,
+  ## True as long as this is the only place where the code goes to.
+  is_only: Bool,
+)
+
+## A loop of the result, and what it has of each parameter: None if the parameter stays the same.
+type Target(label: Int, forms: List[Option[Form]])
+
+## How a loop carries a value: as it is, or as the fields of an object of this shape.
+enum Form {
+  Whole
+  Split(Shape, List[Form])
+}
+  derive Eq
+
+## A function value whose code is not evaluated yet.
+type Lambda(
+  env: Env,
+  own: Int,
+  params: List[Int],
+  body: Core,
+  can_fail: Bool,
+  facts: Facts,
+  ## True if there is one use of the value.
+  is_once: Bool,
+  level: Int,
+)
+
+# ---- What is known of values ----
+
+## `left op right` for values of type `Int`.
+type Fact(op: String, left: Core, right: Core)
+
+enum Known {
+  ## An object, and what its fields are: atoms, or the expressions that read them.
+  Object(Shape, List[Core])
+  ## Fields that were read before.
+  Fields(List[(Int, Core)])
+  ## The value is this constant, or this function.
+  Same(Core)
+  Code(Lambda)
+  ## An array with this many elements.
+  Elements(Core)
+  ## The number of the elements of this array.
+  SizeOf(Int)
+  ## What holds if the value is True, and what if it is False.
+  Truth(yes: List[Fact], no: List[Fact])
+  ## The tag is none of these.
+  Neither(List[Int])
+}
+
+type Facts(
+  known: Table[Int, Known],
+  order: Table[Int, List[Fact]],
+  ## Operations with the locals that have their values, by one of the locals that they work on.
+  done: Table[Int, List[(Core, Core)]],
+)
+
+# ---- The result ----
+
+## Something that was done before the rest of the code. In the last three, the rest is inside.
+enum Step {
+  Bind(Int, Core)
+  ## The value is code with parts that are finished.
+  Joined(Int, Core)
+  Function(Int, Lambda)
+  ## The rest runs if the test holds. The other code does not come back.
+  IfHolds(Core, Core)
+  IfNot(Core, Core)
+  InCase(Int, List[Case], Pat, Option[Core], List[Case])
+}
+
+## Where a piece of code goes.
+enum Tree {
+  ## It goes on with this atom as its value.
+  Leaf(Core)
+  ## It ends with a defect, an error, or the next turn of a loop.
+  End(Core)
+  Fork(Core, Arm, Arm)
+  Choice(Int, List[Way])
+  ## A loop. Its value is that of the body, where it goes on.
+  Cycle(Int, List[(Int, Core)], Arm)
+}
+
+## The steps are in reverse.
+type Arm(steps: List[Step], facts: Facts, tree: Tree)
+
+type Way(pattern: Pat, guard: Option[Core], arm: Arm)
+
+type Build(
+  ## What was done so far, in reverse.
+  steps: List[Step],
+  facts: Facts,
+  ## The next number for a local or a loop.
+  next: Int,
+  ## The locals that the finished code uses.
+  uses: Table[Int, Bool],
+  ## How much code may still be copied into the function.
+  room: Int,
+  ## How many times the code around was copied, one inside of the other.
+  level: Int,
+  ## True where the program ends with a defect soon.
+  is_cold: Bool,
+  ## True if there was something that can fail.
+  can_fail: Bool,
+  ## How deep the rest of the code is inside of tests.
+  depth: Int,
+  ## For each loop, the forms of what its turns go on with.
+  turns: Table[Int, List[List[Form]]],
+  ## How many loops around are evaluated with a guess.
+  guesses: Int,
+)
+
+## What happens with a value.
+enum Next {
+  Then(Env, Int, Core)
+  After(Env, Core)
+  Test(Env, Core, Core)
+  Field(Int)
+  ## It is this argument of a call.
+  Into(Call, Int)
+}
+
+## A call whose other arguments are there. `is_only` is as in `Env`.
+type Call(is_only: Bool, info: Info, args: List[Core], can_fail: Bool)
+
+## Whether the code after a test goes to each way out of it.
+enum Copies {
+  Never
+  ## No piece of it goes to two of them.
+  Apart
+  Often
+}
+  derive Eq
+
+# ---- Before the evaluation ----
+
+pub fn survey(e: Core) -> Survey {
+  look_through(Survey(Table.empty(), Table.empty(), Table.empty(), [], False, False, False), e)
+}
+
+fn look_through(s: Survey, e: Core) -> Survey {
+  e match {
+    Local(n)               -> Survey(uses: add(s.uses, n, 1), ..s)
+    Num(_)                 -> s
+    Let(_, value, body)    -> look_through(look_through(s, value), body)
+    Seq(first, after)      -> look_through(look_through(s, first), after)
+    Branch(test, yes, no)  -> look_through(look_through(look_through(s, test), yes), no)
+    Select(n, cases) -> {
+      s = Survey(uses: add(s.uses, n, 1), opened: add(s.opened, n, 1), ..s)
+      Core.fold_parts(Select(n, cases), from: s, f: look_through)
+    }
+    CallFn(name:, args:, ..) -> {
+      List.fold(args, from: Survey(names: [Called(name), ..s.names], ..s), f: look_through)
+    }
+    FnValue(name, _)       -> Survey(names: [Taken(name), ..s.names], ..s)
+    Global(name, _)        -> Survey(names: [Read(name), ..s.names], ..s)
+    Prim(name, args) -> {
+      s = if needs_proof(name) {
+        Survey(has_unchecked: True, is_numeric: True, ..s)
+      } else if !s.is_numeric && String.starts_with(name, "Float.") {
+        Survey(is_numeric: True, ..s)
+      } else {
+        s
+      }
+      List.fold(args, from: s, f: look_through)
+    }
+    Repeat(label, inits, body) -> {
+      params = List.map(inits, |(p, _)| (p, False))
+      s = Survey(loops: Table.set(s.loops, label, params), has_more: True, ..s)
+      look_through(List.fold(inits, from: s, f: |s, (_, x)| look_through(s, x)), body)
+    }
+    Part(Local(n), _)      -> Survey(uses: add(s.uses, n, 1), opened: add(s.opened, n, 1), ..s)
+    Again(label, args) -> {
+      s = List.fold(args, from: s, f: |s, x| {
+        s = look_through(s, x)
+        x match {
+          Local(n) -> Survey(opened: add(s.opened, n, 1), ..s)
+          _        -> s
+        }
+      })
+      (params, uses) = after_turn(Table.at(s.loops, label) |> Option.or([]), args, s.uses)
+      Survey(uses:, loops: Table.set(s.loops, label, params), ..s)
+    }
+    Closure(_, _, body, _) -> look_through(Survey(has_more: True, ..s), body)
+    Rescue(..)             -> Core.fold_parts(e, from: Survey(has_more: True, ..s), f: look_through)
+    RescueDefect(..)       -> Core.fold_parts(e, from: Survey(has_more: True, ..s), f: look_through)
+    _                      -> Core.fold_parts(e, from: s, f: look_through)
+  }
+}
+
+## True for an operation that `IrProof` has to look at.
+pub fn needs_proof(name: String) -> Bool {
+  name == "Std.Array.item_at" || name == "$ir.array_put"
+}
+
+fn add(uses: Table[Int, Int], id: Int, n: Int) -> Table[Int, Int] {
+  Table.set(uses, id, (Table.at(uses, id) |> Option.or(0)) + n)
+}
+
+fn after_turn(
+  params: List[(Int, Bool)],
+  args: List[Core],
+  uses: Table[Int, Int],
+) -> (List[(Int, Bool)], Table[Int, Int]) {
+  (rev, uses) = List.fold(List.zip(params, args), from: ([], uses), f: |acc, pair| {
+    (rev, uses) = acc
+    ((p, changes), arg) = pair
+    if is_local(arg, p) {
+      ([(p, changes), ..rev], add(uses, p, -1))
+    } else {
+      ([(p, True), ..rev], uses)
+    }
+  })
+  (List.reverse(rev), uses)
+}
+
+fn is_local(e: Core, id: Int) -> Bool {
+  e match {
+    Local(n) -> n == id
+    _        -> False
+  }
+}
+
+# ---- The whole body ----
+
+## What came out of a function. All its locals have numbers below `next`.
+pub type Reduced(params: List[Int], body: Core, is_end: Bool, next: Int)
+
+pub fn reduce(cx: Context, f: CoreFn, s: Survey) -> Reduced {
+  params = List.range(0, List.length(f.params))
+  values = List.fold(List.zip(f.params, params), from: Table.empty(), f: |t, (p, n)| {
+    Table.set(t, p, Local(n))
+  })
+  env = Env(values, Table.empty(), s, True)
+  facts = empty_facts()
+  room = cx.limits.growth
+  b = Build(
+    [],
+    facts,
+    List.length(params),
+    Table.empty(),
+    room,
+    0,
+    False,
+    False,
+    0,
+    Table.empty(),
+    0,
+  )
+  (whole, b) = arm(cx, env, b, facts, f.body)
+  (body, b) = close(cx, b, whole)
+  Reduced(params, body, ends(whole.tree), b.next)
+}
+
+fn ends(tree: Tree) -> Bool {
+  tree match {
+    End(_) -> True
+    _      -> False
+  }
+}
+
+# ---- Evaluation ----
+
+fn run(cx: Context, env: Env, b: Build, e: Core) -> (Tree, Build) {
+  e match {
+    Local(n)                    -> (Leaf(value_of(env, n)), b)
+    Let(id, bound, body) -> {
+      (tree, b) = run(cx, env, b, bound)
+      go_on(cx, b, tree, Then(env, id, body))
+    }
+    Seq(first, after) -> {
+      (tree, b) = run(cx, env, b, first)
+      go_on(cx, b, without_value(tree), After(env, after))
+    }
+    Branch(test, yes, no) -> {
+      (tree, b) = run(cx, env, b, test)
+      go_on(cx, b, tree, Test(env, yes, no))
+    }
+    Select(id, cases)           -> choose(cx, env, b, value_of(env, id), cases)
+    Part(record, index) -> {
+      (tree, b) = run(cx, env, b, record)
+      go_on(cx, b, tree, Field(index))
+    }
+    Closure(own, params, body, can_fail) -> {
+      lambda = Lambda(env, own, params, body, can_fail, b.facts, True, b.level)
+      (Leaf(Local(b.next)), step(know(b, b.next, Code(lambda)), Function(b.next, lambda)))
+    }
+    Rescue(body, caught, cases) -> rescue(cx, env, b, body, caught, cases)
+    RescueDefect(body, caught, on_defect) -> rescue_defect(cx, env, b, body, caught, on_defect)
+    Global(name, _)             -> constant(cx, b, e, name)
+    FnValue(_, _)               -> bind_known(b, e, Same(e))
+    CallFn(name:, args:, ..) -> {
+      info = Table.get(cx.infos, name)
+      info |> Option.and_then(|info| matched_argument(info, args)) match {
+        Some(c) -> run_matched(cx, env, b, e, c)
+        None    -> run_operands(cx, env, b, e, info, args, False)
+      }
+    }
+    Prim(_, args)               -> run_operands(cx, env, b, e, None, args, False)
+    Compare(left:, right:, ..)  -> run_operands(cx, env, b, e, None, [left, right], False)
+    Make(_, [])                 -> (Leaf(e), b)
+    Make(_, args)               -> run_operands(cx, env, b, e, None, args, False)
+    Apply(callee, args, _)      -> run_operands(cx, env, b, e, None, [callee, ..args], False)
+    Repeat(inits:, ..) -> {
+      run_operands(cx, env, b, e, None, List.map(inits, |(_, x)| x), False)
+    }
+    Again(_, args)              -> run_operands(cx, env, b, e, None, args, True)
+    Join(parts)                 -> run_operands(cx, env, b, e, None, parts, False)
+    Raise(value)                -> run_operands(cx, env, b, e, None, [value], False)
+    _                           -> (Leaf(e), b)
+  }
+}
+
+## Evaluates the operands `args` of `e`, and then `e`. What comes after the operands is a function
+## of its own, so that little is on the stack for each expression inside of another.
+fn run_operands(
+  cx: Context,
+  env: Env,
+  b: Build,
+  e: Core,
+  info: Option[Info],
+  args: List[Core],
+  are_opened: Bool,
+) -> (Tree, Build) {
+  (args, end, b) = atoms_with(cx, env, b, args, are_opened)
+  end match {
+    Some(end) -> (End(end), b)
+    None      -> operated(cx, env, b, e, info, args)
+  }
+}
+
+## The call `c`, where the function goes on with each value that its argument may have.
+fn run_matched(cx: Context, env: Env, b: Build, e: Core, c: Matched) -> (Tree, Build) {
+  (args, end, b) = atoms(cx, env, b, c.others)
+  end match {
+    Some(end) -> (End(end), b)
+    None -> {
+      (tree, b) = run(cx, env, b, c.arg)
+      go_on(cx, b, tree, Into(Call(env.is_only, c.info, args, can_fail(e)), c.index))
+    }
+  }
+}
+
+fn can_fail(call: Core) -> Bool {
+  call match {
+    CallFn(can_fail:, ..) -> can_fail
+    _                     -> False
+  }
+}
+
+## The expression `e` with the values `args` for its operands. `info` is for a call.
+fn operated(
+  cx: Context,
+  env: Env,
+  b: Build,
+  e: Core,
+  info: Option[Info],
+  args: List[Core],
+) -> (Tree, Build) {
+  (e, args) match {
+    (Prim(name, _), _)                   -> operation(b, name, args)
+    (Compare(op, ty, _, _), [left, right]) -> {
+      if ty == INT && op != "ord" {
+        comparison(b, op, left, right)
+      } else {
+        bind(b, Compare(op, ty, left, right))
+      }
+    }
+    (Make(shape, _), _) -> {
+      bind_known(kept_values(b, args), Make(shape, args), Object(shape, args))
+    }
+    (CallFn(name, _, _, can_fail), _)    -> call(cx, b, env.is_only, info, name, args, can_fail)
+    (Apply(_, _, can_fail), [f, ..args]) -> apply(cx, b, f, args, can_fail)
+    (Repeat(label:, body:, ..), _)       -> cycle(cx, env, b, label, args, body)
+    (Again(label, _), _)                 -> turn(b, env, label, args)
+    (Join(_), _) -> IrOpt.joined(args) match {
+      Join(parts) -> bind(b, Join(parts))
+      text        -> (Leaf(text), b)
+    }
+    (Raise(_), [value])                  -> finished(Build(can_fail: True, ..b), Raise(value))
+    _                                    -> panic("an expression without its operands")
+  }
+}
+
+fn value_of(env: Env, id: Int) -> Core {
+  Table.at(env.values, id) match {
+    Some(v) -> v
+    None    -> panic("the local #{id} has no value yet")
+  }
+}
+
+## The values of `args`, from left to right. If one of them does not come back, the end is there
+## instead.
+fn atoms(cx: Context, env: Env, b: Build, args: List[Core]) -> (List[Core], Option[Core], Build) {
+  atoms_with(cx, env, b, args, False)
+}
+
+## `are_opened` is whether an object is better taken apart than made on several ways.
+fn atoms_with(
+  cx: Context,
+  env: Env,
+  b: Build,
+  args: List[Core],
+  are_opened: Bool,
+) -> (List[Core], Option[Core], Build) {
+  loop go(rest: args, rev: [], b: b) {
+    rest match {
+      [] -> (List.reverse(rev), None, b)
+      [x, ..more] -> {
+        (tree, b) = run(cx, env, b, x)
+        (tree, b) = if are_opened { settle_apart(cx, b, tree) } else { settle(cx, b, tree) }
+        tree match {
+          Leaf(v) -> go(more, [v, ..rev], b)
+          End(e)  -> (rev, Some(e), b)
+          _       -> panic("a value that is not settled")
+        }
+      }
+    }
+  }
+}
+
+fn step(b: Build, s: Step) -> Build {
+  Build(steps: [s, ..b.steps], next: b.next + 1, ..b)
+}
+
+fn know(b: Build, id: Int, fact: Known) -> Build {
+  Build(facts: with_known(b.facts, id, fact), ..b)
+}
+
+fn with_known(facts: Facts, id: Int, fact: Known) -> Facts {
+  Facts(known: Table.set(facts.known, id, fact), ..facts)
+}
+
+## Gives the value of the operation `e` a local.
+fn bind(b: Build, e: Core) -> (Tree, Build) {
+  (Leaf(Local(b.next)), step(b, Bind(b.next, e)))
+}
+
+fn bind_known(b: Build, e: Core, fact: Known) -> (Tree, Build) {
+  (Leaf(Local(b.next)), step(know(b, b.next, fact), Bind(b.next, e)))
+}
+
+## The code ends with `e`.
+fn finished(b: Build, e: Core) -> (Tree, Build) {
+  (End(e), Build(uses: used_by(b.uses, e), ..b))
+}
+
+## Evaluates `e` as a part that has its own steps, where `facts` hold.
+fn arm(cx: Context, env: Env, b: Build, facts: Facts, e: Core) -> (Arm, Build) {
+  is_cold = b.is_cold || leads_to_end(cx, e)
+  (tree, inner) = run(cx, env, Build(steps: [], facts:, is_cold:, ..b), e)
+  (Arm(inner.steps, inner.facts, tree), outside(b, inner))
+}
+
+## Evaluates `e`, where the code goes on. If it leads to a defect, so does all of the way there.
+fn run_there(cx: Context, env: Env, b: Build, e: Core) -> (Tree, Build) {
+  run(cx, env, Build(is_cold: b.is_cold || leads_to_end(cx, e), ..b), e)
+}
+
+## What the evaluation of a part changes for the code around it.
+fn outside(b: Build, inner: Build) -> Build {
+  Build(steps: b.steps, facts: b.facts, is_cold: b.is_cold, level: b.level, depth: b.depth, ..inner)
+}
+
+## True if `e` surely ends with a defect. Only looks at its statements.
+fn leads_to_end(cx: Context, e: Core) -> Bool {
+  loop go(e: e, left: 12) {
+    if left == 0 {
+      False
+    } else {
+      e match {
+        Let(_, _, body)                                  -> go(body, left - 1)
+        Seq(CallFn(name:, ..), _) where is_end(cx, name) -> True
+        Seq(_, after)                                    -> go(after, left - 1)
+        CallFn(name:, ..)                                -> is_end(cx, name)
+        Prim(name, _)                                    -> name == "Prelude.exit"
+        _                                                -> False
+      }
+    }
+  }
+}
+
+## True if `e` never gives a value.
+pub fn gives_nothing(cx: Context, e: Core) -> Bool {
+  e match {
+    Let(_, value, body) -> gives_nothing(cx, body) || gives_nothing(cx, value)
+    Seq(first, after)   -> gives_nothing(cx, after) || gives_nothing(cx, first)
+    Branch(_, yes, no)  -> gives_nothing(cx, yes) && gives_nothing(cx, no)
+    Select(_, cases)    -> List.all(cases, |c| gives_nothing(cx, c.body))
+    CallFn(name:, ..)   -> is_end(cx, name)
+    Prim(name, _)       -> name == "Prelude.exit"
+    Raise(_)            -> True
+    _                   -> False
+  }
+}
+
+fn is_end(cx: Context, name: String) -> Bool {
+  Table.get(cx.infos, name) match {
+    Some(info) -> info.is_end
+    None       -> False
+  }
+}
+
+# ---- Going on with a value ----
+
+fn go_on(cx: Context, b: Build, tree: Tree, next: Next) -> (Tree, Build) {
+  tree match {
+    Leaf(v) -> resume(cx, b, v, next)
+    End(_)  -> (tree, b)
+    _ -> copies(cx, b, tree, next) match {
+      Never -> {
+        (tree, b) = if is_only_opened(next) {
+          settle_apart(cx, b, tree)
+        } else {
+          settle(cx, b, tree)
+        }
+        go_on(cx, b, tree, next)
+      }
+      Apart -> spread(cx, b, tree, next)
+      Often -> {
+        (tree, inner) = spread(cx, Build(level: b.level + 1, ..b), tree, next)
+        (tree, Build(level: b.level, ..inner))
+      }
+    }
+  }
+}
+
+fn resume(cx: Context, b: Build, v: Core, next: Next) -> (Tree, Build) {
+  next match {
+    Then(env, id, body) -> {
+      b = if uses_of(env.survey.uses, id) > 1 { kept_value(b, v) } else { b }
+      run(cx, Env(values: Table.set(env.values, id, v), ..env), b, body)
+    }
+    After(env, after) -> run(cx, env, b, after)
+    Test(env, yes, no) -> truth(b.facts, v) match {
+      Some(holds) -> run_there(cx, env, b, if holds { yes } else { no })
+      None -> {
+        (yes, b) = arm(cx, env, b, assume(b.facts, v, True), yes)
+        (no, b) = arm(cx, env, b, assume(b.facts, v, False), no)
+        fork(cx, b, v, yes, no)
+      }
+    }
+    Field(index)      -> field(b, v, index)
+    Into(c, index) -> {
+      args = with_argument(c, index, v)
+      call(cx, b, c.is_only, Some(c.info), c.info.f.name, args, c.can_fail)
+    }
+  }
+}
+
+fn with_argument(c: Call, index: Int, v: Core) -> List[Core] {
+  List.append(List.take(c.args, index), [v, ..List.drop(c.args, index)])
+}
+
+fn uses_of(uses: Table[Int, Int], id: Int) -> Int {
+  Table.at(uses, id) |> Option.or(0)
+}
+
+## A function value that has more than one use is not one that can move to its call.
+fn kept_value(b: Build, v: Core) -> Build {
+  v match {
+    Local(id) -> Table.at(b.facts.known, id) match {
+      Some(Code(lambda)) where lambda.is_once -> know(b, id, Code(Lambda(is_once: False, ..lambda)))
+      _                                       -> b
+    }
+    _ -> b
+  }
+}
+
+fn kept_values(b: Build, vs: List[Core]) -> Build {
+  List.fold(vs, from: b, f: kept_value)
+}
+
+## Goes on with `next` at every place where the code of `tree` does.
+fn spread(cx: Context, b: Build, tree: Tree, next: Next) -> (Tree, Build) {
+  tree match {
+    Leaf(v) -> resume(cx, b, v, next)
+    End(_)  -> (tree, b)
+    Fork(test, yes, no) -> {
+      (yes, b) = spread_arm(cx, b, yes, next)
+      (no, b) = spread_arm(cx, b, no, next)
+      fork(cx, b, test, yes, no)
+    }
+    Choice(id, ways) -> {
+      (rev, b) = List.fold(ways, from: ([], b), f: |acc, w| {
+        (rev, b) = acc
+        (arm, b) = spread_arm(cx, b, w.arm, next)
+        ([Way(arm:, ..w), ..rev], b)
+      })
+      chosen(cx, b, id, List.reverse(rev))
+    }
+    Cycle(label, inits, body) -> {
+      (body, b) = spread_arm(cx, b, body, next)
+      cycled(cx, b, label, inits, body)
+    }
+  }
+}
+
+fn spread_arm(cx: Context, b: Build, arm: Arm, next: Next) -> (Arm, Build) {
+  (tree, inner) = spread(cx, Build(steps: arm.steps, facts: arm.facts, ..b), arm.tree, next)
+  (Arm(inner.steps, inner.facts, tree), outside(b, inner))
+}
+
+## True if there is one place where the code goes on.
+fn goes_on_once(tree: Tree) -> Bool {
+  tree match {
+    Leaf(_)           -> True
+    End(_)            -> True
+    Fork(_, yes, no)  -> False
+    Choice(_, _)      -> False
+    Cycle(_, _, body) -> goes_on_once(body.tree)
+  }
+}
+
+## The values at the places where the code goes on, with what is known there.
+fn leaves(tree: Tree, facts: Facts, acc: List[(Facts, Core)]) -> List[(Facts, Core)] {
+  tree match {
+    Leaf(v)          -> [(facts, v), ..acc]
+    End(_)           -> acc
+    Fork(_, yes, no) -> leaves(yes.tree, yes.facts, leaves(no.tree, no.facts, acc))
+    Choice(_, ways)  -> List.fold(ways, from: acc, f: |acc, w| leaves(w.arm.tree, w.arm.facts, acc))
+    Cycle(_, _, body) -> leaves(body.tree, body.facts, acc)
+  }
+}
+
+## The size of code that is copied for every place where a value comes from.
+const COPIED = 6
+
+## Whether `next` is better done at every place where `tree` goes on than once with the value.
+fn copies(cx: Context, b: Build, tree: Tree, next: Next) -> Copies {
+  next match {
+    Field(_)        -> Apart
+    Test(_, yes, no) -> {
+      sides = List.map(leaves(tree, empty_facts(), []), |(facts, v)| {
+        truth(facts, v) match {
+          Some(True)  -> 0
+          Some(False) -> 1
+          None        -> -1
+        }
+      })
+      copies_of(sides, [yes, no])
+    }
+    After(_, after) -> small_copies(tree, after)
+    Then(_, id, body) -> body match {
+      Local(n) where n == id -> Apart
+      Select(n, cases) where n == id -> copies_of_cases(leaves(tree, b.facts, []), cases)
+      _ -> if goes_on_once(tree) && is_opened(tree) { Apart } else { small_copies(tree, body) }
+    }
+    Into(c, index) -> {
+      values = leaves(tree, b.facts, [])
+      is_gone = List.all(values, |(facts, v)| {
+        takes_place(cx, Build(facts:, ..b), False, c.info, with_argument(c, index, v))
+      })
+      c.info.f.body match {
+        Select(_, cases) where is_gone -> copies_of_cases(values, cases)
+        _                              -> Never
+      }
+    }
+  }
+}
+
+fn small_copies(tree: Tree, code: Core) -> Copies {
+  if !is_small(code, COPIED) {
+    Never
+  } else if goes_on_once(tree) {
+    Apart
+  } else {
+    Often
+  }
+}
+
+fn copies_of_cases(values: List[(Facts, Core)], cases: List[Case]) -> Copies {
+  copies_of(List.map(values, |(facts, v)| first_case(facts, v, cases)), List.map(cases, |c| c.body))
+}
+
+## `taken` has the number of the piece that each way goes on with, or -1 if that is not known.
+fn copies_of(taken: List[Int], pieces: List[Core]) -> Copies {
+  if List.any(taken, |n| n < 0) {
+    Never
+  } else {
+    List.fold(List.enumerate(pieces), from: Apart, f: |acc, piece| {
+      (i, code) = piece
+      if acc == Never || List.length(List.filter(taken, |n| n == i)) <= 1 {
+        acc
+      } else if is_small(code, COPIED) {
+        Often
+      } else {
+        Never
+      }
+    })
+  }
+}
+
+## True if the value is an object or a function that is known where the code goes on.
+fn is_opened(tree: Tree) -> Bool {
+  List.any(leaves(tree, empty_facts(), []), |(facts, v)| {
+    v match {
+      Local(id) -> Table.at(facts.known, id) match {
+        Some(Object(_, _)) -> True
+        Some(Code(_))      -> True
+        _                  -> False
+      }
+      _ -> False
+    }
+  })
+}
+
+fn empty_facts() -> Facts {
+  Facts(Table.empty(), Table.empty(), Table.empty())
+}
+
+## The number of the case that `v` goes to, or -1 if that is not known.
+fn first_case(facts: Facts, v: Core, cases: List[Case]) -> Int {
+  loop go(rest: cases, i: 0) {
+    rest match {
+      [] -> -1
+      [c, ..more] -> look(facts, v, c.pattern, Found([], Table.empty())) match {
+        None -> go(more, i + 1)
+        Some(found) -> {
+          if List.is_empty(found.tests) && Option.is_none(c.guard) { i } else { -1 }
+        }
+      }
+    }
+  }
+}
+
+fn is_small(e: Core, limit: Int) -> Bool {
+  Core.size_up_to(e, limit + 1) <= limit
+}
+
+# ---- One value for the places where code goes on ----
+
+## Makes one value of the tree, if it goes on at all.
+fn settle(cx: Context, b: Build, tree: Tree) -> (Tree, Build) {
+  tree match {
+    Leaf(_) -> (tree, b)
+    End(_)  -> (tree, b)
+    _ -> {
+      yes = implied(b.facts, tree, True) |> Option.or([])
+      no = implied(b.facts, tree, False) |> Option.or([])
+      (e, b) = finish(cx, b, tree)
+      id = b.next
+      b = if List.is_empty(yes) && List.is_empty(no) { b } else { know(b, id, Truth(yes, no)) }
+      (Leaf(Local(id)), step(b, Joined(id, e)))
+    }
+  }
+}
+
+## True if the code that gets the value only looks into it.
+fn is_only_opened(next: Next) -> Bool {
+  next match {
+    Then(env, id, _) -> {
+      n = uses_of(env.survey.uses, id)
+      n > 0 && n == uses_of(env.survey.opened, id)
+    }
+    # The function begins with a match on it.
+    Into(c, index) -> List.get(c.info.f.params, index) match {
+      Some(p) -> uses_of(c.info.survey.uses, p) == uses_of(c.info.survey.opened, p)
+      None    -> False
+    }
+    _ -> False
+  }
+}
+
+## What holds if the value of the tree is `side`, or None if it cannot be.
+fn implied(facts: Facts, tree: Tree, side: Bool) -> Option[List[Fact]] {
+  tree match {
+    Leaf(Num(n)) -> if (n != 0) == side { Some([]) } else { None }
+    Leaf(v)      -> Some(facts_of(facts, v, side))
+    Fork(test, yes, no) -> {
+      (implied(yes.facts, yes.tree, side), implied(no.facts, no.tree, side)) match {
+        (Some(more), None) -> Some(List.append(facts_of(facts, test, True), more))
+        (None, Some(more)) -> Some(List.append(facts_of(facts, test, False), more))
+        (None, None)       -> None
+        _                  -> Some([])
+      }
+    }
+    End(_)       -> None
+    _            -> Some([])
+  }
+}
+
+fn without_value(tree: Tree) -> Tree {
+  tree match {
+    Leaf(_)                   -> Leaf(Num(0))
+    End(_)                    -> tree
+    Fork(test, yes, no)       -> Fork(test, arm_without_value(yes), arm_without_value(no))
+    Choice(id, ways) -> {
+      Choice(id, List.map(ways, |w| Way(arm: arm_without_value(w.arm), ..w)))
+    }
+    Cycle(label, inits, body) -> Cycle(label, inits, arm_without_value(body))
+  }
+}
+
+fn arm_without_value(arm: Arm) -> Arm {
+  Arm(tree: without_value(arm.tree), ..arm)
+}
+
+# ---- Objects that several ways make ----
+
+## How many operations and ways there may be to an object that is taken apart: every field gets a
+## copy of them.
+const MOST_WAYS = 12
+
+## Like `settle`. If all ways to the value only make an object, or have one already, each field gets
+## a value of its own, and the object is made of these if something needs it.
+fn settle_apart(cx: Context, b: Build, tree: Tree) -> (Tree, Build) {
+  common_shape(tree) match {
+    Some(shape) where shape.arity > 0 && ways_in(tree, 0) * shape.arity <= 3 * MOST_WAYS -> {
+      (rev, b) = List.fold(List.range(0, shape.arity), from: ([], b), f: |acc, i| {
+        (rev, b) = acc
+        (part, b) = field_of(cx, b, Table.empty(), tree, empty_facts(), i)
+        (part, b) = settle_apart(cx, b, part)
+        part match {
+          Leaf(x) -> ([x, ..rev], b)
+          _       -> panic("a field that is not settled")
+        }
+      })
+      fields = List.reverse(rev)
+      bind_known(kept_values(b, fields), Make(shape, fields), Object(shape, fields))
+    }
+    _ -> settle(cx, b, tree)
+  }
+}
+
+## The shape of the object, if there is a test that chooses one and at least one way makes it.
+fn common_shape(tree: Tree) -> Option[Shape] {
+  is_choice = tree match {
+    Fork(_, _, _) -> True
+    Choice(_, _)  -> True
+    _             -> False
+  }
+  if !is_choice || ways_in(tree, 0) > MOST_WAYS {
+    None
+  } else {
+    shapes = List.map(leaves(tree, empty_facts(), []), |(facts, v)| {
+      v match {
+        Local(id) -> Table.at(facts.known, id) match {
+          Some(Object(shape, _)) -> Some(shape)
+          _                      -> None
+        }
+        _ -> None
+      }
+    })
+    List.find(shapes, Option.is_some)
+      |> Option.and_then(|found| found)
+      |> Option.and_then(|shape| {
+        # An object that is not known has this shape if its type has no other.
+        is_sure = List.length(shape.all) == 1
+        fits = |s| s == Some(shape) || is_sure && s == None
+        if List.all(shapes, fits) { Some(shape) } else { None }
+      })
+  }
+}
+
+## The number of the ways to the value and of the operations on them. It is large if there is
+## anything but operations that do nothing else than to give a value.
+fn ways_in(tree: Tree, n: Int) -> Int {
+  if n > MOST_WAYS {
+    n
+  } else {
+    tree match {
+      Leaf(_)          -> n + 1
+      Fork(_, yes, no) -> ways_in_arm(no, ways_in_arm(yes, n))
+      Choice(_, ways) -> List.fold(ways, from: n, f: |n, w| {
+        if Option.is_none(w.guard) { ways_in_arm(w.arm, n) } else { MOST_WAYS + 1 }
+      })
+      _                -> MOST_WAYS + 1
+    }
+  }
+}
+
+fn ways_in_arm(arm: Arm, n: Int) -> Int {
+  n = List.fold(arm.steps, from: n, f: |n, s| {
+    s match {
+      # The objects are what goes away.
+      Bind(_, Make(_, _))                                 -> n
+      Bind(_, Part(_, _))                                 -> n + 1
+      Bind(_, value) where IrTrees.kind_of(value) == Free -> n + 1
+      _                                                   -> MOST_WAYS + 1
+    }
+  })
+  ways_in(arm.tree, n)
+}
+
+## The ways to the field `index` of the object that the tree gives. `values` has the locals of the
+## copy.
+fn field_of(
+  cx: Context,
+  b: Build,
+  values: Table[Int, Core],
+  tree: Tree,
+  facts: Facts,
+  index: Int,
+) -> (Tree, Build) {
+  tree match {
+    Leaf(v) -> {
+      known = v match {
+        Local(id) -> Table.at(facts.known, id)
+        _         -> None
+      }
+      known match {
+        Some(Object(_, fields)) -> List.get(fields, index) match {
+          Some(Part(_, _)) -> bind(b, Part(copied(values, v), index))
+          Some(x)          -> (Leaf(copied(values, x)), b)
+          None             -> panic("the object has no field #{index}")
+        }
+        _ -> bind(b, Part(copied(values, v), index))
+      }
+    }
+    Fork(test, yes, no) -> {
+      (yes, b) = field_of_arm(cx, b, values, yes, index)
+      (no, b) = field_of_arm(cx, b, values, no, index)
+      fork(cx, b, copied(values, test), yes, no)
+    }
+    Choice(id, ways) -> {
+      (rev, b) = List.fold(ways, from: ([], b), f: |acc, w| {
+        (rev, b) = acc
+        (pattern, names) = renamed(w.pattern, Names(values, b.next))
+        (arm, b) = field_of_arm(cx, Build(next: names.next, ..b), names.values, w.arm, index)
+        ([Way(pattern, None, arm), ..rev], b)
+      })
+      copied(values, Local(id)) match {
+        Local(id) -> chosen(cx, b, id, List.reverse(rev))
+        _         -> panic("a match on a value without a local")
+      }
+    }
+    _ -> panic("a way that is not only an object")
+  }
+}
+
+fn field_of_arm(
+  cx: Context,
+  b: Build,
+  values: Table[Int, Core],
+  arm: Arm,
+  index: Int,
+) -> (Arm, Build) {
+  first = (values, Build(steps: [], ..b))
+  (values, inner) = List.fold(List.reverse(arm.steps), from: first, f: |acc, s| {
+    (values, b) = acc
+    s match {
+      Bind(id, value) -> {
+        (value, _) = Core.map_parts(value, (), |x, _| (copied(values, x), ()))
+        b = Table.at(arm.facts.known, id) match {
+          Some(Object(shape, fields)) -> {
+            know(b, b.next, Object(shape, List.map(fields, |x| copied_field(values, x))))
+          }
+          _ -> b
+        }
+        (Table.set(values, id, Local(b.next)), step(b, Bind(b.next, value)))
+      }
+      _ -> panic("a step that is not only a value")
+    }
+  })
+  (tree, inner) = field_of(cx, inner, values, arm.tree, arm.facts, index)
+  steps = if needs_steps(inner, tree) { inner.steps } else { [] }
+  (Arm(steps, inner.facts, tree), outside(b, inner))
+}
+
+## Whether the value may use what the steps give. The fields of an object may be known by locals of
+## the steps, also if the object itself is from outside.
+fn needs_steps(b: Build, tree: Tree) -> Bool {
+  tree match {
+    Leaf(Local(id)) -> {
+      is_object = Table.at(b.facts.known, id) match {
+        Some(Object(_, _)) -> True
+        _                  -> False
+      }
+      (
+        is_object
+          || List.any(b.steps, |s| {
+            s match {
+              Bind(own, _) -> own == id
+              _            -> True
+            }
+          })
+      )
+    }
+    Leaf(_) -> False
+    _       -> True
+  }
+}
+
+fn copied(values: Table[Int, Core], v: Core) -> Core {
+  v match {
+    Local(id) -> Table.at(values, id) |> Option.or(v)
+    _         -> v
+  }
+}
+
+fn copied_field(values: Table[Int, Core], x: Core) -> Core {
+  x match {
+    Part(v, i) -> Part(copied(values, v), i)
+    _          -> copied(values, x)
+  }
+}
+
+# ---- Tests ----
+
+## How deep the rest of a function may be inside of tests.
+const DEPTH = 150
+
+## The code after a test. If only one side goes on, the rest of the code goes there.
+fn fork(cx: Context, b: Build, test: Core, yes: Arm, no: Arm) -> (Tree, Build) {
+  (yes.tree, no.tree) match {
+    (End(_), End(_)) -> {
+      (yes, b) = close(cx, b, yes)
+      (no, b) = close(cx, b, no)
+      finished(b, Branch(test, yes, no))
+    }
+    (_, End(_)) where b.depth < DEPTH -> {
+      (other, b) = close(cx, b, no)
+      (yes.tree, inside(b, IfHolds(test, other), yes))
+    }
+    (End(_), _) where b.depth < DEPTH -> {
+      (other, b) = close(cx, b, yes)
+      (no.tree, inside(b, IfNot(test, other), no))
+    }
+    (Leaf(v), Leaf(w)) where List.is_empty(yes.steps) && List.is_empty(no.steps) -> {
+      simple_fork(b, test, v, w) |> Option.or((Fork(test, yes, no), b))
+    }
+    _ -> (Fork(test, yes, no), b)
+  }
+}
+
+## A test that only chooses between two atoms.
+fn simple_fork(b: Build, test: Core, v: Core, w: Core) -> Option[(Tree, Build)] {
+  (v, w) match {
+    (Num(1), Num(0)) -> Some((Leaf(test), b))
+    (Num(0), Num(1)) -> {
+      truth = Truth(facts_of(b.facts, test, False), facts_of(b.facts, test, True))
+      Some(bind_known(b, Prim("not", [test]), truth))
+    }
+    _                -> if v == w { Some((Leaf(v), b)) } else { None }
+  }
+}
+
+## The code goes on in `arm`.
+fn inside(b: Build, s: Step, arm: Arm) -> Build {
+  Build(steps: List.append(arm.steps, [s, ..b.steps]), facts: arm.facts, depth: b.depth + 1, ..b)
+}
+
+## Whether the value is known to be True or False.
+fn truth(facts: Facts, v: Core) -> Option[Bool] {
+  v match {
+    Num(n)          -> Some(n != 0)
+    Make(shape, []) -> Some(shape.tag != 0)
+    Local(id) -> Table.at(facts.known, id) match {
+      Some(Same(Num(n)))          -> Some(n != 0)
+      Some(Same(Make(shape, []))) -> Some(shape.tag != 0)
+      _                           -> None
+    }
+    _               -> None
+  }
+}
+
+## What is known where `v` is True (or False).
+fn assume(facts: Facts, v: Core, side: Bool) -> Facts {
+  List.fold(
+    facts_of(facts, v, side),
+    from: with_same(facts, v, Num(if side { 1 } else { 0 })),
+    f: with_fact,
+  )
+}
+
+fn with_same(facts: Facts, v: Core, c: Core) -> Facts {
+  v match {
+    Local(id) -> with_known(facts, id, Same(c))
+    _         -> facts
+  }
+}
+
+fn facts_of(facts: Facts, v: Core, side: Bool) -> List[Fact] {
+  v match {
+    Local(id) -> Table.at(facts.known, id) match {
+      Some(Truth(yes, no)) -> if side { yes } else { no }
+      _                    -> []
+    }
+    _ -> []
+  }
+}
+
+fn with_fact(facts: Facts, f: Fact) -> Facts {
+  facts = with_fact_on(facts, f.left, f)
+  with_fact_on(facts, f.right, Fact(Core.flip_op(f.op), f.right, f.left))
+}
+
+fn with_fact_on(facts: Facts, v: Core, f: Fact) -> Facts {
+  v match {
+    Local(id) -> {
+      others = Table.at(facts.order, id) |> Option.or([])
+      Facts(order: Table.set(facts.order, id, [f, ..others]), ..facts)
+    }
+    _ -> facts
+  }
+}
+
+# ---- Comparisons of numbers ----
+
+## Compares two values of type `Int`, if the result is not known.
+fn comparison(b: Build, op: String, left: Core, right: Core) -> (Tree, Build) {
+  l = symbol(b.facts, left)
+  r = symbol(b.facts, right)
+  decide(b.facts, op, l, r) match {
+    Some(holds) -> (Leaf(Num(if holds { 1 } else { 0 })), b)
+    None -> {
+      truth = Truth([Fact(op, l, r)], [Fact(opposite(op), l, r)])
+      bind_known(b, Compare(op, INT, left, right), truth)
+    }
+  }
+}
+
+fn opposite(op: String) -> String {
+  op match {
+    "<"  -> ">="
+    "<=" -> ">"
+    ">"  -> "<="
+    ">=" -> "<"
+    "==" -> "!="
+    _    -> "=="
+  }
+}
+
+## One name for a value that has several: a constant, or the size of an array.
+fn symbol(facts: Facts, v: Core) -> Core {
+  v match {
+    Local(id) -> Table.at(facts.known, id) match {
+      Some(Same(c))      -> c
+      Some(SizeOf(from)) -> Prim("Std.Array.size", [Local(from)])
+      _                  -> v
+    }
+    _ -> v
+  }
+}
+
+fn decide(facts: Facts, op: String, left: Core, right: Core) -> Option[Bool] {
+  (left, right) match {
+    (Num(a), Num(b))     -> Some(holds(op, a, b))
+    (Num(_), Local(id)) -> {
+      follows(Table.at(facts.order, id) |> Option.or([]), Core.flip_op(op), left)
+    }
+    (Num(a), Prim(_, _)) -> size_against(Core.flip_op(op), a)
+    (Prim(_, _), Num(b)) -> size_against(op, b)
+    (Local(id), _) -> {
+      known = Table.at(facts.order, id) |> Option.or([])
+      if right == left { Some(holds(op, 0, 0)) } else { follows(known, op, right) }
+    }
+    (Prim(_, _), Local(id)) -> {
+      follows(Table.at(facts.order, id) |> Option.or([]), Core.flip_op(op), left)
+    }
+    _                    -> if left == right { Some(holds(op, 0, 0)) } else { None }
+  }
+}
+
+fn holds(op: String, a: Int, b: Int) -> Bool {
+  op match {
+    "<"  -> a < b
+    "<=" -> a <= b
+    ">"  -> a > b
+    ">=" -> a >= b
+    "==" -> a == b
+    _    -> a != b
+  }
+}
+
+## Whether a size compares with a number in this way for every array: it is never below 0.
+fn size_against(op: String, n: Int) -> Option[Bool] {
+  op match {
+    ">=" where n <= 0 -> Some(True)
+    ">" where n < 0   -> Some(True)
+    "<" where n <= 0  -> Some(False)
+    "<=" where n < 0  -> Some(False)
+    _                 -> None
+  }
+}
+
+## Whether `x op right` follows from what is known of `x`.
+fn follows(known: List[Fact], op: String, right: Core) -> Option[Bool] {
+  same = loop go(rest: known) {
+    rest match {
+      [] -> None
+      [f, ..more] -> {
+        result = if f.right == right { given(f.op, op) } else { None }
+        if Option.is_some(result) { result } else { go(more) }
+      }
+    }
+  }
+  (same, right) match {
+    (None, Num(n)) -> in_range(known, op, n)
+    _              -> same
+  }
+}
+
+## Whether `x op y` holds where `x known y` does.
+fn given(known: String, op: String) -> Option[Bool] {
+  if known == op {
+    Some(True)
+  } else if known == opposite(op) {
+    Some(False)
+  } else {
+    (known, op) match {
+      ("<", "<=")  -> Some(True)
+      ("<", "!=")  -> Some(True)
+      ("<", ">")   -> Some(False)
+      ("<", "==")  -> Some(False)
+      (">", ">=")  -> Some(True)
+      (">", "!=")  -> Some(True)
+      (">", "<")   -> Some(False)
+      (">", "==")  -> Some(False)
+      ("==", "<=") -> Some(True)
+      ("==", ">=") -> Some(True)
+      ("==", "<")  -> Some(False)
+      ("==", ">")  -> Some(False)
+      _            -> None
+    }
+  }
+}
+
+## Whether `x op n` follows from the numbers that `x` was compared with.
+fn in_range(known: List[Fact], op: String, n: Int) -> Option[Bool] {
+  (low, high) = List.fold(known, from: (-2147483647 - 1, 2147483647), f: |acc, f| {
+    (low, high) = acc
+    f.right match {
+      Num(k) -> f.op match {
+        "<"  -> (low, if k == -2147483647 - 1 { high } else { Int.min(high, k - 1) })
+        "<=" -> (low, Int.min(high, k))
+        ">"  -> (if k == 2147483647 { low } else { Int.max(low, k + 1) }, high)
+        ">=" -> (Int.max(low, k), high)
+        "==" -> (Int.max(low, k), Int.min(high, k))
+        _    -> acc
+      }
+      # A size is never below 0.
+      Prim(_, _) -> f.op match {
+        ">"  -> (Int.max(low, 1), high)
+        ">=" -> (Int.max(low, 0), high)
+        "==" -> (Int.max(low, 0), high)
+        _    -> acc
+      }
+      _ -> acc
+    }
+  })
+  op match {
+    "<"  -> either(high < n, low >= n)
+    "<=" -> either(high <= n, low > n)
+    ">"  -> either(low > n, high <= n)
+    ">=" -> either(low >= n, high < n)
+    "==" -> either(low == n && high == n, low > n || high < n)
+    _    -> either(low > n || high < n, low == n && high == n)
+  }
+}
+
+fn either(yes: Bool, no: Bool) -> Option[Bool] {
+  if yes {
+    Some(True)
+  } else if no {
+    Some(False)
+  } else {
+    None
+  }
+}
+
+# ---- Operations ----
+
+fn operation(b: Build, name: String, args: List[Core]) -> (Tree, Build) {
+  (name, args) match {
+    ("Std.Array.size", [Local(array)]) -> size_of(b, array)
+    ("Prelude.exit", _)                -> finished(b, Prim(name, args))
+    ("not", [v]) -> truth(b.facts, v) match {
+      Some(holds) -> (Leaf(Num(if holds { 0 } else { 1 })), b)
+      None -> {
+        facts = Truth(facts_of(b.facts, v, False), facts_of(b.facts, v, True))
+        bind_known(b, Prim(name, args), facts)
+      }
+    }
+    ("$ir.array_fill", [_, count]) -> symbol(b.facts, count) match {
+      Num(n)     -> bind_known(b, Prim(name, args), Elements(Num(Int.max(n, 0))))
+      Prim(_, _) -> bind_known(b, Prim(name, args), Elements(count))
+      _          -> bind(b, Prim(name, args))
+    }
+    ("$ir.array_copy", [Local(array)]) -> Table.at(b.facts.known, array) match {
+      Some(Elements(n)) -> bind_known(b, Prim(name, args), Elements(n))
+      _                 -> bind(b, Prim(name, args))
+    }
+    _ -> IrOpt.operation(name, args) match {
+      Num(n) -> (Leaf(Num(n)), b)
+      e      -> once(b, e)
+    }
+  }
+}
+
+## How many operations on one local are remembered, the last ones.
+const REMEMBERED = 8
+
+## Gives the value of the operation `e` a local, or takes the one that already has it. No value ever
+## changes, so an operation that only looks at values gives the same one again.
+fn once(b: Build, e: Core) -> (Tree, Build) {
+  subject_of(e) match {
+    None -> bind(b, e)
+    Some(id) -> {
+      done = Table.at(b.facts.done, id) |> Option.or([])
+      List.find(done, |(x, _)| x == e) match {
+        Some((_, v)) -> (Leaf(v), b)
+        None         -> bind(with_done(b, id, e, Local(b.next)), e)
+      }
+    }
+  }
+}
+
+fn with_done(b: Build, id: Int, e: Core, v: Core) -> Build {
+  done = Table.at(b.facts.done, id) |> Option.or([])
+  done = [(e, v), ..List.take(done, REMEMBERED - 1)]
+  Build(facts: Facts(done: Table.set(b.facts.done, id, done), ..b.facts), ..b)
+}
+
+## The last local that the operation works on, if it gives the same value every time.
+fn subject_of(e: Core) -> Option[Int] {
+  e match {
+    Prim(name, args) where IrTrees.kind_of(e) != Acts || IrEffect.can_only_stop(name) -> {
+      List.fold(args, from: None, f: |found, x| {
+        x match {
+          Local(id) -> Some(id)
+          _         -> found
+        }
+      })
+    }
+    _ -> None
+  }
+}
+
+## The size of an array is read once.
+fn size_of(b: Build, array: Int) -> (Tree, Build) {
+  Table.at(b.facts.known, array) match {
+    Some(Elements(n)) -> (Leaf(n), b)
+    _ -> {
+      size = b.next
+      b = know(b, array, Elements(Local(size)))
+      bind_known(b, Prim("Std.Array.size", [Local(array)]), SizeOf(array))
+    }
+  }
+}
+
+fn field(b: Build, v: Core, index: Int) -> (Tree, Build) {
+  v match {
+    Local(id) -> Table.at(b.facts.known, id) match {
+      Some(Object(shape, fields)) -> List.get(fields, index) match {
+        Some(Part(_, _)) -> {
+          here = Local(b.next)
+          fields = List.map(List.enumerate(fields), |(i, x)| if i == index { here } else { x })
+          bind(know(b, id, Object(shape, fields)), Part(v, index))
+        }
+        Some(x) -> (Leaf(x), b)
+        None    -> bind(b, Part(v, index))
+      }
+      Some(Fields(known)) -> List.find(known, |(i, _)| i == index) match {
+        Some((_, x)) -> (Leaf(x), b)
+        None -> {
+          bind(know(b, id, Fields([(index, Local(b.next)), ..known])), Part(v, index))
+        }
+      }
+      None -> bind(know(b, id, Fields([(index, Local(b.next))])), Part(v, index))
+      _    -> bind(b, Part(v, index))
+    }
+    _ -> bind(b, Part(v, index))
+  }
+}
+
+fn constant(cx: Context, b: Build, e: Core, name: String) -> (Tree, Build) {
+  Table.get(cx.consts, name) match {
+    Some(Make(shape, args)) where !List.is_empty(args) -> bind_known(b, e, Object(shape, args))
+    Some(c)                                            -> (Leaf(c), b)
+    None                                               -> bind(b, e)
+  }
+}
+
+# ---- Calls ----
+
+## A call. `is_only` is whether this is the only place that the code of the call goes to.
+fn call(
+  cx: Context,
+  b: Build,
+  is_only: Bool,
+  info: Option[Info],
+  name: String,
+  args: List[Core],
+  can_fail: Bool,
+) -> (Tree, Build) {
+  info match {
+    Some(info) -> {
+      is_only = is_only && info.places == 1 && b.level == 0
+      if takes_place(cx, b, is_only, info, args) {
+        b = Build(room: b.room - info.size, ..b)
+        (values, b) = given_values(b, info.f.params, args, info.survey, Table.empty())
+        run(cx, Env(values, Table.empty(), info.survey, is_only), b, info.f.body)
+      } else if info.is_end {
+        finished(Build(can_fail: b.can_fail || can_fail, ..b), CallFn(name, [], args, can_fail))
+      } else {
+        bind(Build(can_fail: b.can_fail || can_fail, ..b), CallFn(name, [], args, can_fail))
+      }
+    }
+    None -> bind(Build(can_fail: b.can_fail || can_fail, ..b), CallFn(name, [], args, can_fail))
+  }
+}
+
+## A call where the function begins with a match on the argument `arg`, the one at `index`.
+type Matched(info: Info, index: Int, arg: Core, others: List[Core])
+
+## The call, if the function may take its place and the argument can be evaluated after all others:
+## those behind it only give a value.
+fn matched_argument(info: Info, args: List[Core]) -> Option[Matched] {
+  info.f.body match {
+    Select(p, _) where info.can_move -> loop go(
+      i: 0,
+      before: [],
+      params: info.f.params,
+      rest: args,
+    ) {
+      (params, rest) match {
+        ([q, ..params], [x, ..rest]) -> if p != q {
+          go(i + 1, [x, ..before], params, rest)
+        } else if is_value(x) || !List.all(rest, is_value) {
+          None
+        } else {
+          Some(Matched(info, i, x, List.append(List.reverse(before), rest)))
+        }
+        _ -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+## True for an expression that only gives a value that is there, or a function value.
+fn is_value(e: Core) -> Bool {
+  e match {
+    Local(_)            -> True
+    Num(_)              -> True
+    NumU32(_)           -> True
+    Num64(_, _, _)      -> True
+    FloatVal(_, _)      -> True
+    Str(_)              -> True
+    FnValue(_, _)       -> True
+    Closure(_, _, _, _) -> True
+    _                   -> False
+  }
+}
+
+## The values of the parameters `params`.
+fn given_values(
+  b: Build,
+  params: List[Int],
+  args: List[Core],
+  s: Survey,
+  values: Table[Int, Core],
+) -> (Table[Int, Core], Build) {
+  List.fold(List.zip(params, args), from: (values, b), f: |acc, pair| {
+    (values, b) = acc
+    (p, v) = pair
+    b = if uses_of(s.uses, p) > 1 { kept_value(b, v) } else { b }
+    (Table.set(values, p, v), b)
+  })
+}
+
+## True if the body of the function goes in the place of a call with `args`.
+fn takes_place(cx: Context, b: Build, is_only: Bool, info: Info, args: List[Core]) -> Bool {
+  size = info.size
+  limits = cx.limits
+  if !info.can_move || size > b.room || info.survey.has_more && !cx.takes_loops {
+    False
+  } else if b.is_cold {
+    size <= 4
+  } else {
+    wishes = List.zip(info.wishes, args)
+    opens = |(w, v)| w == ToOpen && is_object(b.facts, v)
+    runs = |(w, v)| w == ToCall && is_code(b.facts, v)
+    is_rare = cx.is_numeric || size * info.places <= limits.total
+    small = (if info.is_leaf && cx.is_numeric { limits.leaf } else { limits.small })
+      + List.length(args)
+    most = if is_only { Int.max(limits.only, small) } else { small }
+    most = if List.any(wishes, runs) {
+      Int.max(most, limits.called)
+    } else if is_rare && List.any(wishes, opens) {
+      Int.max(most, limits.opened)
+    } else {
+      most
+    }
+    size <= most
+  }
+}
+
+fn is_object(facts: Facts, v: Core) -> Bool {
+  v match {
+    Local(id) -> Table.at(facts.known, id) match {
+      Some(Object(_, _)) -> True
+      _                  -> False
+    }
+    _ -> True
+  }
+}
+
+fn is_code(facts: Facts, v: Core) -> Bool {
+  v match {
+    Local(id) -> Table.at(facts.known, id) match {
+      Some(Code(_))             -> True
+      Some(Same(FnValue(_, _))) -> True
+      _                         -> False
+    }
+    _ -> False
+  }
+}
+
+## The call of a function value.
+fn apply(cx: Context, b: Build, f: Core, args: List[Core], can_fail: Bool) -> (Tree, Build) {
+  known = f match {
+    Local(id) -> Table.at(b.facts.known, id)
+    _         -> None
+  }
+  known match {
+    Some(Same(FnValue(name, _))) -> {
+      fails = Table.get(cx.can_fail, name) |> Option.or(can_fail)
+      call(cx, b, False, Table.get(cx.infos, name), name, args, fails)
+    }
+    Some(Code(lambda)) where can_move(cx, b, lambda) -> {
+      is_once = lambda.is_once && lambda.level == b.level
+      size = Core.size_up_to(lambda.body, b.room)
+      b = Build(room: b.room - size, ..b)
+      s = lambda.env.survey
+      (values, b) = given_values(b, lambda.params, args, s, lambda.env.values)
+      env = Env(values:, ..lambda.env)
+      if is_once {
+        run(cx, env, b, lambda.body)
+      } else {
+        (tree, inner) = run(cx, env, Build(level: b.level + 1, ..b), lambda.body)
+        (tree, Build(level: b.level, ..inner))
+      }
+    }
+    _ -> bind(Build(can_fail: b.can_fail || can_fail, ..b), Apply(f, args, can_fail))
+  }
+}
+
+## True if the code of the function value takes the place of a call.
+fn can_move(cx: Context, b: Build, lambda: Lambda) -> Bool {
+  if uses_of(lambda.env.survey.uses, lambda.own) > 0 {
+    False
+  } else if lambda.is_once && lambda.level == b.level {
+    is_small(lambda.body, b.room)
+  } else {
+    most = if cx.is_numeric { cx.limits.leaf } else { cx.limits.small }
+    is_small(lambda.body, Int.min(b.room, most + List.length(lambda.params)))
+  }
+}
+
+# ---- Loops ----
+
+## How often a loop is evaluated to find out how it carries its parameters.
+const MOST_GUESSES = 3
+
+## An object that a loop hands on from turn to turn is carried as its fields, if every turn makes a
+## new one or keeps the old one. That is only known after a look at all turns, so it is a guess
+## first, and the loop is evaluated again if it was wrong. Any guess gives a right result.
+fn cycle(
+  cx: Context,
+  env: Env,
+  b: Build,
+  label: Int,
+  starts: List[Core],
+  body: Core,
+) -> (Tree, Build) {
+  params = List.zip(Table.at(env.survey.loops, label) |> Option.or([]), starts)
+  moving = List.filter_map(params, |((_, changes), start)| if changes { Some(start) } else { None })
+  tries = if b.guesses < MOST_GUESSES { MOST_GUESSES } else { 1 }
+  first = List.map(moving, |v| if tries == 1 { Whole } else { form_of(b.facts, v, 0) })
+  loop go(forms: small_enough(first), left: tries) {
+    b1 = Build(guesses: b.guesses + 1, ..b)
+    (tree, after, turns) = cycle_with(cx, env, b1, label, params, forms, body)
+    next = small_enough(better_forms(forms, turns, left == tries))
+    if left == 1 || next == forms {
+      (tree, Build(guesses: b.guesses, ..after))
+    } else {
+      go(if left == 2 { sure_forms(forms, next) } else { next }, left - 1)
+    }
+  }
+}
+
+## The form of the value, up to three objects deep.
+fn form_of(facts: Facts, v: Core, depth: Int) -> Form {
+  v match {
+    Local(id) where depth < 3 -> Table.at(facts.known, id) match {
+      Some(Object(shape, fields)) where List.length(shape.all) == 1 -> {
+        Split(shape, List.map(fields, |x| form_of(facts, x, depth + 1)))
+      }
+      _ -> Whole
+    }
+    _ -> Whole
+  }
+}
+
+fn parts_in(form: Form) -> Int {
+  form match {
+    Whole           -> 1
+    Split(_, forms) -> List.fold(forms, from: 0, f: |n, f| n + parts_in(f))
+  }
+}
+
+## The forms, or none taken apart if a loop would have too many parameters for that.
+fn small_enough(forms: List[Form]) -> List[Form] {
+  if List.fold(forms, from: 0, f: |n, f| n + parts_in(f)) <= 24 {
+    forms
+  } else {
+    List.map(forms, |_| Whole)
+  }
+}
+
+## The forms that fit all turns. `can_grow` is whether a value that was carried as it is may be
+## taken apart, if every turn makes an object.
+fn better_forms(forms: List[Form], turns: List[List[Form]], can_grow: Bool) -> List[Form] {
+  turns match {
+    [] -> forms
+    [first, ..rest] -> {
+      common = List.fold(rest, from: first, f: |acc, t| {
+        List.map(List.zip(acc, t), |(a, b)| both_forms(a, b))
+      })
+      List.map(List.zip(forms, common), |(f, c)| {
+        if f == Whole && can_grow { c } else { both_forms(f, c) }
+      })
+    }
+  }
+}
+
+fn both_forms(a: Form, b: Form) -> Form {
+  (a, b) match {
+    (Split(s, fs), Split(t, gs)) where s == t -> {
+      Split(s, List.map(List.zip(fs, gs), |(f, g)| both_forms(f, g)))
+    }
+    _ -> Whole
+  }
+}
+
+fn sure_forms(before: List[Form], after: List[Form]) -> List[Form] {
+  List.map(List.zip(before, after), |(f, g)| if f == g { f } else { Whole })
+}
+
+## The loop with these forms of the parameters that change, and the forms of its turns.
+fn cycle_with(
+  cx: Context,
+  env: Env,
+  b: Build,
+  label: Int,
+  params: List[((Int, Bool), Core)],
+  forms: List[Form],
+  body: Core,
+) -> (Tree, Build, List[List[Form]]) {
+  # What is before the loop: the values that stay the same, and the parts of the others.
+  first = (env.values, [], [], forms, b)
+  (values, rev_forms, rev_starts, _, b) = List.fold(params, from: first, f: |acc, param| {
+    (values, rev_forms, rev_starts, forms, b) = acc
+    ((p, changes), start) = param
+    if changes {
+      (form, forms) = forms match {
+        [f, ..rest] -> (f, rest)
+        []          -> (Whole, [])
+      }
+      (rev_starts, b) = parts_of(kept_value(b, start), form, start, rev_starts)
+      (values, [Some(form), ..rev_forms], rev_starts, forms, b)
+    } else {
+      b = if uses_of(env.survey.uses, p) > 1 { kept_value(b, start) } else { b }
+      (Table.set(values, p, start), [None, ..rev_forms], rev_starts, forms, b)
+    }
+  })
+  number = b.next
+  forms = List.reverse(rev_forms)
+  # The parameters of the loop, and the objects that they are parts of.
+  inner = Build(steps: [], next: number + 1, ..b)
+  (values, rev_ids, inner) = List.fold(
+    List.zip(params, forms),
+    from: (values, [], inner),
+    f: |acc, x| {
+      (values, rev_ids, inner) = acc
+      (((p, _), _), form) = x
+      form match {
+        None -> acc
+        Some(form) -> {
+          (v, rev_ids, inner) = parameter(inner, form, rev_ids)
+          (Table.set(values, p, v), rev_ids, inner)
+        }
+      }
+    },
+  )
+  inits = List.zip(List.reverse(rev_ids), List.reverse(rev_starts))
+  env = Env(values:, loops: Table.set(env.loops, label, Target(number, forms)), ..env)
+  (tree, inner) = run(cx, env, inner, body)
+  whole = Arm(inner.steps, inner.facts, tree)
+  b = outside(b, inner)
+  turns = Table.at(b.turns, number) |> Option.or([])
+  (tree, b) = cycled(cx, b, number, inits, whole)
+  (tree, b, turns)
+}
+
+## The atoms that carry `v` in this form, before `rev`.
+fn parts_of(b: Build, form: Form, v: Core, rev: List[Core]) -> (List[Core], Build) {
+  form match {
+    Whole -> ([v, ..rev], b)
+    Split(_, forms) -> loop go(i: 0, forms: forms, fields: known_fields(b, v), rev: rev, b: b) {
+      forms match {
+        [] -> (rev, b)
+        [form, ..forms] -> {
+          (part, fields, b) = fields match {
+            [Part(_, _), ..rest] -> with_rest(field_atom(b, v, i), rest)
+            [x, ..rest]          -> (x, rest, b)
+            []                   -> with_rest(field_atom(b, v, i), [])
+          }
+          (rev, b) = parts_of(b, form, part, rev)
+          go(i + 1, forms, fields, rev, b)
+        }
+      }
+    }
+  }
+}
+
+fn with_rest(found: (Core, Build), rest: List[Core]) -> (Core, List[Core], Build) {
+  (x, b) = found
+  (x, rest, b)
+}
+
+## The fields of an object that is known, else none.
+fn known_fields(b: Build, v: Core) -> List[Core] {
+  v match {
+    Local(id) -> Table.at(b.facts.known, id) match {
+      Some(Object(_, fields)) -> fields
+      _                       -> []
+    }
+    _ -> []
+  }
+}
+
+fn field_atom(b: Build, v: Core, index: Int) -> (Core, Build) {
+  (tree, b) = field(b, v, index)
+  tree match {
+    Leaf(x) -> (x, b)
+    _       -> panic("a field without a value")
+  }
+}
+
+## The value of a parameter in this form, and the locals of the loop for it, before `rev`.
+fn parameter(b: Build, form: Form, rev: List[Int]) -> (Core, List[Int], Build) {
+  form match {
+    Whole -> (Local(b.next), [b.next, ..rev], Build(next: b.next + 1, ..b))
+    Split(shape, forms) -> {
+      (fields, rev, b) = List.fold(forms, from: ([], rev, b), f: |acc, form| {
+        (fields, rev, b) = acc
+        (v, rev, b) = parameter(b, form, rev)
+        ([v, ..fields], rev, b)
+      })
+      fields = List.reverse(fields)
+      id = b.next
+      (Local(id), rev, step(know(b, id, Object(shape, fields)), Bind(id, Make(shape, fields))))
+    }
+  }
+}
+
+## The next turn of a loop.
+fn turn(b: Build, env: Env, label: Int, args: List[Core]) -> (Tree, Build) {
+  Table.at(env.loops, label) match {
+    Some(target) -> {
+      moving = List.filter_map(List.zip(target.forms, args), |(form, v)| {
+        Option.map(form, |f| (f, v))
+      })
+      own = List.map(moving, |(_, v)| form_of(b.facts, v, 0))
+      others = Table.at(b.turns, target.label) |> Option.or([])
+      b = Build(turns: Table.set(b.turns, target.label, [own, ..others]), ..b)
+      (rev, b) = List.fold(moving, from: ([], b), f: |acc, x| {
+        (rev, b) = acc
+        (form, v) = x
+        parts_of(kept_value(b, v), form, v, rev)
+      })
+      finished(b, Again(target.label, List.reverse(rev)))
+    }
+    None -> panic("the loop #{label} is not around its next turn")
+  }
+}
+
+## The loop with this body. If its value is one from before the loop, nothing has to come out.
+fn cycled(cx: Context, b: Build, label: Int, inits: List[(Int, Core)], body: Arm) -> (Tree, Build) {
+  body.tree match {
+    End(_) -> {
+      (e, b) = close(cx, b, body)
+      finished(b, Repeat(label, inits, e))
+    }
+    Leaf(v) where is_older(v, label) -> {
+      (e, b) = close(cx, b, Arm(tree: Leaf(Num(0)), ..body))
+      e = Repeat(label, inits, e)
+      b = Build(uses: used_by(b.uses, e), ..b)
+      (Leaf(v), step(b, Joined(b.next, e)))
+    }
+    _ -> (Cycle(label, inits, body), b)
+  }
+}
+
+## Locals get their numbers in the order of the code.
+fn is_older(v: Core, label: Int) -> Bool {
+  v match {
+    Local(id) -> id < label
+    _         -> True
+  }
+}
+
+# ---- Matches ----
+
+## What is left to test for a value to match a pattern, and the locals that the pattern binds.
+type Found(tests: List[(Core, Pat)], values: Table[Int, Core])
+
+fn choose(cx: Context, env: Env, b: Build, v: Core, cases: List[Case]) -> (Tree, Build) {
+  v match {
+    Local(id) where !is_known(b.facts, id) -> {
+      (rev, b, _) = List.fold(cases, from: ([], b, b.facts), f: |acc, c| {
+        (rev, b, facts) = acc
+        way(cx, env, b, facts, id, c, rev)
+      })
+      chosen(cx, b, id, List.reverse(rev))
+    }
+    _ -> {
+      (rows, values) = rows_of(b.facts, env.values, v, cases)
+      env = Env(values:, ..env)
+      rows match {
+        []                        -> nowhere(b)
+        [Row([], None, body), ..] -> run_there(cx, env, b, body)
+        _ -> {
+          (rows, values, b) = with_subjects(b, rows, env.values)
+          run(cx, Env(values:, ..env), b, in_order(rows))
+        }
+      }
+    }
+  }
+}
+
+fn is_known(facts: Facts, id: Int) -> Bool {
+  Table.at(facts.known, id) match {
+    Some(Object(_, _)) -> True
+    Some(Same(_))      -> True
+    _                  -> False
+  }
+}
+
+## Adds a case of a match on the local `id`, of which only the constructor is not known.
+fn way(
+  cx: Context,
+  env: Env,
+  b: Build,
+  facts: Facts,
+  id: Int,
+  c: Case,
+  rev: List[Way],
+) -> (List[Way], Build, Facts) {
+  look(facts, Local(id), c.pattern, Found([], Table.empty())) match {
+    None -> (rev, b, facts)
+    _ -> {
+      (pattern, names) = renamed_top(c.pattern, id, Names(env.values, b.next))
+      env = Env(values: names.values, ..env)
+      inside = matched(facts, id, pattern)
+      b = Build(next: names.next, ..b)
+      (guard, b) = guard_of(cx, env, b, inside, c.guard)
+      guard match {
+        Some(Num(0)) -> (rev, b, facts)
+        _ -> {
+          (whole, b) = arm(cx, env, b, inside, c.body)
+          after = if Option.is_none(guard) { without_tag(facts, id, pattern) } else { facts }
+          ([Way(pattern, guard, whole), ..rev], b, after)
+        }
+      }
+    }
+  }
+}
+
+## The guard as an expression, None if it always holds.
+fn guard_of(
+  cx: Context,
+  env: Env,
+  b: Build,
+  facts: Facts,
+  guard: Option[Core],
+) -> (Option[Core], Build) {
+  guard match {
+    None -> (None, b)
+    Some(g) -> {
+      (whole, b) = arm(cx, env, b, facts, g)
+      (e, b) = close(cx, b, whole)
+      e match {
+        Num(n) where n != 0 -> (None, b)
+        _                   -> (Some(e), b)
+      }
+    }
+  }
+}
+
+## The match on the local `id` with these cases. If only one of them goes on, the rest of the code
+## goes there.
+fn chosen(cx: Context, b: Build, id: Int, ways: List[Way]) -> (Tree, Build) {
+  (before, at) = until_open(ways, [])
+  at match {
+    [] where List.is_empty(ways) -> nowhere(b)
+    [] -> {
+      (cases, b) = closed_ways(cx, b, ways)
+      finished(b, Select(id, cases))
+    }
+    [way, ..after] where b.depth < DEPTH && !List.any(after, |w| !ends(w.arm.tree)) -> {
+      (before, b) = closed_ways(cx, b, List.reverse(before))
+      (after, b) = closed_ways(cx, b, after)
+      (way.arm.tree, inside(b, InCase(id, before, way.pattern, way.guard, after), way.arm))
+    }
+    _                            -> (Choice(id, ways), b)
+  }
+}
+
+## The code where no case is left. A match covers all values, so no program gets there.
+fn nowhere(b: Build) -> (Tree, Build) {
+  finished(b, CallFn("Prelude.panic", [], [Str("a match without a case")], False))
+}
+
+## The ways up to the first one that goes on, in reverse, and the rest from there.
+fn until_open(ways: List[Way], rev: List[Way]) -> (List[Way], List[Way]) {
+  ways match {
+    [w, ..rest] where ends(w.arm.tree) -> until_open(rest, [w, ..rev])
+    _                                  -> (rev, ways)
+  }
+}
+
+type Names(values: Table[Int, Core], next: Int)
+
+## The pattern with locals of the result, where `id` is what it is matched with. All fields get a
+## local.
+fn renamed_top(p: Pat, id: Int, names: Names) -> (Pat, Names) {
+  p match {
+    Bound(n) -> (Any, Names(values: Table.set(names.values, n, Local(id)), ..names))
+    Tagged(shape, parts) -> {
+      (rev, names) = List.fold(parts, from: ([], names), f: |acc, part| {
+        (rev, names) = acc
+        part match {
+          Any -> ([Bound(names.next), ..rev], Names(next: names.next + 1, ..names))
+          _ -> {
+            (part, names) = renamed(part, names)
+            ([part, ..rev], names)
+          }
+        }
+      })
+      (Tagged(shape, List.reverse(rev)), names)
+    }
+    _        -> (p, names)
+  }
+}
+
+fn renamed(p: Pat, names: Names) -> (Pat, Names) {
+  p match {
+    Bound(n) -> {
+      id = names.next
+      (Bound(id), Names(Table.set(names.values, n, Local(id)), id + 1))
+    }
+    Tagged(shape, parts) -> {
+      (rev, names) = List.fold(parts, from: ([], names), f: |acc, part| {
+        (rev, names) = acc
+        (part, names) = renamed(part, names)
+        ([part, ..rev], names)
+      })
+      (Tagged(shape, List.reverse(rev)), names)
+    }
+    _ -> (p, names)
+  }
+}
+
+## What is known where the local `id` matches the pattern.
+fn matched(facts: Facts, id: Int, p: Pat) -> Facts {
+  p match {
+    Tagged(shape, []) -> with_known(facts, id, Same(Make(shape, [])))
+    Tagged(shape, parts) -> {
+      fields = List.map(List.enumerate(parts), |(i, part)| {
+        part match {
+          Bound(n) -> Local(n)
+          _        -> Part(Local(id), i)
+        }
+      })
+      with_known(facts, id, Object(shape, fields))
+    }
+    IntIs(n) -> {
+      with_known(with_fact(facts, Fact("==", Local(id), Num(n))), id, Same(Num(n)))
+    }
+    UIntIs(n)         -> with_known(facts, id, Same(NumU32(n)))
+    Int64Is(a, c, u)  -> with_known(facts, id, Same(Num64(a, c, u)))
+    TextIs(s)         -> with_known(facts, id, Same(Str(s)))
+    _                 -> facts
+  }
+}
+
+## What is known of the local `id` for the cases after the one with this pattern.
+fn without_tag(facts: Facts, id: Int, p: Pat) -> Facts {
+  p match {
+    Tagged(shape, parts) where !List.any(parts, is_refutable) -> {
+      tags = Table.at(facts.known, id) match {
+        Some(Neither(tags)) -> [shape.tag, ..tags]
+        _                   -> [shape.tag]
+      }
+      left = List.filter(shape.all, |(tag, _)| !List.any(tags, |t| t == tag))
+      left match {
+        [(tag, 0)] -> with_known(facts, id, Same(Num(tag)))
+        _          -> with_known(facts, id, Neither(tags))
+      }
+    }
+    _ -> facts
+  }
+}
+
+fn is_refutable(p: Pat) -> Bool {
+  p match {
+    Any                  -> False
+    Bound(_)             -> False
+    Tagged(shape, parts) -> List.length(shape.all) > 1 || List.any(parts, is_refutable)
+    _                    -> True
+  }
+}
+
+## What is left to test for `v` to match `p`, added to `acc`. None if it does not match.
+fn look(facts: Facts, v: Core, p: Pat, acc: Found) -> Option[Found] {
+  p match {
+    Any      -> Some(acc)
+    Bound(n) -> Some(Found(values: Table.set(acc.values, n, v), ..acc))
+    Tagged(shape, parts) -> known_value(facts, v) match {
+      Some(Object(s, fields)) -> {
+        if s.tag == shape.tag { look_at_all(facts, fields, parts, acc) } else { None }
+      }
+      Some(Same(Num(tag))) -> if shape.arity == 0 && tag == shape.tag { Some(acc) } else { None }
+      Some(Same(Make(s, []))) -> if shape.arity == 0 && s.tag == shape.tag {
+        Some(acc)
+      } else {
+        None
+      }
+      Some(Neither(tags)) where List.any(tags, |t| t == shape.tag) -> None
+      _                    -> Some(Found(tests: [(v, p), ..acc.tests], ..acc))
+    }
+    _ -> known_value(facts, v) match {
+      Some(Same(c)) -> is_constant(c, p) match {
+        Some(True)  -> Some(acc)
+        Some(False) -> None
+        None        -> Some(Found(tests: [(v, p), ..acc.tests], ..acc))
+      }
+      _ -> Some(Found(tests: [(v, p), ..acc.tests], ..acc))
+    }
+  }
+}
+
+fn look_at_all(facts: Facts, vs: List[Core], ps: List[Pat], acc: Found) -> Option[Found] {
+  (vs, ps) match {
+    ([v, ..vs], [p, ..ps]) -> look(facts, v, p, acc) match {
+      Some(acc) -> look_at_all(facts, vs, ps, acc)
+      None      -> None
+    }
+    _ -> Some(acc)
+  }
+}
+
+fn known_value(facts: Facts, v: Core) -> Option[Known] {
+  v match {
+    Local(id)  -> Table.at(facts.known, id)
+    Part(_, _) -> None
+    _          -> Some(Same(v))
+  }
+}
+
+## Whether the constant matches a pattern without parts.
+fn is_constant(c: Core, p: Pat) -> Option[Bool] {
+  (c, p) match {
+    (Num(a), IntIs(b))                 -> Some(a == b)
+    (NumU32(a), UIntIs(b))             -> Some(a == b)
+    (Num64(a, b, _), Int64Is(c, d, _)) -> Some(a == c && b == d)
+    (Str(a), TextIs(b))                -> Some(a == b)
+    _                                  -> None
+  }
+}
+
+## A case that is left, with what still has to be tested for it.
+type Row(tests: List[(Core, Pat)], guard: Option[Core], body: Core)
+
+## The cases that `v` can go to.
+fn rows_of(
+  facts: Facts,
+  values: Table[Int, Core],
+  v: Core,
+  cases: List[Case],
+) -> (List[Row], Table[Int, Core]) {
+  loop go(rest: cases, rev: [], values: values) {
+    rest match {
+      [] -> (List.reverse(rev), values)
+      [c, ..more] -> look(facts, v, c.pattern, Found([], values)) match {
+        None -> go(more, rev, values)
+        Some(found) -> {
+          tests = List.reverse(found.tests)
+          rev = [Row(tests, c.guard, c.body), ..rev]
+          if List.is_empty(tests) && Option.is_none(c.guard) {
+            (List.reverse(rev), found.values)
+          } else {
+            go(more, rev, found.values)
+          }
+        }
+      }
+    }
+  }
+}
+
+## Gives every value that is still tested a local of the code. Those have negative numbers, which
+## no program uses.
+fn with_subjects(
+  b: Build,
+  rows: List[Row],
+  values: Table[Int, Core],
+) -> (List[Row], Table[Int, Core], Build) {
+  (rev, _, values, b) = List.fold(rows, from: ([], [], values, b), f: |acc, row| {
+    (rows, names, values, b) = acc
+    (rev, names, values, b) = List.fold(row.tests, from: ([], names, values, b), f: |acc, test| {
+      (rev, names, values, b) = acc
+      (v, p) = test
+      List.find(names, |(w, _)| w == v) match {
+        Some((_, n)) -> ([(Local(n), p), ..rev], names, values, b)
+        None -> {
+          n = -2 - b.next
+          (atom, b) = v match {
+            Part(_, _) -> (Local(b.next), step(b, Bind(b.next, v)))
+            _          -> (v, Build(next: b.next + 1, ..b))
+          }
+          ([(Local(n), p), ..rev], [(v, n), ..names], Table.set(values, n, atom), b)
+        }
+      }
+    })
+    ([Row(tests: List.reverse(rev), ..row), ..rows], names, values, b)
+  })
+  (List.reverse(rev), values, b)
+}
+
+## The rows as code: one match on one value after the other, without an object that holds them all.
+fn in_order(rows: List[Row]) -> Core {
+  rows match {
+    []                               -> panic("a match without a case")
+    [Row([], None, body), ..]        -> body
+    [Row([], Some(_), body)]         -> body
+    [Row([], Some(g), body), ..rest] -> Branch(g, body, in_order(rest))
+    [Row([(v, _), ..], _, _), ..] -> {
+      id = number_of(v)
+      (cases, rest) = same_subject(rows, id, [])
+      last = if List.is_empty(rest) { [] } else { [Case(Any, None, in_order(rest))] }
+      Select(id, List.append(cases, last))
+    }
+  }
+}
+
+fn number_of(v: Core) -> Int {
+  v match {
+    Local(id) -> id
+    _         -> panic("a match on a value without a local")
+  }
+}
+
+## The cases for the rows that test the local `id` first, and the rows after them.
+fn same_subject(rows: List[Row], id: Int, rev: List[Case]) -> (List[Case], List[Row]) {
+  rows match {
+    [Row([(v, p), ..more], guard, body), ..rest] where is_local(v, id) -> {
+      # Whatever gets to the last row matches it.
+      guard = if List.is_empty(rest) { None } else { test_of(more, guard) }
+      same_subject(rest, id, [Case(p, guard, opened(more, body)), ..rev])
+    }
+    _ -> (List.reverse(rev), rows)
+  }
+}
+
+## A test for all of `tests` and the guard.
+fn test_of(tests: List[(Core, Pat)], guard: Option[Core]) -> Option[Core] {
+  tests match {
+    [] -> guard
+    [(v, p), ..more] -> {
+      then = test_of(more, guard) |> Option.or(Num(1))
+      Some(Select(number_of(v), [Case(p, None, then), Case(Any, None, Num(0))]))
+    }
+  }
+}
+
+## The body where the locals of the patterns are bound. The patterns match.
+fn opened(tests: List[(Core, Pat)], body: Core) -> Core {
+  tests match {
+    []               -> body
+    [(v, p), ..more] -> Select(number_of(v), [Case(p, None, opened(more, body))])
+  }
+}
+
+# ---- Errors and defects that are caught ----
+
+fn rescue(
+  cx: Context,
+  env: Env,
+  b: Build,
+  body: Core,
+  caught: Int,
+  cases: List[Case],
+) -> (Tree, Build) {
+  (whole, inner) = arm(cx, env, Build(can_fail: False, ..b), b.facts, body)
+  if !inner.can_fail {
+    # No error can come, so the body is a part of the code around it.
+    b = Build(
+      steps: List.append(whole.steps, b.steps),
+      facts: whole.facts,
+      can_fail: b.can_fail,
+      ..inner,
+    )
+    (whole.tree, b)
+  } else {
+    (body, b) = close(cx, inner, whole)
+    id = b.next
+    env = Env(values: Table.set(env.values, caught, Local(id)), ..env)
+    first = ([], ends(whole.tree), Build(next: id + 1, ..b))
+    (rev, is_end, b) = List.fold(cases, from: first, f: |acc, c| {
+      (rev, is_end, b) = acc
+      (pattern, names) = renamed_top(c.pattern, id, Names(env.values, b.next))
+      env = Env(values: names.values, ..env)
+      facts = matched(b.facts, id, pattern)
+      (guard, b) = guard_of(cx, env, Build(next: names.next, ..b), facts, c.guard)
+      (whole, b) = arm(cx, env, b, facts, c.body)
+      (body, b) = close(cx, b, whole)
+      ([Case(cleaned(b, pattern), guard, body), ..rev], is_end && ends(whole.tree), b)
+    })
+    caught_value(b, is_end, Rescue(body, id, List.reverse(rev)))
+  }
+}
+
+fn caught_value(b: Build, is_end: Bool, e: Core) -> (Tree, Build) {
+  if is_end { (End(e), b) } else { (Leaf(Local(b.next)), step(b, Joined(b.next, e))) }
+}
+
+fn rescue_defect(
+  cx: Context,
+  env: Env,
+  b: Build,
+  body: Core,
+  caught: Int,
+  on_defect: Core,
+) -> (Tree, Build) {
+  (first, b) = arm(cx, env, b, b.facts, body)
+  (body, b) = close(cx, b, first)
+  id = b.next
+  env = Env(values: Table.set(env.values, caught, Local(id)), ..env)
+  (second, b) = arm(cx, env, Build(next: id + 1, ..b), b.facts, on_defect)
+  (on_defect, b) = close(cx, b, second)
+  caught_value(b, ends(first.tree) && ends(second.tree), RescueDefect(body, id, on_defect))
+}
+
+# ---- Finishing ----
+
+## The code of a part that nothing is added to any more.
+fn close(cx: Context, b: Build, arm: Arm) -> (Core, Build) {
+  (e, b) = finish(cx, b, arm.tree)
+  wrap(cx, b, arm.steps, e)
+}
+
+fn finish(cx: Context, b: Build, tree: Tree) -> (Core, Build) {
+  tree match {
+    Leaf(v) -> (v, Build(uses: used(b.uses, v), ..b))
+    End(e)  -> (e, b)
+    Fork(test, yes, no) -> {
+      (yes, b) = close(cx, b, yes)
+      (no, b) = close(cx, b, no)
+      (Branch(test, yes, no), Build(uses: used(b.uses, test), ..b))
+    }
+    Choice(id, ways) -> {
+      (cases, b) = closed_ways(cx, b, ways)
+      (Select(id, cases), Build(uses: used(b.uses, Local(id)), ..b))
+    }
+    Cycle(label, inits, body) -> {
+      (body, b) = close(cx, b, body)
+      e = Repeat(label, inits, body)
+      (e, Build(uses: used_by(b.uses, e), ..b))
+    }
+  }
+}
+
+fn closed_ways(cx: Context, b: Build, ways: List[Way]) -> (List[Case], Build) {
+  (rev, b) = List.fold(ways, from: ([], b), f: |acc, w| {
+    (rev, b) = acc
+    (body, b) = close(cx, b, w.arm)
+    ([Case(cleaned(b, w.pattern), w.guard, body), ..rev], b)
+  })
+  (List.reverse(rev), b)
+}
+
+## The pattern without the locals that nothing uses.
+fn cleaned(b: Build, p: Pat) -> Pat {
+  p match {
+    Bound(id)            -> if is_used(b, id) { p } else { Any }
+    Tagged(shape, parts) -> Tagged(shape, List.map(parts, |part| cleaned(b, part)))
+    _                    -> p
+  }
+}
+
+## The steps, with `e` after them.
+fn wrap(cx: Context, b: Build, steps: List[Step], e: Core) -> (Core, Build) {
+  loop go(steps: steps, e: e, b: b) {
+    steps match {
+      [] -> (e, b)
+      [s, ..rest] -> s match {
+        Bind(id, value) -> {
+          if !is_used(b, id) && does_nothing(cx, value) {
+            go(rest, e, b)
+          } else {
+            go(rest, bound_before(b, id, value, e), Build(uses: used_by(b.uses, value), ..b))
+          }
+        }
+        Joined(id, value) -> go(rest, bound_before(b, id, value, e), b)
+        Function(id, lambda) -> {
+          if is_used(b, id) {
+            (value, b) = function_value(cx, b, lambda)
+            go(rest, bound_before(b, id, value, e), b)
+          } else {
+            go(rest, e, b)
+          }
+        }
+        IfHolds(test, other) -> {
+          go(rest, Branch(test, e, other), Build(uses: used(b.uses, test), ..b))
+        }
+        IfNot(test, other) -> {
+          go(rest, Branch(test, other, e), Build(uses: used(b.uses, test), ..b))
+        }
+        InCase(id, before, pattern, guard, after) -> {
+          case = Case(cleaned(b, pattern), guard, e)
+          e = Select(id, List.append(before, [case, ..after]))
+          go(rest, e, Build(uses: used(b.uses, Local(id)), ..b))
+        }
+      }
+    }
+  }
+}
+
+## `e`, which is finished, after the value of the local `id`.
+fn bound_before(b: Build, id: Int, value: Core, e: Core) -> Core {
+  if !is_used(b, id) {
+    in_sequence(without_result(value), e)
+  } else if is_local(e, id) {
+    value
+  } else {
+    Let(id, value, e)
+  }
+}
+
+fn in_sequence(first: Core, after: Core) -> Core {
+  if first == Num(0) { after } else { Seq(first, after) }
+}
+
+## What `e` does, without the value that it gives. That is `Num(0)` if it does nothing else.
+fn without_result(e: Core) -> Core {
+  e match {
+    Let(id, value, body)       -> Let(id, value, without_result(body))
+    Seq(first, after)          -> Seq(first, without_result(after))
+    Branch(test, yes, no) -> (without_result(yes), without_result(no)) match {
+      (Num(0), Num(0)) -> Num(0)
+      (yes, no)        -> Branch(test, yes, no)
+    }
+    Select(id, cases)          -> Select(id, without_results(cases))
+    Repeat(label, inits, body) -> Repeat(label, inits, without_result(body))
+    Rescue(body, id, cases)    -> Rescue(without_result(body), id, without_results(cases))
+    RescueDefect(body, id, on_defect) -> {
+      RescueDefect(without_result(body), id, without_result(on_defect))
+    }
+    _                          -> if IrTrees.kind_of(e) == Acts { e } else { Num(0) }
+  }
+}
+
+fn without_results(cases: List[Case]) -> List[Case] {
+  List.map(cases, |c| Case(body: without_result(c.body), ..c))
+}
+
+fn function_value(cx: Context, b: Build, lambda: Lambda) -> (Core, Build) {
+  own = b.next
+  params = List.map(List.enumerate(lambda.params), |(i, p)| (p, own + 1 + i))
+  values = List.fold(params, from: lambda.env.values, f: |t, (p, id)| Table.set(t, p, Local(id)))
+  env = Env(values: Table.set(values, lambda.own, Local(own)), ..lambda.env)
+  start = Build(next: own + 1 + List.length(params), level: lambda.level, ..b)
+  (whole, inner) = arm(cx, env, start, lambda.facts, lambda.body)
+  (body, inner) = close(cx, inner, whole)
+  e = Closure(own, List.map(params, |(_, id)| id), body, lambda.can_fail)
+  (e, Build(level: b.level, can_fail: b.can_fail, ..inner))
+}
+
+## True if the operation gives a value and does nothing else.
+fn does_nothing(cx: Context, e: Core) -> Bool {
+  e match {
+    Global(name, _) -> Table.contains(cx.consts, name)
+    _               -> IrTrees.kind_of(e) != Acts
+  }
+}
+
+## Adds the atoms that `e` uses outside of its finished parts.
+fn used_by(uses: Table[Int, Bool], e: Core) -> Table[Int, Bool] {
+  e match {
+    Branch(test, _, _) -> used(uses, test)
+    Select(id, _)      -> used(uses, Local(id))
+    Repeat(inits:, ..) -> List.fold(inits, from: uses, f: |uses, (_, x)| used(uses, x))
+    _                  -> Core.fold_parts(e, from: uses, f: used)
+  }
+}
+
+fn used(uses: Table[Int, Bool], v: Core) -> Table[Int, Bool] {
+  v match {
+    Local(id) -> Table.at(uses, id) match {
+      Some(_) -> uses
+      None    -> Table.set(uses, id, True)
+    }
+    _ -> uses
+  }
+}
+
+fn is_used(b: Build, id: Int) -> Bool {
+  Option.is_some(Table.at(b.uses, id))
+}
+
+# ---- Tests ----
+
+fn call_of(name: String, args: List[Core]) -> Core {
+  CallFn(name, [], args, False)
+}
+
+## An object with two fields, the only constructor of its type.
+fn pair(a: Core, b: Core) -> Core {
+  Make(Shape(0, 2, [(0, 2)]), [a, b])
+}
+
+fn some(x: Core) -> Core {
+  Make(Shape(1, 1, [(0, 0), (1, 1)]), [x])
+}
+
+## The cases of a match on an `Option`.
+fn option_cases(id: Int, yes: Core, no: Core) -> List[Case] {
+  shape = Shape(1, 1, [(0, 0), (1, 1)])
+  none = Shape(0, 0, [(0, 0), (1, 1)])
+  [Case(Tagged(shape, [Bound(id)]), None, yes), Case(Tagged(none, []), None, no)]
+}
+
+fn less(a: Core, b: Core) -> Core {
+  Compare("<", INT, a, b)
+}
+
+fn plus(a: Core, b: Core) -> Core {
+  Prim("+", [a, b])
+}
+
+## A function of the program with the parameters 0, 1 and so on.
+fn function_of(name: String, n: Int, body: Core) -> CoreFn {
+  CoreFn(name, [], List.range(0, n), body, False, Table.empty())
+}
+
+## `body`, in a function with the parameters 0 and 1, where calls of `functions` may be replaced.
+fn reduced(functions: List[CoreFn], most: Int, body: Core) -> Core {
+  infos = List.fold(functions, from: Table.empty(), f: |t, f| {
+    wishes = List.map(f.params, |_| ToOpen)
+    info = Info(f, survey(f.body), Core.size_up_to(f.body, 999), 2, False, True, False, wishes)
+    Table.insert(t, f.name, info)
+  })
+  limits = Limits(
+    small: most,
+    leaf: most,
+    opened: most,
+    called: most,
+    only: most,
+    total: 999,
+    growth: 99,
+  )
+  cx = Context(infos, Table.empty(), Table.empty(), limits, False, True)
+  made = reduce(cx, function_of("Main.f", 2, body), survey(body))
+  IrTrees.trees(made.params, made.body)
+}
+
+fn becomes(body: Core, other: Core) -> Bool {
+  reduced([], 20, body) == other
+}
+
+fn stays(body: Core) -> Bool {
+  becomes(body, body)
+}
+
+## A call that does something, with a number to tell it from others.
+fn act(n: Int) -> Core {
+  call_of("Main.act", [Num(n)])
+}
+
+@test
+fn a_call_becomes_the_body_with_locals_of_its_own() {
+  square = function_of(
+    "Main.f",
+    2,
+    Let(7, Prim("*", [Local(0), Local(1)]), plus(Local(7), Local(7))),
+  )
+  body = plus(call_of("Main.f", [Local(0), act(1)]), call_of("Main.f", [Local(1), Local(0)]))
+  first = Prim("*", [Local(0), act(1)])
+  second = Prim("*", [Local(1), Local(0)])
+  sum = plus(plus(Local(3), Local(3)), plus(Local(5), Local(5)))
+  assert reduced([square], 20, body) == Let(3, first, Let(5, second, sum))
+}
+
+@test
+fn a_function_that_is_too_large_stays_a_call() {
+  sum = function_of("Main.f", 1, plus(plus(Local(0), Local(0)), Prim("/", [Local(0), Num(3)])))
+  body = call_of("Main.f", [Local(1)])
+  assert reduced([sum], 5, body) == body
+  assert reduced([sum], 20, body) != body
+}
+
+@test
+fn arguments_are_evaluated_once_and_from_left_to_right() {
+  second = function_of("Main.f", 3, Local(1))
+  body = call_of("Main.f", [act(1), act(2), act(3)])
+  assert reduced([second], 20, body) == Seq(act(1), Let(3, act(2), Seq(act(3), Local(3))))
+  # Nothing uses the first argument, but it can end the program.
+  quotient = Prim("/", [Local(0), Local(1)])
+  body = call_of("Main.f", [quotient, Local(0), plus(Local(0), Local(1))])
+  assert reduced([second], 20, body) == Seq(quotient, Local(0))
+}
+
+@test
+fn an_error_leaves_out_what_comes_after_it() {
+  small = function_of("Main.f", 1, Branch(less(Local(0), Num(3)), Local(0), Raise(Local(0))))
+  body = plus(act(1), plus(call_of("Main.f", [Local(0)]), act(2)))
+  sum = plus(Local(2), plus(Local(0), act(2)))
+  after = Branch(less(Local(0), Num(3)), sum, Raise(Local(0)))
+  assert reduced([small], 20, body) == Let(2, act(1), after)
+  assert becomes(Let(5, Raise(Local(0)), act(1)), Raise(Local(0)))
+}
+
+@test
+fn an_object_is_made_only_where_the_whole_is_needed() {
+  assert becomes(Part(pair(act(1), act(2)), 0), Let(2, act(1), Seq(act(2), Local(2))))
+  test = less(Local(0), Local(1))
+  whole = pair(Local(0), Local(1))
+  body = Let(5, whole, Branch(test, call_of("Main.f", [Local(5)]), Part(Local(5), 1)))
+  assert becomes(body, Branch(test, call_of("Main.f", [whole]), Local(1)))
+}
+
+@test
+fn a_match_on_a_known_constructor_goes_on_with_its_case() {
+  cases = option_cases(6, plus(Local(6), Local(0)), Local(1))
+  assert becomes(Let(5, some(act(1)), Select(5, cases)), plus(act(1), Local(0)))
+  assert becomes(Let(5, Num(0), Select(5, cases)), Local(1))
+  test = less(Local(0), Local(1))
+  chosen = Let(5, Branch(test, some(Local(0)), Num(0)), Select(5, cases))
+  assert becomes(chosen, Branch(test, plus(Local(0), Local(0)), Local(1)))
+}
+
+@test
+fn a_comparison_that_follows_from_another_is_not_made() {
+  (a, b) = (Local(0), Local(1))
+  opposite = Branch(Compare(">=", INT, a, b), act(1), act(2))
+  assert becomes(Branch(less(a, b), opposite, b), Branch(less(a, b), act(2), b))
+  assert becomes(Branch(less(a, b), a, opposite), Branch(less(a, b), a, act(1)))
+  inner = |n| Branch(less(a, Num(n)), a, act(1))
+  assert becomes(Branch(less(a, Num(3)), inner(5), b), Branch(less(a, Num(3)), a, b))
+  assert stays(Branch(less(a, Num(5)), inner(3), b))
+  # The sum can be too large for an `Int`, and is less than `a` then.
+  assert stays(Branch(less(a, plus(a, Num(1))), a, b))
+  # Neither holds if one of the numbers is not a number.
+  floats = |op| Prim("Float.#{op}", [a, b])
+  assert stays(Branch(floats("<"), a, Branch(floats(">="), b, act(1))))
+}
+
+@test
+fn the_answer_of_a_comparison_is_right_at_both_ends_of_the_numbers() {
+  known = |op, n| [Fact(op, Local(0), Num(n))]
+  (least, most) = (-2147483647 - 1, 2147483647)
+  assert follows(known("<", least), ">", Num(0)) == None
+  assert follows(known(">", most), "<", Num(0)) == None
+  assert follows(known("<=", least), "==", Num(least)) == Some(True)
+  assert follows(known(">=", most), "<", Num(most)) == Some(False)
+  assert follows(known(">", 3), ">=", Num(4)) == Some(True)
+  assert follows(known(">", 3), ">", Num(4)) == None
+  assert follows(known("!=", 3), "==", Num(3)) == Some(False)
+  assert follows(known("!=", 3), "<", Num(3)) == None
+}
+
+@test
+fn a_size_is_read_once_and_is_never_below_zero() {
+  size = Prim("Std.Array.size", [Local(0)])
+  item = Prim("Std.Array.item_at", [Local(0), Local(1)])
+  body = Branch(less(Local(1), size), Branch(less(Local(1), size), item, act(1)), Num(0))
+  assert becomes(body, Branch(less(Local(1), size), item, Num(0)))
+  assert becomes(Branch(less(size, Num(0)), act(1), act(2)), act(2))
+  assert stays(Branch(less(size, Num(1)), act(1), act(2)))
+}
+
+@test
+fn a_loop_carries_the_fields_of_an_object_that_every_turn_makes() {
+  whole = |next| {
+    turn = Again(9, [next, plus(Local(6), Num(1))])
+    inits = [(5, pair(Local(0), Local(1))), (6, Num(0))]
+    reduced([], 20, Repeat(9, inits, Branch(less(Num(8), Local(6)), Local(5), turn)))
+  }
+  turn = Again(3, [Local(5), Local(4), plus(Local(7), Num(1))])
+  exit = Branch(less(Num(8), Local(7)), pair(Local(4), Local(5)), turn)
+  apart = Repeat(3, [(4, Local(0)), (5, Local(1)), (7, Num(0))], exit)
+  assert whole(pair(Part(Local(5), 1), Part(Local(5), 0))) == apart
+  # What comes from a function is not known, so the loop needs the object itself.
+  next = |id| call_of("Main.next", [Local(id)])
+  turn = Again(3, [next(4), plus(Local(5), Num(1))])
+  exit = Branch(less(Num(8), Local(5)), Local(4), turn)
+  inits = [(4, pair(Local(0), Local(1))), (5, Num(0))]
+  assert whole(next(5)) == Repeat(3, inits, exit)
+}
+
+@test
+fn a_function_value_goes_where_it_is_called() {
+  add = Closure(6, [7], plus(Local(7), Local(0)), False)
+  assert becomes(Let(5, add, Apply(Local(5), [act(1)], False)), plus(act(1), Local(0)))
+  # One that calls itself could go on for ever.
+  again = |own, arg| Closure(own, [arg], Apply(Local(own), [Local(0)], False), False)
+  body = Let(5, again(6, 7), Apply(Local(5), [Local(1)], False))
+  assert becomes(body, Apply(again(4, 5), [Local(1)], False))
+}
+
+@test
+fn an_error_is_caught_as_long_as_there_can_be_one() {
+  assert becomes(Rescue(act(1), 5, [Case(Any, None, Local(0))]), act(1))
+  body = Branch(less(Local(0), Local(1)), Raise(Local(0)), Local(1))
+  assert becomes(
+    Rescue(body, 5, [Case(Bound(6), None, Local(6))]),
+    Rescue(body, 3, [Case(Any, None, Local(3))]),
+  )
+}
+
+@test
+fn an_object_that_a_test_chooses_becomes_a_choice_for_each_field() {
+  (a, b) = (Local(0), Local(1))
+  test = less(a, b)
+  fields = |x, y| Prim("-", [Prim("*", [x, Num(3)]), Prim("*", [y, Num(5)])])
+  either = |yes, no| {
+    Let(5, Branch(test, yes, no), fields(Part(Local(5), 0), Part(Local(5), 1)))
+  }
+  # The test is made once.
+  assert reduced([], 20, either(pair(a, b), pair(b, a))) match {
+    Let(t, first, Let(x, left, Let(y, right, sum))) -> {
+      choices = (Branch(Local(t), a, b), Branch(Local(t), b, a))
+      first == test && (left, right) == choices && sum == fields(Local(x), Local(y))
+    }
+    _ -> False
+  }
+  # A field that is the same on both sides needs no choice.
+  assert reduced([], 20, either(pair(a, Num(1)), pair(a, Num(2)))) match {
+    Let(y, right, sum) -> right == Branch(test, Num(1), Num(2)) && sum == fields(a, Local(y))
+    _                  -> False
+  }
+  # What does something, or may fail, is done once, so the object stays.
+  assert stays_an_object(either(pair(act(1), b), pair(b, a)))
+  assert stays_an_object(either(pair(Prim("/", [a, b]), b), pair(b, a)))
+  # An object that goes somewhere as a whole is made once.
+  whole = Let(5, Branch(test, pair(a, b), pair(b, a)), call_of("Main.act", [Local(5)]))
+  assert stays_an_object(whole)
+}
+
+## Whether both sides of the test make their object as before.
+fn stays_an_object(body: Core) -> Bool {
+  objects = |e| {
+    Core.fold_all(e, from: 0, f: |n, e| {
+      e match {
+        Make(_, [_, ..]) -> n + 1
+        _                -> n
+      }
+    })
+  }
+  objects(reduced([], 20, body)) == objects(body)
+}
+
+@test
+fn a_function_goes_on_with_each_value_that_its_argument_may_have() {
+  (a, b) = (Local(0), Local(1))
+  # Main.or(x, y) is `x match { Some(v) -> v, None -> y }`.
+  or = function_of("Main.or", 2, Select(0, option_cases(3, Local(3), Local(1))))
+  none = Make(Shape(0, 0, [(0, 0), (1, 1)]), [])
+  test = less(a, b)
+  choice = |yes| Branch(test, some(yes), none)
+  assert reduced([or], 20, call_of("Main.or", [choice(a), Num(7)])) == Branch(test, a, Num(7))
+  # What an argument does comes before the test, as it is written.
+  first = function_of("Main.or", 2, Select(1, option_cases(3, Local(3), Local(0))))
+  assert reduced([first], 20, call_of("Main.or", [act(1), choice(a)])) match {
+    Let(x, done, body) -> done == act(1) && body == Branch(test, a, Local(x))
+    _                  -> False
+  }
+  # An argument that is evaluated after the test stays there.
+  assert reduced([or], 20, call_of("Main.or", [choice(act(1)), act(2)])) match {
+    Let(x, Branch(_, _, _), Let(y, done, Select(z, _))) -> done == act(2) && x == z && x != y
+    _                                                   -> False
+  }
+}
+
+@test
+fn a_function_value_with_several_calls_is_copied_as_long_as_it_is_small() {
+  square = Closure(6, [7], Prim("*", [Local(7), Local(7)]), False)
+  body = |f| Let(5, f, plus(Apply(Local(5), [Local(0)], False), Apply(Local(5), [Local(1)], False)))
+  product = |x| Prim("*", [x, x])
+  assert becomes(body(square), plus(product(Local(0)), product(Local(1))))
+  large = List.fold(
+    List.range(0, 30),
+    from: Local(7),
+    f: |e, n| Prim("*", [e, plus(Local(7), Num(n))]),
+  )
+  assert reduced([], 20, body(Closure(6, [7], large, False))) match {
+    Let(_, Closure(..), _) -> True
+    _                      -> False
+  }
+}
