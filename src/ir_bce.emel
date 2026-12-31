@@ -10,8 +10,9 @@
 #
 # What makes the test enough:
 #
-# - `j` starts at 0 or above, and goes up by one in every turn, always where `j < n` holds. So it
-#   never gets past `n`, and `0 <= j < n` holds wherever that test was passed.
+# - j starts nonnegative. For equality exits, additionally j0 <= n and a
+#   unit step prove that j != n implies j < n. For blocks, j + step <= n
+#   covers all lanes and even the final test cannot wrap (see guard).
 # - `0 <= scale * j + offset < scale * n` for `0 <= offset < scale`, and `scale * n` is an Int.
 #   Numbers that go round in between do not matter, because the result does not.
 # - No operation changes the size of an array. A parameter of the loop has one size in all turns if
@@ -49,6 +50,10 @@ import Core.{
   Select,
   Seq,
 }
+import IrLoopNest
+import IrLoopMotion
+import IrMeta
+import IrMeta.{OptRemark}
 import OptPolicy
 import OptPolicy.{Policy}
 import Scope.{INT}
@@ -68,6 +73,9 @@ const MOST_SIZE = 1000
 type Loop(
   label: Int,
   counter: Int,
+  step: Int,
+  ## For equality and whole blocks the entry guard proves j0 <= n as well.
+  exact: Bool,
   limit: Core,
   ## What the locals of the loop are bound to with `Let`.
   bound: Table[Int, Core],
@@ -79,24 +87,59 @@ type Loop(
   ends: Table[String, Bool],
 )
 
-## Every index `scale * j + offset` is in the array, or only at least 0 if there is no array.
-type Need(scale: Int, array: Option[Core])
+## A row starting at base, with scale elements per counter value.
+type Span(base: Core, scale: Int)
+  derive Eq
+
+## None requires nonnegativity only. Some(Num(k)) is a known Int upper
+## bound, and any other Some(a) stands for the length of array a.
+type Need(span: Span, array: Option[Core])
   derive Eq
 
 ## The next free number, and how many numbers the function may still get.
-type Room(next: Int, left: Int)
+type Room(next: Int, left: Int, reasons: List[String])
+
+fn spent(room: Room, next: Int, reason: String) -> Room {
+  Room(next, room.left - (next - room.next), [reason, ..room.reasons])
+}
 
 pub fn eliminate(program: Program, policy: Policy) -> Program {
-  if policy.optimize {
+  (p, _) = with_remarks(program, policy, False)
+  p
+}
+
+pub fn with_remarks(program: Program, policy: Policy, emit: Bool) -> (Program, List[OptRemark]) {
+  if policy.optimize && policy.emit_facts && policy.loop_growth > 0 {
     fs = Table.values(program.functions)
     ends = Core.without_return(fs)
-    functions = List.fold(fs, from: program.functions, f: |t, f| {
-      if is_open(f.body) { Table.insert(t, f.name, in_function(f, policy.loop_growth, ends)) } else { t }
+    preset = Option.map(policy.preset, OptPolicy.preset_name)
+    (functions, rs) = List.fold(fs, from: (program.functions, []), f: |(t, rs), f| {
+      if is_open(f.body) {
+        (changed, reasons) = in_function(f, policy.loop_growth, ends)
+        notes = if !emit { [] } else {
+          why = if List.is_empty(reasons) && has_array_access(f.body) {
+            ["loop_not_proven_or_over_budget"]
+          } else { reasons }
+          List.fold(why, from: [], f: |acc, reason| {
+            kind = if List.is_empty(reasons) { IrMeta.FastPathDowngraded } else { IrMeta.FastPathAdopted }
+            IrMeta.with_remark(acc, OptRemark(IrMeta.Stage2, kind, "IrBce", f.name, "", reason, "", None, preset, None))
+          })
+        }
+        (Table.insert(t, f.name, changed), List.append(notes, rs))
+      } else { (t, rs) }
     })
-    Program(functions:, ..program)
-  } else {
-    program
-  }
+    (Program(functions:, ..program), rs)
+  } else { (program, []) }
+}
+
+fn has_array_access(body: Core) -> Bool {
+  !Core.all_in(body, |x| {
+    x match {
+      Prim("Std.Array.item_at", _) -> False
+      Prim("$ir.array_set", _) -> False
+      _ -> True
+    }
+  })
 }
 
 ## True if there is a loop. The kernels of `IrDenseLower` stay as they were proven.
@@ -111,18 +154,139 @@ fn is_open(e: Core) -> Bool {
   has_loop && !has_kernel
 }
 
-fn in_function(f: CoreFn, growth: Int, ends: Table[String, Bool]) -> CoreFn {
+fn in_function(f: CoreFn, growth: Int, ends: Table[String, Bool]) -> (CoreFn, List[String]) {
   next = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
-  room = Room(next, Int.min(growth, OptPolicy.MOST_NUMBERS - next))
-  (body, _) = Core.rewrite(f.body, room, enter: |e, room| (e, room), leave: |e, room| {
+  room = Room(next, Int.min(growth, OptPolicy.MOST_NUMBERS - next), [])
+  (body, room) = Core.rewrite(f.body, room, enter: |e, room| (e, room), leave: |e, room| {
     e match {
       Repeat(label, inits, body) where Core.size_up_to(e, MOST_SIZE) < MOST_SIZE -> {
-        in_loop(Ways(inits, body), counted(label, inits, body, ends), room) |> Option.or((e, room))
+        IrLoopNest.expose(label, inits, body, room.next) match {
+          Some((inside, next)) where next - room.next <= room.left -> {
+            inner = room.next
+            room = spent(room, next, "loop_row")
+            (inside, room) = Core.rewrite(inside, room, enter: |x, r| (x, r), leave: |x, r| {
+              x match {
+                Repeat(k, args, step) where k == inner -> optimize(k, args, step, ends, r)
+                _ -> (x, r)
+              }
+            })
+            (Repeat(label, inits, inside), room)
+          }
+          _ -> optimize(label, inits, body, ends, room)
+        }
       }
       _ -> (e, room)
     }
   })
-  CoreFn(body:, ..f)
+  (CoreFn(body:, ..f), room.reasons)
+}
+
+fn optimize(label: Int, inits: List[(Int, Core)], body: Core, ends: Table[String, Bool], room: Room) -> (Core, Room) {
+  l = counted(label, inits, body, ends)
+  # Unswitch once only. Both copies still have the original initializers,
+  # evaluated only on the selected path. The test is total and effect-free.
+  if room.left >= 64 && Core.size_up_to(body, 201) <= Int.min(200, room.left / 2) {
+    choose(label, inits, body, l, ends, room) match {
+      Some(done) -> done
+      None -> single(label, inits, body, l, room)
+    }
+  } else { single(label, inits, body, l, room) }
+}
+
+fn single(label: Int, inits: List[(Int, Core)], body: Core, l: Option[Loop], room: Room) -> (Core, Room) {
+  in_loop(Ways(inits, body), l, room) match {
+    Some(done) -> done
+    None -> l match {
+      Some(l) -> stride(l, inits, body, room)
+      None -> motion(label, inits, body, room)
+    }
+  }
+}
+
+fn choose(label: Int, inits: List[(Int, Core)], body: Core, loop_info: Option[Loop],
+  ends: Table[String, Bool], room: Room) -> Option[(Core, Room)] {
+  loop_info match {
+    Some(l) where is_simple(body) -> {
+      found = Core.fold_all(body, from: None, f: |acc, e| {
+        e match {
+          Branch(test, a, b) where acc == None && fixed_test(l, test) && Core.contains_again(label, a) && Core.contains_again(label, b) -> Some(test)
+          _ -> acc
+        }
+      })
+      found match {
+        Some(test) -> {
+          path = |yes| {
+            (b, _) = Core.rewrite(body, (), enter: |x, s| {
+              x match {
+                Branch(t, a, b) where t == test -> (if yes { a } else { b }, s)
+                _ -> (x, s)
+              }
+            }, leave: |x, s| (x, s))
+            b
+          }
+          a = path(True)
+          b = path(False)
+          (a, room) = single(label, inits, a, counted(label, inits, a, ends), room)
+          (b, room) = single(label, inits, b, counted(label, inits, b, ends), room)
+          (a, next) = renamed(a, room.next)
+          room = spent(room, next, "loop_unswitch")
+          if room.left < 0 { None } else { Some((Branch(test, a, b), room)) }
+        }
+        None -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+fn fixed_test(l: Loop, e: Core) -> Bool {
+  e match {
+    Local(id) -> Option.is_none(Table.at(l.made, id))
+    Compare(_, ty, a, b) -> ty == INT && invariant(l, a, 3) && invariant(l, b, 3)
+    _ -> False
+  }
+}
+
+## Keep one row address as a second induction variable. Int multiplication
+## distributes over addition modulo 2^32, including on the last increment.
+## Only change a small leaf loop with a variable stride and an array access.
+fn stride(l: Loop, inits: List[(Int, Core)], body: Core, room: Room) -> (Core, Room) {
+  start = first_value(inits, Local(l.counter))
+  if l.step == 1 && start == Num(0) && room.left > 0 && List.length(inits) <= 6 {
+    round = turns_only(l, body)
+    (reads, product) = Core.fold_all(round, from: (False, None), f: |(reads, product), e| {
+      e match {
+        Prim("Std.Array.item_at", _) -> (True, product)
+        Prim("*", [Local(a), Local(b)]) where a == l.counter && Option.is_none(Table.at(l.made, b)) -> {
+          (reads, Some((e, b)))
+        }
+        _ -> (reads, product)
+      }
+    })
+    product match {
+      Some((expr, id)) where reads && Core.all_in(round, IrLoopMotion.light) -> {
+        index = Local(room.next)
+        advance = Prim("+", [index, Local(id)])
+        (body, _) = Core.rewrite(body, (), enter: |e, s| (e, s), leave: |e, s| {
+          e match {
+            Again(label, args) where label == l.label -> (Again(label, [advance, ..args]), s)
+            _ where e == expr -> (index, s)
+            _ -> (e, s)
+          }
+        })
+        motion(l.label, [(room.next, Num(0)), ..inits], body, spent(room, room.next + 1, "loop_stride"))
+      }
+      _ -> motion(l.label, inits, body, room)
+    }
+  } else { motion(l.label, inits, body, room) }
+}
+
+fn motion(label: Int, inits: List[(Int, Core)], body: Core, room: Room) -> (Core, Room) {
+  (round, _) = in_turns(label, body, (), |e, s| (e, s), |_, s| (Num(0), s))
+  IrLoopMotion.move(label, inits, body, round, room.next, room.left) match {
+    Some((e, next, reused)) -> (e, spent(room, next, if reused { "loop_cse" } else { "loop_invariant" }))
+    None -> (Repeat(label, inits, body), room)
+  }
 }
 
 ## The start values of a loop and its body.
@@ -130,7 +294,7 @@ type Ways(inits: List[(Int, Core)], body: Core)
 
 fn in_loop(w: Ways, l: Option[Loop], room: Room) -> Option[(Core, Room)] {
   l match {
-    Some(l) where is_simple(turns_only(l, w.body)) && goes_up_below(l, w.body, False) -> {
+    Some(l) where goes_up_below(l, w.body, False) && is_simple(turns_only(l, w.body)) -> {
       (fast, needs) = proven(l, w.body, False, [])
       if List.any(needs, |need| Option.is_some(need.array)) {
         two_ways(l, w, fast, needs, room)
@@ -173,21 +337,37 @@ fn counted(
     None
   } else {
     made = List.fold(inits, from: made_in(body), f: |t, (id, _)| Table.set(t, id, True))
-    l = Loop(label, -1, Num(0), bound_in(body), made, List.map(inits, |(id, _)| id), ends)
+    l = Loop(label, -1, 1, True, Num(0), bound_in(body), made, List.map(inits, |(id, _)| id), ends)
     all = |f| List.filter_map(List.enumerate(inits), |(i, (id, _))| {
       if List.all(turns, |args| f(id, List.get(args, i) |> Option.or(Num(0)))) { Some(id) } else { None }
     })
     steady = all(|id, next| array_of(l, next) == Some(Local(id)))
     l = Loop(steady:, ..l)
-    counters = all(|id, next| row_of(Loop(counter: id, ..l), next) == Some((1, 1)))
-    List.head(List.filter_map(counters, |id| with_limit(Loop(counter: id, ..l), body)))
+    List.head(List.filter_map(List.enumerate(inits), |(i, (id, _))| {
+      candidate = Loop(counter: id, ..l)
+      advances = List.map(turns, |args| List.get(args, i) |> Option.and_then(|x| row_of(candidate, x)))
+      advances match {
+        [Some((1, k)), ..rest] where k >= 1 && k <= 64 && List.all(rest, |a| a == Some((1, k))) -> {
+          with_limit(Loop(step: k, ..candidate), body)
+        }
+        _ -> None
+      }
+    }))
   }
 }
 
 fn with_limit(l: Loop, body: Core) -> Option[Loop] {
   Core.fold_all(body, from: None, f: |found, e| {
-    if Option.is_some(found) { found } else { Option.map(test_of(l, e), |(limit, _)| limit) }
-  }) |> Option.map(|limit| Loop(limit:, ..l))
+    if Option.is_some(found) { found } else {
+      Option.map(test_of(l, e), |(limit, _)| {
+        exact = e match {
+          Compare(op, _, _, _) -> op == "==" || op == "!=" || l.step > 1
+          _ -> False
+        }
+        Loop(limit:, exact:, ..l)
+      })
+    }
+  })
 }
 
 fn turns_of(label: Int, body: Core) -> List[List[Core]] {
@@ -245,11 +425,50 @@ fn changed_row(name: String, row: (Int, Int), k: Int) -> Option[(Int, Int)] {
   }
 }
 
-## The scale of an index that is in an array with `scale * n` elements.
-fn scale_of(l: Loop, e: Core) -> Option[Int] {
-  row_of(l, e) match {
-    Some((scale, offset)) where scale >= 1 && offset >= 0 && offset < scale -> Some(scale)
-    _                                                                       -> None
+## base + scale*j + lane. The base is an invariant Int, already wrapped as in the
+## source (e.g. row*width). Never speculate a call, a subscript, or guarded arithmetic.
+fn invariant(l: Loop, x: Core, depth: Int) -> Bool {
+  x match {
+    _ where depth <= 0 -> False
+    Local(id) -> Option.is_none(Table.at(l.made, id))
+    Num(_) -> True
+    Part(_, _) -> is_part_from_outside(l, x)
+    Prim(op, [a, b]) where op == "*" || op == "+" || op == "-" -> {
+      invariant(l, a, depth - 1) && invariant(l, b, depth - 1)
+    }
+    _ -> False
+  }
+}
+
+fn span_of(l: Loop, e: Core) -> Option[Span] {
+  loop go(x: e, base: Num(0), lane: 0, left: 6) {
+    x match {
+      _ where left <= 0 || lane > MOST_SCALE || lane < -MOST_SCALE -> None
+      Local(id) where id != l.counter -> Table.at(l.bound, id) match {
+        Some(value) -> go(value, base, lane, left)
+        None -> None
+      }
+      Prim("+", [v, Num(k)]) where k >= -MOST_SCALE && k <= MOST_SCALE -> go(v, base, lane + k, left)
+      Prim("-", [v, Num(k)]) where k >= -MOST_SCALE && k <= MOST_SCALE -> go(v, base, lane - k, left)
+      Prim("+", [a, b]) -> {
+        (extra, index) = if invariant(l, a, 4) { (a, b) } else { (b, a) }
+        if invariant(l, extra, 4) {
+          total = if base == Num(0) { extra } else { Prim("+", [base, extra]) }
+          go(index, total, lane, left - 1)
+        } else { None }
+      }
+      _ -> row_of(l, x) match {
+        Some((scale, k)) where scale >= 1 -> {
+          offset = lane + k
+          if offset >= 0 && offset < scale * l.step {
+            Some(Span(base, scale))
+          } else if base != Num(0) {
+            Some(Span(Prim("+", [base, Num(offset)]), scale))
+          } else { None }
+        }
+        _ -> None
+      }
+    }
   }
 }
 
@@ -317,9 +536,9 @@ fn is_part_from_outside(l: Loop, e: Core) -> Bool {
 ## The limit in a test of `j < limit`, and whether that holds if the test does.
 fn test_of(l: Loop, e: Core) -> Option[(Core, Bool)] {
   e match {
-    Compare(op, ty, left, right) where ty == INT -> if row_of(l, left) == Some((1, 0)) {
+    Compare(op, ty, left, right) where ty == INT -> if is_cursor(l, left) {
       ended_by(l, op, right)
-    } else if row_of(l, right) == Some((1, 0)) {
+    } else if is_cursor(l, right) {
       ended_by(l, Core.flip_op(op), left)
     } else {
       None
@@ -328,8 +547,17 @@ fn test_of(l: Loop, e: Core) -> Option[(Core, Bool)] {
   }
 }
 
+fn is_cursor(l: Loop, x: Core) -> Bool {
+  row_of(l, x) == Some((1, if l.step == 1 { 0 } else { l.step }))
+}
+
 fn ended_by(l: Loop, op: String, limit: Core) -> Option[(Core, Bool)] {
   op match {
+    "<=" where l.step > 1 -> Option.map(limit_of(l, limit), |n| (n, True))
+    ">" where l.step > 1 -> Option.map(limit_of(l, limit), |n| (n, False))
+    _ where l.step > 1 -> None
+    "==" where l.exact -> Option.map(limit_of(l, limit), |n| (n, False))
+    "!=" where l.exact -> Option.map(limit_of(l, limit), |n| (n, True))
     "<"  -> Option.map(limit_of(l, limit), |n| (n, True))
     ">=" -> Option.map(limit_of(l, limit), |n| (n, False))
     _    -> None
@@ -339,6 +567,8 @@ fn ended_by(l: Loop, op: String, limit: Core) -> Option[(Core, Bool)] {
 fn limit_of(l: Loop, e: Core) -> Option[Core] {
   e match {
     Num(_) -> Some(e)
+    Part(_, _) where is_part_from_outside(l, e) -> Some(e)
+    Prim("*", _) where invariant(l, e, 4) -> Some(e)
     Local(id) -> Table.at(l.bound, id) match {
       Some(value) -> limit_of(l, value)
       None        -> if Option.is_none(Table.at(l.made, id)) { Some(e) } else { None }
@@ -489,7 +719,7 @@ fn only_changes(o: Owned, e: Core) -> Bool {
   e match {
     Local(_) -> True
     Prim("$ir.array_set", [array, index, value]) -> {
-      Option.is_some(scale_of(o.l, index)) && only_changes(o, array) && only_looks(o, value)
+      Option.is_some(span_of(o.l, index)) && only_changes(o, array) && only_looks(o, value)
     }
     Let(id, value, after) -> {
       value_is_fine = if has_name(o, id) { only_changes(o, value) } else { only_looks(o, value) }
@@ -544,7 +774,16 @@ fn proven(l: Loop, e: Core, is_below: Bool, needs: List[Need]) -> (Core, List[Ne
     }
     Compare(op, ty, left, right) where is_below && ty == INT -> decided(l, op, left, right) match {
       Some((holds, need)) -> (Num(if holds { 1 } else { 0 }), with_need(needs, need))
-      None -> Core.map_parts(e, needs, |x, needs| proven(l, x, is_below, needs))
+      None -> {
+        # A limit bound outside this loop may already be the length used in
+        # the access test. No size identity is needed to remove the repeated test.
+        if is_atom(right) && is_atom(left) {
+          below_gives(l, e) match {
+            Some(holds) -> (Num(if holds { 1 } else { 0 }), needs)
+            None -> (e, needs)
+          }
+        } else { Core.map_parts(e, needs, |x, needs| proven(l, x, is_below, needs)) }
+      }
     }
     _ -> Core.map_parts(e, needs, |x, needs| proven(l, x, is_below, needs))
   }
@@ -555,17 +794,18 @@ fn with_need(needs: List[Need], need: Need) -> List[Need] {
 }
 
 fn decided(l: Loop, op: String, left: Core, right: Core) -> Option[(Bool, Need)] {
-  scale_of(l, left) match {
+  span_of(l, left) match {
     Some(scale) -> in_range(l, op, scale, right)
     None -> {
-      scale_of(l, right) |> Option.and_then(|scale| in_range(l, Core.flip_op(op), scale, left))
+      span_of(l, right) |> Option.and_then(|scale| in_range(l, Core.flip_op(op), scale, left))
     }
   }
 }
 
 ## Whether an index with this scale and `other` are in the order `op`, if that is known.
-fn in_range(l: Loop, op: String, scale: Int, other: Core) -> Option[(Bool, Need)] {
+fn in_range(l: Loop, op: String, scale: Span, other: Core) -> Option[(Bool, Need)] {
   (op, end_of(l, other)) match {
+    (_, Some(Some(Num(_)))) where scale.base == Num(0) -> None
     (">=", Some(None))   -> Some((True, Need(scale, None)))
     ("<", Some(None))    -> Some((False, Need(scale, None)))
     ("<", Some(Some(a))) -> Some((True, Need(scale, Some(a))))
@@ -579,6 +819,8 @@ fn in_range(l: Loop, op: String, scale: Int, other: Core) -> Option[(Bool, Need)
 fn end_of(l: Loop, e: Core) -> Option[Option[Core]] {
   e match {
     Num(0) -> Some(None)
+    # IrReduce can already have replaced size by the allocation length.
+    Num(k) where k > 0 -> Some(Some(e))
     Local(id) -> Table.at(l.bound, id) match {
       Some(Prim("Std.Array.size", [array])) -> Option.map(array_of(l, array), Some)
       _                                     -> None
@@ -637,6 +879,9 @@ fn is_quiet_prim(name: String) -> Bool {
     "-"                      -> True
     "*"                      -> True
     "neg"                    -> True
+    "Int.bit_xor"            -> True
+    "Int.bit_and"            -> True
+    "Int.bit_or"             -> True
     "not"                    -> True
     "Ord.compare"            -> True
     "Std.Array.size"         -> True
@@ -716,21 +961,60 @@ fn writes_in_order(l: Loop, param: Int, es: List[Core]) -> Bool {
   }
 }
 
+## Recheck each candidate store against this loop's guard after pruning.
+## A proof for another array of the same type, or for a different row,
+## cannot justify an unchecked put. No SIMD or no-alias fact is inferred.
+fn guarded_writes(l: Loop, e: Core, p: Int, needs: List[Need], below: Bool) -> Bool {
+  e match {
+    Branch(t, a, b) -> {
+      guarded_writes(l, t, p, needs, below)
+        && guarded_writes(l, a, p, needs, below || says_below(l, t, True))
+        && guarded_writes(l, b, p, needs, below || says_below(l, t, False))
+    }
+    _ -> {
+      safe = e match {
+        Prim("$ir.array_set", [a, index, _]) where array_of(l, a) == Some(Local(p)) -> {
+          span_of(l, index) match {
+            Some(span) -> below && List.any(needs, |n| n == Need(span, Some(Local(p))))
+            None -> False
+          }
+        }
+        _ -> True
+      }
+      safe && Core.fold_parts(e, from: True, f: |ok, x| ok && guarded_writes(l, x, p, needs, below))
+    }
+  }
+}
+
 ## The loop `w` behind a test for `needs`, with its copy that has the body `fast`.
 fn two_ways(l: Loop, w: Ways, fast: Core, needs: List[Need], room: Room) -> Option[(Core, Room)] {
   round = turns_only(l, fast)
-  owned = List.filter(l.steady, |p| is_owned(l, w.inits, round, p) && writes_first(l, p, fast))
+  owned = List.filter(l.steady, |p| {
+    is_owned(l, w.inits, round, p) && writes_first(l, p, fast) && guarded_writes(l, round, p, needs, False)
+  })
   put = |e, next| with_puts(l, owned, e, next)
   (fast, next) = in_turns(l.label, fast, room.next, put, |e, next| (e, next))
   (starts, inits, next) = at_start(w.inits, next)
   test = guard(l, inits, needs, !List.is_empty(owned))
-  (fast, next) = renamed(Repeat(l.label, with_own(inits, owned), fast), next)
-  left = room.left - (next - room.next)
-  if test == Num(0) || left < 0 {
+  # Expose an immutable length even when the loop carries the updated
+  # array. at_start has evaluated its initializer exactly once.
+  fast = l.limit match {
+    Prim("Std.Array.size", [Local(p)]) where List.any(l.steady, |id| p == id) -> {
+      (e, _) = Core.rewrite(fast, (), enter: |x, s| {
+        (if x == l.limit { first_value(inits, x) } else { x }, s)
+      }, leave: |x, s| (x, s))
+      e
+    }
+    _ -> fast
+  }
+  (moved, room) = stride(l, with_own(inits, owned), fast, spent(room, next, "loop_bounds"))
+  (fast, next) = renamed(moved, room.next)
+  room = spent(room, next, if List.is_empty(owned) { "loop_bounds" } else { "loop_unique" })
+  if test == Num(0) || room.left < 0 {
     None
   } else {
     whole = if test == Num(1) { fast } else { Branch(test, fast, Repeat(l.label, inits, w.body)) }
-    Some((List.fold(starts, from: whole, f: |e, (id, x)| Let(id, x, e)), Room(next, left)))
+    Some((List.fold(starts, from: whole, f: |e, (id, x)| Let(id, x, e)), room))
   }
 }
 
@@ -773,17 +1057,37 @@ fn guard(l: Loop, inits: List[(Int, Core)], needs: List[Need], must_run: Bool) -
   start = |e| first_value(inits, e)
   j0 = start(Local(l.counter))
   n = start(l.limit)
-  scale = List.fold(needs, from: 1, f: |most, need| Int.max(most, need.scale))
-  fits = List.fold(needs, from: at_most(n, Num(MOST_INT / scale)), f: |test, need| {
-    need.array match {
-      Some(a) -> both(test, at_most(times(n, need.scale), Prim("Std.Array.size", [start(a)])))
-      None    -> test
+  # For j != n, j <= n is inductive only with a unit step. For j+k <= n,
+  # require even the final (failing) test j+k to be representable.
+  start_ok = at_most(Num(0), j0)
+  start_ok = if l.exact && !must_run { both(start_ok, at_most(j0, n)) } else { start_ok }
+  scale = List.fold(needs, from: 1, f: |most, need| Int.max(most, need.span.scale))
+  cap = if l.step == 1 { MOST_INT } else { MOST_INT - l.step }
+  fits = List.fold(needs, from: at_most(n, Num(Int.min(cap, MOST_INT / scale))), f: |test, need| {
+    span = need.span
+    len = times(n, span.scale)
+    size = need.array match {
+      Some(Num(k)) -> Num(k)
+      Some(a) -> Prim("Std.Array.size", [start(a)])
+      None -> Num(MOST_INT)
+    }
+    if need.array == None && List.any(needs, |r| r.span == span && r.array != None) {
+      test
+    } else if span.base == Num(0) {
+      both(test, at_most(len, size))
+    } else {
+      # Both operands are in [0, MAX], so subtraction cannot wrap even on failure.
+      room = Prim("-", [size, len])
+      both(test, both(at_most(Num(0), span.base), at_most(span.base, room)))
     }
   })
   if must_run {
-    both(both(at_most(Num(0), j0), below(j0, n)), fits)
+    runs = if l.step == 1 { below(j0, n) } else {
+      both(at_most(Num(l.step), n), at_most(j0, Prim("-", [n, Num(l.step)])))
+    }
+    both(both(start_ok, runs), fits)
   } else {
-    both(at_most(Num(0), j0), either(at_most(n, Num(0)), fits))
+    both(start_ok, either(at_most(n, Num(0)), fits))
   }
 }
 
