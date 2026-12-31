@@ -1,0 +1,261 @@
+# The resource proof is keyed by the original owner and site, not by a
+# post-lowering traversal number. Carry a derivation for the whole owner:
+# BCE can duplicate a loop, rename every local and substitute a guarded write.
+# Comparing just the leaves loses the guard, aliases and the failure branch.
+import Core
+import Core.{Core, CoreFn, Num, Prim, Program}
+import Ir2LiveNeon
+import IrBce
+import IrConcatLower
+import IrContract
+import IrFactRemap
+import IrFacts
+import IrFacts.{FactTable, FuncFactCounters, Proved, Refuted, Unknown, Verdict}
+import IrFastPath
+import IrFastPath.{FactKind}
+import IrMachineVerify
+import IrProof
+import IrVerify.{VerifyError}
+import OptPolicy.{Policy}
+import Table.{Table}
+import Target.{Js, Target, Wasm}
+import WideCalls
+
+## A pass supplies a local rule using the original body and its immutable
+## context. None means that the rule could not prove the proposed rewrite.
+## For example, for a private append in a Repeat:
+##   register(loop, proposed, [IrFastPath.UniqueInPlaceOutput],
+##     |e| Some(IrConcatGrowth.grow(e)))
+## Use chosen(result) in the IR. Keep the receipt for replay after rewriting.
+pub opaque type Registration(
+  original: Core, selected: Core, required: List[FactKind],
+  replay: fn(Core) -> Option[Core] fails {} uses {}, verdict: Verdict,
+)
+
+fn judge(original: Core, proposed: Core, replay: fn(Core) -> Option[Core] fails {} uses {}) -> Verdict {
+  replay(original) match {
+    None -> Unknown
+    Some(e) -> if e == proposed { Proved } else { Refuted }
+  }
+}
+
+pub fn register(
+  original: Core, proposed: Core, required: List[FactKind], replay: fn(Core) -> Option[Core] fails {} uses {},
+) -> Registration {
+  verdict = if List.is_empty(required) { Unknown } else { judge(original, proposed, replay) }
+  selected = if verdict == Proved { proposed } else { original }
+  Registration(original, selected, required, replay, verdict)
+}
+
+pub fn chosen(r: Registration) -> Core {
+  r.selected
+}
+
+pub fn recheck(r: Registration, actual: Core, needs: List[FactKind]) -> Verdict {
+  if r.verdict != Proved { r.verdict }
+  else if r.selected != actual { Refuted }
+  else if r.required != needs || List.is_empty(needs) { Unknown }
+  else { judge(r.original, actual, r.replay) }
+}
+
+# Non-optional array operations use the checked library and IrShare in Dev.
+# They still have their operands, dominating branches and arity checked.
+type Use(operation: String, requires: List[FactKind])
+  derive Eq
+
+type Owner(version: Int, counters: FuncFactCounters, operations: List[Use], changed: Option[Registration])
+
+pub opaque type Proof(
+  source: Program, verified: Program, bindings: IrFactRemap.Remap, origins: List[IrFactRemap.Origin],
+  target: Target, policy: Policy, functions: Table[String, Owner], consts: Table[String, Owner],
+)
+
+pub fn start(source: Program, verified: Program, m: IrFactRemap.Remap, origins: List[IrFactRemap.Origin],
+  target: Target, policy: Policy,
+) -> Proof {
+  Proof(source, verified, m, origins, target, policy, Table.empty(), Table.empty())
+}
+
+fn requirements(name: String, target: Target) -> List[FactKind] {
+  op = name match {
+    "$ir.array_zero" -> Some(IrFastPath.BulkFill)
+    "$ir.array_slice" -> Some(IrFastPath.BulkCopy)
+    "$ir.array_append" -> Some(IrFastPath.BulkAppend)
+    "$ir.array_same" -> Some(IrFastPath.BulkByteCompare)
+    "$ir.array_scan" -> Some(IrFastPath.BulkScan)
+    "$ir.concat_parts" -> Some(IrFastPath.StringConcatN)
+    "$ir.grow_text" -> Some(IrFastPath.StringConcatN)
+    "$ir.neon_dist2_min_argmax" -> Some(IrFastPath.DenseLoopKernel(IrFastPath.InPlaceMap))
+    _ -> Option.map(IrFacts.dense_kind(name), IrFacts.dense_op)
+  }
+  op match {
+    Some(k) -> {
+      needs = IrFastPath.required_facts(k, target)
+      if name == "$ir.grow_text" { [IrFastPath.UniqueInPlaceOutput, ..needs] } else { needs }
+    }
+    None -> name match {
+      "$ir.array_put" -> [IrFastPath.InBoundsAccess, IrFastPath.UniqueInPlaceOutput]
+      "$ir.array_unique" -> [IrFastPath.UniqueInPlaceOutput]
+      "$ir.array_set" -> [IrFastPath.InBoundsAccess]
+      "Std.Array.item_at" -> [IrFastPath.InBoundsAccess]
+      "Std.Bytes.byte_at" -> [IrFastPath.InBoundsAccess]
+      "$ir.array_fill" -> [IrFastPath.CheckedBufferRange(IrFastPath.Dst), IrFastPath.FreshOutputAlloc]
+      "$ir.array_copy" -> [IrFastPath.CheckedBufferRange(IrFastPath.Src), IrFastPath.FreshOutputAlloc]
+      _ -> []
+    }
+  }
+}
+
+fn observe(body: Core, target: Target, enabled: Bool) -> List[Use] fails VerifyError {
+  Core.fold_all(body, from: [], f: |ops, e| e match {
+    Prim(name, args) -> {
+      own = String.starts_with(name, "$ir.")
+      if own && (!IrMachineVerify.registered(name, List.length(args), target, IrMachineVerify.Nine)
+        || !IrProof.arithmetic_safe(name, args)) {
+        fail VerifyError("invalid machine primitive or arithmetic proof: #{name}")
+      }
+      if !own && name != "Std.Array.item_at" && name != "Std.Bytes.byte_at" { ops } else {
+        if !own && List.length(args) != 2 { fail VerifyError("invalid intrinsic access: #{name}") }
+        needed = if enabled { requirements(name, target) } else { [] }
+        [Use(name, needed), ..ops]
+      }
+    }
+    # Wasm's short N-way concatenation becomes a Join; ordinary interpolation
+    # can have exactly the same shape. Replay distinguishes their origins.
+    Core.Join(_) where target == Wasm -> [Use("Join", []), ..ops]
+    _ -> ops
+  })
+}
+
+# Base includes plans such as declaration rewrites which do not create a
+# machine instruction. Replace only the lowered-site contribution, once.
+fn header(base: FuncFactCounters, ops: List[Use]) -> FuncFactCounters {
+  n = List.fold(ops, from: 0, f: |n, op| if List.is_empty(op.requires) { n } else { n + 1 })
+  delta = n - base.proof_required_lowered_op
+  FuncFactCounters(base.pending_repr, base.adopted_plan + delta, n, base.live_has_fact + delta)
+}
+
+fn required_by(ops: List[Use]) -> List[FactKind] {
+  List.flat_map(ops, |op| op.requires)
+}
+
+# Replay from the proved owner, never from the proposed body. This calls the
+# private-accumulator, NEON admission, and bounded affine guard rules again.
+fn derive(f: CoreFn, constant: Bool, target: Target, policy: Policy, get: Bool,
+  ends: Table[String, Bool],
+) -> Core {
+  body = IrConcatLower.lower_body(f, target, get)
+  x = Ir2LiveNeon.replay(CoreFn(body:, ..f), policy, target)
+  if constant { x.body } else { IrBce.replay(x, policy, ends).body }
+}
+
+fn capture(p: Proof, facts: FactTable, constant: Bool, after: Table[String, CoreFn],
+  get: Bool, ends: Table[String, Bool],
+) -> Table[String, Owner] fails VerifyError {
+  before = if constant { p.verified.consts } else { p.verified.functions }
+  List.fold(Table.values(after), from: Table.empty(), f: |owners, f| {
+    ops = observe(f.body, p.target, p.policy.emit_facts)
+    original = Table.get(before, f.name) match {
+      Some(old) -> old
+      None -> fail VerifyError("missing proof owner #{f.name}")
+    }
+    counters = IrFacts.counters(facts, f.name)
+    if List.is_empty(ops) && counters.proof_required_lowered_op == 0 { owners } else {
+      version = IrFacts.version(facts, IrFacts.owner_dep_key(constant, f.name))
+      changed = if original.body == f.body { None } else {
+        # A required (non-optional) open_get still proves its bounds in Dev.
+        needs = required_by(ops)
+        required = if List.is_empty(needs) { [IrFastPath.InBoundsAccess] } else { needs }
+        target = p.target
+        policy = p.policy
+        rule = |body| Some(derive(CoreFn(body:, ..original), constant, target, policy, get, ends))
+        proof = register(original.body, f.body, required, rule)
+        if proof.verdict != Proved { fail VerifyError("unproved late transform in #{f.name}") }
+        Some(proof)
+      }
+      Table.insert(owners, f.name, Owner(version, header(counters, ops), ops, changed))
+    }
+  })
+}
+
+pub fn seal(p: Proof, facts: FactTable, before_bce: Program, lowered: Program) -> Proof fails VerifyError {
+  get = IrContract.knows_get(p.verified)
+  ends = if p.policy.emit_facts { Core.without_return(Table.values(before_bce.functions)) } else { Table.empty() }
+  fs = capture(p, facts, False, lowered.functions, get, ends)
+  cs = capture(p, facts, True, lowered.consts, get, ends)
+  Proof(functions: fs, consts: cs, ..p)
+}
+
+fn packed(f: CoreFn, target: Target) -> CoreFn {
+  if target == Wasm || target == Js { f } else { WideCalls.project(f) }
+}
+
+fn check_owner(p: Proof, facts: FactTable, constant: Bool, old: CoreFn, final: CoreFn,
+  issued: Option[Owner], ops: List[Use],
+) -> Verdict {
+  issued match {
+    None -> if List.is_empty(ops) { Proved } else { Unknown }
+    Some(owner) -> {
+      key = IrFacts.owner_dep_key(constant, final.name)
+      counts = header(IrFacts.counters(facts, final.name), ops)
+      if (owner.version != IrFacts.version(facts, key) || owner.counters != counts
+          || counts.pending_repr != 0 || owner.operations != ops) { Refuted } else {
+        body = Option.map(owner.changed, chosen) |> Option.or(old.body)
+        expected = packed(CoreFn(body:, ..old), p.target)
+        if expected.params != final.params || expected.body != final.body || old.can_fail != final.can_fail {
+          Refuted
+        } else {
+          owner.changed match {
+            None -> Proved
+            Some(r) -> {
+              needs = required_by(ops)
+              recheck(r, body, if List.is_empty(needs) { [IrFastPath.InBoundsAccess] } else { needs })
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn check_set(p: Proof, facts: FactTable, constant: Bool, fs: Table[String, CoreFn]) -> () fails VerifyError {
+  before = if constant { p.verified.consts } else { p.verified.functions }
+  owners = if constant { p.consts } else { p.functions }
+  if List.length(Table.keys(fs)) != List.length(Table.keys(before)) { fail VerifyError("lost proof owner") }
+  List.each(Table.keys(fs), |key| {
+    (Table.get(before, key), Table.get(fs, key)) match {
+      (Some(old), Some(f)) where old.name == key && f.name == key -> {
+        ops = observe(f.body, p.target, p.policy.emit_facts)
+        check_owner(p, facts, constant, old, f, Table.get(owners, key), ops) match {
+          Proved -> ()
+          Refuted -> fail VerifyError("refuted machine proof in #{key}")
+          Unknown -> fail VerifyError("missing machine proof in #{key}")
+        }
+      }
+      _ -> fail VerifyError("renamed proof owner #{key}")
+    }
+  })
+}
+
+pub fn verify(p: Proof, facts: FactTable, program: Program, target: Target) -> () fails VerifyError {
+  if (target != p.target || !IrFacts.reproved(p.source, facts)
+      || !IrFactRemap.verify(p.bindings, 0, 1, p.origins, p.verified, facts, target)) {
+    fail VerifyError("missing, stale or unproved resource facts at machine exit")
+  }
+  () = check_set(p, facts, False, program.functions)
+  check_set(p, facts, True, program.consts)
+}
+
+@test
+fn unproved_candidates_keep_the_original() {
+  first = Num(1)
+  proposed = Num(2)
+  needs = [IrFastPath.InBoundsAccess]
+  missing = register(first, proposed, needs, |_| None)
+  contradicted = register(first, proposed, needs, |x| Some(x))
+  assert chosen(missing) == first && recheck(missing, proposed, needs) == Unknown
+  assert chosen(contradicted) == first && recheck(contradicted, proposed, needs) == Refuted
+  ok = register(first, proposed, needs, |x| if x == first { Some(proposed) } else { None })
+  assert recheck(ok, proposed, needs) == Proved && recheck(ok, first, needs) == Refuted
+  assert recheck(ok, proposed, []) == Unknown
+}
