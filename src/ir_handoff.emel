@@ -26,7 +26,12 @@ import WideCalls
 ## For example, for a private append in a Repeat:
 ##   register(loop, proposed, [IrFastPath.UniqueInPlaceOutput],
 ##     |e| Some(IrConcatGrowth.grow(e)))
-## Use chosen(result) in the IR. Keep the receipt for replay after rewriting.
+## Use chosen(result) in a local pass. For an additional whole-function
+## pass after seal and before packing, install the receipt with attach:
+##   r = register(f.body, proposed, required(proposed, target), prove_body)
+##   (proof, program) = attach(proof, facts, program, f.name, r)
+## prove_body must rederive the result from its input, never return the
+## proposal captured in a closure. A missing proof keeps the original body.
 pub opaque type Registration(
   original: Core, selected: Core, required: List[FactKind],
   replay: fn(Core) -> Option[Core] fails {} uses {}, verdict: Verdict,
@@ -109,7 +114,7 @@ fn requirements(name: String, target: Target) -> List[FactKind] {
   }
 }
 
-fn observe(body: Core, target: Target) -> List[Use] fails VerifyError {
+fn observe(body: Core, target: Target, emit: Bool) -> List[Use] fails VerifyError {
   Core.fold_all(body, from: [], f: |ops, e| e match {
     Prim(name, args) -> {
       own = String.starts_with(name, "$ir.")
@@ -119,7 +124,8 @@ fn observe(body: Core, target: Target) -> List[Use] fails VerifyError {
       }
       if !own && name != "Std.Array.item_at" && name != "Std.Bytes.byte_at" { ops } else {
         if !own && List.length(args) != 2 { fail VerifyError("invalid intrinsic access: #{name}") }
-        [Use(name, requirements(name, target)), ..ops]
+        needs = if emit { requirements(name, target) } else { [] }
+        [Use(name, needs), ..ops]
       }
     }
     # Wasm's short N-way concatenation becomes a Join; ordinary interpolation
@@ -141,6 +147,10 @@ fn header(base: FuncFactCounters, ops: List[Use], enabled: Bool) -> FuncFactCoun
 
 fn required_by(ops: List[Use]) -> List[FactKind] {
   List.flat_map(ops, |op| op.requires)
+}
+
+pub fn required(proposed: Core, target: Target) -> List[FactKind] fails VerifyError {
+  required_by(observe(proposed, target, True))
 }
 
 # Replay from the proved owner, never from the proposed body. This calls the
@@ -172,8 +182,8 @@ fn select(original: CoreFn, f: CoreFn, ops: List[Use], constant: Bool, target: T
     } else {
       replay = |body| Some(IrConcatLower.lower_body(CoreFn(body:, ..original), target, get, False))
       body = IrConcatLower.lower_body(original, target, get, False)
-      if body == original.body { (original, observe(body, target), None) } else {
-        uses = observe(body, target)
+      if body == original.body { (original, observe(body, target, policy.emit_facts), None) } else {
+        uses = observe(body, target, policy.emit_facts)
         canon = Registration(original.body, body, required_by(uses), replay, Proved)
         (CoreFn(body:, ..original), uses, Some(canon))
       }
@@ -187,10 +197,13 @@ fn capture(p: Proof, facts: FactTable, constant: Bool, after: Table[String, Core
   before = if constant { p.verified.consts } else { p.verified.functions }
   List.fold(Table.values(after), from: (Table.empty(), after), f: |state, f| {
     (owners, accepted) = state
-    ops = observe(f.body, p.target)
     original = Table.get(before, f.name) match {
       Some(old) -> old
       None -> fail VerifyError("missing proof owner #{f.name}")
+    }
+    ops = observe(f.body, p.target, p.policy.emit_facts) escape {
+      # A late proposal can still be declined. A bad resource body cannot.
+      VerifyError(msg) -> if f.body == original.body { fail VerifyError(msg) } else { [] }
     }
     counters = IrFacts.counters(facts, f.name)
     if List.is_empty(ops) && counters.proof_required_lowered_op == 0 && original.body == f.body { state } else {
@@ -218,15 +231,76 @@ pub fn seal(p: Proof, facts: FactTable, before_bce: Program, lowered: Program) -
   (Proof(functions: fs, consts: cs, ..p), Program(functions, consts))
 }
 
+## Extend a sealed proof with a pass that preserves the function signature.
+## Keep the original resource premises and compose replays in pass order.
+## This is a compiler-internal interface. It cannot authorize a primitive
+## missing from IrMachineVerify, or change the existing ABI or result type.
+pub fn attach(p: Proof, facts: FactTable, program: Program, name: String, r: Registration)
+  -> (Proof, Program) fails VerifyError {
+  (Table.get(p.verified.functions, name), Table.get(program.functions, name)) match {
+    (Some(old), Some(f)) where old.name == name && f.name == name -> {
+      prior = Table.get(p.functions, name)
+      previous = Option.and_then(prior, |o| o.changed)
+      before = Option.map(previous, chosen) |> Option.or(old.body)
+      actual = observe(f.body, p.target, p.policy.emit_facts)
+      if before != r.original || check_owner(p, facts, False, old, packed(f, p.target), prior, actual) != Proved {
+        fail VerifyError("stale input to late transform in #{name}")
+      }
+      if !p.policy.emit_facts || r.verdict != Proved { (p, program) } else {
+        after = chosen(r)
+        ops = observe(after, p.target, True)
+        if recheck(r, after, required_by(ops)) != Proved { (p, program) } else {
+          replay = |body| {
+            input = previous match {
+              None -> Some(body)
+              Some(parent) -> parent.replay(body)
+            }
+            input match {
+              Some(e) where e == r.original -> r.replay(e)
+              _ -> None
+            }
+          }
+          combined = Registration(old.body, after, r.required, replay, Proved)
+          deps = Option.map(prior, |o| o.premises) |> Option.or([])
+          generation = IrFacts.version(facts, IrFacts.owner_dep_key(False, name))
+          counts = header(IrFacts.counters(facts, name), ops, True)
+          owner = Owner(generation, counts, ops, deps, Some(combined))
+          proof = Proof(functions: Table.insert(p.functions, name, owner), ..p)
+          fs = Table.insert(program.functions, name, CoreFn(body: after, ..f))
+          (proof, Program(functions: fs, ..program))
+        }
+      }
+    }
+    _ -> fail VerifyError("unknown transform owner #{name}")
+  }
+}
+
+pub fn counters(p: Proof, facts: FactTable, constant: Bool, name: String) -> FuncFactCounters {
+  owners = if constant { p.consts } else { p.functions }
+  Option.map(Table.get(owners, name), |o| o.counters) |> Option.or(IrFacts.counters(facts, name))
+}
+
 fn packed(f: CoreFn, target: Target) -> CoreFn {
   if target == Wasm || target == Js { f } else { WideCalls.project(f) }
+}
+
+fn same_body(expected: CoreFn, actual: CoreFn) -> Bool {
+  expected.params == actual.params && expected.body == actual.body && expected.can_fail == actual.can_fail
+    && expected.type_params == actual.type_params
+    && List.length(Table.keys(expected.types)) == List.length(Table.keys(actual.types))
+    && List.all(Table.keys(expected.types), |id| Table.at(expected.types, id) == Table.at(actual.types, id))
 }
 
 fn check_owner(p: Proof, facts: FactTable, constant: Bool, old: CoreFn, final: CoreFn,
   issued: Option[Owner], ops: List[Use],
 ) -> Verdict {
   issued match {
-    None -> if List.is_empty(ops) { Proved } else { Unknown }
+    # Even a function without a local operation may be a no-return premise
+    # of another function's guard.
+    None -> {
+      if !List.is_empty(ops) { Unknown }
+      else if same_body(packed(old, p.target), final) { Proved } else { Refuted }
+    }
     Some(owner) -> {
       key = IrFacts.owner_dep_key(constant, final.name)
       base = IrFacts.counters(facts, final.name)
@@ -240,11 +314,12 @@ fn check_owner(p: Proof, facts: FactTable, constant: Bool, old: CoreFn, final: C
           || counts.pending_repr != 0 || owner.operations != ops) { Refuted } else {
         body = Option.map(owner.changed, chosen) |> Option.or(old.body)
         expected = packed(CoreFn(body:, ..old), p.target)
-        if expected.params != final.params || expected.body != final.body || old.can_fail != final.can_fail {
+        if !same_body(expected, final) {
           Refuted
         } else {
           owner.changed match {
             None -> Proved
+            Some(r) where r.original != old.body -> Refuted
             Some(r) -> recheck(r, body, required_by(ops))
           }
         }
@@ -260,7 +335,7 @@ fn check_set(p: Proof, facts: FactTable, constant: Bool, fs: Table[String, CoreF
   List.each(Table.keys(fs), |key| {
     (Table.get(before, key), Table.get(fs, key)) match {
       (Some(old), Some(f)) where old.name == key && f.name == key -> {
-        ops = observe(f.body, p.target)
+        ops = observe(f.body, p.target, p.policy.emit_facts)
         check_owner(p, facts, constant, old, f, Table.get(owners, key), ops) match {
           Proved -> ()
           Refuted -> fail VerifyError("refuted machine proof in #{key}")
