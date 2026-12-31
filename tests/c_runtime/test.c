@@ -172,7 +172,9 @@ static void operations(Word *sp) {
   assert(quiet_calls == 1 && em_consts[6].state == 2);
 }
 
-/* Counts down in a circle of tail calls. Each lap starts another circle. */
+/* Counts down in a circle of tail calls. Each lap starts another circle. With a sanitizer the locals
+   may be in another place than the frame. */
+#define HERE ((size_t)__builtin_frame_address(0))
 static size_t least_address;
 static RSmall down(Word *sp, uint32_t n, uint32_t inner);
 static RSmall down_again(Word *sp) {
@@ -180,7 +182,7 @@ static RSmall down_again(Word *sp) {
 }
 static __attribute__((noinline)) RSmall down(Word *sp, uint32_t n, uint32_t inner) {
   volatile char here = 0;
-  if ((size_t)&here < least_address) least_address = (size_t)&here;
+  if (HERE < least_address) least_address = HERE;
   if (!n) return (RSmall){ 7, 0 };
   if (inner) {
     RSmall r;
@@ -198,14 +200,13 @@ static __attribute__((noinline)) RSmall down(Word *sp, uint32_t n, uint32_t inne
 }
 
 static void circles(Word *sp) {
-  char here;
-  least_address = (size_t)&here;
+  least_address = HERE;
   RSmall r;
   EM_CIRCLE(r, RSmall, down(sp, 1000000, 0), sp);
   assert(r.v == 7 && !r.e);
   EM_CIRCLE(r, RSmall, down(sp, 3000, 300), sp);
   assert(r.v == 7 && !r.e);
-  assert((size_t)&here - least_address < 512 * 1024);
+  assert(HERE - least_address < 512 * 1024);
   em_turns = EM_TURNS;
 }
 
