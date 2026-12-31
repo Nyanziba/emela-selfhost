@@ -61,3 +61,11 @@ defect(m.main,'must only run as entry');
 assert.equal(m.identity(host),host);
 assert.equal(m.convert(true,7),7);
 assert.equal(m.convert(false,-1),0);
+host.check = callback => {
+  const failure = callback(73);
+  const key = Symbol.for('emela.fail');
+  assert.equal(failure[key](), 'Missing(id: 73)');
+  failure.notes = ['first', 'second'];
+  return failure[key]();
+};
+assert.equal(m.check(), 'Missing(id: 73)\nfirst\nsecond');
