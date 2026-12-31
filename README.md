@@ -9,8 +9,8 @@ targets:
 | `macos-arm64` (default on macOS) | `main` | Mach-O (AArch64) with an ad-hoc signature |
 | `linux-arm64` (default on Linux ARM64) | `main` | static ELF64 (AArch64), for kernels with pages of 4, 16 or 64 KiB |
 | `linux-x86_64` (default on Linux x86_64) | `main` | static ELF64 (x86_64) |
-| `js` | `main.mjs` | self-contained Node.js ESM (`#!/usr/bin/env node`) |
-| `wasm` | `main.wasm` | standalone WASI preview1 WebAssembly binary (runnable with `wasmtime`) |
+| `js` | `main.mjs` | Node.js ESM, with module files copied for relative host imports |
+| `wasm` | `main.wasm` | WASI preview1 core module, or a WASI 0.3 CLI component with `--wasi 0.3` |
 | `native` | `main` | alias for the current host native target |
 
 It reads source files, resolves `Pome.toml` manifests and their dependencies, emits AArch64,
@@ -52,6 +52,8 @@ emelac build . --target wasm -o build/emelac.wasm
 emelac build tests/programs/hello.emel -o hello && ./hello
 emelac build tests/programs/hello.emel --target js -o hello.mjs && node hello.mjs
 emelac build tests/programs/hello.emel --target wasm -o hello.wasm && wasmtime hello.wasm
+emelac build tests/programs/hello.emel --target wasm --wasi 0.3 -o cli.wasm
+wasmtime run -S p3=y cli.wasm one two
 emelac test . -o build/selftest && ./build/selftest
 ```
 
@@ -60,6 +62,8 @@ Options:
   `Pome.toml` path, or a single `.emel` file).
 - `--target NAME`: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `native`, `js`, or `wasm`
   (overrides `[build].target` in `Pome.toml` and defaults to the host OS and architecture).
+- `--wasi 0.3` with `--target wasm` emits a `wasi:cli/run@0.3.0` component. The default
+  remains a preview1 core module. See [the target limits](docs/subset.md#host-boundaries).
 - `-o FILE` / `--out-dir DIR`: output path (default for projects:
   `<project>/target/emela/<target>/<main|main.mjs|main.wasm>`; for single files:
   `main`, `main.mjs`, or `main.wasm`).
@@ -133,8 +137,10 @@ function. Array ownership is computed on the resulting program.
 
 `IrShare` tracks which arrays may still be read by another owner. An update can reuse the storage of
 a uniquely owned array. A shared array is copied. The shared mark sticks, so a later update can still
-copy after the other owner has gone away. This analysis also runs on `dev`. The specification lets JS
-copy on every update. The generated JS writes in place like the other targets.
+copy after the other owner has gone away. This analysis also runs on `dev`. JS recursively
+copies arrays on both sides of a host call and marks the Emela arrays shared. A host can never
+observe a later in-place update to the internal backing store. This also holds for nested arrays
+and arrays passed through callbacks. See [host boundaries](docs/subset.md#host-boundaries).
 
 On AArch64 and x86-64 a growing object has a capacity word before its header. The collector
 copies only the logical contents and clears the capacity flag. The next append can allocate
@@ -163,6 +169,7 @@ counts the tail calls that can go round in a circle, and leaves the stack when t
 bin/bootstrap --seed                     # bootstrap from seed/emelac.mjs across all 5 targets
 bin/bootstrap --selfhost build/stage2    # pure self-hosted bootstrap on macOS and Linux (Docker)
 bin/conformance --linux build/stage2-linux-arm64 build/stage2
+tests/exits/check ./build/stage2         # Python 3, Node.js and Wasmtime with WASI 0.3
 bin/check-growth build/stage2            # retired instructions on macOS or Linux with perf
 bin/check-growth build/stage2 --page-faults  # Linux without perf access
 ```

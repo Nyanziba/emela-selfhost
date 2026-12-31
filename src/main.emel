@@ -1,7 +1,7 @@
 # The self-hosted Emela compiler.
 #
 # Direct file/project mode (default):
-#   (build | test) [INPUT] [--target NAME] [-o FILE | --out-dir DIR] [--lib DIR]
+#   (build | test) [INPUT] [--target NAME] [--wasi 0.3] [-o FILE | --out-dir DIR] [--lib DIR]
 #
 # Legacy hex mode (for Stage-0 / Stage-1 compatibility):
 #   (build | test) --hex [--target NAME] { module source }
@@ -36,6 +36,7 @@ import Core.{
 }
 import Derive
 import Elf
+import HostBoundary.{Bindings, LinkError}
 import Infer.{FailGraph, IoGraph}
 import IrPipeline
 import IrVector
@@ -49,6 +50,7 @@ import IrShare
 import IrVerify
 import IrVerify.{VerifyError}
 import JsCodegen
+import JsModules
 import LeftOut
 import Lexer.{CompileError}
 import Macho
@@ -97,7 +99,6 @@ import Syntax.{
   DataDecl,
   Decl,
   ErrorKind,
-  ExternalAttr,
   Function,
   FunctionDecl,
   Given,
@@ -147,6 +148,7 @@ enum Outcome {
 type Cli(
   is_test: Bool,
   hex_mode: Bool,
+  component: Bool,
   target: Option[String],
   output: Option[String],
   out_dir: Option[String],
@@ -158,7 +160,7 @@ type Cli(
 )
 
 ## `remarks` is empty if nobody asked for them. `symbols` has the routines of a machine code target.
-type Built(file: Bytes, remarks: List[OptRemark], symbols: List[(String, Int)])
+type Built(file: Bytes, remarks: List[OptRemark], symbols: List[(String, Int)], assets: List[JsModules.Asset])
 
 fn main() -> ExitCode {
   with SystemArgs, SystemStdout, SystemStderr {
@@ -187,10 +189,10 @@ fn run(args: List[String]) -> Outcome fails Failure {
     ["build", ..more] -> (False, more)
     ["test", ..more]  -> (True, more)
     _ -> fail Failure(
-      "usage: (build | test) [INPUT] [--target NAME] [-o FILE | --out-dir DIR] [--lib DIR] [--opt-profile NAME] [--opt-remarks FILE] [--symbols FILE]",
+      "usage: (build | test) [INPUT] [--target NAME] [--wasi 0.3] [-o FILE | --out-dir DIR] [--lib DIR] [--opt-profile NAME] [--opt-remarks FILE] [--symbols FILE]",
     )
   }
-  cli = parse_cli(rest, Cli(is_test, False, None, None, None, None, [], None, None, None))
+  cli = parse_cli(rest, Cli(is_test, False, False, None, None, None, None, [], None, None, None))
   use_hex = cli.hex_mode || is_legacy_hex(cli)
   if use_hex {
     target = cli.target match {
@@ -203,7 +205,7 @@ fn run(args: List[String]) -> Outcome fails Failure {
     if Option.is_some(cli.symbols) {
       fail Failure("error: --symbols does not work with --hex")
     }
-    built = build_bytes(target, pair_sources(cli.positional, []), cli)
+    built = build_bytes(target, pair_sources(cli.positional, []), cli, [])
     PrintHex(Bytes.to_hex(built.file))
   } else {
     run_direct(cli)
@@ -214,6 +216,8 @@ fn run(args: List[String]) -> Outcome fails Failure {
 fn parse_cli(args: List[String], cli: Cli) -> Cli fails Failure {
   args match {
     [] -> Cli(positional: List.reverse(cli.positional), ..cli)
+    ["--wasi", "0.3", ..more] -> parse_cli(more, Cli(component: True, ..cli))
+    ["--wasi", .._] -> fail Failure("error: expected --wasi 0.3")
     ["--hex", ..more] -> parse_cli(more, Cli(hex_mode: True, ..cli))
     ["--target", name, ..more] -> parse_cli(more, Cli(target: Some(name), ..cli))
     ["--target"] -> fail Failure("error: --target requires a target name")
@@ -361,7 +365,7 @@ fn run_direct(cli: Cli) -> () fails Failure {
   all_files = List.append(lib_files, user_files)
   modules = read_module_files(all_files, [])
   out_path = resolve_output(cli.output, cli.out_dir, project_dir, target)
-  built = build_bytes(target, modules, cli)
+  built = build_bytes(target, modules, cli, all_files)
 
   # First, so that the program is what is left if both have the same name.
   cli.opt_remarks match {
@@ -384,6 +388,9 @@ fn run_direct(cli: Cli) -> () fails Failure {
   out_parent = Pome.parent_dir(out_path)
   if !Fs.mkdir_all(out_parent) {
     fail Failure("error: could not create output directory `#{out_parent}`")
+  }
+  () = JsModules.write(built.assets, out_parent) escape {
+    LinkError(message:) -> fail Failure("error: #{message}")
   }
   wrote = target match {
     Wasm -> Fs.write_bytes(out_path, built.file)
@@ -472,24 +479,38 @@ fn pair_sources(args: List[String], acc: List[Source]) -> List[Source] fails Fai
   }
 }
 
-fn build_bytes(target: Target, modules: List[Source], cli: Cli) -> Built fails Failure {
+fn build_bytes(target: Target, modules: List[Source], cli: Cli, files: List[ModuleFile]) -> Built fails Failure {
+  if cli.component && target != Wasm { fail Failure("error: --wasi requires --target wasm") }
   policy = policy_of(cli.opt_profile, target)
   is_test = cli.is_test
   (units, globals, checked) = check_program(target, modules)
   checked = Attempt.complete(globals, checked)
   entry_name = if is_test { "$test_runner.main" } else { "Main.main" }
   raw_program = if is_test { with_tests(globals, checked, units) } else { checked }
+  no_entry = cli.component && !Table.contains(raw_program.functions, entry_name)
+  raw_program = if no_entry {
+    stub = CoreFn(entry_name, [], [], Num(0), False, Table.empty())
+    Program(Table.insert(raw_program.functions, entry_name, stub), raw_program.consts)
+  } else { raw_program }
   mono_program = Mono.specialize(globals, raw_program) escape {
     MonoError(message:) -> fail Failure("error: #{message}")
   }
+  mono_program = if target == Js { HostBoundary.with_display(globals, mono_program) } else { mono_program }
   source = ShowLower.lower(globals, mono_program, !is_test) escape {
     ShowError(message:) -> fail Failure("error: #{message}")
   }
-  result = IrPipeline.run_with_globals(source, globals, policy, target, entry_name, Option.is_some(cli.opt_remarks)) escape {
+  host = HostBoundary.link(target, globals, List.map(units, |u| u.module), source, entry_name, cli.component) escape {
+    LinkError(message:) -> fail Failure("error: #{message}")
+  }
+  (host, assets) = if target == Js {
+    JsModules.resolve(host, files) escape { LinkError(message:) -> fail Failure("error: #{message}") }
+  } else { (host, []) }
+  (rooted, root) = HostBoundary.rooted(source, host, entry_name)
+  result = IrPipeline.run_with_globals(rooted, globals, policy, target, root, Option.is_some(cli.opt_remarks)) escape {
     VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
   }
   remarks = result.remarks
-  returns_code = !is_test && main_returns_code(globals)
+  returns_code = !no_entry && !is_test && (host.main || List.is_empty(host.exports)) && main_returns_code(globals)
   program = result.program
   program = target match {
     Js   -> program
@@ -500,12 +521,12 @@ fn build_bytes(target: Target, modules: List[Source], cli: Cli) -> Built fails F
     VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
   }
   (program, vectors) = IrVector.prepare(program, result.facts, policy, target)
-  (file, symbols) = file_of(target, program, entry_name, returns_code, vectors) escape {
+  (file, symbols) = file_of(target, program, entry_name, returns_code, host, cli.component, vectors) escape {
     TooManyLocals(function:) -> fail Failure(
       "error: #{shown_function(function)} keeps too many values at the same time for #{Target.to_name(target)}, which has room for #{MOST_SLOTS}: move a part of it to another function",
     )
   }
-  Built(file, remarks, symbols)
+  Built(file, remarks, symbols, assets)
 }
 
 ## The file that runs `entry_name`, and where its routines are if they are machine code.
@@ -514,6 +535,8 @@ fn file_of(
   program: Program,
   entry_name: String,
   returns_code: Bool,
+  host: Bindings,
+  component: Bool,
   vectors: Option[IrVector.Mode],
 ) -> (Bytes, List[(String, Int)]) fails TooManyLocals {
   target match {
@@ -529,8 +552,8 @@ fn file_of(
       image = X64Assembler.assemble(X64Codegen.generate_with_vectors(program, entry_name, returns_code, vectors))
       (Elf.executable(image, 0, LinuxX86_64), image.symbols)
     }
-    Js -> (Bytes.encode_utf8(JsCodegen.generate(program, entry_name, returns_code)), [])
-    Wasm -> (WasmCodegen.generate(program, entry_name, returns_code), [])
+    Js -> (Bytes.encode_utf8(JsCodegen.generate(program, entry_name, returns_code, host)), [])
+    Wasm -> (WasmCodegen.generate(program, entry_name, returns_code, host.imports, component), [])
   }
 }
 
@@ -1137,14 +1160,14 @@ fn check_units(
         dependencies,
         start,
         |u, (p, g, io, fl)| {
-          check_decls(target, u.module.decls, u.scope, default_fns, g, p, io, fl)
+          check_decls(target, True, u.module.decls, u.scope, default_fns, g, p, io, fl)
         },
       )
       check_units(target, own, default_fns, g1, program1, io_graph1, fail_graph1)
     }
     [u, ..rest] -> {
       (program1, g1, io_graph1, fail_graph1) = check_decls(
-        target,
+        target, False,
         u.module.decls,
         u.scope,
         default_fns,
@@ -1160,87 +1183,9 @@ fn check_units(
   }
 }
 
-fn is_valid_external_print_attr(e: ExternalAttr) -> Bool {
-  is_js = e.target == "js" && e.args == ["console.log"]
-  is_c = e.target == "c" && (e.args match {
-    [_, "emela_test_print"] -> True
-    ["emela_test_print"]    -> True
-    _                       -> False
-  })
-  is_wasm = e.target == "wasm" && (e.args match {
-    ["env", "print"]        -> True
-    [_, "emela_test_print"] -> True
-    _                       -> False
-  })
-  is_js || is_c || is_wasm
-}
-
-fn validate_external_attrs(f: Function, needed_lang: String) -> () fails CompileError {
-  (has_needed, _) = loop go(rest: f.externals, seen: [], found: False) {
-    rest match {
-      [] -> (found, seen)
-      [e, ..more] -> {
-        if e.target != "js" && e.target != "c" && e.target != "wasm" {
-          fail CompileError(f.at, "unknown `@external` target language `#{e.target}`")
-        }
-        argc = List.length(e.args)
-        if argc != 1 && argc != 2 {
-          fail CompileError(f.at, "invalid `@external` arguments for `#{f.name}`")
-        }
-        if List.any(seen, |x| x == e.target) {
-          fail CompileError(f.at, "duplicate `@external` attribute for target `#{e.target}`")
-        }
-        if !is_valid_external_print_attr(e) {
-          fail CompileError(f.at, "unsupported `@external` declaration")
-        }
-        go(more, [e.target, ..seen], found || e.target == needed_lang)
-      }
-    }
-  }
-  if !has_needed {
-    fail CompileError(
-      f.at,
-      "`@external` function `#{f.name}` has no declaration for target `#{needed_lang}`",
-    )
-  }
-  ()
-}
-
-fn check_external(target: Target, g: Globals, scope: Scope, f: Function) -> CoreFn
-  fails CompileError {
-  if f.is_test {
-    fail CompileError(f.at, "`@test` cannot be used on an `@external` function")
-  }
-  info = Table.get(g.functions, "#{scope.module}.#{f.name}") match {
-    Some(found) -> found
-    None        -> fail CompileError(f.at, "internal error: missing external `#{f.name}`")
-  }
-  if !info.has_return_annotation {
-    fail CompileError(f.at, "`@external` function `#{f.name}` must declare a return type")
-  }
-  needed_lang = target match {
-    Js   -> "js"
-    Wasm -> "wasm"
-    _    -> "c"
-  }
-  validate_external_attrs(f, needed_lang)
-  valid_sig = List.is_empty(info.type_params)
-    && (info.params match {
-      [(_, pty)] -> pty == TEXT
-      _          -> False
-    })
-    && info.returns == UNIT
-    && List.is_empty(info.fails)
-  if valid_sig {
-    body = Prim("Std.Process.write", [Num(1), Join([Local(0), Str("\n")])])
-    CoreFn(info.name, [], [0], body, False, Table.empty())
-  } else {
-    fail CompileError(f.at, "unsupported `@external` declaration")
-  }
-}
-
 fn check_decls(
   target: Target,
+  dependency: Bool,
   decls: List[Decl],
   scope: Scope,
   default_fns: Table[String, (CoreFn, Int, Int)],
@@ -1264,8 +1209,12 @@ fn check_decls(
         FunctionDecl(f) -> {
           qname = "#{scope.module}.#{f.name}"
           if !List.is_empty(f.externals) {
-            checked = check_external(target, g, scope, f)
-            io1 = Check.register_external_io(io_graph, checked.name, f.is_pure)
+            info = Table.get(g.functions, qname) match {
+              Some(found) -> found
+              None -> fail CompileError(f.at, "missing external declaration")
+            }
+            checked = HostBoundary.checked(target, info, f, dependency)
+            io1 = Check.register_external_io(io_graph, checked.name, f.is_pure || f.has_uses && List.is_empty(f.uses))
             fl1 = Check.register_external_fail(fail_graph, checked.name)
             (
               Program(functions: Table.insert(program.functions, checked.name, checked), ..program),
@@ -1302,7 +1251,7 @@ fn check_decls(
           }
         }
       }
-      check_decls(target, rest, scope, default_fns, next_g, next_prog, next_io, next_fail)
+      check_decls(target, dependency, rest, scope, default_fns, next_g, next_prog, next_io, next_fail)
     }
   }
 }
@@ -1615,7 +1564,7 @@ fn a_pattern_can_take_the_place_of_self() {
 
 ## Where the command line puts the remarks, or the message that refuses it.
 fn remarks_of(args: List[String]) -> String {
-  none = Cli(False, False, None, None, None, None, [], None, None, None)
+  none = Cli(False, False, False, None, None, None, None, [], None, None, None)
   cli = parse_cli(args, none) escape {
     Failure(message:) -> Cli(opt_remarks: Some(message), ..none)
   }
