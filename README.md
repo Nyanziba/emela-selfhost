@@ -188,8 +188,9 @@ module tree loader), and `Target`.
 | --- | --- |
 | AArch64 | `Codegen`, `ArmPlan` (what a function needs), `ArmState` (where its values are), `ArmBody`, `ArmOps`, `ArmPrims`, `Aarch`, `Runtime`, `AsmText`, `Assembler` |
 | x86-64 | `X64Codegen`, `X64Low` (what a function needs), `X64Places` (where its values are), `X64Values`, `Amd64`, `X64Runtime`, `X64Assembler` |
-| WebAssembly | `WasmCodegen`, `WasmKinds` (how a value is held), `WasmFacts` (what can collect or fail), `WasmFrame` (what the collector sees), `WasmModule`, `WasmCode`, `WasmRuntime`, `WasmText` |
-| JavaScript | `JsCodegen`, `JsBody`, `JsMatch`, `JsPrims`, `JsUses` (how locals are used), `JsCalls` (tail calls), `JsMachine` (deep recursion), `JsCode`, `JsOutput`, `JsRuntime` |
+| For more than one target | `ValueKinds` (how a value is held), `CollectFacts` (what can collect or fail), `TailCalls` (tail calls that go in circles) |
+| WebAssembly | `WasmCodegen`, `WasmOps`, `WasmFrame` (what the collector sees), `WasmModule`, `WasmCode`, `WasmRuntime`, `WasmText` |
+| JavaScript | `JsCodegen`, `JsBody`, `JsMatch`, `JsPrims`, `JsUses` (how locals are used), `JsMachine` (deep recursion), `JsCode`, `JsOutput`, `JsRuntime` |
 
 Smaller parts of the front: `Derive` makes the `impl`s of `derive Encode` and the like, `LeftOut` takes
 out of a dependency what cannot be built, `Attempt` makes the body of `Exit.attempt`, and `WideCalls`
