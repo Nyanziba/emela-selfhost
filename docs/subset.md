@@ -36,9 +36,8 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
   run time, and report nested defects with `while evaluating const A: while evaluating const B: ...`.
 - Attributes: `@test` (0-parameter test functions with bodies; failing tests report failure and
   exit 1), `@intrinsic` (for `lib/`), `@doc(...)`, `@deprecated(...)`, `@internal`, field/variant
-  `@key("...")` / `@tag("...")`, and stacked `@external(...)` declarations (including contextual
-  `pure fn` on `@external`, strictly validating `@external(js, "console.log")`,
-  `@external(c, ..., "emela_test_print")`, and `@external(wasm, ...)` print hooks).
+  `@key("...")` / `@tag("...")`, stacked `@external(...)` declarations, `@external type`,
+  `pure fn` on an external declaration and synchronous `@export(js, ...)` functions.
 
 ## Expressions
 
@@ -99,7 +98,7 @@ the data of Unicode 17 (`lib/std/graphemes.emel`, `lib/UNICODE-LICENSE.txt`).
 (and `node:fs` on `--target js`): `read_bytes`, `read_text`, `write_bytes`, `write_executable`,
 `write_text`, `exists`, `is_dir`, `mkdir`, `mkdir_all`, `list_dir`, `remove`, and `is_linux`.
 There is no file with a path that contains a NUL byte, and none can be made.
-On `--target wasm` (WASI preview1), `Std.Fs` operations are stubbed and return `None` / `False`.
+On `--target wasm` (both WASI modes), `Std.Fs` operations are stubbed and return `None` / `False`.
 
 `Std.Process` additionally provides `program_path()` (`argv[0]`, on `--target js` the path of the script
 as Node.js got it), `executable_path() -> Option[String]` and `run_program(command: List[String]) -> Int`.
@@ -147,10 +146,67 @@ and the error comes only where the program reaches one:
 error: Main:3:13: `Dep.now` cannot be used: Dep:6:23: there is no module `Std.Clock`
 ```
 
+## Host boundaries
+
+### JavaScript
+
+`@external(js, "Math.abs")` resolves a global path and preserves the method receiver.
+`@external(js, "./host.mjs", "read")` loads a named export. Relative paths start in the
+declaring file's directory. Single-file builds copy the referenced files. Project builds
+copy sibling assets under `emela_project/` so imports between them survive relocation.
+Dependency directories currently use the resolved module root as their name. Files outside
+the source root may still depend on their original location.
+
+`@export(js, "name")` creates a named export. The form `@export(js, "default", "name")`
+adds a property to the default object. Importing the module leaves `main` idle. The launcher
+calls it when the module is the entry. An export called while Emela is running throws a
+`Defect`. Synchronous callbacks may call back into Emela. A callback failure exposes
+`Symbol.for("emela.fail")` with the shown error followed by any notes, one per line.
+Direct exports must have empty error and effect sets. Host exceptions become defects.
+The executable also handles a later uncaught timer exception. An imported library leaves
+the host's process-wide exception handling alone.
+
+The boundary accepts the numeric primitives, Bool, String, Bytes, unit, host objects,
+functions, and arrays of boundary values other than functions. Convert Option and records
+in Emela, as in `tests/exits/host.emel`. The adapter checks unsigned ranges, normalizes
+unpaired surrogates, reads holes as `undefined`, and recursively copies arrays. Bytes use
+only the visible range of the Uint8Array. The internal byte string stores one code unit
+per unsigned byte, so indexing, searching and ordering operate directly on UTF-8 bytes.
+A typed buffer is used for repeated byte fills and at the host boundary. Internal array
+updates use the shared mark, including the mark set on host inputs and outputs.
+
+### WebAssembly
+
+Default preview1 modules can import synchronous functions with
+`@external(wasm, "module", "member")`. A single name chooses `env`. The embedder supplies
+these imports. Int, UInt, UInt8 and Bool use i32, the 64-bit integers use i64, and Float
+uses f64. Unit occupies no slot. String and Bytes arguments are borrowed (address, length)
+pairs in the exported memory for the duration of the call. The host must leave them
+unchanged. Object results, arrays and callbacks are unsupported. The legacy print hooks
+remain built in.
+
+`--wasi 0.3` selects the CLI component. It imports stdout, stderr, exit and, when needed,
+environment for arguments. Each output has one stream, closed before the component
+returns. It ignores later writes to a stream the host has closed. A missing main is a
+successful no-op. A reachable user Wasm import or a user Wasm export is a build error.
+HTTP service components, sockets, random, clocks and asynchronous Emela tasks are outside
+this subset. The assembler input is `runtime/wasi_cli.wat.in`. Regenerate the checked-in
+adapter with `bin/wasi-template --library PATH_TO_LIBWASMTIME` and check with `--check`
+using libwasmtime 52. Ordinary builds use the embedded adapter.
+
+### Exit status
+
+On direct native targets and Node.js, a broken stdout pipe exits silently with status
+141. A failed stderr write leaves the original exit status intact. A preview1 module
+requests `proc_exit(141)` for a broken pipe. Node's WASI implementation accepts it.
+Wasmtime 52 reports a closed preview1 pipe as IO and rejects exit codes above 125.
+The WASI 0.3 stream rule above is different. Native C support remains limited to the
+print hook, which checks String for U+0000 before writing.
+
 ## Left out
 
 In the program itself: `effect`, `handler`, `layer`, other names in `uses`, `suspend` and fibers,
-general FFI `@external` beyond the test print hook, and `derive` rules inside `trait` bodies. Also
+general C linking, `@entry` adapters, and `derive` rules inside `trait` bodies. Also
 `x?`, `x!`, `ensure`, Float patterns, and `Record(field: v, ..base)` that changes a type parameter.
 
 ## Differences

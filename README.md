@@ -9,8 +9,8 @@ by itself, and C for a C compiler:
 | `macos-arm64` (default on macOS) | `main` | Mach-O (AArch64) with an ad-hoc signature |
 | `linux-arm64` (default on Linux ARM64) | `main` | static ELF64 (AArch64), for kernels with pages of 4, 16 or 64 KiB |
 | `linux-x86_64` (default on Linux x86_64) | `main` | static ELF64 (x86_64) |
-| `js` | `main.mjs` | self-contained Node.js ESM (`#!/usr/bin/env node`) |
-| `wasm` | `main.wasm` | standalone WASI preview1 WebAssembly binary (runnable with `wasmtime`) |
+| `js` | `main.mjs` | Node.js ESM, with module files copied for relative host imports |
+| `wasm` | `main.wasm` | WASI preview1 core module, or a WASI 0.3 CLI component with `--wasi 0.3` |
 | `machine` | `main` | the executable file for this computer, and its assembly, `main.s` |
 | `native` | `main` | one C11 file, `main.c`, and the program that the C compiler of the system makes of it, as with the official compiler |
 
@@ -77,6 +77,8 @@ emelac build tests/programs/hello.emel --target linux-x86_64 -o hello.s        #
 emelac build tests/programs/hello.emel --target native -o hello && ./hello     # leaves hello.c too
 EMELA_CC=clang EMELA_CC_ARGS=-O3 emelac build . --target native -o build/emelac-c
 emelac build . --target native -o build/emelac.c                               # needs no C compiler
+emelac build tests/programs/hello.emel --target wasm --wasi 0.3 -o cli.wasm
+wasmtime run -S p3=y cli.wasm one two
 emelac test . -o build/selftest && ./build/selftest
 ```
 
@@ -85,6 +87,8 @@ Options:
   `Pome.toml` path, or a single `.emel` file).
 - `--target NAME`: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `machine`, `native`, `js`, or `wasm`
   (overrides `[build].target` in `Pome.toml` and defaults to the host OS and architecture).
+- `--wasi 0.3` with `--target wasm` emits a `wasi:cli/run@0.3.0` component. The default
+  remains a preview1 core module. See [the target limits](docs/subset.md#host-boundaries).
 - `-o FILE` / `--out-dir DIR`: output path (default for projects:
   `<project>/target/emela/<target>/<main|main.mjs|main.wasm>`; for single files:
   `main`, `main.mjs`, or `main.wasm`). With `--target native` the C file is `FILE.c`, and `-o NAME.c`
@@ -168,8 +172,10 @@ function. Array ownership is computed on the resulting program.
 
 `IrShare` tracks which arrays may still be read by another owner. An update can reuse the storage of
 a uniquely owned array. A shared array is copied. The shared mark sticks, so a later update can still
-copy after the other owner has gone away. This analysis also runs on `dev`. The specification lets JS
-copy on every update. The generated JS writes in place like the other targets.
+copy after the other owner has gone away. This analysis also runs on `dev`. JS recursively
+copies arrays on both sides of a host call and marks the Emela arrays shared. A host can never
+observe a later in-place update to the internal backing store. This also holds for nested arrays
+and arrays passed through callbacks. See [host boundaries](docs/subset.md#host-boundaries).
 
 On AArch64 and x86-64 a growing object has a capacity word before its header. The collector
 copies only the logical contents and clears the capacity flag. The next append can allocate
@@ -213,6 +219,7 @@ bin/c-conformance build/stage2           # the programs of tests/programs by way
 bin/c-runtime-test build/stage2          # the C code that every such program has
 bin/machine-conformance build/stage2     # the programs of tests/programs made again from their assembly
 bin/install-check build/stage2           # install.sh, emelac update, and the library that an installed compiler finds
+tests/exits/check ./build/stage2         # Python 3, Node.js and Wasmtime with WASI 0.3
 bin/check-growth build/stage2            # retired instructions on macOS or Linux with perf
 bin/check-growth build/stage2 --page-faults  # Linux without perf access
 ```

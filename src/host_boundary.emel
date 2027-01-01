@@ -1,0 +1,249 @@
+# A target is chosen after parsing all annotations. Missing implementations are
+# diagnosed only for functions reachable before optimizations, including fn values.
+import Core.{Again, Any, Branch, CallFn, Case, Compare, Con, Core, CoreFn, FnValue, Fun, Join, Local, Make, Num, Prim, Program, Raise, Repeat, Rescue, ShowOf, Str, Tagged, Ty}
+import TailCalls
+import Lexer.{CompileError}
+import Scope.{FnInfo, Globals, INT, TEXT, UNIT}
+import Syntax.{ErrorKind, ExternalAttr, Function, FunctionDecl, Module}
+import Table
+import Target.{Js, Target, Wasm}
+import WasmHost
+
+pub error LinkError(message: String)
+pub type Import(info: FnInfo, file: Option[String], member: String)
+pub type Export(info: FnInfo, member: String, on_default: Bool)
+pub type Bindings(imports: List[Import], exports: List[Export], main: Bool, shows_errors: Bool)
+
+fn language(target: Target) -> String {
+  target match {
+    Js -> "js"
+    Wasm -> "wasm"
+    _ -> "c"
+  }
+}
+
+fn validate(f: Function) -> () fails CompileError {
+  if f.is_test { fail CompileError(f.at, "`@test` cannot be used on an `@external` function") }
+  if Option.is_none(f.returns) {
+    fail CompileError(f.at, "`@external` function `#{f.name}` must declare a return type")
+  }
+  if !List.is_empty(f.fails) {
+    fail CompileError(f.at, "an external function cannot declare `fails`")
+  }
+  loop go(rest: f.externals, seen: []) {
+    rest match {
+      [] -> ()
+      [e, ..more] -> {
+        if e.target != "js" && e.target != "c" && e.target != "wasm" {
+          fail CompileError(f.at, "E1303: unknown `@external` target language `#{e.target}`")
+        }
+        if List.is_empty(e.args) || List.length(e.args) > 2 {
+          fail CompileError(f.at, "E1301: invalid `@external` arguments for `#{f.name}`")
+        }
+        if List.any(seen, |x| x == e.target) {
+          fail CompileError(f.at, "E1302: duplicate `@external` attribute for target `#{e.target}`")
+        }
+        go(more, [e.target, ..seen])
+      }
+    }
+  }
+}
+
+fn selected(info: FnInfo, target: Target) -> Option[Import] {
+  List.find(info.externals, |a| a.target == language(target)) |> Option.map(|a| {
+    a.args match {
+      [file, member] -> Import(info, Some(file), member)
+      [member]       -> Import(info, None, member)
+      _              -> panic("invalid external annotation")
+    }
+  })
+}
+
+fn prints(i: Import) -> Bool {
+  (i.member == "emela_test_print" || i.file == Some("env") && i.member == "print")
+    && List.map(i.info.params, |(_, t)| t) == [TEXT] && i.info.returns == UNIT
+}
+
+# Only the C ABI treats zero as a terminator. Keep the check in front of
+# the host effect, with the already evaluated String in a local.
+fn c_string(arg: Core, body: Core) -> Core {
+  at = Local(1)
+  done = Compare(">=", INT, at, Prim("String.byte_size", [arg]))
+  nul = Compare("==", INT, Prim("Std.Bytes.byte_at", [arg, at]), Num(0))
+  bad = CallFn("Prelude.panic", [], [Str("a string passed to C contains U+0000")], False)
+  next = Again(0, [Prim("+", [at, Num(1)])])
+  Repeat(0, [(1, Num(0))], Branch(done, body, Branch(nul, bad, next)))
+}
+
+pub fn checked(target: Target, info: FnInfo, f: Function, dependency: Bool) -> CoreFn fails CompileError {
+  () = validate(f)
+  params = List.range(0, List.length(info.params))
+  args = List.map(params, Local)
+  body = selected(info, target) match {
+    None where dependency -> fail CompileError(f.at, "unsupported `@external` declaration")
+    None -> CallFn("Prelude.panic", [], [Str("external function `#{f.name}` is not available on this target")], False)
+    Some(_) where target == Js -> Prim("$host.js", [Str(info.name), ..args])
+    Some(i) where prints(i) -> {
+      write = Prim("Std.Process.write", [Num(1), Join([Local(0), Str("\n")])])
+      if target == Wasm { write } else { c_string(Local(0), write) }
+    }
+    Some(_) where target == Wasm -> Prim(WasmHost.name(info), args)
+    Some(_) -> fail CompileError(f.at, "unsupported `@external` declaration")
+  }
+  CoreFn(info.name, [], params, body, False, Table.empty())
+}
+
+fn boundary(g: Globals, ty: Ty, callback: Bool) -> Bool {
+  ty match {
+    Con("Std.Array.Array", [elem]) -> boundary(g, elem, False)
+    Fun(params, result, _, _) -> callback && List.all(params, |t| boundary(g, t, True))
+      && boundary(g, result, True)
+    Con(name, []) -> {
+      (List.any([INT, Scope.INT64, Scope.UINT8, Scope.UINT, Scope.UINT64, Scope.FLOAT,
+        Scope.BOOL, TEXT, Con("Std.Bytes.Bytes", []), UNIT], |t| ty == t)
+      || (Table.get(g.types, name) match {
+        Some(d) -> d.is_opaque && List.is_empty(d.constructors) && !Scope.is_library(name)
+        None -> False
+      }))
+    }
+    _ -> False
+  }
+}
+
+fn signature(g: Globals, info: FnInfo) -> Bool {
+  List.is_empty(info.type_params) && List.all(info.params, |(_, ty)| boundary(g, ty, True))
+    && boundary(g, info.returns, True)
+}
+
+fn exported(g: Globals, modules: List[Module], target: Target, main: Bool) -> List[Export] fails LinkError {
+  attrs = List.flat_map(modules, |m| List.flat_map(m.decls, |d| d match {
+    FunctionDecl(f) -> List.map(f.exports, |e| ("#{m.name}.#{f.name}", e))
+    _ -> []
+  }))
+  loop go(rest: attrs, seen: [], acc: []) {
+    rest match {
+      [] -> List.reverse(acc)
+      [(name, ExternalAttr(lang, args)), ..more] -> {
+        if lang != "js" && lang != "c" && lang != "wasm" {
+          fail LinkError("E1303: unknown `@export` target language `#{lang}`")
+        }
+        if lang != language(target) {
+          go(more, seen, acc)
+        } else {
+          info = Table.get(g.functions, name) match {
+            Some(f) -> f
+            None -> fail LinkError("missing export `#{name}`")
+          }
+          if info.module != "Main" { fail LinkError("E5102: `@export` must be in the entry module") }
+          if target == Wasm {
+            fail LinkError("exported function `#{Scope.last_segment(name)}` has a `wasm` export, which the WASI 0.3 component target does not support yet")
+          }
+          if target != Js { fail LinkError("this native target does not support exports") }
+          if !signature(g, info) { fail LinkError("E5101: `#{name}` has a non-boundary type") }
+          if !List.is_empty(info.fails) || !List.is_empty(info.effects) {
+            fail LinkError("E4301: `#{name}` cannot expose errors or effects")
+          }
+          (member, on_default) = args match {
+            [value] where value != "default" -> (value, False)
+            ["default", value] -> (value, True)
+            _ -> fail LinkError("E1301: invalid JS export of `#{name}`")
+          }
+          if (!on_default && main && member == "main") || List.any(seen, |x| x == args) {
+            fail LinkError("E5103: duplicate export `#{member}`")
+          }
+          go(more, [args, ..seen], [Export(info, member, on_default), ..acc])
+        }
+      }
+    }
+  }
+}
+
+pub const DISPLAY = "$host.show_error"
+
+# A JS callback may fail. Preserve the error's own Show implementation when
+# the host asks for the display, just as the test runner and main do.
+pub fn with_display(g: Globals, p: Program) -> Program {
+  callback = List.any(Table.values(g.functions), |f| {
+    !List.is_empty(f.externals) && List.any(f.params, |(_, ty)| ty match {
+      Fun(..) -> True
+      _ -> False
+    })
+  })
+  if !callback { p } else {
+    errors = List.filter(Table.values(g.types), |t| t.kind == ErrorKind)
+    cases = List.filter_map(errors, |info| info.constructors match {
+      [ctor] -> {
+        has_show = (List.any(info.derives, |d| d == "Show")
+          || Table.contains(g.impls, Scope.impl_key(info.name, "Show.Show")))
+        shown = if has_show {
+          ShowOf(0, Con(info.name, []), Local(1))
+        } else { Str(Scope.last_segment(info.name)) }
+        Some(Case(Tagged(ctor.shape, List.map(ctor.fields, |_| Any)), None, shown))
+      }
+      _ -> None
+    })
+    # Error records each have one constructor. Rescue, unlike Select, tests
+    # their global error tags even for single-constructor records.
+    body = Rescue(Raise(Local(0)), 1, cases)
+    display = CoreFn(DISPLAY, [], [0], body, False, Table.empty())
+    Program(Table.insert(p.functions, DISPLAY, display), p.consts)
+  }
+}
+
+pub fn roots(b: Bindings, entry: String) -> List[String] {
+  names = List.map(b.exports, |e| e.info.name)
+  names = if b.shows_errors { [DISPLAY, ..names] } else { names }
+  if b.main { [entry, ..names] } else { names }
+}
+
+pub fn link(target: Target, g: Globals, modules: List[Module], p: Program, entry: String, component: Bool) -> Bindings fails LinkError {
+  main = Table.contains(p.functions, entry)
+  exports = if entry == "Main.main" { exported(g, modules, target, main) } else { [] }
+  empty = Bindings([], exports, main, Table.contains(p.functions, DISPLAY))
+  if !List.any(Table.values(g.functions), |f| !List.is_empty(f.externals)) {
+    empty
+  } else {
+    used = TailCalls.of(p, roots(empty, entry))
+    imports = List.filter_map(used.functions, |f| {
+      Table.get(g.functions, f.name) match {
+        Some(info) where !List.is_empty(info.externals) -> {
+          i = selected(info, target) match {
+            Some(i) -> i
+            None -> fail LinkError("E5001: external function `#{Scope.last_segment(info.name)}` is not available on this target")
+          }
+          if component {
+            fail LinkError("external function `#{Scope.last_segment(info.name)}` has a `wasm` import, which the WASI 0.3 component target does not support yet")
+          }
+          if target == Wasm && !prints(i) && !WasmHost.supported(info) {
+            fail LinkError("unsupported preview1 host signature of `#{info.name}`")
+          }
+          if !signature(g, info) { fail LinkError("E5101: `#{info.name}` has a non-boundary type") }
+          if target == Wasm && prints(i) { None } else { Some(i) }
+        }
+        _ -> None
+      }
+    })
+    Bindings(imports:, ..empty)
+  }
+}
+
+# Keep all entry points visible to both the inliner and the ownership pass.
+# No call to this root is emitted. The backend starts from the actual names.
+pub fn rooted(p: Program, b: Bindings, entry: String) -> (Program, String) {
+  if List.is_empty(b.exports) && !b.shows_errors { (p, entry) } else {
+    values = List.map(roots(b, entry), |n| FnValue(n, []))
+    body = Make(Scope.tuple_shape(List.length(values)), values)
+    f = CoreFn("$host.roots", [], [], body, False, Table.empty())
+    (Program(Table.insert(p.functions, f.name, f), p.consts), f.name)
+  }
+}
+
+@test
+fn arrays_cross_without_callbacks() {
+  bytes = Con("Std.Bytes.Bytes", [])
+  g = Scope.no_globals()
+  assert boundary(g, Con("Std.Array.Array", [Con("Std.Array.Array", [bytes])]), True)
+  assert !boundary(g, Con("Std.Array.Array", [Fun([INT], INT, 0, 0)]), True)
+  assert !boundary(g, Con("List.List", [TEXT]), True)
+  assert !boundary(g, Con("Option.Option", [INT]), True)
+}

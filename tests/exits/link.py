@@ -1,0 +1,52 @@
+"""Diagnose invalid host declarations and run a relocated project."""
+from pathlib import Path
+import subprocess as sp
+import sys
+import tempfile
+
+def compile_js(src, out):
+    return sp.run([sys.argv[1], 'build', src, '--lib', 'lib', '--target', 'js',
+                   '-o', out], capture_output=True, timeout=30)
+
+with tempfile.TemporaryDirectory(dir='build/exits') as tmp:
+    root = Path(tmp)
+    src = root / 'main.emel'
+    out = root / 'main.mjs'
+    for code, text in [
+        ('E5001', '@external(c, "f")\nfn f() -> Int uses {}\nfn main() { f() }'),
+        ('E5103', '@export(js, "main")\nfn f() { 1 }\nfn main() { 1 }'),
+        ('E5103', '@export(js, "f")\n@export(js, "f")\nfn f() { 1 }'),
+        ('E5101', '@export(js, "f")\nfn f(x: Option[Int]) -> Option[Int] { x }'),
+        ('E5101', 'type Rec(i: Int)\n@export(js, "f")\nfn f(x: Rec) -> Int { x.i }'),
+        ('E1301', '@export(js, "default")\nfn f() -> Int { 1 }'),
+        ('E1301', '@export(js, "x", "f")\nfn f() -> Int { 1 }'),
+        ('E4301', 'error Missing(i: Int)\n@export(js, "f")\nfn f() -> Int fails Missing { fail Missing(1) }'),
+    ]:
+        src.write_text(text + '\n')
+        p = compile_js(src, out)
+        assert p.returncode and code.encode() in p.stderr, (text, p)
+    project = root / 'project'
+    folder = project / 'src'
+    folder.mkdir(parents=True)
+    (project / 'Pome.toml').write_text('[pome]\nname = "example.org/test"\nversion = "1.0.0"\n')
+    (folder / 'main.emel').write_text('''@external(js, "./some#file.mjs", "lookup")
+pure fn lookup() -> Int
+@export(js, "example")
+pub fn example() -> Int { lookup() }
+''')
+    (folder / 'some#file.mjs').write_text("export {lookup} from './sibling.mjs';\n")
+    (folder / 'sibling.mjs').write_text("export const lookup = () => 73;\n")
+    target = root / 'output'
+    p = compile_js(project, target / 'main.mjs')
+    assert p.returncode == 0, p
+    relocated = root / 'moved'
+    target.rename(relocated)
+    project.rename(root / 'old')
+    assert not list(relocated.rglob('*.emel'))
+    sp.run(['node', '--input-type=module', '-e', '''
+import assert from "node:assert/strict";
+import * as m from "./main.mjs";
+assert.deepEqual(Object.keys(m),["example"]);
+assert.equal(m.example(),73);
+'''], cwd=relocated, check=True)
+print('ok host linking')
