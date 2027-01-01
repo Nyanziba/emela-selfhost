@@ -1,5 +1,5 @@
 /* Simulate what a system can refuse: a large address space, more memory, a write of all bytes, and to
-   open or to close a file at the first attempt. */
+   open or to close a file at the first attempt. And simulate machines with more memory and with less. */
 #define EM_CONSTS 0
 #define EM_ARGS 1
 #define _GNU_SOURCE 1
@@ -30,7 +30,10 @@ static ssize_t partial(int fd, const void *data, size_t n) {
   return 2;
 }
 
+/* The most bytes that were asked for. The system has no more than 64 MiB in one piece. */
+static size_t most;
 static void *limited(void *p, size_t n, int prot, int flags, int fd, off_t off) {
+  if (n > most) most = n;
   if (n > (64u << 20)) { errno = ENOMEM; return MAP_FAILED; }
   return mmap(p, n, prot, flags, fd, off);
 }
@@ -42,6 +45,11 @@ static int refusing(void *p, size_t n, int prot) {
   left -= n;
   return mprotect(p, n, prot);
 }
+
+/* How many pages of memory the machine has, or -1 if the system does not tell. At first it has 13 more than
+   48 GiB, or than a multiple of that if the pages are larger than 4 KiB. */
+static long pages = (3L << 22) + 13;
+static long tell(int name) { return name == _SC_PHYS_PAGES ? pages : sysconf(name); }
 
 static int is_interrupted;
 static int interrupt(void) {
@@ -63,6 +71,7 @@ static int closing(int fd) {
 #define write partial
 #define mmap limited
 #define mprotect refusing
+#define sysconf tell
 #define close closing
 #define open(...) (interrupt() ? -1 : open(__VA_ARGS__))
 #define opendir(path) (interrupt() ? NULL : opendir(path))
@@ -70,6 +79,7 @@ static int closing(int fd) {
 #undef write
 #undef mmap
 #undef mprotect
+#undef sysconf
 #undef close
 #undef open
 #undef opendir
@@ -153,6 +163,22 @@ static void start(Word *sp) {
   assert(capacity <= (64u << 20) / 8);
   sp[0] = em_array_zero(sp, capacity - 1025);
   churn(sp + 1, 6000, 3, 3);
+}
+
+/* The heap asks for twice the memory of the machine, and at least for 64 GiB. It is 1 TiB if nobody tells. */
+static void heap_bytes(void) {
+#ifndef EM_HEAP_LIMIT
+  static const size_t gib[][2] = {{0, 1024}, {1, 64}, {32, 64}, {33, 66}, {96, 192}, {6144, 12288}};
+  const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  /* All of that was refused, and then it got the largest power of two that the system has. */
+  assert(most == 2 * page * (size_t)pages && em_capacity == (64u << 20) / 8);
+  for (size_t i = 0; i < sizeof gib / sizeof *gib; ++i) {
+    pages = (long)((gib[i][0] << 30) / page);
+    assert(em_heap_bytes() == gib[i][1] << 30);
+  }
+  pages = -1;
+  assert(em_heap_bytes() == (size_t)1 << 40);
+#endif
 }
 
 static void system_memory(Word *sp) {
@@ -483,6 +509,7 @@ static void files(Word *sp) {
 
 static int em_main(Word *sp) {
   alarm(60);
+  heap_bytes();
   start(sp);
   system_memory(sp);
   fragments(sp);
