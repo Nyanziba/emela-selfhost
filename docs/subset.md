@@ -157,7 +157,8 @@ copy sibling assets so imports between them survive relocation.
 For an output `DIR/NAME`, the compiler manages copies in `DIR/NAME.modules/` under
 `emela_project/`, `emela_core/`, `emela_pomes/` and `emela_tests/`. It leaves identical copies untouched and updates
 changed regular files. It refuses to write through links or replace directories or input
-files. Keep hand-written files out of these copy directories.
+files. Keep hand-written files out of these copy directories. A project build rejects
+outputs or remarks inside a source tree it copies and refuses overlapping copy directories.
 Dependency directories currently use the resolved module root as their name. Files outside
 the source root may still depend on their original location.
 

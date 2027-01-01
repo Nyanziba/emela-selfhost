@@ -7,7 +7,7 @@ import tempfile
 
 with tempfile.TemporaryDirectory(dir='build/exits') as tmp:
     root = Path(tmp)
-    project = root / 'project'
+    project = root / 'emela_project'
     src = project / 'src'
     src.mkdir(parents=True)
     (project / 'Pome.toml').write_text('[pome]\nname = "example.org/test"\nversion = "1.0.0"\n')
@@ -19,12 +19,16 @@ with tempfile.TemporaryDirectory(dir='build/exits') as tmp:
     sibling.write_text('export const answer = () => 73;\n')
     remarks.write_bytes(b'')
 
-    def reject(source, out, *args):
-        before = {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
-        p = sp.run([sys.argv[1], 'build', source, '--lib', 'lib', '--target', 'js',
-                    '-o', out, *args], capture_output=True, timeout=30)
-        assert p.returncode == 1 and b'JS input' in p.stderr, p
-        assert before == {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    def snapshot(folder):
+        return {p: p.read_bytes() if p.is_file() else None for p in folder.rglob('*')}
+
+    def reject(source, out, *args, command='build'):
+        before = snapshot(root)
+        options = ['-o', out] if out else []
+        p = sp.run([sys.argv[1], command, source, '--lib', 'lib', '--target', 'js',
+                    *options, *args], capture_output=True, timeout=5)
+        assert p.returncode == 1 and (b'JS input' in p.stderr or b'whose JS modules' in p.stderr), p
+        assert before == snapshot(root)
 
     def use(path):
         main.write_text(f'''@external(js, "{path}", "answer")
@@ -44,13 +48,14 @@ pub fn main() {{ assert fetch() == 73 }}
     hard = root / 'hard.mjs'
     os.link(sibling, hard)
     reject(project, hard)
-    # An identical copy can itself be a name for the original. Nothing is written to it.
+    # Even an identical copy cannot share its inode with the original.
     copies = root / 'linked.mjs.modules' / 'emela_project'
     copies.mkdir(parents=True)
     os.link(host, copies / host.name)
     before = {p: p.read_bytes() for p in src.iterdir()}
-    sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', '-o', root / 'linked.mjs'],
-           check=True, timeout=30)
+    p = sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', '-o', root / 'linked.mjs'],
+               capture_output=True, timeout=5)
+    assert p.returncode == 1 and b'unsafe JS module path' in p.stderr, p
     assert before == {p: p.read_bytes() for p in src.iterdir()}
     assert os.path.samefile(host, copies / host.name)
     # Without a place for the output there are no copies either.
@@ -73,19 +78,52 @@ pub fn main() {{ assert fetch() == 73 }}
     host.write_text('#!/usr/bin/env node\n/* Made by emelac. */\nexport const answer = () => 73;\n')
     reject(project, host)
     reject(project, copies / host.name)
-    for out, args in [
-        (src / 'out' / 'main.mjs', ['--out-dir', src / 'out']),
-        (src / 'app.mjs', ['-o', src / 'app.mjs']),
-        (project / 'dst' / 'main.mjs', ['-o', project / 'dst' / 'main.mjs', '--opt-remarks', src / 'r.jsonl']),
-    ]:
-        for attempt in range(3):
-            sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', *args],
-                   check=True, timeout=30)
-            sp.run(['node', out], check=True, timeout=5)
-            assert out.read_text().splitlines()[1] == '/* Made by emelac. */'
-            files = set(out.parent.rglob('*'))
-            if attempt == 0:
-                first = files
-            else:
-                assert files == first, files - first
+    sibling.write_bytes(host.read_bytes())
+    host.write_text("export {answer} from './sibling.mjs';")
+    reject(project, sibling)
+    reject(project, None, '--out-dir', src)
+    reject(project, None, '--out-dir', src / 'out')
+    reject(project, src / 'app.mjs')
+    reject(project, root / 'dst' / 'out.mjs', '--opt-remarks', src / 'r.jsonl')
+    reject(project, project / 'missing' / '..' / 'src' / 'out.mjs')
+    (src / 'out').mkdir()
+    link = root / 'link'
+    link.symlink_to((src / 'out').resolve())
+    reject(project, link / 'new' / 'app.mjs')
+    reject(project, link / '..' / 'app.mjs')
+    (root / 'outside').mkdir()
+    (src / 'external').symlink_to((root / 'outside').resolve())
+    reject(project, root / 'outside' / 'app.mjs')
+    (src / 'external').unlink()
+    (root / 'overlap.mjs.modules').symlink_to(project.resolve())
+    reject(project, root / 'overlap.mjs')
+    # The project itself can be under the reserved directory, even without a link.
+    reserved = root / 'under.mjs.modules'
+    reserved.mkdir()
+    moved = project.rename(reserved / 'project')
+    reject(moved, root / 'under.mjs')
+    moved.rename(project)
+
+    for path in [src / 'emela_project' / 'host.mjs', src / 'emela_core' / 'x.mjs']:
+        path.parent.mkdir()
+        path.write_text('export const value = 36;')
+    host.write_text("""import {value as a} from './emela_project/host.mjs';
+import {value as b} from './emela_core/x.mjs';
+export const answer = () => a + b + 1;
+""")
+    (project / 'main.mjs').write_text('// hand-written')
+    before = snapshot(project)
+    sp.run([Path(sys.argv[1]).resolve(), 'build', '.', '--lib', Path('lib').resolve(),
+            '--target', 'js', '--out-dir', '..'], cwd=project, check=True, timeout=5)
+    assert before == snapshot(project)
+    sp.run(['node', root / 'main.mjs'], check=True, timeout=5)
+
+    # No tree is copied for a single file or a project without relative imports.
+    host.write_text('export const answer = () => 73;')
+    for source in [main, project]:
+        if source == project:
+            use(host.resolve().as_uri())
+        sp.run([sys.argv[1], 'build', source, '--lib', 'lib', '--target', 'js',
+                '-o', src / 'app.mjs'], check=True, timeout=5)
+        sp.run(['node', src / 'app.mjs'], check=True, timeout=5)
 print('ok JS input protection')
