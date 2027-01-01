@@ -126,4 +126,17 @@ export const answer = () => a + b + 1;
         sp.run([sys.argv[1], 'build', source, '--lib', 'lib', '--target', 'js',
                 '-o', src / 'app.mjs'], check=True, timeout=5)
         sp.run(['node', src / 'app.mjs'], check=True, timeout=5)
+    notes = root / 'notes.jsonl'
+    os.link(host, notes)
+    for specifier in ['./main.mjs', str(host.resolve()), host.resolve().as_uri() + '?v=1']:
+        main.write_text(f'''@external(js, "{specifier}", "answer")
+pure fn unused() -> Int
+pub fn main() {{ () }}
+@test
+fn check() {{ assert True }}
+''')
+        for command in ['build', 'test']:
+            reject(project, host, command=command)
+            reject(main, host, command=command)
+            reject(project, root / 'output.mjs', '--opt-remarks', notes, command=command)
 print('ok JS input protection')
