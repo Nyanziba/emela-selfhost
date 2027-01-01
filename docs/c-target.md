@@ -196,7 +196,8 @@ too: a routine that makes more than one object, as `em_read_chunks` does, has th
 far in `sp[..]` when it collects.
 
 With `-DEM_GC_STRESS` there is a collection at every place where there can be one, and free memory is
-filled with a pattern. That is for tests. `-DEM_GC_STRESS=7` only collects at every seventh of them.
+filled with a pattern. That is for tests. Large programs would take too long: `-DEM_GC_STRESS=99` only
+collects at each of the first 99 of these places, and then at every 99th.
 
 ## Consts
 
