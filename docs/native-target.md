@@ -23,9 +23,9 @@ emelac build app.emel --target native -o app.c      # app.c only, for a C compil
 - If there is no C compiler, or it makes no program, the C file stays, and `emelac` says where it is and
   ends with exit code 1.
 - `-o NAME` also writes `NAME.c`, and `-o NAME.c` writes only that. If there is a file with this name that
-  `emelac` has not made, it stays, and that is an error. Those that it has made begin with a line that says
-  so. An empty file counts as one of them, and so does one of the official compiler, whose C file has the
-  same place in a project.
+  `emelac` has not made, or a link, it stays, and that is an error. The files that it has made begin with a
+  line that says so. An empty file counts as one of them, and so does one of the official compiler, whose C
+  file has the same place in a project.
 - Two builds at the same time need two names, because each of them writes its C file.
 
 The file needs a 64-bit system with POSIX (macOS or Linux) and GCC or Clang. It includes only headers

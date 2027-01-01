@@ -71,8 +71,9 @@ Options:
   `<project>/target/emela/<target>/<main|main.mjs|main.wasm>`; for single files:
   `main`, `main.mjs`, or `main.wasm`). With `--target native` the C file is `FILE.c`, and `-o NAME.c`
   makes only that. With `--target machine` the assembly is `FILE.s`, and `-o NAME.s` makes only that, also
-  for a system by its name. A name that ends in `.emel`, or that is `Pome.toml`, is refused, so that no
-  source is lost.
+  for a system by its name. No other target takes a name that ends in `.c` or `.s`, and none takes one that
+  ends in `.emel`, or that is `Pome.toml`, so that no source is lost. A file for Wasm is written
+  only over another one or an empty one.
 - `EMELA_CC` and `EMELA_CC_ARGS` in the environment choose the C compiler for `--target native` and give it
   more options, as for the official compiler. Without them it is the first of `cc`, `clang` and `gcc`.
 - `--lib DIR`: explicit standard library directory (otherwise auto-discovered from `<project>/lib`,
@@ -85,7 +86,8 @@ Options:
   the same calling conventions and representation of values.
 - `--opt-remarks FILE.jsonl` records optimization decisions and suggestions, one JSON object per
   line. When a callback loop would exceed its budget, `evidence` gives the requested growth and
-  the limit. The name has to end in `.jsonl` and cannot be that of the output.
+  the limit. The name has to end in `.jsonl`. What is there already has to be a file of remarks, not a
+  link. They are written last, when the output is there.
 
 ## Dependencies
 

@@ -11,8 +11,8 @@ emelac build app.emel --target linux-x86_64 -o app.s    # app.s only, for anothe
 ```
 
 The program is the same file as for this system by its name, such as `--target macos-arm64`. If there is a
-`NAME.s` that `emelac` has not made, it stays, and that is an error. Those that it has made begin with a line
-that says so, and an empty file counts as one of them.
+`NAME.s` that `emelac` has not made, or a link with this name, it stays, and that is an error. The files that
+it has made begin with a line that says so, and an empty one counts as one of them.
 
 ## The program from its assembly
 
