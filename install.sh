@@ -82,12 +82,10 @@ sha256_file() {
 }
 
 download() {
-  code=0
-  curl -fsSL "${BASE_URL}/$1" -o "${TMP_DIR}/$1" || code=$?
-  if [ "$code" != 0 ]; then
+  # The exit code of curl does not tell a missing file from a bad network: both can be 56.
+  if ! answer=$(curl -fsSL "${BASE_URL}/$1" -o "${TMP_DIR}/$1" -w '%{http_code}'); then
     echo "error: could not download ${BASE_URL}/$1" >&2
-    # The server answers, and does not have the file.
-    if [ "$code" = 22 ]; then hint; fi
+    if [ "$answer" = 404 ]; then hint; fi
     exit 1
   fi
 }
