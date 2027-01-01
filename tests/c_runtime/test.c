@@ -459,11 +459,11 @@ static void short_holes(Word *sp) {
   assert(em_new(30) == em_heap + top);
   em_collect(sp + 1);
   assert(em_top == top);
-  em_capacity = top;
+  em_capacity = em_limit = top;
   assert(em_new(30) == fits);
   size_t length = 31;
   assert(!em_reserve_run(31, &length));
-  em_capacity = capacity;
+  em_capacity = em_limit = capacity;
   em_collect(sp);
   assert(!em_top);
 }

@@ -77,13 +77,19 @@ static int closing(int fd) {
 /* Makes an object that nobody keeps. */
 static void waste(size_t words) { em_new(words)[0] = EM_HEAD(-1, (words - 1) * 8); }
 
-/* Adds an object of 3 words to a list. */
+/* Adds an object of 3 words to a list. It has the number of those that were there. */
 static void keep(Word *sp) {
   Word *p = em_new(3);
   p[0] = EM_HEAD(1, 2);
-  p[1] = EM_SMALL(0);
+  p[1] = em_small(sp[0] == EM_SMALL(0) ? 0 : (uint32_t)em_field(sp[0], 0) + 1);
   p[2] = sp[0];
   sp[0] = (Word)p;
+}
+
+static void check(Word list) {
+  uint32_t n = (uint32_t)em_field(list, 0) + 1;
+  EM_FOR_LIST(c, list) assert(n && em_field(c, 0) == em_small(--n));
+  assert(!n);
 }
 
 /* Wastes so many words and polls after each step. The result is how many it was for a collection. */
@@ -99,12 +105,21 @@ static size_t churn(Word *sp, size_t words, size_t step, size_t size) {
   return words / collections;
 }
 
-/* Makes at least so many holes with something alive between them, until the run is full. */
+/* Makes at least so many holes of this size, until the run is full. */
 static void holes(Word *sp, size_t count, size_t size) {
   for (size_t i = 0; i < count || (size_t)(em_end - em_next) >= size + 3; ++i) {
     waste(size);
     keep(sp);
   }
+}
+
+/* Makes one hole that is not next to another, and fills the run with others. */
+static void hole(Word *sp, size_t size, size_t others) {
+  em_next = em_end;
+  keep(sp);
+  waste(size);
+  keep(sp);
+  holes(sp, 0, others);
 }
 
 /* Something alive at the end, and this much room behind it. */
@@ -113,32 +128,59 @@ static void limit(Word *sp, size_t room) {
   keep(sp);
   em_end = em_next;
   em_top = (size_t)(em_next - em_heap);
-  em_capacity = em_top + room;
+  em_capacity = em_limit = em_top + room;
   em_collect(sp + 1);
 }
 
-static void empty(Word *sp, size_t capacity) {
+/* The words in 1 MiB, and in the address space that the heap got. */
+static const size_t mega = (1u << 20) / 8;
+static size_t capacity;
+
+/* An empty heap, and a system that has so many bytes for it. */
+static void empty(Word *sp, size_t bytes) {
   sp[0] = EM_SMALL(0);
-  em_capacity = capacity;
+  em_capacity = em_limit = capacity;
+  em_writable = 0;
+  left = bytes;
   em_collect(sp);
   assert(!em_top);
 }
 
-static void memory(Word *sp) {
-  const size_t mega = (1u << 20) / 8;
-  size_t capacity = em_capacity;
+/* The heap is nearly full before the first collection. */
+static void start(Word *sp) {
+  capacity = em_capacity;
   assert(em_stack_end - sp <= (32u << 20) / 8);
   assert(capacity <= (64u << 20) / 8);
-  /* There is just enough for one large object. */
-  left = 7u << 19;
-  sp[0] = em_array_zero(sp, 7 * mega / 2 - 1);
-  assert(em_capacity == 7 * mega / 2 && !left);
+  sp[0] = em_array_zero(sp, capacity - 1025);
+  churn(sp + 1, 6000, 3, 3);
+}
+
+static void system_memory(Word *sp) {
+  const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  /* There is just enough for a small object, for a large one, or for two. */
+  empty(sp, page);
+  sp[0] = em_int64(7);
+  assert(em_long(sp[0]) == 7 && !left);
+  empty(sp, (3u << 20) + page);
+  sp[0] = em_array_zero(sp, 3 * mega + page / 8 - 1);
+  assert(em_top == em_writable && !left);
+  empty(sp, 7u << 19);
+  sp[0] = em_array_zero(sp, 3 * mega - 1);
+  sp[1] = em_array_zero(sp + 1, mega / 2 - 1);
+  assert(em_top == em_writable && !left);
+  /* Small ones get what a large one leaves. */
+  empty(sp, 7u << 19);
+  sp[0] = em_array_zero(sp, 3 * mega - 1);
+  assert(churn(sp + 1, 8 * mega, 2, 2) >= mega / 6);
+  /* There is more again. */
+  left = 1u << 20;
+  sp[1] = em_array_zero(sp + 1, mega - 1);
+  assert(em_size(sp[0]) == 3 * mega - 1 && !left);
   /* After 4 MiB there is no more, and that is enough. */
-  left = 1u << 19;
-  em_capacity = capacity;
+  empty(sp, 4u << 20);
   sp[0] = em_int64(7);
   churn(sp + 1, 2 * capacity, 2, 2);
-  assert(em_long(sp[0]) == 7 && em_capacity == em_writable && em_capacity == 4 * mega && !left);
+  assert(em_long(sp[0]) == 7 && em_limit == 4 * mega && !left);
   /* With less room there are more collections, but not one at each poll. */
   for (size_t room = mega / 2; room >= 1024; room /= 2) {
     em_collect(sp);
@@ -147,37 +189,88 @@ static void memory(Word *sp) {
     churn(sp + 1, 16 * room, room / 3, 2);
   }
   /* What is alive is at the end of all that could be reserved. */
-  left = SIZE_MAX;
-  empty(sp, capacity);
+  empty(sp, SIZE_MAX);
   sp[1] = em_array_zero(sp + 1, capacity / 4 * 3 - 1);
   sp[0] = em_array_zero(sp + 2, capacity / 4 - 1);
   assert(em_top == capacity);
   churn(sp + 1, 2 * capacity, 2, 2);
   churn(sp + 1, 2 * capacity, capacity / 4 + 2, 2);
   assert(em_size(sp[0]) == capacity / 4 - 1);
+}
+
+/* Uses all of this room without a poll. Nothing may be left, and nothing may be used twice. */
+static void use(Word *sp, size_t room) {
+  for (size_t i = 0; i < room; i += 3) keep(sp);
+  check(sp[0]);
+  assert(em_next == em_end && em_top <= em_limit && !em_next_run(3));
+}
+
+static void fragments(Word *sp) {
   /* Most holes are too small, and there is a large one. */
-  empty(sp, capacity);
+  empty(sp, SIZE_MAX);
   holes(sp, 50000, 2);
-  em_array_zero(sp + 1, 19999);
+  hole(sp, 8000, 2);
   limit(sp, 0);
-  assert(churn(sp + 1, 200000, 3, 3) >= 5000);
+  assert(churn(sp + 1, 200000, 3, 3) >= 3000);
+  check(sp[0]);
   /* There are only small ones, and these are enough. */
-  sp[1] = em_array_zero(sp + 1, 19999);
+  sp[1] = em_array_zero(sp + 1, 7999);
   em_collect(sp + 2);
   assert(churn(sp + 2, 1000000, 2, 2) >= 30000);
+  churn(sp + 2, 1000000, 20000, 2);
+  check(sp[0]);
   /* Most holes are too small, and there is some room behind them. */
-  empty(sp, capacity);
+  empty(sp, SIZE_MAX);
   holes(sp, 1000, 64);
   limit(sp, 2050);
   assert(churn(sp + 1, 100000, 100, 100) >= 500);
-  /* Only one has enough room. */
-  empty(sp, capacity);
-  holes(sp, 1000, 64);
-  em_array_zero(sp + 1, 99);
-  holes(sp, 0, 64);
+  empty(sp, SIZE_MAX);
+  holes(sp, 50000, 2);
+  limit(sp, 8192);
+  assert(churn(sp + 1, 100000, 3, 3) >= 4000);
+  /* Only one has enough room, for a few objects or for a single one. */
+  empty(sp, SIZE_MAX);
+  holes(sp, 2000, 2);
+  hole(sp, 32, 2);
   limit(sp, 0);
-  for (int i = 0; i < 9; ++i) em_array_zero(sp + 1, 99);
-  em_capacity = capacity;
+  assert(churn(sp + 1, 3000, 3, 3) >= 12);
+  check(sp[0]);
+  for (size_t size = 32; size <= 64; size *= 2) {
+    empty(sp, SIZE_MAX);
+    holes(sp, 1000, size);
+    hole(sp, 100, size);
+    limit(sp, 0);
+    churn(sp + 1, 1000, 100, 100);
+    check(sp[0]);
+  }
+  /* Two have enough, for the two objects that are made before the next poll. */
+  empty(sp, SIZE_MAX);
+  holes(sp, 1000, 64);
+  for (int i = 0; i < 2; ++i) hole(sp, 100, 64);
+  limit(sp, 0);
+  churn(sp + 1, 2000, 200, 100);
+  check(sp[0]);
+  /* More than half is left, but not enough for the next object. */
+  for (uint32_t size = 100; size <= 1000; size *= 10) {
+    empty(sp, SIZE_MAX);
+    holes(sp, 1000, 2);
+    hole(sp, size, 2);
+    limit(sp, 0);
+    for (int i = 0; i < 9; ++i) {
+      em_array_zero(sp + 1, size / 5 * 2 - 1);
+      em_array_zero(sp + 1, size / 5 * 4 - 1);
+    }
+    check(sp[0]);
+  }
+  /* A hole gets full, or what is behind the last object. */
+  for (size_t room = 0; room <= 150; room += 150) {
+    empty(sp, SIZE_MAX);
+    holes(sp, 1000, 2);
+    if (!room) hole(sp, 150, 2);
+    limit(sp, room);
+    use(sp, 150);
+  }
+  empty(sp, SIZE_MAX);
 }
 
 static void files(Word *sp) {
@@ -201,7 +294,9 @@ static void files(Word *sp) {
 }
 
 static int em_main(Word *sp) {
-  memory(sp);
+  start(sp);
+  system_memory(sp);
+  fragments(sp);
   files(sp);
   return 0;
 }

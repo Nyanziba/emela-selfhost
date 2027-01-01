@@ -254,21 +254,27 @@ least until the next poll, and the next one can be after the end of the whole re
 than the stack of C has room for.
 
 `em_new` gives memory for a small object and never collects. If there is no room in the current run of
-free words, it takes the next hole, or new memory from the system. It sets `em_due` when twice as much was
-taken since the last collection as was alive after it, and 64 MiB more. The native targets collect as
-often.
+free words, it takes the next hole, or new memory from the system, and all of that run counts as taken. It
+sets `em_due` when twice as much was taken since the last collection as was alive after it, and 64 MiB more.
+The native targets collect as often.
 
 The heap is one range of addresses, 64 TiB if the system allows that and less if not. `-DEM_HEAP_LIMIT=N`
 asks for `N` bytes, and then none of the two stacks is larger than half of that. The system gives the memory
-itself only when the heap gets there. If there is not enough room for the next 64 MiB and twice what is
-alive, `em_due` is set as soon as half of the room is taken, or half of what is free behind the last object.
-The next object may not fit in a hole of less than 16 words, so these only count if there is hardly anything
-else. If the system gives no more memory, there is a collection too, and after it the heap does not grow. If
-there is no room for an object even so, the program ends with `defect: out of memory`.
+itself only when the heap gets there. When it refuses, the heap stays as large as it is, and only asks again
+if there is no room for an object.
 
-Wide holes are taken first, in the order of their addresses. A hole of less than 16 words has room for an
-object or two, so these are used last. An object that the collector finds waits in a ring before its
-fields are looked at. So the memory of several objects is fetched at the same time.
+Where there is little room, `em_due` is set sooner: when half of the room is taken that there was after the
+last collection. All of that may be in holes that are too small for the next object. So the largest part
+that is free is used last, be it a hole or what is behind the last object, and `em_due` is set as well when
+less than half of it is left. Runs are shorter then, so that there are several in it. If there is no room
+for an object even so, the program ends with `defect: out of memory`.
+
+There is a list for each size of holes below 16 words, and one for each power of two from there on. A small
+hole has room for an object or two. So the others go first, those of the smallest sizes before larger ones,
+and the holes of a list in the order of their addresses.
+
+An object that the collector finds waits in a ring before its fields are looked at. So the memory of
+several objects is fetched at the same time.
 
 So an object can be filled word by word after `em_new`, and its address can be in a local that the
 collector does not know, as long as there is no call that gets an `sp`. All fields of an object are
