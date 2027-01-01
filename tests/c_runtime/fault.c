@@ -1,5 +1,5 @@
-/* Simulate what a system can refuse: a large address space, more memory, a write of all bytes, and to
-   open or to close a file at the first attempt. And simulate machines with more memory and with less. */
+/* Simulate what a system can refuse: a large address space, more memory, large pages, a write of all bytes,
+   and to open or to close a file at the first attempt. And simulate machines with more memory and with less. */
 #define EM_CONSTS 0
 #define EM_ARGS 1
 #define _GNU_SOURCE 1
@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -30,18 +31,44 @@ static ssize_t partial(int fd, const void *data, size_t n) {
   return 2;
 }
 
-/* The most bytes that were asked for. The system has no more than 64 MiB in one piece. */
-static size_t most;
+/* How many bytes a page has. A test can say that it is more than the system has. */
+static size_t larger_page;
+static size_t page_size(void) { return larger_page ? larger_page : (size_t)sysconf(_SC_PAGESIZE); }
+static size_t whole(size_t n) { return (n + page_size() - 1) / page_size() * page_size(); }
+
+/* The most bytes that were asked for. The system has no more than `piece` in one piece, which begins `shift`
+   behind a multiple of 2 MiB. */
+static size_t most, piece = 64u << 20, shift;
+/* Where the last piece begins and ends. Only its start or its end can go back. */
+static char *from, *to;
+/* In the middle of a piece of 128 MiB the addresses get more than 48 bits. This is how often one came back. */
+static const uintptr_t far = ((uintptr_t)1 << 48) - (64u << 20);
+static int far_back;
 static void *limited(void *p, size_t n, int prot, int flags, int fd, off_t off) {
+  const size_t large = 2u << 20;
   if (n > most) most = n;
-  if (n > (64u << 20)) { errno = ENOMEM; return MAP_FAILED; }
-  return mmap(p, n, prot, flags, fd, off);
+  if (n == 128u << 20) return (void *)far;
+  if (n > piece) { errno = ENOMEM; return MAP_FAILED; }
+  char *all = mmap(p, whole(n) + large, prot, flags, fd, off);
+  assert(all != MAP_FAILED);
+  from = all + (shift - (uintptr_t)all) % large;
+  to = from + whole(n);
+  if (from > all) assert(!munmap(all, (size_t)(from - all)));
+  assert(!munmap(to, large - (size_t)(from - all)));
+  return from;
+}
+static int giving_back(void *p, size_t n) {
+  if ((uintptr_t)p == far && n == 128u << 20) { ++far_back; return 0; }
+  char *start = p, *end = start + whole(n);
+  assert(start == from || end == to);
+  if (start == from) from = end; else to = start;
+  return munmap(p, whole(n));
 }
 
-/* How many bytes more can be made writable. */
+/* How many bytes more can be made writable. Those of the far piece are not there. */
 static size_t left = SIZE_MAX;
 static int refusing(void *p, size_t n, int prot) {
-  if (n > left) { errno = ENOMEM; return -1; }
+  if (n > left || (uintptr_t)p == far) { errno = ENOMEM; return -1; }
   left -= n;
   return mprotect(p, n, prot);
 }
@@ -49,7 +76,36 @@ static int refusing(void *p, size_t n, int prot) {
 /* How many pages of memory the machine has, or -1 if the system does not tell. At first it has 13 more than
    48 GiB, or than a multiple of that if the pages are larger than 4 KiB. */
 static long pages = (3L << 22) + 13;
-static long tell(int name) { return name == _SC_PHYS_PAGES ? pages : sysconf(name); }
+static long tell(int name) {
+  if (name == _SC_PAGESIZE) return (long)page_size();
+  return name == _SC_PHYS_PAGES ? pages : sysconf(name);
+}
+
+/* How many bytes of data the program may have. The system does not tell if it is 0. */
+static rlim_t data_limit = RLIM_INFINITY;
+static int data_bytes(int what, struct rlimit *limit) {
+  assert(what == RLIMIT_DATA);
+  if (!data_limit) { errno = EPERM; return -1; }
+  limit->rlim_cur = data_limit;
+  return 0;
+}
+
+/* How often the heap asked for large pages, and where the last time. The system does not have to give them. */
+static int advices;
+static char *advised;
+static size_t advised_bytes;
+#if defined __linux__ && defined MADV_HUGEPAGE
+static const int has_large_pages = 1;
+static int advise(void *p, size_t n, int advice) {
+  assert(advice == MADV_HUGEPAGE);
+  ++advices;
+  advised = p;
+  advised_bytes = n;
+  return -1;
+}
+#else
+static const int has_large_pages = 0;
+#endif
 
 static int is_interrupted;
 static int interrupt(void) {
@@ -70,16 +126,22 @@ static int closing(int fd) {
 
 #define write partial
 #define mmap limited
+#define munmap giving_back
 #define mprotect refusing
+#define madvise advise
 #define sysconf tell
+#define getrlimit data_bytes
 #define close closing
 #define open(...) (interrupt() ? -1 : open(__VA_ARGS__))
 #define opendir(path) (interrupt() ? NULL : opendir(path))
 #include "runtime.c"
 #undef write
 #undef mmap
+#undef munmap
 #undef mprotect
+#undef madvise
 #undef sysconf
+#undef getrlimit
 #undef close
 #undef open
 #undef opendir
@@ -146,9 +208,10 @@ static void limit(Word *sp, size_t room) {
 static const size_t mega = (1u << 20) / 8;
 static size_t capacity;
 
-/* An empty heap, and a system that has so many bytes for it. */
+/* An empty heap with a limit, and a system that has so many bytes for it. */
 static void empty(Word *sp, size_t bytes) {
   sp[0] = EM_SMALL(0);
+  em_unlimited = 0;
   em_capacity = em_limit = capacity;
   em_writable = 0;
   left = bytes;
@@ -160,18 +223,27 @@ static void empty(Word *sp, size_t bytes) {
 static void start(Word *sp) {
   capacity = em_capacity;
   assert(em_stack_end - sp <= (32u << 20) / 8);
-  assert(capacity <= (64u << 20) / 8);
+  assert(capacity <= (64u << 20) / 8 && em_budget == 64 * mega);
   sp[0] = em_array_zero(sp, capacity - 1025);
   churn(sp + 1, 6000, 3, 3);
 }
 
-/* The heap asks for twice the memory of the machine, and at least for 64 GiB. It is 1 TiB if nobody tells. */
+/* The heap asks for twice the memory of the machine, and at least for 64 GiB. It is 1 TiB if nobody tells.
+   Here all of that is refused, and then it gets the largest power of two that the system has. */
 static void heap_bytes(void) {
-#ifndef EM_HEAP_LIMIT
+  /* To place large pages it asks for 2 MiB more. */
+  const size_t asked = most - (has_large_pages ? 2u << 20 : 0);
+  assert(em_capacity == (64u << 20) / 8 && !em_unlimited);
+  /* Both the stacks and the heap got a piece that is no use. */
+  assert(far_back == 2);
+#ifdef EM_HEAP_LIMIT
+  /* It does not ask for more than an address can reach. */
+  const size_t limit = EM_HEAP_LIMIT;
+  assert(asked == (limit >> 48 ? (size_t)1 << 47 : limit));
+#else
   static const size_t gib[][2] = {{0, 1024}, {1, 64}, {32, 64}, {33, 66}, {96, 192}, {6144, 12288}};
   const size_t page = (size_t)sysconf(_SC_PAGESIZE);
-  /* All of that was refused, and then it got the largest power of two that the system has. */
-  assert(most == 2 * page * (size_t)pages && em_capacity == (64u << 20) / 8);
+  assert(asked == 2 * page * (size_t)pages);
   for (size_t i = 0; i < sizeof gib / sizeof *gib; ++i) {
     pages = (long)((gib[i][0] << 30) / page);
     assert(em_heap_bytes() == gib[i][1] << 30);
@@ -179,6 +251,88 @@ static void heap_bytes(void) {
   pages = -1;
   assert(em_heap_bytes() == (size_t)1 << 40);
 #endif
+}
+
+/* Nobody limits the memory if the heap has 64 GiB, and the data can have as much or the system does not tell. */
+static void has_enough(void) {
+  const size_t enough = (size_t)64 << 30;
+  assert(em_has_enough(enough) && !em_has_enough(enough - 1));
+  data_limit = enough;
+  assert(em_has_enough(enough) && !em_has_enough(enough - 1));
+  data_limit = enough - 1;
+  assert(!em_has_enough(enough) && !em_has_enough(2 * enough));
+  data_limit = 0;
+  assert(em_has_enough(enough));
+  data_limit = RLIM_INFINITY;
+}
+
+/* Reserves a heap of so many bytes, and looks at whether it has all of them and no page more. */
+static void reserve(size_t bytes, int asks) {
+  const size_t page = page_size();
+  const int old = advices;
+  char *heap = em_reserve_heap(bytes);
+  assert(heap == from && heap + whole(bytes) == to && advices == old + asks);
+  /* All but the first 256 KiB is for large pages, and the first of them begins where the system can have one. */
+  if (asks) {
+    assert(advised == heap + (256u << 10) && (uintptr_t)advised % (2u << 20) == 0);
+    assert(advised_bytes == bytes - (256u << 10));
+  }
+  assert(!mprotect(heap, page, PROT_READ | PROT_WRITE));
+  assert(!mprotect(heap + (bytes - 1) / page * page, page, PROT_READ | PROT_WRITE));
+  heap[0] = heap[bytes - 1] = 1;
+  assert(!giving_back(heap, bytes) && from == to);
+}
+
+/* If nobody limits the memory, the heap asks for large pages, and the system needs what it takes to place them. */
+static void large_pages(void) {
+  const size_t large = 2u << 20, bytes = (size_t)64 << 30, right = large - (256u << 10);
+  assert(!advices);
+  /* It is the same with pages of 64 KiB. Each system can do as if it had these. */
+  for (int i = 0; i < 2; ++i) {
+    const size_t page = page_size();
+    /* With the one in the middle nothing is too much at the start. */
+    const size_t shifts[] = {0, page, right - page, right, right + page, large - page};
+    for (size_t j = 0; j < sizeof shifts / sizeof *shifts; ++j) {
+      shift = shifts[j];
+      piece = SIZE_MAX;
+      em_unlimited = 0;
+      reserve(bytes, 0);
+      em_unlimited = 1;
+      reserve(bytes, has_large_pages);
+      reserve(bytes + 8, has_large_pages);
+      reserve(bytes + page, has_large_pages);
+      /* The system has just what the heap needs, or a bit more. */
+      piece = bytes + 8;
+      reserve(piece, 0);
+      piece = bytes + large - 1;
+      reserve(bytes, 0);
+    }
+    larger_page = 65536;
+  }
+  larger_page = shift = 0;
+  piece = bytes - 8;
+  assert(em_reserve_heap(bytes) == MAP_FAILED);
+}
+
+/* All of a large page is writable before its first use if nobody limits the memory. The first one begins 256 KiB
+   after the start. The heap never asks for 2 MiB more than it needs. */
+static void whole_pages(Word *sp) {
+  const size_t before = mega / 4, large = 2 * mega;
+  empty(sp, SIZE_MAX);
+  em_unlimited = 1;
+  for (size_t size = 1000; em_top + size + 2 * large < capacity; size += size / 8) {
+    const size_t old = em_writable;
+    *sp = em_array_zero(sp, (uint32_t)size);
+    ++sp;
+    size_t end = em_top <= before ? em_top : before + (em_top - before + large - 1) / large * large;
+    assert(em_writable >= end && (em_writable == old || em_writable < em_top + large));
+  }
+  /* What fits into a hole needs no more. */
+  sp[-2] = EM_SMALL(0);
+  em_collect(sp);
+  const size_t top = em_top, old = em_writable;
+  em_array_zero(sp, 4 * mega);
+  assert(em_top == top && em_writable == old && em_unlimited);
 }
 
 static void system_memory(Word *sp) {
@@ -194,6 +348,26 @@ static void system_memory(Word *sp) {
   sp[0] = em_array_zero(sp, 3 * mega - 1);
   sp[1] = em_array_zero(sp + 1, mega / 2 - 1);
   assert(em_top == em_writable && !left);
+  /* All of it is asked for at once. */
+  empty(sp, 2u << 20);
+  em_array_zero(sp, 3 * mega / 4);
+  assert(em_writable == 2 * mega && em_limit == capacity && !left);
+  /* A large object has no room before it, also if it needed a collection. */
+  empty(sp, 2u << 20);
+  em_array_zero(sp, mega - 1);
+  sp[0] = em_array_zero(sp, 5 * mega / 4 - 1);
+  assert(sp[0] == (Word)em_heap && em_top == 5 * mega / 4);
+  /* Nobody seems to limit the memory, and then the system refuses more. From then on there is a limit. */
+  empty(sp, 9u << 18);
+  em_unlimited = 1;
+  em_collect(sp);
+  sp[0] = em_array_zero(sp, 5 * mega / 4);
+  assert(!em_unlimited && em_writable == 2 * mega && em_limit == em_writable && em_budget == mega);
+  sp[1] = em_array_zero(sp + 1, mega / 2);
+  assert(sp[1] == sp[0] + (5 * mega / 4 + 1) * sizeof(Word));
+  left = SIZE_MAX;
+  em_collect(sp);
+  assert(!em_unlimited && em_limit == capacity && em_budget == capacity / 2);
   /* Small ones get what a large one leaves. */
   empty(sp, 7u << 19);
   sp[0] = em_array_zero(sp, 3 * mega - 1);
@@ -510,7 +684,10 @@ static void files(Word *sp) {
 static int em_main(Word *sp) {
   alarm(60);
   heap_bytes();
+  has_enough();
+  large_pages();
   start(sp);
+  whole_pages(sp);
   system_memory(sp);
   fragments(sp);
   sizes(sp);

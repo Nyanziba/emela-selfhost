@@ -34,6 +34,7 @@ const VALUES = """
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -190,12 +191,16 @@ EM_LOCAL _Noreturn void em_panic_zero(void) {
 const ALLOCATION = """
 /* Heap sizes and the budget count words. The heap has addresses for em_capacity words, and the system
    gave memory for em_writable. It does not get larger than em_limit, which is less than the capacity if
-   the system refused more. */
-#define EM_LEAST_BUDGET (64u * 1024 * 1024 / 8)
+   the system refused more. While em_unlimited is set, nobody seems to limit the memory: there are addresses
+   for EM_ENOUGH bytes or more. Then the first large page begins behind EM_BEFORE_LARGE. */
+#define EM_ENOUGH ((size_t)1 << 36)
+#define EM_BEFORE_LARGE (256u * 1024 / 8)
+#define EM_FIRST_BUDGET (1024u * 1024 / 8)
+#define EM_LATE_BUDGET (64u * 1024 * 1024 / 8)
 #define EM_RUN 8192u
 static Word *em_heap, *em_stack, *em_stack_end, *em_next, *em_end;
-static size_t em_capacity, em_limit, em_writable, em_top, em_used, em_budget = EM_LEAST_BUDGET;
-static int em_full;
+static size_t em_capacity, em_limit, em_writable, em_top, em_used, em_budget;
+static int em_full, em_unlimited;
 #ifdef EM_GC_STRESS
 /* -DEM_GC_STRESS=99 collects at each of the first 99 places that ask, and then at every 99th. */
 static unsigned em_asked;
@@ -329,9 +334,11 @@ static void em_sort_holes(unsigned bin) {
   }
 }
 
-/* Asks the system for the memory up to `end`, which is made a multiple of `step`. */
+/* Asks the system for the memory up to `end`, or up to the next multiple of `step`, which is counted from where
+   the large pages begin. */
 static int em_ask(size_t end, size_t step) {
-  end = (end + step - 1) & ~(step - 1);
+  const size_t before = em_unlimited ? EM_BEFORE_LARGE : 0;
+  end += (before - end) & (step - 1);
   if (end > em_capacity) end = em_capacity;
   if (end <= em_writable) return 1;
   if (mprotect(em_heap + em_writable, (end - em_writable) * 8, PROT_READ | PROT_WRITE)) return 0;
@@ -339,7 +346,8 @@ static int em_ask(size_t end, size_t step) {
   return 1;
 }
 
-/* Gets memory up to `end`, and 1 MiB more. If the system refuses that, it may still have less. */
+/* Gets memory up to `end`, and 1 MiB more. With that, a large page of 2 MiB is writable as a whole before its
+   first use. If the system refuses it, it may still have less, and there is a limit after all. */
 static int em_reach(size_t end) {
   size_t step = 1024 * 1024 / sizeof(Word);
   if (em_ask(end + step, step)) {
@@ -347,6 +355,7 @@ static int em_reach(size_t end) {
     if (em_writable > em_limit) em_limit = em_capacity;
     return 1;
   }
+  em_unlimited = 0;
   const size_t page = (size_t)sysconf(_SC_PAGESIZE) / sizeof(Word);
   do step /= 2;
   while (step >= page && !em_ask(end + step, step));
@@ -575,6 +584,17 @@ static void em_find_last(void) {
   if (!em_holes[bin]) em_nonempty &= ~(UINT64_C(1) << bin);
 }
 
+/* How many words the program takes until the next collection. New memory is slow: the system has to clear
+   it, and it is in no cache. So this is not more than makes up for what a collection looks at: what is alive,
+   the stack, the consts, and the map of the heap, which is fast. At the latest it is twice as much as is
+   alive, and EM_LATE_BUDGET more. It is always that if somebody limits the memory. What is alive stays where
+   it is, so it can be in the way of a large object, and the program may need all of the heap. */
+static size_t em_next_budget(size_t live, size_t depth) {
+  const size_t early = 64 * (live + depth + EM_CONSTS) + em_top / 4 + EM_FIRST_BUDGET;
+  const size_t late = 2 * live + EM_LATE_BUDGET;
+  return em_unlimited && early < late ? early : late;
+}
+
 static void em_collect_with(Word *sp, const Word *roots, size_t count) {
   if ((Word)sp < (Word)em_stack || (Word)sp > (Word)em_stack_end) em_oom();
   size_t words = (em_top + 63) / 64;
@@ -592,7 +612,7 @@ static void em_collect_with(Word *sp, const Word *roots, size_t count) {
   em_find_last();
   /* Small objects can also have most of their room in small holes. */
   size_t room = em_limit - live;
-  em_budget = 2 * live + EM_LEAST_BUDGET;
+  em_budget = em_next_budget(live, (size_t)(sp - em_stack));
   if (em_budget > room / 2) em_budget = room / 2;
   em_used = 0;
   em_full = 0;
@@ -600,21 +620,40 @@ static void em_collect_with(Word *sp, const Word *roots, size_t count) {
 
 EM_LOCAL void em_collect(Word *sp) { em_collect_with(sp, NULL, 0); }
 
-/* Large objects get their own run. If there is none, a collection can make one: all arguments are
-   still alive. */
+/* A load waits for what was just stored if the lower 12 bits of both addresses are the same, because the
+   processor compares these first. Arrays whose size is a power of two would all begin at nearly the same
+   place of such a range of 512 words. So a large object moves on by less than that. If there is enough room,
+   it gets another place than the one before it, and the items of an array begin at a multiple of 64 bytes. */
+#define EM_RANGE 512u
+static Word *em_move_apart(Word *p, size_t room) {
+  static unsigned place;
+  place = (place + 39) % (EM_RANGE / 8);
+  return p + (place * 8 + 7 - (Word)p / 8) % EM_RANGE % (room + 1);
+}
+
+/* Large objects get their own run. If somebody limits the memory, nothing is left between them, because they
+   may need all of it. */
+static Word *em_take_large(size_t n) {
+  size_t length = em_unlimited && n > 8 * EM_RANGE ? n + EM_RANGE - 1 : n;
+  Word *p = em_reserve_run(n, &length);
+  if (!p) return NULL;
+  em_charge(length);
+  return length > n ? em_move_apart(p, length - n) : p;
+}
+
+/* If there is no room, a collection can make some: all arguments are still alive. */
 static Word *em_take(Word *sp, size_t n, const Word *roots, size_t count) {
   if (EM_UNLIKELY(em_due)) em_collect_with(sp, roots, count);
   if (n <= 256) {
     if (n > (size_t)(em_end - em_next) && !em_next_run(n)) em_collect_with(sp, roots, count);
     return em_new(n);
   }
-  Word *p = em_reserve_run(n, &n);
+  Word *p = em_take_large(n);
   if (!p) {
     em_collect_with(sp, roots, count);
-    p = em_reserve_run(n, &n);
+    p = em_take_large(n);
     if (!p) em_oom();
   }
-  em_charge(n);
   return p;
 }
 """
@@ -1118,9 +1157,37 @@ static size_t em_heap_bytes(void) {
 #else
   const long pages = sysconf(_SC_PHYS_PAGES);
   if (pages < 1) return (size_t)1 << 40;
-  const size_t least = (size_t)1 << 36, bytes = (size_t)pages * (size_t)sysconf(_SC_PAGESIZE) * 2;
-  return bytes < least ? least : bytes;
+  const size_t bytes = (size_t)pages * (size_t)sysconf(_SC_PAGESIZE) * 2;
+  return bytes < EM_ENOUGH ? EM_ENOUGH : bytes;
 #endif
+}
+
+/* Whether nobody seems to limit the memory of a program whose heap has addresses for so many bytes. `ulimit -v`
+   leaves fewer, and with `ulimit -d` the system refuses memory later. */
+static int em_has_enough(size_t bytes) {
+  struct rlimit data;
+  return bytes >= EM_ENOUGH && (getrlimit(RLIMIT_DATA, &data) || data.rlim_cur >= EM_ENOUGH);
+}
+
+/* Gets the addresses for a heap. The first use of each page costs a fault, so if nobody limits the memory, it asks
+   Linux for pages of 2 MiB, which it may give or not. They begin behind EM_BEFORE_LARGE, so a small program
+   does not pay for one. */
+static void *em_reserve_heap(size_t bytes) {
+  const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined __linux__ && defined MADV_HUGEPAGE
+  const size_t large = 2u << 20, before = EM_BEFORE_LARGE * sizeof(Word);
+  void *all = em_unlimited ? mmap(NULL, bytes + large, PROT_NONE, flags, -1, 0) : MAP_FAILED;
+  if (all != MAP_FAILED) {
+    /* What is too much at both ends goes back. The heap keeps its last page as a whole. */
+    const size_t skip = -((Word)all + before) % large, rest = -bytes % (size_t)sysconf(_SC_PAGESIZE);
+    char *heap = (char *)all + skip;
+    if (skip) munmap(all, skip);
+    munmap(heap + bytes + rest, large - skip);
+    madvise(heap + before, bytes - before, MADV_HUGEPAGE);
+    return heap;
+  }
+#endif
+  return mmap(NULL, bytes, PROT_NONE, flags, -1, 0);
 }
 
 /* Reserve both stacks before the heap. Under a low address space limit
@@ -1134,9 +1201,11 @@ static void *em_start(void *arg) {
     em_stack = base;
     em_stack_end = em_stack + stack / 8;
     size_t bytes = em_heap_bytes();
-    /* When the system refuses, the next smaller power of two may do. */
+    /* When the system refuses, the next smaller power of two may do. An address has 48 bits at most. */
     for (; bytes >= 2 * stack; bytes = (size_t)1 << (63 - __builtin_clzll(bytes - 1))) {
-      void *heap = mmap(NULL, bytes, PROT_NONE, flags, -1, 0);
+      if (bytes >> 48) continue;
+      em_unlimited = em_has_enough(bytes);
+      void *heap = em_reserve_heap(bytes);
       if (heap == MAP_FAILED) continue;
       if (!heap || (Word)heap > (UINT64_C(1) << 48) - bytes) {
         munmap(heap, bytes);
@@ -1145,6 +1214,7 @@ static void *em_start(void *arg) {
       em_heap = em_next = em_end = heap;
       em_capacity = em_limit = bytes / 8;
       em_half = em_limit / 2;
+      em_budget = em_next_budget(0, 0);
       exit(em_main(em_stack));
     }
   }
