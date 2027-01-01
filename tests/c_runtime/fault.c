@@ -188,6 +188,10 @@ static void system_memory(Word *sp) {
     assert(churn(sp + 1, 16 * room, 2, 2) >= room / 3);
     churn(sp + 1, 16 * room, room / 3, 2);
   }
+  /* The heap grows again as soon as the system has more. */
+  left = SIZE_MAX;
+  churn(sp + 1, 16 * mega, 2, 2);
+  assert(em_limit == capacity);
   /* What is alive is at the end of all that could be reserved. */
   empty(sp, SIZE_MAX);
   sp[1] = em_array_zero(sp + 1, capacity / 4 * 3 - 1);
@@ -196,6 +200,13 @@ static void system_memory(Word *sp) {
   churn(sp + 1, 2 * capacity, 2, 2);
   churn(sp + 1, 2 * capacity, capacity / 4 + 2, 2);
   assert(em_size(sp[0]) == capacity / 4 - 1);
+}
+
+/* Makes objects of this size without a poll until there is no room for more. The result is how many. */
+static size_t fill(size_t size) {
+  size_t n = 0;
+  for (em_next = em_end; em_next_run(size); ++n) waste(size);
+  return n;
 }
 
 /* Uses all of this room without a poll. Nothing may be left, and nothing may be used twice. */
@@ -250,6 +261,66 @@ static void fragments(Word *sp) {
   limit(sp, 0);
   churn(sp + 1, 2000, 200, 100);
   check(sp[0]);
+  /* Only one has enough room for an object, and not for two. */
+  empty(sp, SIZE_MAX);
+  holes(sp, 1000, 2);
+  hole(sp, 5, 2);
+  limit(sp, 0);
+  churn(sp + 1, 300, 3, 3);
+  check(sp[0]);
+  /* Those with enough room are behind many that are nearly long enough. */
+  empty(sp, SIZE_MAX);
+  holes(sp, 200000, 16);
+  holes(sp, 50000, 23);
+  limit(sp, 0);
+  assert(churn(sp + 1, 1000000, 23, 23) >= 500000);
+  check(sp[0]);
+  /* The largest one is not for an object that fits into another. */
+  empty(sp, SIZE_MAX);
+  holes(sp, 1000, 16);
+  hole(sp, 23, 16);
+  hole(sp, 30, 16);
+  limit(sp, 0);
+  assert(fill(23) == 2);
+  check(sp[0]);
+  em_collect(sp + 1);
+  waste(23);
+  assert(fill(30) == 1);
+  check(sp[0]);
+  /* Those that are too short for one object are there for others, and nobody collects for that. */
+  empty(sp, SIZE_MAX);
+  holes(sp, 1000, 16);
+  hole(sp, 24, 2);
+  hole(sp, 31, 2);
+  limit(sp, 0);
+  waste(24);
+  assert(churn(sp + 1, 6400, 16, 16) == 6400);
+  check(sp[0]);
+  for (size_t size = 16; size <= 24; size += 8) {
+    empty(sp, SIZE_MAX);
+    holes(sp, 1000, size);
+    holes(sp, 1000, 40 - size);
+    hole(sp, 31, 16);
+    limit(sp, 0);
+    waste(31);
+    assert(fill(24) >= 1000 && fill(16) >= 1000);
+    check(sp[0]);
+  }
+  /* While there is room behind the last object, only some of them are tried. When it is hard to find
+     one, there is a collection. */
+  empty(sp, SIZE_MAX);
+  for (int i = 0; i < 20; ++i) hole(sp, 512, 2);
+  hole(sp, 900, 2);
+  for (int i = 0; i < 20; ++i) hole(sp, 600, 2);
+  hole(sp, 950, 2);
+  limit(sp, 1100);
+  waste(530);
+  assert(em_limit - em_top == 570);
+  waste(940);
+  assert(!em_full);
+  waste(880);
+  assert(em_full && em_limit - em_top == 570);
+  check(sp[0]);
   /* More than half is left, but not enough for the next object. */
   for (uint32_t size = 100; size <= 1000; size *= 10) {
     empty(sp, SIZE_MAX);
@@ -294,6 +365,7 @@ static void files(Word *sp) {
 }
 
 static int em_main(Word *sp) {
+  alarm(60);
   start(sp);
   system_memory(sp);
   fragments(sp);
