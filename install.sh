@@ -115,13 +115,14 @@ fi
 
 BIN="${PREFIX}/bin/emelac"
 LIB="${PREFIX}/lib/emelac"
-# These are not an emelac, so they stay.
+# What is not an emelac stays. The library of every version has the file prelude.emel, and `rmdir` takes only
+# an empty folder.
 if [ -d "$BIN" ]; then
   echo "error: ${BIN} is a folder" >&2
   exit 1
 fi
-if [ -e "$LIB" ] && [ ! -d "$LIB" ]; then
-  echo "error: ${LIB} is not a folder" >&2
+if [ -e "$LIB" ] && [ ! -f "${LIB}/prelude.emel" ] && ! rmdir "$LIB" 2>/dev/null; then
+  echo "error: ${LIB} is not the library of an emelac. Move it to another place first" >&2
   exit 1
 fi
 
@@ -191,7 +192,7 @@ replace() {
     mv "$LIB" "${STAGE_LIB}/old" || return 1
   fi
   if mv "${STAGE_LIB}/new" "$LIB"; then
-    if mv -f "$STAGE_BIN" "$BIN"; then return 0; fi
+    if [ ! -d "$BIN" ] && mv -f "$STAGE_BIN" "$BIN"; then return 0; fi
     mv "$LIB" "${STAGE_LIB}/new" || return 1
   fi
   if has_old; then mv "${STAGE_LIB}/old" "$LIB"; fi
@@ -222,13 +223,11 @@ if [ -e "$BIN" ]; then IS_FIRST=""; fi
 OLD=$(version_of "$LIB")
 if ! replace; then
   kept=""
-  # It is the only one then, so `cleanup` must not have it.
+  # These can be the only ones then, so `cleanup` must not have them.
   if has_old; then kept="${STAGE_LIB}/old" STAGE_LIB=""; fi
-  echo "error: could not move the new files to their places${kept:+. The old library is in ${kept} now}" >&2
+  echo "error: could not move the new files to their places${kept:+. Files of the old library are in ${kept}}" >&2
   exit 1
 fi
-rmdir "$LOCK" || true
-LOCK=""
 stoppable
 
 echo ""
@@ -252,9 +251,9 @@ esac
 if [ -n "$IS_FIRST" ]; then
   echo ""
   echo "Quick start:"
-  echo "  emelac build hello.emel -o hello && ./hello"
-  echo "  emelac build hello.emel --target js -o hello.mjs && node hello.mjs"
-  echo "  emelac build hello.emel --target wasm -o hello.wasm && wasmtime hello.wasm"
+  echo "  \"${BIN}\" build hello.emel -o hello && ./hello"
+  echo "  \"${BIN}\" build hello.emel --target js -o hello.mjs && node hello.mjs"
+  echo "  \"${BIN}\" build hello.emel --target wasm -o hello.wasm && wasmtime hello.wasm"
 fi
 
 }
