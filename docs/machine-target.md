@@ -53,7 +53,7 @@ as `allocate`. A name with other characters than letters, digits, `_` and `.` is
 | --- | --- |
 | `text_N` | the object of a text: the tag -1, the number of bytes, and the bytes up to a multiple of 8 |
 | `int64_N` | the object of an `Int64` or a `UInt64`: the tag -3 or -4, the size, and the number |
-| `object_N` | a fixed object, such as a list, a record or a function without captures (arm64) |
+| `object_N` | a fixed object, such as a list, a record or an array, also a function without captures on arm64 |
 | `float_N` | a `Float`, which is also there in decimal (x86-64) |
 | `function_N` | the object of a function that has captured nothing (x86-64) |
 | `.Lsign` | the bit for the sign of a `Float` (x86-64) |
@@ -63,21 +63,22 @@ register twice, are there as `.inst`. For x86-64 they have the syntax of Intel. 
 runtime, 1 GiB after the code. Every `call collect_live` has a `.short` after it, which the collector reads: it
 says which registers have values.
 
-## Objects in the program file on arm64
+## Objects in the program file
 
-When all fields of an object are known, the code gets its address with `adrp` and `add`. For example, in
-`[x, 2, 3]` the tail `[2, 3]` is in the file and the code makes only the first cell. A const with such a
+When all fields of an object are known, the code gets its address with `adrp` and `add` on arm64 or `lea` on
+x86-64. In `[x, 2, 3]` the tail `[2, 3]` is in the file and the code makes only the first cell. A const with such a
 value needs no initializer, and neither does one with an array of a list that is known. The header has the
 shared mark, so the object is never written. The collector passes over it, as it does over a text. A change
-to a literal array makes a copy. The last object has three spare words after it because the routine that
-copies arrays reads four words at a time.
+to a literal array makes a copy. On arm64 the last object has three spare words after it because the routine
+that copies arrays reads four words at a time. On x86-64 it reads exactly as many words as the array has.
 
 Nothing is read from the file that the compiler knows: with `const SIZES = Sizes(10, [1, 2])`, the code has
 the number 10 for the first field, and for the size of a known array its number of elements.
 
 The same object is there once, also when several functions have it. What is in an object comes right after
 it, as its own copy, if it is small. A large one that a local stands for, and the value of a const, have
-one place to which all others refer.
+one place to which all others refer. On x86-64 a function has one place too, whether it is used by the
+code or in an object.
 
 The objects follow the texts and the 64-bit numbers. Each starts at a multiple of 8 bytes. An address in
 one is a `.quad` with the name of a text, a number, a function or another object. An object inside one
