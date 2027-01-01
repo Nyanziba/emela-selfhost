@@ -1,13 +1,14 @@
-# The `c` target
+# The `native` target
 
-`emelac build . --target c` writes the whole program as one C11 file and has the C compiler of the
-system make the executable file from it. `--target native` stays what it is: the machine code that
-`emelac` writes itself. The two have nothing in common behind the optimizer.
+`emelac build . --target native` writes the whole program as one C11 file and has the C compiler of the
+system make the executable file from it, as the official compiler does. The machine code that `emelac`
+writes itself has the names of the systems, and `machine` (`machine-target.md`). The two have nothing in
+common behind the optimizer.
 
-```
-emelac build .        --target c              target/emela/c/main.c and target/emela/c/main
-emelac test .         --target c -o tests     tests.c and tests
-emelac build app.emel --target c -o app.c     app.c only, for a C compiler somewhere else
+```sh
+emelac build .        --target native               # target/emela/native/main.c and target/emela/native/main
+emelac test .         --target native -o checks     # checks.c and checks
+emelac build app.emel --target native -o app.c      # app.c only, for a C compiler somewhere else
 ```
 
 ## The C compiler
@@ -23,7 +24,8 @@ emelac build app.emel --target c -o app.c     app.c only, for a C compiler somew
   ends with exit code 1.
 - `-o NAME` also writes `NAME.c`, and `-o NAME.c` writes only that. If there is a file with this name that
   `emelac` has not made, it stays, and that is an error. Those that it has made begin with a line that says
-  so, and an empty file counts as one of them.
+  so. An empty file counts as one of them, and so does one of the official compiler, whose C file has the
+  same place in a project.
 - Two builds at the same time need two names, because each of them writes its C file.
 
 The file needs a 64-bit system with POSIX (macOS or Linux) and GCC or Clang. It includes only headers
@@ -65,7 +67,7 @@ only.
 
 `Ir2C11Exit` with `Ir2C11Outline`, and `Ir2GeneralC11`, print functions of IR v2, not whole programs, and use
 `runtime/emela_*.h`. They are there to try out the lowering of IR v2. They are no target, they are not
-part of the compiler's executable file, and nothing of them is used by `--target c`, nor the other way
+part of the compiler's executable file, and nothing of them is used by `--target native`, nor the other way
 round: the runtime of this target is `CRuntime`, which is in the C file itself. IR v2 keeps its ways out
 to C and to machine code apart in the same way (`runtime/IR_V2_README.md`).
 
@@ -259,7 +261,7 @@ than the stack of C has room for.
 `em_new` gives memory for a small object and never collects. If there is no room in the current run of
 free words, it takes the next hole, or new memory from the system, and all of that run counts as taken. It
 sets `em_due` when twice as much was taken since the last collection as was alive after it, and 64 MiB more.
-The native targets collect as often.
+The targets with machine code collect as often.
 
 The heap is one range of addresses. The program first asks for twice the memory of the machine, and at least
 for 64 GiB. It asks for 1 TiB if the system does not tell how much memory there is, and for `N` bytes with
