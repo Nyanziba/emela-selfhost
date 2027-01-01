@@ -72,6 +72,8 @@ Options:
   more options, as for the official compiler. Without them it is the first of `cc`, `clang` and `gcc`.
 - `--lib DIR`: explicit standard library directory (otherwise auto-discovered from `<project>/lib`,
   `<exe_dir>/../lib/emelac`, `<exe_dir>/../lib`, `<exe_dir>/lib`, `./lib`, or `/usr/local/lib/emelac`).
+  `<exe_dir>` is the folder of the file that runs, whether it is started by its path, by its name from
+  `PATH` or through a link. The folder in the name that started it comes second.
 - `--hex`: legacy hex-on-stdout mode for Stage-0 / `bin/emelac` compatibility.
 - `--opt-profile NAME` selects `speed`, `balanced`, `size`, `low-memory`, or `dev`. The default is
   `balanced` on every target (`size` is available explicitly). `dev` skips optional optimizations. All profiles use
@@ -167,6 +169,7 @@ bin/bootstrap --selfhost build/stage2    # pure self-hosted bootstrap on macOS a
 bin/conformance --linux build/stage2-linux-arm64 build/stage2
 bin/c-conformance build/stage2           # the programs of tests/programs by way of C, and the command line
 bin/c-runtime-test build/stage2          # the C code that every such program has
+bin/install-check build/stage2           # install.sh, and the library that an installed compiler finds
 ```
 
 GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) bootstraps from
