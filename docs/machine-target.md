@@ -1,0 +1,70 @@
+# The `machine` target
+
+`emelac build . --target machine` writes the executable file for this computer, and next to it its
+assembly: the same instructions and constants as text. `emelac` writes both itself, without an assembler.
+
+```sh
+emelac build .        --target machine                  # target/emela/machine/main.s and target/emela/machine/main
+emelac test .         --target machine -o checks        # checks.s and checks
+emelac build app.emel --target machine -o app.s         # app.s only
+emelac build app.emel --target linux-x86_64 -o app.s    # app.s only, for another system
+```
+
+The program is the same file as for this system by its name, such as `--target macos-arm64`. If there is a
+`NAME.s` that `emelac` has not made, or a link with this name, it stays, and that is an error. The files that
+it has made begin with a line that says so, and an empty one counts as one of them.
+
+## The program from its assembly
+
+The first line of the file has the command for it. Clang, and GCC with the assembler of GNU from version 2.38
+on, take the text without a message.
+
+```sh
+cc FILE.s -o NAME                                              # macOS
+cc -nostdlib -static -Wl,-Ttext=0x100001000 FILE.s -o NAME     # Linux
+```
+
+On Linux the address is needed: the runtime takes a word below 4 GiB for a number, so nothing of the program
+can be there. Linkers for macOS begin above it anyway. This option is the one that means the same to the
+linkers of GNU and LLVM, but it is only for the code, and some of them put read-only data before that. So the
+constants are in `.text` too.
+
+An assembler makes the same instructions as `emelac`. On arm64 they have the same bytes too. On x86-64 there is
+more than one encoding for many instructions, and assemblers choose others, so that the addresses differ.
+
+## The text
+
+It starts with the functions, in the order that they have in the program, and ends with the constants.
+
+| | macOS | Linux |
+| --- | --- | --- |
+| where the program starts | `_main` | `_start` |
+| the function `Main.main` | `_Main.main` | `Main.main` |
+| a place in the function number 3, which is for jumps only | `L3_12` | `.L3_12` |
+| a constant | `l_text_1` | `.Ltext_1` |
+
+The functions have the names that they have in the compiler. Those without a module are of the runtime, such
+as `allocate`. A name with other characters than letters, digits, `_` and `.` is in quotes, such as
+`"$thunk$Main.main"`. So is one that can look like a number or a register, such as `"3dMath.add"` or `"V1.get"`.
+
+| Constant | What it is |
+| --- | --- |
+| `text_N` | the object of a text: the tag -1, the number of bytes, and the bytes up to a multiple of 8 |
+| `int64_N` | the object of an `Int64` or a `UInt64`: the tag -3 or -4, the size, and the number |
+| `float_N` | a `Float`, which is also there in decimal (x86-64) |
+| `function_N` | the object of a function that has captured nothing (x86-64) |
+| `.Lsign` | the bit for the sign of a `Float` (x86-64) |
+
+For arm64 the instructions are written as LLVM shows them. A few that clang refuses, such as one that loads a
+register twice, are there as `.inst`. For x86-64 they have the syntax of Intel. `.Lmemory` is the memory of the
+runtime, 1 GiB after the code. Every `call collect_live` has a `.short` after it, which the collector reads: it
+says which registers have values.
+
+## What it is made from
+
+`Assembly` prints the functions that `Assembler` and `X64Assembler` encode. The machine code itself is there
+before, so `AarchText` and `Amd64Text` read it back: the text cannot say something else than the program does.
+An instruction that they do not know is a defect of the compiler, not a hole in the text.
+
+`bin/machine-conformance` makes every program of `tests/programs` a second time from its assembly, and compares
+what the two write.

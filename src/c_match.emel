@@ -1,0 +1,369 @@
+# Patterns in C: the first case that fits a value.
+#
+# A case that one comparison decides is an `if`. Where a field or a guard can still decide against a
+# case, a `goto` leads to the next one. If there are many numbers or constructors, a `switch` finds the
+# first case that can fit.
+
+import CCode
+import CCode.{Val}
+import CFrame.{Else, End, Goto, GotoIf, If, Mark, Switch}
+import CFunction
+import CFunction.{Dest, Env, Gen, Held, Place}
+import Core.{
+  Any,
+  Bound,
+  Case,
+  Core,
+  Int64Is,
+  IntIs,
+  Pat,
+  Shape,
+  Str,
+  Tagged,
+  TextIs,
+  UIntIs,
+}
+import Table
+import ValueKinds
+import ValueKinds.{Kind, Long, Small, ULong, Word}
+
+## How `CBody` goes on: `to` puts the value of an expression where it goes, and `jump` goes to a label if a
+## condition is true or, for False, if it is not.
+pub type Walk(
+  to: fn(Env, Gen, Core, Dest) -> Gen,
+  jump: fn(Env, Gen, Core, Int, Bool) -> Gen,
+)
+
+## How a value is looked at: whether it is certain to fit, whether only its fields can differ, whether
+## it can be of any type of errors, and the variable with its tag, or -1.
+type Look(is_sure: Bool, has_key: Bool, is_error: Bool, tag: Int)
+
+## Whether a value can be one of a constructor, as far as its fields do not matter.
+enum Fit {
+  Always
+  Never
+  When(Val)
+}
+
+## A value that is looked at, and what is done with what a case gives.
+type Match(walk: Walk, env: Env, place: Place, tag: Int, is_error: Bool, dest: Dest, done: Int)
+
+pub fn select(walk: Walk, env: Env, g: Gen, id: Int, all: List[Case], dest: Dest) -> Gen {
+  (done, g) = CFunction.new_label(g)
+  g = cases(walk, env, g, CFunction.place_of(g, id), all, dest, done, False)
+  CFunction.put(g, Mark(done))
+}
+
+## The first case that fits the value at `p`. After it, all goes on at `done`. If `is_error`, the cases may
+## not be for all values, and one that none of them fits goes on after them.
+pub fn cases(
+  walk: Walk,
+  env: Env,
+  g: Gen,
+  p: Place,
+  all: List[Case],
+  dest: Dest,
+  done: Int,
+  is_error: Bool,
+) -> Gen {
+  (p, g) = in_variable(g, p)
+  (tag, g) = if is_error { (-1, g) } else { tag_of(g, p, all) }
+  # The label of each case is behind it, where the next one starts.
+  (rev, g) = List.fold(all, from: ([], g), f: |(rev, g), c| {
+    (label, g) = CFunction.new_label(g)
+    ([(c, label), ..rev], g)
+  })
+  all = List.reverse(rev)
+  m = Match(walk, env, p, tag, is_error, dest, done)
+  if !is_error && has_many_keys(all) {
+    go_on(m, table(g, p, tag, all), all, True)
+  } else {
+    go_on(m, g, all, False)
+  }
+}
+
+## The cases of `rest`. `has_key` is whether only values with the key of the first one come here.
+fn go_on(m: Match, g: Gen, rest: List[(Case, Int)], has_key: Bool) -> Gen {
+  rest match {
+    [] -> g
+    [(c, next), ..more] -> {
+      look = Look(is_last(m, rest), has_key, m.is_error, m.tag)
+      if look.is_sure {
+        body(m, bind(m.env, g, m.place, c.pattern, next, True), c)
+      } else if !has_key && is_plain(c) && !CFunction.is_deep(g) {
+        by_if(m, g, c, look, more)
+      } else {
+        stays_exact = has_key && Option.is_some(key_of(c.pattern))
+        other = if stays_exact { next_with_key(c, next, more) } else { next }
+        g = test(m.env, g, m.place, c.pattern, other, look)
+        g = c.guard match {
+          Some(x) -> m.walk.jump(m.env, g, x, other, False)
+          None    -> g
+        }
+        g = CFunction.put(body(m, g, c), Goto(m.done))
+        go_on(m, CFunction.put(g, Mark(next)), more, stays_exact)
+      }
+    }
+  }
+}
+
+fn body(m: Match, g: Gen, c: Case) -> Gen {
+  m.walk.to(m.env, g, c.body, m.dest)
+}
+
+## Whether the first case of `rest` fits all values that come to it.
+fn is_last(m: Match, rest: List[(Case, Int)]) -> Bool {
+  rest match {
+    [(c, _)] -> !m.is_error && Option.is_none(c.guard)
+    _        -> False
+  }
+}
+
+## The case `c`, which one comparison decides, and then those of `more`.
+fn by_if(m: Match, g: Gen, c: Case, look: Look, more: List[(Case, Int)]) -> Gen {
+  (fits, g) = fit(g, m.place, c.pattern, look)
+  fits match {
+    Never  -> go_on(m, g, more, False)
+    # What comes after it is for nobody.
+    Always -> CFunction.put(body(m, bind(m.env, g, m.place, c.pattern, -1, True), c), Goto(m.done))
+    When(x) -> {
+      g = CFunction.put(g, If(x.code, x.reads))
+      g = body(m, bind(m.env, g, m.place, c.pattern, -1, True), c)
+      if !CFunction.is_dead(g) && is_last(m, more) {
+        CFunction.put(go_on(m, CFunction.put(g, Else), more, False), End)
+      } else {
+        go_on(m, CFunction.put(CFunction.put(g, Goto(m.done)), End), more, False)
+      }
+    }
+  }
+}
+
+fn is_plain(c: Case) -> Bool {
+  Option.is_none(c.guard) && (c.pattern match {
+    Tagged(_, parts) -> List.all(parts, |p| {
+      p match {
+        Any      -> True
+        Bound(_) -> True
+        _        -> False
+      }
+    })
+    _                -> True
+  })
+}
+
+# ---- Many cases ----
+
+## The label of the first case in `rest` that can be for a value with the key of `c`. `next` is the
+## label of the first one. If there is no such case, all such values fit in `c`.
+fn next_with_key(c: Case, next: Int, rest: List[(Case, Int)]) -> Int {
+  loop go(rest: rest, start: next) {
+    rest match {
+      [] -> next
+      [(other, behind), ..more] -> {
+        key = key_of(other.pattern)
+        if Option.is_none(key) || key == key_of(c.pattern) { start } else { go(more, behind) }
+      }
+    }
+  }
+}
+
+## The number that a value has to be, or its tag.
+fn key_of(p: Pat) -> Option[Int] {
+  p match {
+    IntIs(n)                                          -> Some(n)
+    UIntIs(n)                                         -> Some(n)
+    Tagged(shape, _) where List.length(shape.all) > 1 -> Some(shape.tag)
+    _                                                 -> None
+  }
+}
+
+fn has_many_keys(all: List[(Case, Int)]) -> Bool {
+  keys = List.filter_map(all, |(c, _)| key_of(c.pattern))
+  different = List.fold(keys, from: Table.empty(), f: |t, k| Table.set(t, k, True))
+  List.length(Table.keys(different)) >= 4
+}
+
+## Goes to the first case that can be for the value.
+fn table(g: Gen, p: Place, tag: Int, all: List[(Case, Int)]) -> Gen {
+  (first, g) = CFunction.new_label(g)
+  (starts, other) = loop go(rest: all, start: first, seen: Table.empty(), rev: []) {
+    rest match {
+      [] -> (List.reverse(rev), first)
+      [(c, next), ..more] -> key_of(c.pattern) match {
+        # A value of the type that has no case of its own cannot be there.
+        Some(k) where !List.is_empty(more) -> {
+          is_new = Option.is_none(Table.at(seen, k))
+          go(more, next, Table.set(seen, k, True), if is_new { [(k, start), ..rev] } else { rev })
+        }
+        _ -> (List.reverse(rev), start)
+      }
+    }
+  }
+  (x, g) = if tag >= 0 {
+    (CFunction.variable(Small, tag), g)
+  } else {
+    CFunction.get(g, p, Small)
+  }
+  ways = List.map(starts, |(k, label)| (CCode.to_text(CCode.small(k).code), label))
+  CFunction.put(CFunction.put(g, Switch(x.code, x.reads, ways, other)), Mark(first))
+}
+
+# ---- One case ----
+
+## The same value in a variable, if it is one that never changes.
+fn in_variable(g: Gen, p: Place) -> (Place, Gen) {
+  p match {
+    Held(..) -> (p, g)
+    _ -> {
+      (x, g) = CFunction.get(g, p, Word)
+      (at, g) = CFunction.new_variable(g, Word)
+      (Held(Word, at, -1), CFunction.set(g, Word, at, x))
+    }
+  }
+}
+
+## Puts the tag of the value in a variable, if at least three cases need it.
+fn tag_of(g: Gen, p: Place, all: List[Case]) -> (Int, Gen) {
+  shapes = List.filter_map(all, |c| {
+    c.pattern match {
+      Tagged(shape, _) where List.length(shape.all) > 1 -> Some(shape)
+      _                                                 -> None
+    }
+  })
+  (p, shapes) match {
+    (Held(Word, at, _), [shape, _, _, ..]) where !ValueKinds.is_enum(shape) -> {
+      w = CFunction.variable(Word, at)
+      tag = CCode.call("em_tag", [w])
+      x = if List.any(shape.all, |(_, arity)| arity == 0) {
+        CCode.choice(CCode.call("em_is_object", [w]), tag, CCode.cast("uint32_t", w))
+      } else {
+        tag
+      }
+      (to, g) = CFunction.new_variable(g, Small)
+      (to, CFunction.set(g, Small, to, x))
+    }
+    _ -> (-1, g)
+  }
+}
+
+## Goes to `next` if the value at `p` does not fit, and gives the locals of the pattern their values.
+fn test(env: Env, g: Gen, p: Place, pattern: Pat, next: Int, look: Look) -> Gen {
+  (fits, g) = fit(g, p, pattern, look)
+  g = fits match {
+    Always  -> g
+    Never   -> CFunction.put(g, Goto(next))
+    When(x) -> {
+      x = CCode.opposite(x)
+      CFunction.put(g, GotoIf(x.code, x.reads, next))
+    }
+  }
+  bind(env, g, p, pattern, next, look.is_sure)
+}
+
+## Gives the locals of the pattern their values, once the value at `p` is known to be of its constructor.
+## Goes to `next` if a field does not fit.
+fn bind(env: Env, g: Gen, p: Place, pattern: Pat, next: Int, is_sure: Bool) -> Gen {
+  pattern match {
+    Bound(id)       -> CFunction.set_place(g, id, p)
+    Tagged(_, [])   -> g
+    Tagged(_, parts) -> {
+      from = CFunction.word_at(p)
+      # A value that is known to be a number has no fields.
+      g = if from < 0 { CFunction.stop(CFunction.statement(g, CCode.Text("abort()"), [])) } else { g }
+      List.fold(List.enumerate(parts), from: g, f: |g, (i, part)| {
+        if part == Any || CFunction.is_dead(g) {
+          g
+        } else {
+          (p, g) = field(g, from, i, kind_for(env, part))
+          test(env, g, p, part, next, Look(is_sure, False, False, -1))
+        }
+      })
+    }
+    _               -> g
+  }
+}
+
+## The kind of variable for a value that the pattern looks at.
+fn kind_for(env: Env, p: Pat) -> Kind {
+  p match {
+    Bound(id)                                        -> ValueKinds.kind_of(env.found, id)
+    IntIs(_)                                         -> Small
+    UIntIs(_)                                        -> Small
+    Int64Is(is_unsigned:, ..)                        -> if is_unsigned { ULong } else { Long }
+    Tagged(inner, _) where ValueKinds.is_enum(inner) -> Small
+    _                                                -> Word
+  }
+}
+
+## The field `i` of the object whose word is in the variable `from`.
+pub fn field(g: Gen, from: Int, i: Int, k: Kind) -> (Place, Gen) {
+  x = CCode.call("em_field", [CFunction.variable(Word, from), CCode.atom("#{i}")])
+  if k == Word || k == Small {
+    (at, g) = CFunction.new_variable(g, k)
+    (Held(k, at, -1), CFunction.set(g, k, at, CFunction.converted(x, Word, k)))
+  } else {
+    (word, g) = CFunction.new_variable(g, Word)
+    (at, g) = CFunction.new_variable(CFunction.set(g, Word, word, x), k)
+    x = CFunction.converted(CFunction.variable(Word, word), Word, k)
+    (Held(k, at, word), CFunction.set(g, k, at, x))
+  }
+}
+
+## Whether the value at `p` is the number or the text of the pattern, or is of its constructor.
+fn fit(g: Gen, p: Place, pattern: Pat, look: Look) -> (Fit, Gen) {
+  equal = |k: Kind, y: Val| {
+    (x, g) = CFunction.get(g, p, k)
+    (When(CCode.compared(x, "==", y)), g)
+  }
+  if look.is_sure {
+    (Always, g)
+  } else {
+    pattern match {
+      IntIs(n) where !look.has_key         -> equal(Small, CCode.small(n))
+      UIntIs(n) where !look.has_key        -> equal(Small, CCode.small(n))
+      Int64Is(hi, lo, _)                   -> equal(Long, CCode.wide(hi, lo))
+      TextIs(s) -> {
+        (x, g) = CFunction.get(g, p, Word)
+        (y, g) = CFunction.constant(g, Str(s), Word)
+        (When(CCode.call("em_same_text", [x, y])), g)
+      }
+      Tagged(shape, _) where !look.has_key -> fit_tag(g, p, shape, look)
+      _                                    -> (Always, g)
+    }
+  }
+}
+
+fn fit_tag(g: Gen, p: Place, shape: Shape, look: Look) -> (Fit, Gen) {
+  objects = List.length(List.filter(shape.all, |(_, arity)| arity > 0))
+  at = CFunction.word_at(p)
+  word = CFunction.variable(Word, at)
+  tag = CCode.small(shape.tag)
+  if List.length(shape.all) == 1 && !look.is_error {
+    (Always, g)
+  } else if look.tag >= 0 {
+    (When(CCode.compared(CFunction.variable(Small, look.tag), "==", tag)), g)
+  } else if at < 0 {
+    # It is known to be a number.
+    if shape.arity > 0 {
+      (Never, g)
+    } else {
+      (x, g) = CFunction.get(g, p, Small)
+      (When(CCode.compared(x, "==", tag)), g)
+    }
+  } else if shape.arity == 0 {
+    (When(CCode.compared(word, "==", CCode.atom("EM_SMALL(#{shape.tag})"))), g)
+  } else {
+    is_object = CCode.call("em_is_object", [word])
+    has_tag = CCode.compared(CCode.call("em_tag", [word]), "==", tag)
+    can_be_number = look.is_error || objects < List.length(shape.all)
+    can_be_other = look.is_error || objects > 1
+    fits = if can_be_number && can_be_other {
+      CCode.both(is_object, has_tag)
+    } else if can_be_other {
+      has_tag
+    } else {
+      is_object
+    }
+    (When(fits), g)
+  }
+}

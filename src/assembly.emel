@@ -1,0 +1,525 @@
+# The assembly of a program: the same instructions and constants as in its machine code, for the
+# assembler and the linker of the system that it is for. The functions have the names that they have in
+# the compiler.
+
+import Aarch
+import AarchText
+import Amd64
+import Amd64.{AtBox, AtClosure, AtFloat, AtGlobal, AtLabel, AtRoutine, AtSign, AtText, Near, Spot}
+import Amd64Text
+import Assembler.{round_up}
+import CCode
+import CCode.{hex}
+import Runtime.{Routine}
+import SourceFile.{MADE_BY}
+import Std.Bytes
+import Table
+import Table.{Table}
+import Target.{LinuxArm64, MacOsArm64, Target}
+import X64Assembler
+import X64Assembler.{CONSTANT_CLOSURE, GLOBALS, X64Routine}
+
+## What the systems have different words for. `symbol` comes before the name of a function. `label` and
+## `constant` come before the names that no debugger has to know. `address` has the two parts of the
+## address of a name for arm64. `constants` is the line before them.
+type System(
+  command: String,
+  start: String,
+  symbol: String,
+  label: String,
+  constant: String,
+  address: fn(String) -> (String, String),
+  constants: String,
+  end: String,
+)
+
+const MACOS = System(
+  command: "cc FILE.s -o NAME",
+  start: "_main",
+  symbol: "_",
+  label: "L",
+  constant: "l_",
+  address: |name| ("#{name}@PAGE", "#{name}@PAGEOFF"),
+  constants: "\t.section __TEXT,__const\n",
+  end: "",
+)
+
+## The runtime takes a word below 4 GiB for a number, so no part of the program can be there. Linkers
+## only agree on how they are told the address of the code. So the constants are a part of it, as in the
+## file that `Elf` writes.
+const LINUX = System(
+  command: "cc -nostdlib -static -Wl,-Ttext=0x100001000 FILE.s -o NAME",
+  start: "_start",
+  symbol: "",
+  label: ".L",
+  constant: ".L",
+  address: |name| (name, ":lo12:#{name}"),
+  constants: "",
+  end: "\t.section .note.GNU-stack,\"\"\n",
+)
+
+## The file so far. `names` has the constants that the code uses, by what is in them. Their lines are in
+## `objects` and, for those after all others, in `later`. The lists have the last line first.
+type File(
+  system: System,
+  code: List[String],
+  names: Table[String, String],
+  count: Int,
+  objects: List[String],
+  later: List[String],
+)
+
+## `settings` come before the code.
+fn begin(system: System, settings: String) -> File {
+  first = "#{MADE_BY} To make the program of it: #{system.command} */\n"
+  start = "\t.text\n\t.globl #{system.start}\n"
+  File(system, [settings, start, first], Table.empty(), 1, [], [])
+}
+
+## The whole text. `before` stands before the constants that the code has asked for.
+fn finished(file: File, before: String) -> String {
+  constants = "#{file.system.constants}#{before}"
+  parts = [[file.system.end], file.later, file.objects, [constants], file.code]
+  String.concat(List.reverse(List.flatten(parts)))
+}
+
+fn with_line(file: File, line: String) -> File {
+  File(code: [line, ..file.code], ..file)
+}
+
+fn with_label(file: File, name: String) -> File {
+  with_line(file, "#{name}:\n")
+}
+
+fn with_instruction(file: File, text: String) -> File {
+  with_line(file, "\t#{text}\n")
+}
+
+## The name of a place in the function number `function`.
+fn place(file: File, function: Int, number: Int) -> String {
+  "#{file.system.label}#{function}_#{number}"
+}
+
+fn symbol(file: File, function: String) -> String {
+  if function == "start" {
+    file.system.start
+  } else {
+    name = "#{file.system.symbol}#{function}"
+    if is_plain(name) { name } else { CCode.quoted(name, escaped) }
+  }
+}
+
+## Whether an assembler takes the name without quotes. With a digit at its start it can be a number to it,
+## or a register of arm64 such as `V1.get`.
+fn is_plain(name: String) -> Bool {
+  bytes = Bytes.to_list(Bytes.encode_utf8(name))
+  is_digit = |c: Int| c >= 0x30 && c <= 0x39
+  !List.any(List.take(bytes, 2), is_digit) && List.all(bytes, |c| {
+    is_letter = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+    is_letter || is_digit(c) || c == 0x5F || c == 0x2E
+  })
+}
+
+# ---- Constants ----
+
+## The name of a constant. `key` is the same for those that are the same. `lines` are for a new one.
+fn constant(
+  file: File,
+  kind: String,
+  key: String,
+  is_later: Bool,
+  lines: fn() -> String,
+) -> (String, File) {
+  Table.get(file.names, key) match {
+    Some(name) -> (name, file)
+    None       -> {
+      name = "#{file.system.constant}#{kind}_#{file.count}"
+      object = "#{name}:\n#{lines()}"
+      file = File(
+        names: Table.insert(file.names, key, name),
+        count: file.count + 1,
+        objects: if is_later { file.objects } else { [object, ..file.objects] },
+        later: if is_later { [object, ..file.later] } else { file.later },
+        ..file,
+      )
+      (name, file)
+    }
+  }
+}
+
+fn text_constant(file: File, text: String) -> (String, File) {
+  constant(file, "text", "\"#{text}", False, || {
+    size = Bytes.size(Bytes.encode_utf8(text))
+    pad = round_up(size, 8) - size
+    end = if pad == 0 { "" } else { "\t.zero #{pad}\n" }
+    "\t.long -1, #{size}\n#{String.concat(literals(text))}#{end}"
+  })
+}
+
+## An object with a number of 64 bits.
+fn box_constant(file: File, tag: Int, hi: Int, lo: Int, is_later: Bool) -> (String, File) {
+  constant(file, "int64", "#{tag}:#{hi}:#{lo}", is_later, || "\t.long #{tag}, 8\n#{quad(hi, lo)}\n")
+}
+
+fn quad(hi: Int, lo: Int) -> String {
+  "\t.quad 0x#{hex(hi)}#{hex(lo)}"
+}
+
+## The bytes of a text, each line of it on its own.
+fn literals(text: String) -> List[String] {
+  literal = |line: String| {
+    # For macOS clang reads the file as it does C. There `??!` is another character, and it warns.
+    with_marks = |c: Int| if c == 0x3F { Some(CCode.octal(c)) } else { escaped(c) }
+    "\t.ascii #{CCode.quoted(line, if String.contains(line, "??") { with_marks } else { escaped })}\n"
+  }
+  loop go(lines: String.split(text, "\n"), acc: []) {
+    lines match {
+      [line, next, ..rest]    -> go([next, ..rest], [literal("#{line}\n"), ..acc])
+      [line] where line != "" -> List.reverse([literal(line), ..acc])
+      _                       -> List.reverse(acc)
+    }
+  }
+}
+
+## A byte that cannot stand in quotes as it is.
+fn escaped(c: Int) -> Option[String] {
+  c match {
+    0x22 -> Some("\\\"")
+    0x5C -> Some("\\\\")
+    0x0A -> Some("\\n")
+    0x09 -> Some("\\t")
+    _    -> if c < 0x20 || c == 0x7F { Some(CCode.octal(c)) } else { None }
+  }
+}
+
+# ---- AArch64 ----
+
+pub fn of_arm(target: Target, routines: List[Routine]) -> String {
+  system = if target == MacOsArm64 { MACOS } else { LINUX }
+  file = List.fold(List.enumerate(routines), from: begin(system, ""), f: |file, (i, r)| {
+    List.fold(r.code, from: with_label(file, symbol(file, r.name)), f: |file, ins| {
+      arm_line(file, i, ins)
+    })
+  })
+  finished(file, "\t.p2align 3, 0\n")
+}
+
+fn arm_line(file: File, function: Int, i: Aarch.Ins) -> File {
+  label = |n: Int| place(file, function, n)
+  i match {
+    Aarch.Op(word) -> {
+      AarchText.instruction(word) match {
+        Some(text) -> with_instruction(file, text)
+        None       -> panic("there is no text for the instruction 0x#{hex(word)}")
+      }
+    }
+    Aarch.Mark(n)               -> with_label(file, label(n))
+    Aarch.Goto(n)               -> with_instruction(file, "b #{label(n)}")
+    Aarch.GotoIf(c, n) -> {
+      with_instruction(file, "b.#{AarchText.condition(c)} #{label(n)}")
+    }
+    Aarch.IfZero(r, n)          -> with_instruction(file, "cbz x#{r}, #{label(n)}")
+    Aarch.IfNotZero(r, n)       -> with_instruction(file, "cbnz x#{r}, #{label(n)}")
+    Aarch.CallTo(name)          -> with_instruction(file, "bl #{symbol(file, name)}")
+    Aarch.JumpTo(name)          -> with_instruction(file, "b #{symbol(file, name)}")
+    Aarch.AddressOf(r, name)    -> with_address(file, r, symbol(file, name))
+    Aarch.AddressOfLabel(r, n)  -> with_address(file, r, label(n))
+    Aarch.TextAt(r, text) -> {
+      (name, file) = text_constant(file, text)
+      with_address(file, r, name)
+    }
+    # `Assembler` has the numbers after all texts.
+    Aarch.Const64At(r, tag, lo, hi) -> {
+      (name, file) = box_constant(file, tag, hi, lo, True)
+      with_address(file, r, name)
+    }
+    _ -> panic("a frame has no text")
+  }
+}
+
+fn with_address(file: File, r: Int, name: String) -> File {
+  address = file.system.address
+  (page, offset) = address(name)
+  file = with_instruction(file, "adrp x#{r}, #{page}")
+  with_instruction(file, "add x#{r}, x#{r}, #{offset}")
+}
+
+# ---- x86-64 ----
+
+## The memory of the runtime, and the sign of a Float. The memory has to start at the start of a page, and
+## it has a fixed distance from the code.
+const MEMORY = ".Lmemory"
+const SIGN = ".Lsign"
+
+pub fn of_x64(routines: List[X64Routine]) -> String {
+  memory = "#{LINUX.start} + 0x#{hex(GLOBALS)}"
+  settings = "\t.intel_syntax noprefix\n\t.set #{MEMORY}, #{memory}\n\t.p2align 12\n"
+  file = List.fold(List.enumerate(routines), from: begin(LINUX, settings), f: |file, (i, r)| {
+    x64_function(file, i, r)
+  })
+  finished(file, "\t.p2align 4, 0\n#{SIGN}:\n\t.quad 0x8000000000000000, 0\n")
+}
+
+fn x64_function(file: File, function: Int, r: X64Routine) -> File {
+  goals = goals_in(r)
+  loop go(code: r.code, at: 0, file: with_label(file, symbol(file, r.name))) {
+    file = Table.at(goals, at) match {
+      Some(_) -> with_label(file, place(file, function, at))
+      None    -> file
+    }
+    code match {
+      [] -> file
+      # What this routine is told comes after the call of it.
+      [Amd64.CallTo("collect_live"), Amd64.Raw([low, high]), ..rest] -> {
+        file = with_instruction(file, "call collect_live")
+        go(rest, at + 7, with_instruction(file, ".short #{low + high * 256}"))
+      }
+      [i, ..rest] -> {
+        after = at + size_of(i)
+        goal = goal_of(r, i, after) |> Option.map(|to| place(file, function, to))
+        go(rest, after, x64_line(file, i, goal |> Option.or("")))
+      }
+    }
+  }
+}
+
+## The places that instructions of the function go to, in bytes from its start.
+fn goals_in(r: X64Routine) -> Table[Int, Bool] {
+  (goals, _) = List.fold(r.code, from: (Table.empty(), 0), f: |(goals, at), i| {
+    after = at + size_of(i)
+    goals = goal_of(r, i, after) match {
+      Some(to) -> Table.set(goals, to, True)
+      None     -> goals
+    }
+    (goals, after)
+  })
+  goals
+}
+
+## Where the instruction that ends at `after` goes to, if that is in its function.
+fn goal_of(r: X64Routine, i: Amd64.Ins, after: Int) -> Option[Int] {
+  from_end = i match {
+    Amd64.Jmp(label)              -> Table.at(r.marks, label)
+    Amd64.Jcc(_, label)           -> Table.at(r.marks, label)
+    Near(_, AtLabel(label), _, _) -> Table.at(r.marks, label)
+    _ -> Amd64Text.jump(i) |> Option.map(|(_, distance)| r.size - after - distance)
+  }
+  from_end |> Option.map(|n| r.size - n)
+}
+
+fn size_of(i: Amd64.Ins) -> Int {
+  i match {
+    Amd64.Op(size, _, _)   -> size
+    Amd64.Raw(bytes)       -> List.length(bytes)
+    Near(head, _, size, _) -> size_of(head) + 4 + size
+    Amd64.Jcc(_, _)        -> 6
+    Amd64.Jmp(_)           -> 5
+    Amd64.CallTo(_)        -> 5
+    Amd64.JumpTo(_)        -> 5
+    _                      -> panic("this instruction has no text")
+  }
+}
+
+## `goal` is the name of the place that the instruction goes to.
+fn x64_line(file: File, i: Amd64.Ins, goal: String) -> File {
+  i match {
+    Amd64.Jmp(_)       -> with_instruction(file, "jmp #{goal}")
+    Amd64.Jcc(cc, _)   -> with_instruction(file, "#{Amd64Text.jump_if(cc)} #{goal}")
+    Amd64.CallTo(name) -> with_instruction(file, "call #{symbol(file, name)}")
+    Amd64.JumpTo(name) -> with_instruction(file, "jmp #{symbol(file, name)}")
+    Near(head, spot, size, tail) -> {
+      (name, file) = spot_name(file, spot, goal)
+      with_bytes(file, Amd64.then(Amd64.then(head, 4, 0), size, tail), name)
+    }
+    _ -> Amd64Text.jump(i) match {
+      Some((name, _)) -> with_instruction(file, "#{name} #{goal}")
+      None            -> with_bytes(file, i, "")
+    }
+  }
+}
+
+fn with_bytes(file: File, i: Amd64.Ins, near: String) -> File {
+  bytes = Amd64.bytes(i)
+  Amd64Text.instructions(bytes, near) match {
+    Some(texts) -> List.fold(texts, from: file, f: with_instruction)
+    None        -> panic("there is no text for the instruction #{bytes}")
+  }
+}
+
+fn spot_name(file: File, spot: Spot, goal: String) -> (String, File) {
+  spot match {
+    AtRoutine(name)    -> (symbol(file, name), file)
+    AtLabel(_)         -> (goal, file)
+    AtGlobal(at)       -> ("#{MEMORY} + #{at}", file)
+    AtSign             -> (SIGN, file)
+    AtText(text)       -> text_constant(file, text)
+    AtBox(tag, hi, lo) -> box_constant(file, tag, hi, lo, False)
+    AtFloat(hi, lo)    -> constant(file, "float", "#{hi}:#{lo}", False, || {
+      "#{quad(hi, lo)} /* #{CCode.to_text(CCode.real(hi, lo).code)} */\n"
+    })
+    AtClosure(name)    -> constant(file, "function", "fn #{name}", False, || {
+      "\t.long #{CONSTANT_CLOSURE}, 1\n\t.quad #{symbol(file, name)}\n"
+    })
+  }
+}
+
+# ---- Tests ----
+
+## The text with two spaces for each tab, and without the end of the last line.
+fn with_spaces(text: String) -> String {
+  String.join(String.split(String.trim(text), "\t"), "  ")
+}
+
+fn sample_for_arm() -> List[Routine] {
+  start = [
+    Aarch.TextAt(0, "Grüße"),
+    Aarch.Mark(0),
+    Aarch.IfZero(1, 2),
+    Aarch.CallTo("List.map$Int$(A, B)"),
+    Aarch.Const64At(2, -3, 5, -1),
+    Aarch.TextAt(3, "Grüße"),
+    Aarch.GotoIf(Aarch.LT, 0),
+    Aarch.Mark(2),
+    Aarch.AddressOf(4, "Main.main"),
+    Aarch.JumpTo("Main.main"),
+  ]
+  [
+    Routine("start", start),
+    Routine("List.map$Int$(A, B)", [Aarch.mov(0, 1)]),
+    Routine("Main.main", [Aarch.Mark(0), Aarch.Goto(0)]),
+  ]
+}
+
+@test
+fn a_name_that_says_something_else_is_in_quotes() {
+  on_linux = |name: String| symbol(begin(LINUX, ""), name)
+  assert on_linux("Main.main") == "Main.main" && on_linux("Xmm0.f_1") == "Xmm0.f_1"
+  assert on_linux("V1.get") == "\"V1.get\"" && on_linux("3dMath.add") == "\"3dMath.add\""
+  assert on_linux("$thunk$A\"b.c") == "\"$thunk$A\\\"b.c\""
+  assert symbol(begin(MACOS, ""), "V1.get") == "_V1.get"
+}
+
+@test
+fn the_bytes_of_a_text() {
+  assert literals("") == []
+  assert literals("a\n\nb") == ["\t.ascii \"a\\n\"\n", "\t.ascii \"\\n\"\n", "\t.ascii \"b\"\n"]
+  assert literals("\"\\\t\u{1}2é") == ["\t.ascii \"\\\"\\\\\\t\\0012é\"\n"]
+  assert literals("a?\nb??!") == ["\t.ascii \"a?\\n\"\n", "\t.ascii \"b\\077\\077!\"\n"]
+}
+
+@test
+fn the_file_for_macos() {
+  assert with_spaces(of_arm(MacOsArm64, sample_for_arm())) == """
+    /* Made by emelac. To make the program of it: cc FILE.s -o NAME */
+      .text
+      .globl _main
+    _main:
+      adrp x0, l_text_1@PAGE
+      add x0, x0, l_text_1@PAGEOFF
+    L0_0:
+      cbz x1, L0_2
+      bl "_List.map$Int$(A, B)"
+      adrp x2, l_int64_2@PAGE
+      add x2, x2, l_int64_2@PAGEOFF
+      adrp x3, l_text_1@PAGE
+      add x3, x3, l_text_1@PAGEOFF
+      b.lt L0_0
+    L0_2:
+      adrp x4, _Main.main@PAGE
+      add x4, x4, _Main.main@PAGEOFF
+      b _Main.main
+    "_List.map$Int$(A, B)":
+      mov x0, x1
+    _Main.main:
+    L2_0:
+      b L2_0
+      .section __TEXT,__const
+      .p2align 3, 0
+    l_text_1:
+      .long -1, 7
+      .ascii "Grüße"
+      .zero 1
+    l_int64_2:
+      .long -3, 8
+      .quad 0xffffffff00000005
+    """
+}
+
+@test
+fn the_file_for_linux_on_arm64() {
+  routine = Routine("start", [Aarch.TextAt(0, "12345678"), Aarch.CallTo("start")])
+  assert with_spaces(of_arm(LinuxArm64, [routine])) == """
+    /* Made by emelac. To make the program of it: cc -nostdlib -static -Wl,-Ttext=0x100001000 FILE.s -o NAME */
+      .text
+      .globl _start
+    _start:
+      adrp x0, .Ltext_1
+      add x0, x0, :lo12:.Ltext_1
+      bl _start
+      .p2align 3, 0
+    .Ltext_1:
+      .long -1, 8
+      .ascii "12345678"
+      .section .note.GNU-stack,""
+    """
+}
+
+@test
+fn the_file_for_linux_on_x86_64() {
+  start = [
+    Amd64.text_at(Amd64.RAX, ""),
+    Amd64.cmp_global(8, 1),
+    Amd64.Jcc(Amd64.CC_E, 0),
+    Amd64.near(Amd64.XORPS, 0, AtSign),
+    Amd64.near(Amd64.LOADSD, 1, AtFloat(0x3FF80000, 0)),
+    Amd64.CallTo("collect_live"),
+    Amd64.Raw([3, 1]),
+    Amd64.Mark(0),
+    Amd64.near(Amd64.LEA, Amd64.RDI, AtClosure("Main.main")),
+    Amd64.near(Amd64.LEA, Amd64.RSI, AtBox(-3, 0, 7)),
+    Amd64.near(Amd64.LEA, Amd64.RCX, AtLabel(1)),
+    Amd64.Jmp(0),
+    Amd64.Mark(1),
+    Amd64.JumpTo("Main.main"),
+  ]
+  routines = [X64Assembler.written("start", start), X64Assembler.written("Main.main", [Amd64.ret()])]
+  assert with_spaces(of_x64(routines)) == """
+    /* Made by emelac. To make the program of it: cc -nostdlib -static -Wl,-Ttext=0x100001000 FILE.s -o NAME */
+      .text
+      .globl _start
+      .intel_syntax noprefix
+      .set .Lmemory, _start + 0x3ffff000
+      .p2align 12
+    _start:
+      lea rax, [rip + .Ltext_1]
+      cmp dword ptr [rip + .Lmemory + 8], 1
+      je .L0_38
+      xorps xmm0, xmmword ptr [rip + .Lsign]
+      movsd xmm1, qword ptr [rip + .Lfloat_2]
+      call collect_live
+      .short 259
+    .L0_38:
+      lea rdi, [rip + .Lfunction_3]
+      lea rsi, [rip + .Lint64_4]
+      lea rcx, [rip + .L0_64]
+      jmp .L0_38
+    .L0_64:
+      jmp Main.main
+    Main.main:
+      ret
+      .p2align 4, 0
+    .Lsign:
+      .quad 0x8000000000000000, 0
+    .Ltext_1:
+      .long -1, 0
+    .Lfloat_2:
+      .quad 0x3ff8000000000000 /* 1.5 */
+    .Lfunction_3:
+      .long 131070, 1
+      .quad Main.main
+    .Lint64_4:
+      .long -3, 8
+      .quad 0x0000000000000007
+      .section .note.GNU-stack,""
+    """
+}

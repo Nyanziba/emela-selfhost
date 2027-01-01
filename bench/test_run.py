@@ -44,6 +44,27 @@ class RunnerTest(unittest.TestCase):
         row = runner['record'](runs, GOOD, 10, False)
         self.assertEqual((row['state'], row['seconds']), ('over', 10))
 
+    def test_only_the_platforms_have_machine_code(self):
+        def title(target):
+            row = {'target': target, 'area': 'sort', 'name': 'heap', 'size': 9, 'compiler': 'now',
+                   **runner['record']([result()], GOOD, 10, False)}
+            return runner['tables_of'](target, [row])[0]
+
+        self.assertEqual(title('linux-arm64'), '## machine code, linux-arm64')
+        self.assertEqual(title('native'), '## native, by way of C')
+        # `native` had this name before, and old files with results still have it.
+        self.assertEqual(title('c'), '## c')
+
+    def test_ruby_is_compared_with_machine_code(self):
+        for targets, is_right in [('native', False), ('js,machine', True), (runner['HOST'], True)]:
+            words = ['bench/run', '--ruby', '.', '--targets', targets]
+            with self.subTest(targets=targets), patch('sys.argv', words):
+                if is_right:
+                    self.assertEqual(runner['arguments']().targets, targets)
+                else:
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        runner['arguments']()
+
     def test_invalid_results_do_not_replace_the_reference(self):
         write = runner['write_expected']
         with tempfile.TemporaryDirectory() as root, patch.dict(write.__globals__, HERE=root):

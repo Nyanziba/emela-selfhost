@@ -1,0 +1,293 @@
+# The C target: a whole program as one file of C11, which needs nothing but a C compiler and what comes
+# with a system. `CBody` makes what is in the functions, and `CRuntime` has what every program needs.
+#
+# All values are words of 64 bits where nothing is known of them: a small number, the bits of a Float, or
+# the address of an object. What is known to be a number is one in C too (`ValueKinds`). Objects never
+# move, and a collection finds those in use from the words that each function shows it (`CFrame`).
+#
+# A function that can fail, or can leave a last call to its caller, gives a struct with its value and
+# the error (`CModule.Returns`). A defect goes to its handler by `_longjmp`.
+
+import CBody
+import CCode
+import CCode.{Code, Text}
+import CFunction
+import CFunction.{Around, Env, Form, Gen, Held, Job, Return, Turn}
+import CMatch
+import CModule
+import CModule.{Callee, Mod, OF_VALUES, Returns}
+import CollectFacts
+import CollectFacts.{Polls}
+import Core.{Apply, CallFn, Core, CoreFn, Local, Program, Str}
+import CRuntime
+import Scope
+import SourceFile.{MADE_BY}
+import Table
+import TailCalls
+import ValueKinds
+import ValueKinds.{Kind, Word}
+
+## The program in C. `returns_code` is whether the result of the function `entry_name` has the exit code
+## in its first field.
+pub fn generate(program: Program, entry_name: String, returns_code: Bool) -> String {
+  program = with_short_panic(program)
+  calls = TailCalls.of(program, [entry_name])
+  machine = CModule.machine(calls)
+  needed = CollectFacts.needed(program, [entry_name])
+  found = ValueKinds.find(machine, needed.functions, needed.consts, needed.values)
+  plan = CollectFacts.plan(machine, needed, found)
+  values = List.filter(needed.functions, |f| Table.contains(needed.values, f.name))
+  m = CModule.start(needed, calls, found, plan)
+  m = CModule.with_heads(m, List.map(values, |f| f.name), needed.consts)
+  m = List.fold(needed.functions, from: m, f: gen_function)
+  m = List.fold(values, from: m, f: gen_value)
+  (rev, m) = List.fold(needed.consts, from: ([], m), f: |(rows, m), c| {
+    if CModule.const_of(m, c.name).index < 0 {
+      (rows, m)
+    } else {
+      (row, m) = gen_const(m, c)
+      ([row, ..rows], m)
+    }
+  })
+  main = main_of(m, entry_name, returns_code)
+  in_order = |parts: List[Code]| CCode.all(List.reverse(parts))
+  start = "#{first_line()}\n#define EM_CONSTS #{List.length(rev)}\n#define EM_ARGS #{m.most_args}\n\n"
+  CCode.to_text(
+    CCode.all(
+      [
+        Text(start),
+        Text(CRuntime.text()),
+        Text(PROGRAM),
+        in_order(m.heads),
+        Text("\n"),
+        in_order(m.objects),
+        Text("\nstatic struct EmConst em_consts[EM_CONSTS + 1] = {\n"),
+        in_order(rev),
+        Text("  { 0, 0, 0, 0 }\n};\n\n"),
+        CCode.separated(List.reverse(m.functions), "\n"),
+        Text("\n"),
+        main,
+      ],
+    ),
+  )
+}
+
+## What a C compiler needs before the name of the file, and after it. A product and a sum must not be
+## rounded at once.
+pub const FLAGS = ["-std=c11", "-O2", "-ffp-contract=off"]
+pub const LIBRARIES = ["-pthread", "-lm"]
+
+fn first_line() -> String {
+  flags = List.join(FLAGS, " ")
+  libraries = List.join(LIBRARIES, " ")
+  "#{MADE_BY} To compile it: cc #{flags} FILE.c #{libraries} */"
+}
+
+## The code of the program can have parts that nothing needs, and comparisons whose result is never
+## another one. It can count with the result of a comparison. It must not round a product and a sum at
+## once.
+const PROGRAM = """
+
+/* The program. */
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-but-set-parameter"
+#pragma GCC diagnostic ignored "-Wunused-label"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-const-variable"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wtautological-compare"
+#pragma GCC diagnostic ignored "-Wtype-limits"
+#ifdef __clang__
+#pragma STDC FP_CONTRACT OFF
+#pragma GCC diagnostic ignored "-Winfinite-recursion"
+#else
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#pragma GCC diagnostic ignored "-Wclobbered"
+#pragma GCC diagnostic ignored "-Wbool-compare"
+#if __GNUC__ >= 7
+#pragma GCC diagnostic ignored "-Wbool-operation"
+#endif
+#if __GNUC__ >= 12
+#pragma GCC diagnostic ignored "-Winfinite-recursion"
+#endif
+#endif
+
+"""
+
+## The runtime does what is in the body of `Prelude.panic`, so nothing of that is needed.
+fn with_short_panic(program: Program) -> Program {
+  Table.get(program.functions, "Prelude.panic") match {
+    Some(f) -> {
+      body = Local(List.head(f.params) |> Option.or(0))
+      functions = Table.insert(program.functions, f.name, CoreFn(body:, ..f))
+      Program(functions:, ..program)
+    }
+    None    -> program
+  }
+}
+
+fn env_of(m: Mod, name: String, returns: Returns, can_fail: Bool, in_circle: Bool) -> Env {
+  Env(
+    name,
+    CModule.found_in(m.found, name),
+    returns,
+    can_fail,
+    in_circle,
+    None,
+    [],
+    None,
+    Table.empty(),
+    Table.empty(),
+    Table.empty(),
+    False,
+  )
+}
+
+fn polls_of(m: Mod, name: String) -> Polls {
+  Table.get(m.plan.polls, name) |> Option.or(Polls(False, Table.empty()))
+}
+
+# ---- Functions ----
+
+fn gen_function(m: Mod, f: CoreFn) -> Mod {
+  c = CModule.callee_of(m, f.name)
+  g = CFunction.begin(m)
+  (rev, g) = List.fold(List.zip(f.params, c.signature.params), from: ([], g), f: |(rev, g), (id, k)| {
+    (at, g) = CFunction.new_variable(g, k)
+    ([(k, at), ..rev], CFunction.set_place(g, id, Held(k, at, -1)))
+  })
+  form = Form(c.name, c.returns, CModule.takes_stack(c.facts), List.reverse(rev))
+  if f.name == "Prelude.panic" {
+    g = CFunction.stop(CFunction.statement(g, Text("em_panic(w0)"), [0]))
+    CFunction.finish(g, form, False, c.facts)
+  } else {
+    polls = polls_of(m, f.name)
+    env = env_of(m, f.name, c.returns, c.can_fail, c.in_circle)
+    env = Env(polls: polls.loops, ..env)
+    g = if env.found.turns {
+      params = List.map(f.params, |id| (id, Option.is_some(Table.at(env.found.steps, id))))
+      in_turns(env, g, -1, params, f.body, polls.polls)
+    } else {
+      CBody.to(env, g, f.body, Return)
+    }
+    made = CFunction.finish(g, form, polls.polls && !env.found.turns, c.facts)
+    gen_jobs(made, g.jobs)
+  }
+}
+
+## The body of a function, or of the closure that is the local `own`, that goes on to itself.
+fn in_turns(
+  env: Env,
+  g: Gen,
+  own: Int,
+  params: List[(Int, Bool)],
+  body: Core,
+  polls: Bool,
+) -> Gen {
+  (label, g) = CFunction.new_label(g)
+  start = Around(label, params, [])
+  g = CBody.to(Env(turn: Some(Turn(own, start)), ..env), CBody.begin_loop(g, label), body, Return)
+  CBody.end_loop(g, label, polls)
+}
+
+## The closures of a function that was just made, and theirs.
+fn gen_jobs(m: Mod, jobs: List[Job]) -> Mod {
+  loop go(m: m, jobs: jobs) {
+    jobs match {
+      [] -> m
+      [job, ..rest] -> {
+        (more, m) = gen_job(m, job)
+        go(m, List.append(more, rest))
+      }
+    }
+  }
+}
+
+## A closure gets itself and its arguments as words. Its fields have what it captured.
+fn gen_job(m: Mod, job: Job) -> (List[Job], Mod) {
+  (own, found) = (job.own, job.env.found)
+  goes_round = own >= 0 && TailCalls.can_end_with(job.body, |e| {
+    e match {
+      Apply(Local(id), _, _) -> id == own
+      _                      -> False
+    }
+  })
+  (itself, g) = CFunction.new_variable(Gen(places: job.places, ..CFunction.begin(m)), Word)
+  g = if own >= 0 { CFunction.set_place(g, own, Held(Word, itself, -1)) } else { g }
+  (rev, g) = List.fold(job.params, from: ([], g), f: |(rev, g), id| {
+    (at, g) = CFunction.new_variable(g, Word)
+    ([(id, at), ..rev], g)
+  })
+  params = List.reverse(rev)
+  g = List.fold(params, from: g, f: |g, (id, at)| {
+    k = ValueKinds.kind_of(found, id)
+    if k == Word {
+      CFunction.set_place(g, id, Held(Word, at, -1))
+    } else {
+      x = CFunction.converted(CFunction.variable(Word, at), Word, k)
+      (x, g) = CFunction.hold(g, x, k)
+      # In a later turn, the word is still the one of the first.
+      CFunction.set_place(g, id, Held(k, CFunction.variable_in(x, k), if goes_round { -1 } else { at }))
+    }
+  })
+  g = List.fold(List.enumerate(job.captured), from: g, f: |g, (i, id)| {
+    (p, g) = CMatch.field(g, itself, i + 1, ValueKinds.kind_of(found, id))
+    CFunction.set_place(g, id, p)
+  })
+  polls = polls_of(m, CollectFacts.closure_name(job.env.function, own))
+  env = Env(
+    returns: OF_VALUES,
+    in_circle: m.values_in_circle,
+    caught: None,
+    guards: [],
+    turn: None,
+    loops: Table.empty(),
+    polls: polls.loops,
+    ..job.env,
+  )
+  g = if goes_round {
+    in_turns(env, g, own, List.map(job.params, |id| (id, True)), job.body, polls.polls)
+  } else {
+    CBody.to(env, g, job.body, Return)
+  }
+  form = Form(job.name, OF_VALUES, True, [(Word, itself), ..List.map(params, |(_, at)| (Word, at))])
+  (g.jobs, CFunction.finish(g, form, polls.polls && !goes_round, CBody.UNKNOWN))
+}
+
+## The function `f` as it is called where it is used as a value: like a closure that captures nothing.
+fn gen_value(m: Mod, f: CoreFn) -> Mod {
+  c = CModule.callee_of(m, f.name)
+  env = env_of(m, f.name, OF_VALUES, f.can_fail, m.values_in_circle)
+  body = CallFn(f.name, [], List.map(f.params, |id| Local(id)), f.can_fail)
+  (_, m) = gen_job(m, Job(c.value, -1, f.params, [], Table.empty(), body, env))
+  m
+}
+
+## The function that evaluates the const `c`, and its row in the table of consts.
+fn gen_const(m: Mod, c: CoreFn) -> (Code, Mod) {
+  at = CModule.const_of(m, c.name)
+  polls = polls_of(m, c.name)
+  returns = Returns(Word, False)
+  env = Env(polls: polls.loops, ..env_of(m, c.name, returns, False, False))
+  g = CBody.to(env, CFunction.begin(m), c.body, Return)
+  made = CFunction.finish(g, Form(at.make, returns, True, []), polls.polls, at.facts)
+  m = gen_jobs(made, g.jobs)
+  (name, m) = CModule.known_word(m, Str(Scope.const_display_name(c.name)))
+  (CCode.all([Text("  { 0, "), name.code, Text(", #{at.make}, 0 },\n")]), m)
+}
+
+## The function that the runtime starts with.
+fn main_of(m: Mod, entry_name: String, returns_code: Bool) -> Code {
+  c = CModule.callee_of(m, entry_name)
+  call = "#{c.name}(#{if CModule.takes_stack(c.facts) { "sp" } else { "" }})"
+  ty = CModule.result_type(c.returns)
+  start = if c.in_circle {
+    "#{ty} r;\n  EM_CIRCLE(r, #{ty}, #{call}, sp);"
+  } else {
+    "#{ty} r = #{call};"
+  }
+  value = if c.returns.wraps { "r.v" } else { "r" }
+  code = if returns_code { "(int)(uint32_t)em_field(#{value}, 0)" } else { "0" }
+  Text("static int em_main(Word *sp) {\n  #{start}\n  return #{code};\n}\n")
+}
