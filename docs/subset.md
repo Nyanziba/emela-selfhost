@@ -98,6 +98,7 @@ the data of Unicode 17 (`lib/std/graphemes.emel`, `lib/UNICODE-LICENSE.txt`).
 `Std.Fs` provides direct file I/O using native macOS ARM64, Linux ARM64, and Linux x86_64 syscalls
 (and `node:fs` on `--target js`): `read_bytes`, `read_text`, `write_bytes`, `write_executable`,
 `write_text`, `exists`, `is_dir`, `mkdir`, `mkdir_all`, `list_dir`, `remove`, and `is_linux`.
+There is no file with a path that contains a NUL byte, and none can be made.
 On `--target wasm` (WASI preview1), `Std.Fs` operations are stubbed and return `None` / `False`.
 
 `Std.Process` additionally provides `program_path()` (`argv[0]`) and
@@ -106,7 +107,9 @@ On `--target wasm` (WASI preview1), `Std.Fs` operations are stubbed and return `
 remaining arguments as they are, and waits. The child inherits the environment and standard input,
 output and error. The result is the exit code or 128 plus the signal number. It is 127 if the
 program cannot start, the list is empty or any argument contains a NUL byte. On WASI the arguments
-are evaluated, but no program runs and the result is always 127.
+are evaluated, but no program runs and the result is always 127. On `--target js` it is also 127 after a
+signal that Node.js has no name for, and a script that is named without a `/` finds `./` before its name
+in `$0`.
 
 ## Dependencies
 
@@ -154,6 +157,7 @@ general FFI `@external` beyond the test print hook, and `derive` rules inside `t
 - Words that Emela keeps for later (`mod`, ..) can be names, and what is experimental in the library (the
   bits of a Float, in `Float` and `Std.Bytes`) needs no `[experimental]` in `Pome.toml`.
 - A failed `assert` writes `defect: assertion failed`, without the expression and its values.
+- A generic function cannot be used for types that are nested in each other more than 24 levels deep.
 - On native targets and `--target c`, recursion depth is limited by a stack of 1 GiB rather than the
   8 MiB system stack. On `--target js` and `--target wasm`, tail calls run in constant stack space and deep
   non-tail self-recursion is lowered to an explicit heap stack.

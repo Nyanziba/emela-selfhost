@@ -182,7 +182,7 @@ An error (`fail`) comes back as `e`. The caller looks at it and goes on to the h
 A defect (`panic`, a division by zero, ..) is `em_panic`, which never comes back: it jumps (`_longjmp`) to
 the innermost place in the program that catches defects (`Exit.attempt`, a test, or the evaluation of a
 const), or ends the program with `defect: MESSAGE` on stderr and exit code 101. The code for a program
-without a defect does nothing for this.
+without a defect does nothing for this. Nothing catches `out of memory`, which always ends the program.
 
 ```c
 struct EmGuard g3;
@@ -203,6 +203,8 @@ is not changed afterwards.
 
 - A tail call of the function itself is a `goto`.
 - One that leads on and never comes back in a circle is a usual call.
+- That of a function value can lead to every function that is used as a value and to every closure. So these
+  are in circles too.
 - In a circle, `em_turns` counts such calls down. Most of them are usual calls. When there are no turns
   left, the function puts the arguments into `em_words`, `em_longs` and `em_reals`, and a C function that
   makes the call into `em_next_call`, and returns `EM_JUMP`. Whoever called the first function of the
@@ -215,7 +217,9 @@ is not changed afterwards.
   `k1_name`, `v1_name` and `em_main`. The macro for it is `EM_CIRCLE`.
 
 Recursion in another place than the last one uses the stack of C. The program runs on a stack of 1 GiB,
-of which only what is touched takes memory.
+of which only what is touched takes memory. A recursion that goes through a circle in each of its steps can
+have `EM_TURNS` calls on the stack for each of them, unless the C compiler makes jumps of these calls. Such
+a recursion cannot go as deep as others.
 
 ## Memory
 
@@ -239,12 +243,24 @@ read back.
 
 Only in the routines of the runtime that get an `sp`, and in polls: `if (em_due) em_collect(sp + k);`.
 `CollectFacts` puts polls into loops and functions so that there is only a limited number of small
-objects between two of them.
+objects between two of them. Objects that are only made on the way to a failure count as well, if the
+program can come by there again after it. But a loop does not poll for them if the failure ends the loop.
+
+A function that calls itself polls when it begins. What it makes after that call stays at least until the
+next poll, and the next one can be after the end of the whole recursion. That is not more than the stack
+of C has room for.
 
 `em_new` gives memory for a small object and never collects. If there is no room in the current run of
 free words, it takes the next hole, or new memory from the system. It sets `em_due` when twice as much was
 taken since the last collection as was alive after it, and 64 MiB more. The native targets collect as
 often.
+
+The heap is one range of addresses, 64 TiB if the system allows that and less if not. `-DEM_HEAP_LIMIT=N`
+asks for `N` bytes, and then none of the two stacks is larger than half of that. The system gives the memory
+itself only when the heap gets there. If there is not enough room for the next 64 MiB and twice what is
+alive, `em_due` is set as soon as half of the room is taken. If the system gives no more memory, there is a
+collection too, and after it the heap does not grow. If there is no room for an object even so, the program
+ends with `defect: out of memory`.
 
 Wide holes are taken first, in the order of their addresses. A hole of less than 16 words has room for an
 object or two, so these are used last. An object that the collector finds waits in a ring before its
@@ -288,7 +304,8 @@ The same as for every other target:
 - Texts are compared by their bytes, objects field by field, first by their tags. A NaN is equal to a NaN
   and greater than all other numbers there. `==` and `<` of two `Float`s are those of IEEE 754.
 - An array has at most 268435454 elements and a text at most 2147483639 bytes. What is longer is the defect
-  `out of memory`.
+  `out of memory`. A text like `"#{a}#{b}"` that is not used at all is not made, and then it is not too long
+  either.
 
 ## The contract between `CCodegen` and `CRuntime`
 
