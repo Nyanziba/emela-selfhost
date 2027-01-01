@@ -263,8 +263,8 @@ The native targets collect as often.
 
 The heap is one range of addresses, 64 TiB if the system allows that and less if not. `-DEM_HEAP_LIMIT=N`
 asks for `N` bytes, and then none of the two stacks is larger than half of that. The system gives the memory
-itself only when the heap gets there. When it refuses, the heap does with what it has. It asks again after
-each collection, and when it gets near the end of what it has.
+itself only when the heap gets there. When it refuses, the heap does with what it has. It asks again when it
+gets near the end of that, after each collection, and if an object has no place without more.
 
 Where there is little room, `em_due` is set sooner: when half of the room is taken that there was after the
 last collection. All of that may be in holes that are too small for the next object. So the largest part
@@ -279,7 +279,8 @@ some are too short for it. Only 16 are tried there, then come the other lists, a
 last object.
 
 If that is not enough, or if it is the largest part and less than half of it would be left, the first of
-these lists becomes a tree before the search. It is ordered by the bits of the sizes and stays until the next
+these lists becomes a tree before the search. If the system does not give what should be there, this is done
+after it, and there is a second search. The tree is ordered by the bits of the sizes and stays until the next
 collection. So the smallest hole that is long enough is found in no more steps than a size has bits, and
 larger ones are there for larger objects.
 

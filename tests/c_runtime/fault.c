@@ -172,10 +172,13 @@ static void system_memory(Word *sp) {
   empty(sp, 7u << 19);
   sp[0] = em_array_zero(sp, 3 * mega - 1);
   assert(churn(sp + 1, 8 * mega, 2, 2) >= mega / 6);
-  /* There is more again. */
-  left = 1u << 20;
-  sp[1] = em_array_zero(sp + 1, mega - 1);
-  assert(em_size(sp[0]) == 3 * mega - 1 && !left);
+  /* There is more again, and that is just enough for a large object, or for a small one. */
+  left = 3u << 18;
+  sp[1] = em_array_zero(sp + 1, 5 * mega / 4 - 1);
+  assert(em_size(sp[0]) == 3 * mega - 1 && em_top == em_writable && !left);
+  left = page;
+  waste(page / 8);
+  assert(em_top == em_writable && !left);
   /* After 4 MiB there is no more, and that is enough. */
   empty(sp, 4u << 20);
   sp[0] = em_int64(7);
@@ -194,10 +197,23 @@ static void system_memory(Word *sp) {
     assert(em_limit == 4 * mega && !em_top);
     left = SIZE_MAX;
     if (i) em_array_zero(sp, 4 * mega); else em_collect(sp);
-    assert(em_limit == capacity);
+    assert(em_limit == capacity && em_half == (i ? 2 * mega : capacity / 2));
     empty(sp, 4u << 20);
     em_array_zero(sp, 4 * mega - 1);
   }
+  /* After a collection there seems to be room behind the last object. That is too little, and so are 16 of
+     17 holes. */
+  empty(sp, 24u << 20);
+  for (int i = 1; i <= 33; ++i) {
+    size_t size = i % 2 == 0 ? 512 : i < 33 ? mega : 3 * mega / 2;
+    sp[i] = em_array_zero(sp + i, (uint32_t)size - 1);
+  }
+  sp[34] = em_array_zero(sp + 34, (uint32_t)(24 * mega - em_top) - 1);
+  em_collect(sp + 35);
+  Word last = sp[33];
+  for (int i = 1; i <= 33; i += 2) sp[i] = EM_SMALL(0);
+  left = 1u << 20;
+  assert(em_array_zero(sp + 35, 3 * mega / 2 - 1) == last && !left);
   /* What is alive is at the end of all that could be reserved. */
   empty(sp, SIZE_MAX);
   sp[1] = em_array_zero(sp + 1, capacity / 4 * 3 - 1);
@@ -293,14 +309,17 @@ static void fragments(Word *sp) {
       assert((em_limit - em_top == 1000) == (count < 16));
     }
   }
-  /* All are tried before a run would leave less than half of it. */
-  empty(sp, SIZE_MAX);
-  holes(sp, 1000, 16);
-  holes(sp, 1000, 23);
-  limit(sp, 2000);
-  em_array_zero(sp + 1, 299);
-  assert(churn(sp + 1, 23000, 23, 23) == 23000);
-  check(sp[0]);
+  /* All are tried before a run would leave less than half of it. Just half is enough. */
+  for (uint32_t size = 250; size <= 300; size += 50) {
+    empty(sp, SIZE_MAX);
+    holes(sp, 1000, 16);
+    holes(sp, 1000, 23);
+    limit(sp, 2000);
+    em_array_zero(sp + 1, size - 1);
+    assert(churn(sp + 1, 23000, 23, 23) == 23000);
+    assert(em_limit - em_top == (size == 250 ? 1000 : 1200));
+    check(sp[0]);
+  }
   /* It takes no longer if many have the same size. */
   empty(sp, SIZE_MAX);
   holes(sp, 100000, 64);
@@ -399,19 +418,22 @@ static size_t some_size(void) {
   }
 }
 
-/* Makes holes and uses them, and compares each that is found with all that are there. Lists that are
+/* Makes holes and uses them, and compares each that is found with all that are there. Lists that became
    trees have the smallest one. */
 static void sizes(Word *sp) {
   enum { PLACES = 800 };
   static struct { Word *p; size_t n; } all[PLACES];
   empty(sp, SIZE_MAX);
   sp[0] = em_array_zero(sp, PLACES * 8192);
-  em_sorted = UINT64_MAX << 16;
   for (int turn = 0; turn < 200000; ++turn) {
-    for (unsigned i = 0; i < 64; ++i) assert(!em_holes[i] == !(em_nonempty >> i & 1));
+    for (unsigned i = 0; i < 64; ++i) {
+      if (turn == 1000) em_sort_holes(i);
+      assert(!em_holes[i] == !(em_nonempty >> i & 1));
+    }
     size_t place = some(PLACES), best = PLACES;
     /* There are more and more of them for a while, and then fewer. No two are next to each other. */
-    if (!all[place].n && some(10) < (turn / 5000 % 2 ? 2 : 8)) {
+    if (turn < 1000 || (!all[place].n && some(10) < (turn / 5000 % 2 ? 2 : 8))) {
+      if (all[place].n) continue;
       all[place].p = em_heap + 8192 * place + 2;
       all[place].n = some_size();
       em_free_run(all[place].p, all[place].n);
