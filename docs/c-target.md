@@ -425,7 +425,7 @@ Word em_of_bytes(Word *sp, Word list) em_of_words_rev(Word *sp, Word list) em_of
 Word em_array_from_list(Word *sp, Word list) em_array_fill(Word *sp, Word value, uint32_t n)
 Word em_array_zero(Word *sp, uint32_t n) em_array_copy(Word *sp, Word a)
 Word em_array_slice(Word *sp, Word a, uint32_t from, uint32_t to) em_array_append(Word *sp, Word a, Word b)
-Word em_arg_at(Word *sp, uint32_t i) em_program_path(Word *sp)
+Word em_arg_at(Word *sp, uint32_t i) em_program_path(Word *sp) em_own_path(Word *sp)
 Word em_read_chunks(Word *sp, Word path) em_read_dir_chunks(Word *sp, Word path)
 ```
 
