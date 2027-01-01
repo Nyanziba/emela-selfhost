@@ -82,9 +82,12 @@ sha256_file() {
 }
 
 download() {
-  if ! curl -fsSL "${BASE_URL}/$1" -o "${TMP_DIR}/$1"; then
+  code=0
+  curl -fsSL "${BASE_URL}/$1" -o "${TMP_DIR}/$1" || code=$?
+  if [ "$code" != 0 ]; then
     echo "error: could not download ${BASE_URL}/$1" >&2
-    hint
+    # The server answers, and does not have the file.
+    if [ "$code" = 22 ]; then hint; fi
     exit 1
   fi
 }
@@ -112,12 +115,38 @@ else
   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
-# The new files are next to the old ones before those go, so a full disk leaves the old version as it is.
-NEW_BIN="${PREFIX}/bin/.emelac-new-$$"
-NEW_LIB="${PREFIX}/lib/.emelac-new-$$"
-TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t emelac)
-trap 'rm -rf "$TMP_DIR" "$NEW_BIN" "$NEW_LIB"' EXIT
+# These are not an emelac, so they stay.
+if [ -d "${PREFIX}/bin/emelac" ]; then
+  echo "error: ${PREFIX}/bin/emelac is a folder" >&2
+  exit 1
+fi
+if [ -e "${PREFIX}/lib/emelac" ] && [ ! -d "${PREFIX}/lib/emelac" ]; then
+  echo "error: ${PREFIX}/lib/emelac is not a folder" >&2
+  exit 1
+fi
+
+TMP_DIR="" STAGE_BIN="" STAGE_LIB="" MOVING=""
+LOCK="${PREFIX}/lib/.emelac.lock"
+cleanup() {
+  trap '' HUP INT TERM
+  if [ -n "$MOVING" ]; then
+    # The program moves last. As long as it did not, what was there before comes back.
+    if [ -e "$STAGE_BIN" ]; then
+      if [ ! -e "$STAGE_LIB/new" ]; then rm -rf "${PREFIX}/lib/emelac"; fi
+      if [ -e "$STAGE_LIB/old" ] || [ -L "$STAGE_LIB/old" ]; then
+        if ! mv "$STAGE_LIB/old" "${PREFIX}/lib/emelac"; then
+          echo "error: the old library is in ${STAGE_LIB}/old now" >&2
+          STAGE_LIB=""
+        fi
+      fi
+    fi
+    rm -rf "$LOCK"
+  fi
+  rm -rf ${TMP_DIR:+"$TMP_DIR"} ${STAGE_BIN:+"$STAGE_BIN"} ${STAGE_LIB:+"$STAGE_LIB"}
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t emelac)
 
 echo "Installing emelac (${TARGET}, ${VERSION}) into ${PREFIX}..."
 download "$ARCHIVE"
@@ -140,26 +169,40 @@ fi
 echo "Verified SHA-256: ${ACTUAL}"
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
+
+# The new files are next to the old ones before those go, so a full disk leaves the old version as it is.
 mkdir -p "${PREFIX}/bin" "${PREFIX}/lib"
-cp "${TMP_DIR}/bin/emelac" "$NEW_BIN"
-chmod 755 "$NEW_BIN"
-cp -R "${TMP_DIR}/lib/emelac" "$NEW_LIB"
+STAGE_BIN=$(mktemp "${PREFIX}/bin/.emelac.XXXXXX")
+STAGE_LIB=$(mktemp -d "${PREFIX}/lib/.emelac.XXXXXX")
+cp "${TMP_DIR}/bin/emelac" "$STAGE_BIN"
+chmod 755 "$STAGE_BIN"
+cp -R "${TMP_DIR}/lib/emelac" "$STAGE_LIB/new"
+
+# One installation at a time moves its files. That takes no time, so a lock that is still there after ten
+# seconds is one that was left over.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if mkdir "$LOCK" 2>/dev/null; then break; fi
+  sleep 1
+done
+MOVING=yes
 
 IS_FIRST=yes
 if [ -e "${PREFIX}/bin/emelac" ]; then IS_FIRST=""; fi
 OLD=$(version_of "${PREFIX}/lib/emelac")
-NEW=$(version_of "$NEW_LIB")
-NEW="${NEW:-$VERSION}"
+NEW=$(version_of "$STAGE_LIB/new")
+if [ -z "$NEW" ] && [ "$VERSION" != "latest" ]; then NEW="$VERSION"; fi
 
-rm -rf "${PREFIX}/lib/emelac"
-mv "$NEW_LIB" "${PREFIX}/lib/emelac"
-mv -f "$NEW_BIN" "${PREFIX}/bin/emelac"
+if [ -e "${PREFIX}/lib/emelac" ] || [ -L "${PREFIX}/lib/emelac" ]; then
+  mv "${PREFIX}/lib/emelac" "$STAGE_LIB/old"
+fi
+mv "$STAGE_LIB/new" "${PREFIX}/lib/emelac"
+mv -f "$STAGE_BIN" "${PREFIX}/bin/emelac"
 
 echo ""
-if [ "$OLD" = "$NEW" ]; then
+if [ -n "$NEW" ] && [ "$OLD" = "$NEW" ]; then
   echo "Installed emelac ${NEW} again:"
 else
-  echo "Installed emelac ${NEW}${OLD:+ in the place of ${OLD}}:"
+  echo "Installed emelac${NEW:+ ${NEW}}${OLD:+ in the place of ${OLD}}:"
 fi
 echo "  binary: ${PREFIX}/bin/emelac"
 echo "  stdlib: ${PREFIX}/lib/emelac"
@@ -176,9 +219,9 @@ esac
 if [ -n "$IS_FIRST" ]; then
   echo ""
   echo "Quick start:"
-  echo "  ${PREFIX}/bin/emelac build hello.emel -o hello && ./hello"
-  echo "  ${PREFIX}/bin/emelac build hello.emel --target js -o hello.mjs && node hello.mjs"
-  echo "  ${PREFIX}/bin/emelac build hello.emel --target wasm -o hello.wasm && wasmtime hello.wasm"
+  echo "  emelac build hello.emel -o hello && ./hello"
+  echo "  emelac build hello.emel --target js -o hello.mjs && node hello.mjs"
+  echo "  emelac build hello.emel --target wasm -o hello.wasm && wasmtime hello.wasm"
 fi
 
 }
