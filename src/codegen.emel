@@ -11,6 +11,7 @@ import Aarch.{
   Leave,
   Mark,
   NE,
+  ObjectAt,
   TextAt,
   ZERO,
   cmp_i,
@@ -23,8 +24,7 @@ import Aarch.{
   str,
 }
 import ArmBody
-import ArmBody.{Known}
-import ArmPlan.{Home, Lifted, Long, Node, OBJECT, Real, Text, Word}
+import ArmPlan.{Constant, Home, Known, Lifted, Long, Node, OBJECT, Real, Text, Word}
 import ArmPrims.{SIGNED, UNSIGNED}
 import ArmState
 import ArmState.{State, new_label, put_all}
@@ -35,6 +35,8 @@ import Core.{
   Core,
   CoreFn,
   FloatVal,
+  FnValue,
+  Global,
   Local,
   MOST_SLOTS,
   Make,
@@ -47,13 +49,13 @@ import Core.{
   Str,
   TooManyLocals,
 }
+import Fixed.{Fixed}
 import Runtime.{CONSTS_FROM, Routine}
 import Scope
 import Table.{Table}
 import Target.{Target}
 
-## The whole program. `literals` are the consts that are a number or a text.
-type Whole(program: Program, known: Known, literals: Table[String, Node])
+type Whole(program: Program, known: Known)
 
 # ---- The program ----
 
@@ -101,18 +103,22 @@ fn whole_program(program: Program) -> Whole {
     from: Table.empty(),
     f: |m, (i, name)| Table.insert(m, name, i * 2 + CONSTS_FROM),
   )
-  can_fail = List.fold(
-    Table.values(program.functions),
-    from: Table.empty(),
-    f: |m, f| Table.insert(m, f.name, f.can_fail),
-  )
+  # A function value always sets x1, and a function that cannot fail does not.
+  routine = |name| Table.get(program.functions, name) match {
+    Some(f) where f.can_fail -> name
+    _                        -> "$thunk$#{name}"
+  }
+  fixed = Fixed.of_consts(program.consts, routine)
   literals = List.fold(Table.keys(program.consts), from: Table.empty(), f: |m, name| {
-    Option.and_then(Table.get(program.consts, name), |c| literal_of(c.body)) match {
-      Some(node) -> Table.insert(m, name, node)
-      None       -> m
+    Table.get(fixed, name) match {
+      Some(Fixed.Const(other, value)) -> Table.insert(m, name, Constant(Fixed.Const(other, value)))
+      _ -> Option.and_then(Table.get(program.consts, name), |c| literal_of(c.body)) match {
+        Some(node) -> Table.insert(m, name, node)
+        None       -> m
+      }
     }
   })
-  Whole(program, Known(consts, can_fail), literals)
+  Whole(program, Known(consts, literals, routine))
 }
 
 fn literal_of(e: Core) -> Option[Node] {
@@ -128,15 +134,37 @@ fn literal_of(e: Core) -> Option[Node] {
 }
 
 fn calls_of(routines: List[Routine]) -> List[String] {
-  List.flat_map(routines, |r| List.filter_map(r.code, callee))
+  (names, _) = List.fold(routines, from: ([], Table.empty()), f: |acc, r| {
+    List.fold(r.code, from: acc, f: |acc, i| {
+      (names, seen) = acc
+      i match {
+        ObjectAt(_, value) -> in_object(value, names, seen)
+        CallTo(name)       -> ([name, ..names], seen)
+        JumpTo(name)       -> ([name, ..names], seen)
+        AddressOf(_, name) -> ([name, ..names], seen)
+        _                  -> acc
+      }
+    })
+  })
+  List.reverse(names)
 }
 
-fn callee(i: Ins) -> Option[String] {
-  i match {
-    CallTo(name)       -> Some(name)
-    JumpTo(name)       -> Some(name)
-    AddressOf(_, name) -> Some(name)
-    _                  -> None
+## A const can be in many others. Follow its fields only the first time.
+fn in_object(
+  value: Fixed,
+  names: List[String],
+  seen: Table[String, Bool],
+) -> (List[String], Table[String, Bool]) {
+  loop go(rest: [value], names: names, seen: seen) {
+    rest match {
+      []                                -> (names, seen)
+      [Fixed.Function(name), ..more]    -> go(more, [name, ..names], seen)
+      [Fixed.Object(_, fields), ..more] -> go(List.append(fields, more), names, seen)
+      [Fixed.Const(name, x), ..more] where !Table.contains(seen, name) -> {
+        go([x, ..more], names, Table.insert(seen, name, True))
+      }
+      [_, ..more]                       -> go(more, names, seen)
+    }
   }
 }
 
@@ -147,7 +175,6 @@ fn compile(whole: Whole, name: String) -> List[Routine] fails TooManyLocals {
   } else if name == "Prelude.panic_const_cycle" {
     [Routine(name, [JumpTo("cycle_defect")])]
   } else if String.starts_with(name, "$thunk$") {
-    # A function value always sets x1, and a function that cannot fail does not.
     target = List.join(List.drop(String.split(name, "$thunk$"), 1), "$thunk$")
     [Routine(name, List.flatten([enter(), [CallTo(target), movz(1, 0, 0)], leave(), [ret()]]))]
   } else {
@@ -177,7 +204,7 @@ fn with_lifted(
     [] -> List.reverse(acc)
     [l, ..rest] -> {
       if List.length(l.params) > 8 { panic("#{l.name} has more than 8 parameters") }
-      s = ArmBody.write_function(whole.known, Home(l.name, f.types, whole.literals, l.own), l)
+      s = ArmBody.write_function(Home(l.name, f.types, whole.known, l.own), l)
       with_lifted(whole, f, List.append(s.made.lifted, rest), [framed(l.name, s), ..acc])
     }
   }
@@ -223,8 +250,8 @@ fn initializer(whole: Whole, c: CoreFn, name: String) -> State {
   s = ArmState.take_slots(put_all(s, look), 4)
   at = ArmState.word_at(s.reg)
   body = Lifted(name, OBJECT, [], [], c.body, False, Table.empty())
-  home = Home(name, c.types, whole.literals, OBJECT)
-  s = ArmBody.write_const(put_all(s, ArmBody.set_handler(at, defect)), whole.known, home, body)
+  home = Home(name, c.types, whole.known, OBJECT)
+  s = ArmBody.write_const(put_all(s, ArmBody.set_handler(at, defect)), home, body)
   s = if ArmState.is_lost(s) {
     s
   } else {
@@ -290,4 +317,22 @@ fn a_function_value_that_takes_too_many_locals_is_refused() {
   assert !has_code(locals(MOST_SLOTS * 2, takes))
   # One that fits is an object of more bytes than an instruction adds at a time.
   assert has_code(locals(1000, takes))
+}
+
+@test
+fn a_function_can_be_reached_through_two_consts() {
+  body = |name, e| CoreFn(name, [], [], e, False, Table.empty())
+  inner = body("A", object_of([FnValue("f", []), FnValue("g", [])]))
+  outer = body("B", object_of([Global("A", []), Global("A", [])]))
+  consts = Table.insert(Table.insert(Table.empty(), "A", inner), "B", outer)
+  main = body("main", Global("B", []))
+  g = CoreFn("g", [], [], Num(0), True, Table.empty())
+  functions = Table.insert(Table.insert(Table.empty(), "main", main), "g", g)
+  whole = whole_program(Program(functions, consts))
+  made = compile(whole, "main") escape { TooManyLocals(..) -> [] }
+  assert calls_of(made) == ["$thunk$f", "g"]
+  assert made match {
+    [Routine(_, [ObjectAt(0, Fixed.Const("B", _)), last])] -> last == ret()
+    _                                                      -> False
+  }
 }
