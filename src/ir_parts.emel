@@ -1,0 +1,1149 @@
+# Results in parts instead of in an object, for the backends that make machine code.
+#
+# A function that makes an object as the last thing it does, for callers that only take it apart,
+# hands over the fields: one of them as its result, and the others in places that both know. The same
+# goes for a value that is made on several ways of one function and taken apart where they meet. So
+# the object is never made.
+#
+#   $ir.give_word(place, value)   leaves a part in a place
+#   $ir.take_word(place)          gives what was left there
+#
+# and `_real`, `_long` and `_ulong` for a Float, an Int64 and a UInt64, whose bits go there as they
+# are. The places are words that the collector does not look at. So this has to hold:
+#
+# - Between the first part that is left and the last one that is taken nothing is called and no object
+#   is made. The parts are left when all fields have their values, and taken before anything else.
+# - A value that the backend keeps as a number of 64 bits is not left as a word. That would make an
+#   object for it. The form of a part comes from the operations that work on it, as in the backends.
+#
+# The result itself is the first field that is a word. If the type has several constructors, it is
+# the tag, and all fields are parts.
+#
+# What a program does stays the same: the fields are evaluated once and in their order, a call at the
+# end of a function stays there, and where the whole object is needed, the caller makes it. That is
+# one object for one before. The function value of such a function is one of a function that makes the
+# object, so the calls of function values and the layout of objects do not change.
+#
+# This is the last pass before the backend. Until then the program has ordinary objects, and all
+# proofs are about those.
+
+import ArmPrims
+import ArmPrims.{REAL, SIGNED, WORD}
+import Core
+import Core.{
+  Again,
+  Any,
+  Apply,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Core,
+  CoreFn,
+  FloatVal,
+  FnValue,
+  IntIs,
+  Let,
+  Local,
+  Make,
+  Num,
+  Num64,
+  NumU32,
+  Part,
+  Pat,
+  Prim,
+  Program,
+  Raise,
+  Repeat,
+  Select,
+  Seq,
+  Shape,
+  Str,
+  Tagged,
+}
+import Holders
+import IrForms
+import IrMeta
+import IrMeta.{OptRemark}
+import IrPartsCheck
+import IrPartsCheck.{Way, first_word, forms_for, is_sum}
+import IrVerify.{VerifyError}
+import OptPolicy
+import OptPolicy.{Policy}
+import Scope
+import Table.{Table}
+import Target
+
+## The number of the places (`Runtime.PARTS_FROM`, `X64Runtime.PARTS`).
+const PLACES = 64
+
+## A value of a type with more constructors that have fields stays an object: where the whole is
+## needed, there would be code for each of them.
+const MOST_CONSTRUCTORS = 4
+
+## What an expression gives on the ways that come back.
+type Outcome(
+  ## The constructors of the type of the objects that it makes.
+  all: List[(Int, Int)],
+  ## The tags of these objects and their fields.
+  made: List[(Int, List[Core])],
+  ## The constructors without fields that it gives.
+  numbers: List[Int],
+  ## The functions whose result it gives.
+  calls: List[String],
+  ## False if it gives something else.
+  is_known: Bool,
+)
+
+const NOTHING = Outcome([], [], [], [], True)
+
+# ---- What a function gives ----
+
+fn outcome(ends: Table[String, Bool], e: Core, o: Outcome) -> Outcome {
+  if !o.is_known {
+    o
+  } else {
+    e match {
+      Make(shape, []) -> Outcome(numbers: [shape.tag, ..o.numbers], ..o)
+      Make(shape, fields) -> {
+        if List.is_empty(shape.all) || !List.is_empty(o.all) && o.all != shape.all {
+          Outcome(is_known: False, ..o)
+        } else {
+          Outcome(all: shape.all, made: [(shape.tag, fields), ..o.made], ..o)
+        }
+      }
+      Num(n) -> Outcome(numbers: [n, ..o.numbers], ..o)
+      CallFn(name:, ..) -> {
+        if Table.contains(ends, name) { o } else { Outcome(calls: [name, ..o.calls], ..o) }
+      }
+      Let(_, _, body)         -> outcome(ends, body, o)
+      Seq(_, after)           -> outcome(ends, after, o)
+      Branch(_, yes, no)      -> outcome(ends, no, outcome(ends, yes, o))
+      Select(_, cases)        -> List.fold(cases, from: o, f: |o, c| outcome(ends, c.body, o))
+      Repeat(body:, ..)       -> outcome(ends, body, o)
+      Again(_, _)             -> o
+      Raise(_)                -> o
+      Prim("Prelude.exit", _) -> o
+      _                       -> Outcome(is_known: False, ..o)
+    }
+  }
+}
+
+## True if the places are enough, and every number is a constructor of the type.
+fn fits(o: Outcome) -> Bool {
+  with_fields = List.filter(o.all, |(_, n)| n > 0)
+  (o.is_known
+    && !List.is_empty(with_fields)
+    && List.length(with_fields) <= MOST_CONSTRUCTORS
+    && List.all(o.all, |(_, n)| n <= PLACES)
+    && List.all(o.numbers, |n| List.any(o.all, |c| c == (n, 0))))
+}
+
+## `o` with what the functions in `known` give that it calls. All of them have to be there.
+fn with_calls(known: Table[String, List[(Int, Int)]], o: Outcome) -> Outcome {
+  List.fold(o.calls, from: o, f: |o, name| {
+    Table.get(known, name) match {
+      Some(all) -> {
+        if List.is_empty(all) || all == o.all {
+          o
+        } else if List.is_empty(o.all) {
+          Outcome(all:, ..o)
+        } else {
+          Outcome(is_known: False, ..o)
+        }
+      }
+      None -> Outcome(is_known: False, ..o)
+    }
+  })
+}
+
+fn constructors(found: Table[String, Outcome]) -> Table[String, List[(Int, Int)]] {
+  List.fold(Table.keys(found), from: Table.empty(), f: |t, name| {
+    Table.get(found, name) match {
+      Some(o) -> Table.insert(t, name, o.all)
+      None    -> t
+    }
+  })
+}
+
+## Those of `found` that give the same kind of object on all ways, also through what they call last.
+fn possible(found: Table[String, Outcome]) -> Table[String, Outcome] {
+  loop go(found: found) {
+    known = constructors(found)
+    (next, changed) = List.fold(Table.keys(found), from: (Table.empty(), False), f: |acc, name| {
+      (next, changed) = acc
+      Table.get(found, name) match {
+        Some(before) -> {
+          o = with_calls(known, before)
+          if o.is_known {
+            (Table.insert(next, name, o), changed || List.is_empty(before.all) && !List.is_empty(o.all))
+          } else {
+            (next, True)
+          }
+        }
+        None -> (next, changed)
+      }
+    })
+    if changed { go(next) } else { next }
+  }
+}
+
+fn only(found: Table[String, Outcome], f: fn(String, Outcome) -> Bool) -> Table[String, Outcome] {
+  List.fold(Table.keys(found), from: Table.empty(), f: |t, name| {
+    Table.get(found, name) match {
+      Some(o) where f(name, o) -> Table.insert(t, name, o)
+      _                        -> t
+    }
+  })
+}
+
+# ---- Who takes it apart ----
+
+## True if nothing in `e` needs the object in the local `id` as a whole. `$ir.share_if` puts the mark
+## of an object on a part of it, and a new object has none.
+fn only_opens(id: Int, e: Core) -> Bool {
+  loop go(work: [e]) {
+    work match {
+      [] -> True
+      [x, ..rest] -> x match {
+        Local(n) -> if n == id { False } else { go(rest) }
+        Part(Local(n), _) where n == id -> go(rest)
+        Prim("$ir.share_if", [Local(n), y]) where n == id -> go([y, ..rest])
+        Select(n, [Case(Tagged(_, parts), None, body)]) where n == id && List.all(parts, always_fits) -> {
+          go([body, ..rest])
+        }
+        Select(n, _) where n == id -> False
+        Closure(..) -> if Core.mentions(x, id) { False } else { go(rest) }
+        _ -> go(Core.fold_parts(x, from: rest, f: |work, y| [y, ..work]))
+      }
+    }
+  }
+}
+
+fn only_shares(id: Int, e: Core) -> Bool {
+  loop go(work: [e]) {
+    work match {
+      [] -> True
+      [x, ..rest] -> x match {
+        Prim("$ir.share_if", [Local(n), y]) where n == id -> go([y, ..rest])
+        Local(n) where n == id     -> False
+        Select(n, _) where n == id -> False
+        _ -> go(Core.fold_parts(x, from: rest, f: |work, y| [y, ..work]))
+      }
+    }
+  }
+}
+
+## True for a pattern that fits every value of its type.
+fn always_fits(p: Pat) -> Bool {
+  p match {
+    Any      -> True
+    Bound(_) -> True
+    Tagged(shape, parts) -> List.length(shape.all) == 1 && List.all(parts, always_fits)
+    _        -> False
+  }
+}
+
+fn is_opened(id: Int, all: List[(Int, Int)], body: Core) -> Bool {
+  if List.length(all) == 1 {
+    only_opens(id, body)
+  } else {
+    body match {
+      Select(n, cases) where n == id -> List.all(cases, |c| {
+        is_fitting = c.pattern match {
+          Any              -> True
+          Tagged(_, parts) -> List.all(parts, always_fits)
+          _                -> False
+        }
+        is_fitting && Option.is_none(c.guard) && only_shares(id, c.body)
+      })
+      _ -> False
+    }
+  }
+}
+
+## What `bound` gives if it can be handed over in parts, and `body` only takes it apart.
+fn handed(
+  ends: Table[String, Bool],
+  known: Table[String, List[(Int, Int)]],
+  id: Int,
+  bound: Core,
+  body: Core,
+) -> Option[Outcome] {
+  has_ways = bound match {
+    CallFn(name:, ..)  -> Table.contains(known, name)
+    Branch(_, _, _)    -> True
+    Select(_, _)       -> True
+    Repeat(_, _, _)    -> True
+    Let(_, _, _)       -> True
+    Seq(_, _)          -> True
+    Make(_, [_, .._])  -> True
+    _                  -> False
+  }
+  if has_ways {
+    o = with_calls(known, outcome(ends, bound, NOTHING))
+    if fits(o) && is_opened(id, o.all, body) { Some(o) } else { None }
+  } else {
+    None
+  }
+}
+
+## The functions whose result `e` takes apart somewhere.
+fn opened_calls(
+  ends: Table[String, Bool],
+  known: Table[String, List[(Int, Int)]],
+  e: Core,
+  acc: Table[String, Bool],
+) -> Table[String, Bool] {
+  with_all = |acc, names| List.fold(names, from: acc, f: |t, name| Table.insert(t, name, True))
+  Core.fold_all(e, from: acc, f: |acc, x| {
+    x match {
+      Let(id, bound, body) -> handed(ends, known, id, bound, body) match {
+        Some(o) -> with_all(acc, o.calls)
+        None    -> acc
+      }
+      Part(CallFn(name:, ..), _) where Table.contains(known, name) -> with_all(acc, [name])
+      _ -> acc
+    }
+  })
+}
+
+## `wanted` with all that these functions call last.
+fn with_last_calls(found: Table[String, Outcome], wanted: Table[String, Bool]) -> Table[String, Bool] {
+  loop go(work: Table.keys(wanted), t: Table.empty()) {
+    work match {
+      [] -> t
+      [name, ..rest] -> {
+        if Table.contains(t, name) {
+          go(rest, t)
+        } else {
+          calls = Table.get(found, name) match {
+            Some(o) -> o.calls
+            None    -> []
+          }
+          go(List.append(calls, rest), Table.insert(t, name, True))
+        }
+      }
+    }
+  }
+}
+
+# ---- In which form ----
+
+## The forms of the fields. All objects of one constructor have the same types there, so what one of
+## them shows holds for all.
+fn forms_made(known: Table[Int, Int], o: Outcome) -> List[List[Int]] {
+  List.map(o.all, |(tag, n)| {
+    List.fold(o.made, from: List.map(List.range(0, n), |_| WORD), f: |forms, (t, fields)| {
+      if t == tag {
+        List.map(List.zip(forms, fields), |(form, x)| Int.max(form, IrForms.form_of(known, x)))
+      } else {
+        forms
+      }
+    })
+  })
+}
+
+## The form that both sides know. Only one of them can have seen that a type parameter is a Float.
+fn both_forms(a: List[List[Int]], b: List[List[Int]]) -> List[List[Int]] {
+  List.map(List.zip(a, b), |(a, b)| {
+    List.map(List.zip(a, b), |(a, b)| if a == b { a } else { WORD })
+  })
+}
+
+## True if a field is kept as a number of 64 bits, and would have to be left as a word.
+fn needs_object(own: List[List[Int]], forms: List[List[Int]]) -> Bool {
+  List.any(List.zip(own, forms), |(own, forms)| {
+    List.any(List.zip(own, forms), |(a, b)| a >= SIGNED && b == WORD)
+  })
+}
+
+## The ways of the functions in `wanted`, and those that cannot be one of them.
+##
+## A function has the way of those that it calls last. What an operation shows there holds for every
+## caller, but not the other way round: a function for all types leaves a word, also if one of its
+## callers knows that it is a Float.
+fn ways_of(
+  program: Program,
+  found: Table[String, Outcome],
+  wanted: Table[String, Bool],
+) -> (Table[String, Way], List[String]) {
+  names = Table.keys(wanted)
+  calls_of = |name| Table.get(found, name) match {
+    Some(o) -> List.filter(o.calls, |other| other != name)
+    None    -> []
+  }
+  own = List.fold(names, from: Table.empty(), f: |t, name| {
+    (Table.get(program.functions, name), Table.get(found, name)) match {
+      (Some(f), Some(o)) where !List.is_empty(o.made) -> {
+        Table.insert(t, name, forms_made(IrForms.known_forms(f), o))
+      }
+      _ -> t
+    }
+  })
+  forms = loop go(forms: own) {
+    (next, changed) = List.fold(names, from: (forms, False), f: |(forms, changed), name| {
+      calls = calls_of(name)
+      List.filter_map(calls, |other| Table.get(forms, other)) match {
+        [] -> (forms, changed)
+        [one, ..others] -> {
+          all = List.fold(others, from: one, f: both_forms)
+          List.fold([name, ..calls], from: (forms, changed), f: |(forms, changed), n| {
+            is_same = Table.get(forms, n) match {
+              Some(before) -> before == all
+              None         -> False
+            }
+            if is_same { (forms, changed) } else { (Table.insert(forms, n, all), True) }
+          })
+        }
+      }
+    })
+    if changed { go(next) } else { next }
+  }
+  List.fold(names, from: (Table.empty(), []), f: |(ways, wrong), name| {
+    (Table.get(found, name), Table.get(forms, name)) match {
+      (Some(o), Some(all_forms)) -> {
+        is_wrong = Table.get(own, name) match {
+          Some(before) -> needs_object(before, all_forms)
+          None         -> False
+        }
+        if is_wrong { (ways, [name, ..wrong]) } else { (Table.insert(ways, name, Way(o.all, all_forms)), wrong) }
+      }
+      _ -> (ways, [name, ..wrong])
+    }
+  })
+}
+
+# ---- The program ----
+
+type Context(
+  ways: Table[String, Way],
+  known: Table[String, List[(Int, Int)]],
+  ends: Table[String, Bool],
+  ## The forms of the locals of the function in hand.
+  forms: Table[Int, Int],
+)
+
+## The program, and the functions that hand over their result in parts now.
+pub fn lower(program: Program, entry: String) -> (Program, List[String]) fails VerifyError {
+  functions = Table.values(program.functions)
+  consts = Table.values(program.consts)
+  ends = Core.without_return(List.append(functions, consts))
+  ways = all_ways(program, ends, entry)
+  known = List.fold(Table.keys(ways), from: Table.empty(), f: |t, name| {
+    Table.get(ways, name) match {
+      Some(way) -> Table.insert(t, name, way.all)
+      None      -> t
+    }
+  })
+  cx = Context(ways, known, ends, Table.empty())
+  changed = |fns: Table[String, CoreFn]| List.fold(Table.values(fns), from: fns, f: |t, f| {
+    if has_work(cx, f) { Table.insert(t, f.name, lowered(cx, f)) } else { t }
+  })
+  made = Program(changed(program.functions), changed(program.consts))
+  taken = List.fold(List.append(functions, consts), from: Table.empty(), f: |t, f| {
+    Core.fold_all(f.body, from: t, f: |t, e| {
+      e match {
+        FnValue(name, _) where Table.contains(ways, name) -> Table.insert(t, name, True)
+        _                                                 -> t
+      }
+    })
+  })
+  made = List.fold(Table.keys(taken), from: made, f: |made, name| {
+    (Table.get(program.functions, name), Table.get(ways, name)) match {
+      (Some(f), Some(way)) -> {
+        f = with_object(f, way)
+        Program(Table.insert(made.functions, f.name, f), made.consts)
+      }
+      _ -> made
+    }
+  })
+  IrPartsCheck.problems(made, ways, ends) match {
+    [first, ..] -> fail VerifyError(first)
+    []          -> (made, Table.keys(ways))
+  }
+}
+
+## The remarks about the functions with these names, which hand over their result in parts. Nobody can
+## change the library, and a copy of a generic function has the same body as the original.
+pub fn remarks(names: List[String], policy: Policy) -> List[OptRemark] {
+  policy_preset = Option.map(policy.preset, OptPolicy.preset_name)
+  List.reverse(List.fold(names, from: [], f: |rs, name| {
+    fn_symbol = Holders.original(name)
+    if Scope.is_library(fn_symbol) {
+      rs
+    } else {
+      IrMeta.with_remark(rs, OptRemark(
+        stage: IrMeta.Stage3,
+        kind: IrMeta.FastPathAdopted,
+        pass: "IrParts",
+        fn_symbol:,
+        callee: fn_symbol,
+        reason_code: "result_in_parts",
+        suggestion: "",
+        loop_budget: None,
+        policy_preset:,
+        cause_binding: None,
+      ))
+    }
+  }))
+}
+
+## The functions that hand over their result in parts. The runtime calls `entry` for an object, as
+## the backends do with those of the prelude.
+fn all_ways(program: Program, ends: Table[String, Bool], entry: String) -> Table[String, Way] {
+  functions = Table.values(program.functions)
+  found = List.fold(functions, from: Table.empty(), f: |t, f| {
+    if f.name == entry || String.starts_with(f.name, "Prelude.") || Table.contains(ends, f.name) {
+      t
+    } else {
+      o = outcome(ends, f.body, NOTHING)
+      if o.is_known { Table.insert(t, f.name, o) } else { t }
+    }
+  })
+  found = possible(only(possible(found), |_, o| fits(o)))
+  loop go(found: found) {
+    known = constructors(found)
+    bodies = List.append(functions, Table.values(program.consts))
+    opened = List.fold(bodies, from: Table.empty(), f: |t, f| opened_calls(ends, known, f.body, t))
+    (ways, wrong) = ways_of(program, found, with_last_calls(found, opened))
+    if List.is_empty(wrong) {
+      ways
+    } else {
+      go(possible(only(found, |name, _| !List.any(wrong, |w| w == name))))
+    }
+  }
+}
+
+fn has_work(cx: Context, f: CoreFn) -> Bool {
+  (Table.contains(cx.ways, f.name)
+    || !Core.all_in(f.body, |e| {
+      e match {
+        CallFn(name:, ..)  -> !Table.contains(cx.ways, name)
+        FnValue(name, _)   -> !Table.contains(cx.ways, name)
+        Let(id, bound, body) -> Option.is_none(handed(cx.ends, cx.known, id, bound, body))
+        _                  -> True
+      }
+    }))
+}
+
+fn lowered(cx: Context, f: CoreFn) -> CoreFn {
+  cx = Context(forms: IrForms.known_forms(f), ..cx)
+  next = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+  (body, _) = Table.get(cx.ways, f.name) match {
+    Some(way) -> last(cx, way, f.body, next)
+    None      -> value(cx, f.body, next)
+  }
+  CoreFn(body:, ..f)
+}
+
+fn name_with_object(name: String) -> String {
+  "#{name}.whole"
+}
+
+## The function that gives the object, for function values.
+fn with_object(f: CoreFn, way: Way) -> CoreFn {
+  next = List.fold(f.params, from: -1, f: Int.max) + 1
+  (body, _) = whole(way, CallFn(f.name, [], List.map(f.params, Local), f.can_fail), next)
+  CoreFn(name: name_with_object(f.name), body:, ..f)
+}
+
+# ---- Parts ----
+
+fn suffix(form: Int) -> String {
+  form match {
+    0 -> "word"
+    1 -> "real"
+    2 -> "long"
+    _ -> "ulong"
+  }
+}
+
+fn give(form: Int, place: Int, e: Core) -> Core {
+  Prim("$ir.give_#{suffix(form)}", [Num(place), e])
+}
+
+fn take(form: Int, place: Int) -> Core {
+  Prim("$ir.take_#{suffix(form)}", [Num(place)])
+}
+
+## `after`, with each of these parts, which have a local, a place and a form.
+##
+## The words come first. A number of 64 bits can get an object right away, and then the collector moves
+## what a word stands for.
+fn with_taken(parts: List[(Int, Int, Int)], after: Core) -> Core {
+  (words, numbers) = List.partition(parts, |(_, _, form)| form == WORD)
+  List.fold(List.reverse(List.append(words, numbers)), from: after, f: |after, (id, place, form)| {
+    Let(id, take(form, place), after)
+  })
+}
+
+## `after`, with the parts of `fields` in the locals from `base` on. `e` hands them over.
+fn taking(way: Way, e: Core, fields: List[Int], base: Int, after: Core) -> Core {
+  first = first_word(way)
+  is_needed = |i| List.any(fields, |n| n == i)
+  forms = List.enumerate(List.head(way.forms) |> Option.or([]))
+  parts = List.filter(forms, |(i, _)| i != first && is_needed(i))
+  after = with_taken(List.map(parts, |(i, form)| (base + i, i, form)), after)
+  if first >= 0 && is_needed(first) { Let(base + first, e, after) } else { Seq(e, after) }
+}
+
+## The object that `e` hands over in parts.
+fn whole(way: Way, e: Core, next: Int) -> (Core, Int) {
+  if is_sum(way) {
+    tag = next
+    (rev, next) = List.fold(way.all, from: ([], next + 1), f: |(rev, next), (t, n)| {
+      if n == 0 {
+        (rev, next)
+      } else {
+        made = Make(Shape(t, n, way.all), List.map(List.range(0, n), |i| Local(next + i)))
+        parts = List.map(List.enumerate(forms_for(way, t)), |(i, form)| (next + i, i, form))
+        ([Case(IntIs(t), None, with_taken(parts, made)), ..rev], next + n)
+      }
+    })
+    # A constructor without fields is its tag.
+    has_number = List.any(way.all, |(_, n)| n == 0)
+    rev = if has_number { [Case(Any, None, Local(tag)), ..rev] } else { rev }
+    (Let(tag, e, Select(tag, with_last_open(List.reverse(rev)))), next)
+  } else {
+    (tag, n) = List.head(way.all) |> Option.or((0, 0))
+    fields = List.range(0, n)
+    made = Make(Shape(tag, n, way.all), List.map(fields, |i| Local(next + i)))
+    (taking(way, e, fields, next, made), next + n)
+  }
+}
+
+## The last case takes all that gets to it.
+fn with_last_open(cases: List[Case]) -> List[Case] {
+  List.reverse(cases) match {
+    [c, ..rest] -> List.reverse([Case(Any, None, c.body), ..rest])
+    []          -> []
+  }
+}
+
+# ---- Expressions ----
+
+## `e` where its value is needed as it is.
+fn value(cx: Context, e: Core, next: Int) -> (Core, Int) {
+  e match {
+    Let(id, bound, body) -> bound_to(cx, id, bound, body, next, |body, next| value(cx, body, next))
+    CallFn(name, type_args, args, can_fail) -> {
+      (args, next) = values(cx, args, next)
+      call = CallFn(name, type_args, args, can_fail)
+      Table.get(cx.ways, name) match {
+        Some(way) -> whole(way, call, next)
+        None      -> (call, next)
+      }
+    }
+    Part(CallFn(name, type_args, args, can_fail), index) where Table.contains(cx.ways, name) -> {
+      call = CallFn(name, type_args, args, can_fail)
+      value(cx, Let(next, call, Part(Local(next), index)), next + 1)
+    }
+    Apply(FnValue(name, type_args), args, can_fail) where Table.contains(cx.ways, name) -> {
+      value(cx, CallFn(name, type_args, args, can_fail), next)
+    }
+    FnValue(name, type_args) where Table.contains(cx.ways, name) -> {
+      (FnValue(name_with_object(name), type_args), next)
+    }
+    _ -> Core.map_parts(e, next, |x, next| value(cx, x, next))
+  }
+}
+
+fn values(cx: Context, args: List[Core], next: Int) -> (List[Core], Int) {
+  (rev, next) = List.fold(args, from: ([], next), f: |(rev, next), x| {
+    (x, next) = value(cx, x, next)
+    ([x, ..rev], next)
+  })
+  (List.reverse(rev), next)
+}
+
+## `e` as the last thing before its value is handed over.
+fn last(cx: Context, way: Way, e: Core, next: Int) -> (Core, Int) {
+  e match {
+    Make(shape, [])     -> (Num(shape.tag), next)
+    Make(shape, fields) -> given(cx, way, shape.tag, fields, next)
+    CallFn(name, type_args, args, can_fail) -> {
+      (args, next) = values(cx, args, next)
+      (CallFn(name, type_args, args, can_fail), next)
+    }
+    Let(id, bound, body) -> {
+      bound_to(cx, id, bound, body, next, |body, next| last(cx, way, body, next))
+    }
+    Seq(first, after) -> {
+      (first, next) = value(cx, first, next)
+      (after, next) = last(cx, way, after, next)
+      (Seq(first, after), next)
+    }
+    Branch(test, yes, no) -> {
+      (test, next) = value(cx, test, next)
+      (yes, next) = last(cx, way, yes, next)
+      (no, next) = last(cx, way, no, next)
+      (Branch(test, yes, no), next)
+    }
+    Select(id, cases) -> {
+      (rev, next) = List.fold(cases, from: ([], next), f: |(rev, next), c| {
+        (guard, next) = c.guard match {
+          Some(g) -> {
+            (g, next) = value(cx, g, next)
+            (Some(g), next)
+          }
+          None -> (None, next)
+        }
+        (body, next) = last(cx, way, c.body, next)
+        ([Case(c.pattern, guard, body), ..rev], next)
+      })
+      (Select(id, List.reverse(rev)), next)
+    }
+    Repeat(label, inits, body) -> {
+      (starts, next) = values(cx, List.map(inits, |(_, x)| x), next)
+      (body, next) = last(cx, way, body, next)
+      (Repeat(label, List.zip(List.map(inits, |(id, _)| id), starts), body), next)
+    }
+    _ -> value(cx, e, next)
+  }
+}
+
+## `bound` in the local `id`, and then `body`, for which `rest` is the way on.
+fn bound_to(
+  cx: Context,
+  id: Int,
+  bound: Core,
+  body: Core,
+  next: Int,
+  rest: fn(Core, Int) -> (Core, Int),
+) -> (Core, Int) {
+  way_into(cx, id, bound, body) match {
+    Some(way) -> bound match {
+      Make(_, fields) -> {
+        # Nothing has to be handed over.
+        (fields, next) = values(cx, fields, next)
+        (body, next) = rest(body, next)
+        body = List.fold(
+          List.reverse(List.enumerate(fields)),
+          from: without_object(id, next, body),
+          f: |after, (i, x)| Let(next + i, x, after),
+        )
+        (body, next + List.length(fields))
+      }
+      _ -> {
+        (new, next) = last(cx, way, bound, next)
+        (body, next) = rest(body, next)
+        opened(way, id, new, body, next)
+      }
+    }
+    None -> {
+      (bound, next) = value(cx, bound, next)
+      (body, next) = rest(body, next)
+      (Let(id, bound, body), next)
+    }
+  }
+}
+
+## How `bound` is handed over to `body`. An object of a type with several constructors that is made
+## right there is left to `IrReduce`.
+fn way_into(cx: Context, id: Int, bound: Core, body: Core) -> Option[Way] {
+  handed(cx.ends, cx.known, id, bound, body) |> Option.and_then(|o| {
+    own = forms_made(cx.forms, o)
+    ways = List.filter_map(o.calls, |name| Table.get(cx.ways, name))
+    ways match {
+      [] -> bound match {
+        Make(_, _) where List.length(o.all) > 1 -> None
+        _                                       -> Some(Way(o.all, own))
+      }
+      [way, ..others] -> {
+        if List.all(others, |w| w == way) && (List.is_empty(o.made) || !needs_object(own, way.forms)) {
+          Some(way)
+        } else {
+          None
+        }
+      }
+    }
+  })
+}
+
+## Hands over the object with these fields.
+fn given(cx: Context, way: Way, tag: Int, fields: List[Core], next: Int) -> (Core, Int) {
+  (fields, next) = values(cx, fields, next)
+  # Whatever is called has to be over before the first part is left.
+  last_loud = List.fold(List.enumerate(fields), from: -1, f: |n, (i, x)| if is_quiet(x) { n } else { i })
+  (named, bindings, next) = List.fold(List.enumerate(fields), from: ([], [], next), f: |acc, (i, x)| {
+    (named, bindings, next) = acc
+    if i <= last_loud && !is_atom(x) {
+      ([Local(next), ..named], [(next, x), ..bindings], next + 1)
+    } else {
+      ([x, ..named], bindings, next)
+    }
+  })
+  first = first_word(way)
+  parts = List.enumerate(List.reverse(named))
+  result = if is_sum(way) {
+    Num(tag)
+  } else {
+    List.find(parts, |(i, _)| i == first) |> Option.map(|(_, x)| x) |> Option.or(Num(0))
+  }
+  e = List.fold(List.reverse(List.zip(parts, forms_for(way, tag))), from: result, f: |after, one| {
+    ((i, x), form) = one
+    if i == first { after } else { Seq(give(form, i, x), after) }
+  })
+  (List.fold(bindings, from: e, f: |after, (id, x)| Let(id, x, after)), next)
+}
+
+fn is_atom(e: Core) -> Bool {
+  e match {
+    Local(_)       -> True
+    Num(_)         -> True
+    NumU32(_)      -> True
+    Num64(_, _, _) -> True
+    FloatVal(_, _) -> True
+    Str(_)         -> True
+    Make(_, [])    -> True
+    _              -> False
+  }
+}
+
+## True if `e` calls nothing, makes no object, and always gives its value. So nobody can see when it is
+## evaluated.
+fn is_quiet(e: Core) -> Bool {
+  Core.all_in(e, |x| {
+    x match {
+      Part(_, _)      -> True
+      Branch(_, _, _) -> True
+      Prim(name, _) -> ArmPrims.known(name) match {
+        Some(o) -> ArmPrims.is_quiet(o.how)
+        None    -> False
+      }
+      _ -> is_atom(x)
+    }
+  })
+}
+
+## `body` after `e`, which hands over in parts what was in the local `id`.
+fn opened(way: Way, id: Int, e: Core, body: Core, next: Int) -> (Core, Int) {
+  body match {
+    Select(n, cases) where is_sum(way) && n == id -> {
+      tag = next
+      (rev, next) = List.fold(cases, from: ([], next + 1), f: |(rev, next), c| {
+        after = without_object(id, tag, c.body)
+        c.pattern match {
+          Tagged(shape, parts) -> {
+            (after, next) = with_parts(List.zip(parts, forms_for(way, shape.tag)), after, next)
+            ([Case(IntIs(shape.tag), None, after), ..rev], next)
+          }
+          _ -> ([Case(Any, None, after), ..rev], next)
+        }
+      })
+      (Let(tag, e, Select(tag, with_last_open(List.reverse(rev)))), next)
+    }
+    _ -> {
+      n = List.length(List.head(way.forms) |> Option.or([]))
+      fields = List.filter(List.range(0, n), |i| is_read(id, i, body))
+      (taking(way, e, fields, next, without_object(id, next, body)), next + n)
+    }
+  }
+}
+
+## `after`, with the parts of a constructor in the locals of the pattern.
+fn with_parts(parts: List[(Pat, Int)], after: Core, next: Int) -> (Core, Int) {
+  (taken, after, next) = List.fold(
+    List.reverse(List.enumerate(parts)),
+    from: ([], after, next),
+    f: |(taken, after, next), one| {
+      (i, (p, form)) = one
+      p match {
+        Any      -> (taken, after, next)
+        Bound(n) -> ([(n, i, form), ..taken], after, next)
+        _        -> ([(next, i, form), ..taken], Select(next, [Case(p, None, after)]), next + 1)
+      }
+    },
+  )
+  (with_taken(taken, after), next)
+}
+
+## True if `e` reads the field `index` of the object in the local `id`.
+fn is_read(id: Int, index: Int, e: Core) -> Bool {
+  !Core.all_in(e, |x| {
+    x match {
+      Part(Local(n), i) -> n != id || i != index
+      Select(n, [Case(Tagged(_, parts), _, _)]) where n == id -> {
+        List.all(List.enumerate(parts), |(i, p)| i != index || p == Any)
+      }
+      _ -> True
+    }
+  })
+}
+
+## `e` with the locals from `base` on in the place of the fields of the object in the local `id`.
+fn without_object(id: Int, base: Int, e: Core) -> Core {
+  enter = |x: Core| loop go(x: x) {
+    x match {
+      Part(Local(n), i) where n == id                   -> Local(base + i)
+      Prim("$ir.share_if", [Local(n), y]) where n == id -> go(y)
+      Select(n, [Case(Tagged(_, parts), None, body)]) where n == id -> {
+        go(List.fold(List.enumerate(parts), from: body, f: |body, (i, p)| {
+          p match {
+            Any      -> body
+            Bound(m) -> Let(m, Local(base + i), body)
+            _        -> Select(base + i, [Case(p, None, body)])
+          }
+        }))
+      }
+      _ -> x
+    }
+  }
+  (e, _) = Core.rewrite(e, (), |x, st| (enter(x), st), |x, st| (x, st))
+  e
+}
+
+# ---- Tests ----
+
+const PAIR = Shape(0, 2, [(0, 2)])
+const OPTION = [(0, 0), (1, 1)]
+
+fn pair(a: Core, b: Core) -> Core {
+  Make(PAIR, [a, b])
+}
+
+fn some(x: Core) -> Core {
+  Make(Shape(1, 1, OPTION), [x])
+}
+
+fn option_cases(id: Int, yes: Core, no: Core) -> List[Case] {
+  [Case(Tagged(Shape(1, 1, OPTION), [Bound(id)]), None, yes), Case(Tagged(Shape(0, 0, OPTION), []), None, no)]
+}
+
+fn call(name: String, args: List[Core]) -> Core {
+  CallFn(name, [], args, False)
+}
+
+fn plus(a: Core, b: Core) -> Core {
+  Prim("+", [a, b])
+}
+
+fn plus_real(a: Core, b: Core) -> Core {
+  Prim("Float.+", [a, b])
+}
+
+fn plus_long(a: Core, b: Core) -> Core {
+  Prim("Int64.+", [a, b])
+}
+
+## The functions with their names and bodies after the pass. All have the parameters 0 and 1.
+fn after(functions: List[(String, Core)]) -> Table[String, Core] {
+  fns = List.fold(functions, from: Table.empty(), f: |t, (name, body)| {
+    Table.insert(t, name, CoreFn(name, [], [0, 1], body, False, Table.empty()))
+  })
+  (made, _) = lower(Program(fns, Table.empty()), "Main.main") escape {
+    VerifyError(message:) -> panic(message)
+  }
+  List.fold(Table.keys(made.functions), from: Table.empty(), f: |t, name| {
+    Table.get(made.functions, name) match {
+      Some(f) -> Table.insert(t, name, f.body)
+      None    -> t
+    }
+  })
+}
+
+fn becomes(before: List[(String, Core)], expected: List[(String, Core)]) -> Bool {
+  made = after(before)
+  List.all(expected, |(name, body)| Table.get(made, name) == Some(body))
+}
+
+fn stays(functions: List[(String, Core)]) -> Bool {
+  becomes(functions, functions)
+}
+
+fn both_parts(id: Int) -> Core {
+  plus(Part(Local(id), 0), Part(Local(id), 1))
+}
+
+@test
+fn a_result_that_is_taken_apart_comes_in_parts() {
+  two = pair(plus(Local(0), Num(1)), Local(1))
+  main = Let(2, call("Main.two", [Local(0), Local(1)]), both_parts(2))
+  assert becomes([("Main.two", two), ("Main.main", main)], [
+    ("Main.two", Seq(give(WORD, 1, Local(1)), plus(Local(0), Num(1)))),
+    (
+      "Main.main",
+      Let(3, call("Main.two", [Local(0), Local(1)]), Let(4, take(WORD, 1), plus(Local(3), Local(4)))),
+    ),
+  ])
+  # A match, where one part has no name.
+  cases = [Case(Tagged(PAIR, [Any, Bound(5)]), None, Local(5))]
+  main = Let(2, call("Main.two", [Local(0), Local(1)]), Select(2, cases))
+  made = after([("Main.two", two), ("Main.main", main)])
+  assert Table.get(made, "Main.main")
+    == Some(Seq(
+      call("Main.two", [Local(0), Local(1)]),
+      Let(7, take(WORD, 1), Let(5, Local(7), Local(5))),
+    ))
+}
+
+@test
+fn a_result_stays_an_object_if_nobody_takes_it_apart() {
+  two = pair(Local(0), Local(1))
+  calls = call("Main.two", [Local(0), Local(1)])
+  assert stays([("Main.two", two), ("Main.main", calls)])
+  # Here a part is read, and the object is needed as well.
+  assert stays([
+    ("Main.two", two),
+    ("Main.main", Let(2, calls, plus(Part(Local(2), 0), call("Main.f", [Local(2)])))),
+  ])
+}
+
+@test
+fn a_result_stays_an_object_if_it_is_not_always_made() {
+  main = Let(2, call("Main.two", [Local(0), Local(1)]), both_parts(2))
+  # One way gives an object that is there already.
+  one_way = Branch(Local(1), pair(Local(0), Num(1)), Local(0))
+  assert stays([("Main.two", one_way), ("Main.main", main)])
+  # The last call of the function goes to one that does that.
+  other = Branch(Local(1), pair(Local(0), Num(1)), call("Main.other", [Local(0), Local(1)]))
+  assert stays([("Main.two", other), ("Main.other", one_way), ("Main.main", main)])
+  # The runtime calls the entry, and it knows nothing of parts.
+  assert stays([
+    ("Main.main", pair(Local(0), Local(1))),
+    ("Main.f", Let(2, call("Main.main", []), both_parts(2))),
+  ])
+}
+
+@test
+fn a_caller_that_needs_the_object_makes_it() {
+  two = pair(Local(0), Local(1))
+  calls = call("Main.two", [Local(0), Local(1)])
+  made = after([
+    ("Main.two", two),
+    ("Main.main", Let(2, calls, both_parts(2))),
+    ("Main.keep", call("Main.f", [calls])),
+  ])
+  assert Table.get(made, "Main.keep")
+    == Some(call("Main.f", [Let(2, calls, Let(3, take(WORD, 1), pair(Local(2), Local(3))))]))
+}
+
+@test
+fn a_function_value_gives_the_object() {
+  two = pair(Local(0), Local(1))
+  calls = call("Main.two", [Local(0), Local(1)])
+  made = after([
+    ("Main.two", two),
+    ("Main.main", Let(2, calls, both_parts(2))),
+    ("Main.value", FnValue("Main.two", [])),
+  ])
+  assert Table.get(made, "Main.value") == Some(FnValue("Main.two.whole", []))
+  assert Table.get(made, "Main.two.whole")
+    == Some(Let(2, calls, Let(3, take(WORD, 1), pair(Local(2), Local(3)))))
+}
+
+@test
+fn a_result_of_a_type_with_several_constructors_is_the_tag() {
+  half = Branch(Local(1), some(plus(Local(0), Num(1))), Make(Shape(0, 0, OPTION), []))
+  main = Let(2, call("Main.half", [Local(0), Local(1)]), Select(2, option_cases(3, Local(3), Num(9))))
+  assert becomes([("Main.half", half), ("Main.main", main)], [
+    ("Main.half", Branch(Local(1), Seq(give(WORD, 0, plus(Local(0), Num(1))), Num(1)), Num(0))),
+    (
+      "Main.main",
+      Let(4, call("Main.half", [Local(0), Local(1)]), Select(4, [
+        Case(IntIs(1), None, Let(3, take(WORD, 0), Local(3))),
+        Case(Any, None, Num(9)),
+      ])),
+    ),
+  ])
+  # The whole is needed in one of the cases.
+  main = Let(2, call("Main.half", [Local(0), Local(1)]), Select(2, option_cases(3, Local(2), Num(9))))
+  assert stays([("Main.half", half), ("Main.main", main)])
+}
+
+@test
+fn what_a_field_calls_is_over_before_a_part_is_left() {
+  f = |x| call("Main.f", [x])
+  two = pair(plus(Local(0), Num(1)), f(Local(1)))
+  main = Let(2, call("Main.two", [Local(0), Local(1)]), both_parts(2))
+  assert becomes([("Main.two", two), ("Main.main", main)], [
+    (
+      "Main.two",
+      Let(2, plus(Local(0), Num(1)), Let(3, f(Local(1)), Seq(give(WORD, 1, Local(3)), Local(2)))),
+    ),
+  ])
+  # A division can end the program, and it must not do that before the call.
+  two = pair(f(Local(1)), Prim("/", [Num(1), Local(0)]))
+  made = after([("Main.two", two), ("Main.main", main)])
+  assert Table.get(made, "Main.two")
+    == Some(Let(2, f(Local(1)), Let(3, Prim("/", [Num(1), Local(0)]), Seq(give(WORD, 1, Local(3)), Local(2)))))
+}
+
+@test
+fn a_part_goes_in_the_form_that_it_is_kept_in() {
+  two = pair(plus_real(Local(0), Local(0)), plus_long(Local(1), Local(1)))
+  calls = call("Main.two", [Local(0), Local(1)])
+  main = Let(2, calls, Prim("Int64.to_int", [Part(Local(2), 1)]))
+  assert becomes([("Main.two", two), ("Main.main", main)], [
+    (
+      "Main.two",
+      Seq(
+        give(REAL, 0, plus_real(Local(0), Local(0))),
+        Seq(give(SIGNED, 1, plus_long(Local(1), Local(1))), Num(0)),
+      ),
+    ),
+    ("Main.main", Seq(calls, Let(4, take(SIGNED, 1), Prim("Int64.to_int", [Local(4)])))),
+  ])
+  # The words are taken first, whatever their place: a number can need an object right away.
+  three = Make(Shape(0, 3, [(0, 3)]), [Local(0), plus_long(Local(1), Local(1)), Local(0)])
+  main = Let(2, calls, call("Main.f", [Part(Local(2), 1), Part(Local(2), 2)]))
+  made = after([("Main.two", three), ("Main.main", main)])
+  assert Table.get(made, "Main.main")
+    == Some(Seq(calls, Let(5, take(WORD, 2), Let(4, take(SIGNED, 1), call("Main.f", [Local(4), Local(5)])))))
+}
+
+@test
+fn a_function_for_all_types_leaves_a_word() {
+  # `Main.any` does not know that its parameter is an Int64, and `Main.two` ends with a call of it.
+  any = pair(Local(0), Local(1))
+  own = pair(plus_long(Local(0), Local(0)), Local(1))
+  two = Branch(Local(1), own, call("Main.any", [Local(0), Local(1)]))
+  main = Let(2, call("Main.two", [Local(0), Local(1)]), both_parts(2))
+  assert stays([("Main.any", any), ("Main.two", two), ("Main.main", main)])
+  # A Float needs no object as a word.
+  own = pair(plus_real(Local(0), Local(0)), Local(1))
+  two = Branch(Local(1), own, call("Main.any", [Local(0), Local(1)]))
+  made = after([("Main.any", any), ("Main.two", two), ("Main.main", main)])
+  assert Table.get(made, "Main.two")
+    == Some(Branch(
+      Local(1),
+      Seq(give(WORD, 1, Local(1)), plus_real(Local(0), Local(0))),
+      call("Main.any", [Local(0), Local(1)]),
+    ))
+}
+
+@test
+fn a_value_that_is_made_on_two_ways_is_handed_over_where_they_meet() {
+  bound = Branch(Local(0), pair(Local(1), Num(1)), pair(Num(2), Local(1)))
+  assert becomes([("Main.main", Let(2, bound, both_parts(2)))], [
+    (
+      "Main.main",
+      Let(
+        3,
+        Branch(Local(0), Seq(give(WORD, 1, Num(1)), Local(1)), Seq(give(WORD, 1, Local(1)), Num(2))),
+        Let(4, take(WORD, 1), plus(Local(3), Local(4))),
+      ),
+    ),
+  ])
+  # The whole goes on to a call.
+  assert stays([("Main.main", Let(2, bound, call("Main.f", [Local(2)])))])
+}
+
+@test
+fn an_object_that_only_gives_its_mark_is_not_made() {
+  shared = Prim("$ir.share_if", [Local(2), Part(Local(2), 0)])
+  main = Let(2, pair(Local(0), Local(1)), call("Main.f", [shared]))
+  assert becomes([("Main.main", main)], [
+    ("Main.main", Let(3, Local(0), Let(4, Local(1), call("Main.f", [Local(3)])))),
+  ])
+}
+
+@test
+fn the_remarks_name_the_functions_that_hand_over_parts() {
+  policy = OptPolicy.derive(OptPolicy.Balanced, Target.MacOsArm64)
+  rs = remarks(["Main.two", "Main.two$held|_", "Std.List.uncons"], policy)
+  assert List.map(rs, |r| (r.fn_symbol, r.pass, r.reason_code, r.policy_preset))
+    == [("Main.two", "IrParts", "result_in_parts", Some("balanced"))]
+}
