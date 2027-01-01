@@ -82,8 +82,10 @@ sha256_file() {
 }
 
 download() {
+  # For a minute or two, GitHub repeats its answer to everybody who asks for the same address, even that there
+  # is no such file. The name of the temporary folder is random, and makes it another address each time.
   # The exit code of curl does not tell a missing file from a bad network: both can be 56.
-  if ! answer=$(curl -fsSL "${BASE_URL}/$1" -o "${TMP_DIR}/$1" -w '%{http_code}'); then
+  if ! answer=$(curl -fsSL "${BASE_URL}/$1?${TMP_DIR##*/}" -o "${TMP_DIR}/$1" -w '%{http_code}'); then
     echo "error: could not download ${BASE_URL}/$1" >&2
     if [ "$answer" = 404 ]; then hint; fi
     exit 1
@@ -239,14 +241,12 @@ fi
 echo "  binary: ${BIN}"
 echo "  stdlib: ${LIB}"
 
-case ":${PATH}:" in
-  *":${PREFIX}/bin:"*) ;;
-  *)
-    echo ""
-    echo "Add ${PREFIX}/bin to your PATH:"
-    echo "  export PATH=\"${PREFIX}/bin:\$PATH\""
-    ;;
-esac
+# The folder in PATH can have another name, or only a link to the program.
+if ! [ "$(command -v emelac)" -ef "$BIN" ]; then
+  echo ""
+  echo "Add ${PREFIX}/bin to your PATH:"
+  echo "  export PATH=\"${PREFIX}/bin:\$PATH\""
+fi
 
 if [ -n "$IS_FIRST" ]; then
   echo ""

@@ -30,8 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | s
 Installs the newest release as `~/.local/bin/emelac` and `~/.local/lib/emelac/`, verifying SHA-256
 checksums against the GitHub Release. Run it again to put the newest version in the place of the old one.
 
-The channel `nightly` has the newest build of `develop`, which is there some minutes after every merge. Until
-the next release it is the better choice, because v0.2.0 does not find its library when it is started by its name:
+The channel `nightly` has the newest build of `develop`, which is there some minutes after every merge:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
@@ -39,6 +38,15 @@ curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | E
 
 `EMELAC_VERSION` (the tag of a release, whatever the channel is), `EMELAC_PREFIX`, and `EMELAC_TARGET`
 override defaults.
+
+Every nightly, and every release after v0.2.0, can tell its version and put a newer one in its own place. To
+update an older one, run the curl command again.
+
+```sh
+emelac --version                        # such as emelac v0.3.0
+emelac update                           # to the newest version of the same channel
+EMELAC_CHANNEL=nightly emelac update    # to the newest build of develop, also with the next updates
+```
 
 ## Bootstrap From Auditable Text Seed (Zero Native Binaries Required)
 
@@ -192,7 +200,7 @@ bin/channel-check                        # which version install.sh takes, and h
 bin/c-conformance build/stage2           # the programs of tests/programs by way of C, and the command line
 bin/c-runtime-test build/stage2          # the C code that every such program has
 bin/machine-conformance build/stage2     # the programs of tests/programs made again from their assembly
-bin/install-check build/stage2           # install.sh, and the library that an installed compiler finds
+bin/install-check build/stage2           # install.sh, emelac update, and the library that an installed compiler finds
 ```
 
 GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) bootstraps from
@@ -237,7 +245,8 @@ maps relative file paths to Emela module names.
 `IrHints` and `OptPolicy` (`--opt-remarks` and `--opt-profile`),
 `SelfRec` (stackless state-machine lowering for deep non-tail self-recursion), `Macho` with `Digest`
 (Mach-O + ad-hoc signature), `Elf` (ELF64 for AArch64 and x86_64), `MachineOutput` (what only machine
-code needs), `Pome` (`Pome.toml` manifest & module tree loader), and `Target`.
+code needs), `Pome` (`Pome.toml` manifest & module tree loader), `Target`, and `Installed` (`--version` and
+`update`).
 
 | Backend | Modules |
 | --- | --- |
