@@ -51,6 +51,7 @@ import Core.{
   Ty,
   UIntIs,
 }
+import Fixed.{Fixed}
 import Scope.{cons_shape}
 import Table.{Table}
 
@@ -71,6 +72,7 @@ pub enum Node {
   Long(form: Int, hi: Int, lo: Int)
   Real(hi: Int, lo: Int)
   Text(String)
+  Constant(Fixed)
   Use(Int)
   ## One of them as the value of a body. The locals of `ends` are used here for the last time, as in
   ## all that follow.
@@ -80,7 +82,6 @@ pub enum Node {
   Field(object: Node, index: Int, ends: List[Int])
   ## `fields` are what the function takes from around it.
   Lambda(function: Lifted, fields: List[Node], ends: List[Int])
-  FunctionValue(String)
   ConstValue(String)
   ## `dies` are the locals that nothing needs once the arguments are there.
   Call(name: String, args: List[Node], can_fail: Bool, ends: List[Int], dies: List[Int])
@@ -172,9 +173,15 @@ pub type Lifted(
   names: Table[Int, Node],
 )
 
-## What is the same for the whole function. `literals` are the consts that are written down as a
-## number or a text.
-pub type Home(name: String, types: Table[Int, Ty], literals: Table[String, Node], own: Int)
+## The places of consts from x27, the ones that need no initializer, and the routine for each
+## function as a value.
+pub type Known(
+  consts: Table[String, Int],
+  literals: Table[String, Node],
+  routine: fn(String) -> String,
+)
+
+pub type Home(name: String, types: Table[Int, Ty], known: Known, own: Int)
 
 ## `names` has the locals that are only another name for a value, and `sizes` those that hold the size
 ## of something. `on_error` and `on_defect` are the locals that are needed after an error or a defect.
@@ -361,15 +368,19 @@ fn plan(c: Context, live: Live, e: Core, is_last: Bool) -> Planned {
         call(c, live, name, args, can_fail)
       }
     }
-    Prim(name, args)                  -> primitive(c, live, name, args)
+    Prim(name, args) where Option.is_none(literal(c, e)) -> primitive(c, live, name, args)
     Branch(test, yes, no)             -> branch(c, live, test, yes, no, is_last)
     Select(id, cases)                 -> select(c, live, e, id, cases, is_last)
     Compare(op:, ty:, left:, right:)  -> compare(c, live, op, ty, left, right)
     Make(shape, args) where !List.is_empty(args) -> {
       o = operands(c, live, args, [])
-      Planned(Object(shape.tag, o.nodes, o.ends), o.live)
+      # Only the immediate fields: each object in them has had its turn already.
+      fixed_object(shape.tag, o.nodes, |node| fixed(c, node)) match {
+        Some(node) -> Planned(node, live)
+        None       -> Planned(Object(shape.tag, o.nodes, o.ends), o.live)
+      }
     }
-    Part(record, index) -> {
+    Part(record, index) where Option.is_none(literal(c, e)) -> {
       o = operands(c, live, [record], [])
       Planned(Field(first(o.nodes), index, o.ends), o.live)
     }
@@ -387,7 +398,6 @@ fn plan(c: Context, live: Live, e: Core, is_last: Bool) -> Planned {
     RescueDefect(body:, caught:, on_defect:) -> {
       rescue_defect(c, live, body, caught, on_defect, is_last)
     }
-    FnValue(name:, ..)                -> Planned(FunctionValue(name), live)
     _ -> simple(c, e) match {
       Some(node) -> {
         o = operands(c, live, [e], [])
@@ -422,6 +432,10 @@ fn held(c: Context, hi: Int, lo: Int) -> Node {
 }
 
 fn literal(c: Context, e: Core) -> Option[Node] {
+  known_in(c, e, Fixed.DEEPEST)
+}
+
+fn known_in(c: Context, e: Core, depth: Int) -> Option[Node] {
   e match {
     Local(id) -> Table.at(c.names, id) match {
       None  -> Some(Use(id))
@@ -433,36 +447,111 @@ fn literal(c: Context, e: Core) -> Option[Node] {
     FloatVal(hi, lo)           -> Some(Real(hi, lo))
     Str(s)                     -> Some(Text(s))
     Make(shape, [])            -> Some(Word(shape.tag))
-    Global(name, _)            -> Table.get(c.home.literals, name)
-    Prim("Float.from_int", [n]) -> literal(c, n) match {
+    Global(name, _)            -> Table.get(c.home.known.literals, name)
+    FnValue(name:, ..) -> {
+      routine = c.home.known.routine
+      Some(Constant(Fixed.Function(routine(name))))
+    }
+    _ where depth == 0         -> None
+    Prim("Float.from_int", [n]) -> known_in(c, n, depth - 1) match {
       Some(Word(n)) -> Some(real_of(n))
       _             -> None
     }
-    Prim("Float.neg", [x]) -> literal(c, x) match {
+    Prim("Float.neg", [x]) -> known_in(c, x, depth - 1) match {
       Some(Real(hi, lo)) -> Some(Real(Int.bit_xor(hi, Int.shift_left(1, 31)), lo))
       _                  -> None
+    }
+    # Every constant has the mark already.
+    Prim("$ir.share", [x]) -> known_in(c, x, depth - 1) match {
+      Some(Constant(value)) -> Some(Constant(value))
+      _                     -> None
+    }
+    Prim("Std.Array.size", [x]) -> {
+      part(c, x, depth - 1) |> Option.map(|array| Word(Fixed.count(array)))
+    }
+    Part(_, _) -> part(c, e, depth) match {
+      # It has a place in another one, where its address is.
+      Some(Fixed.Object(..))                     -> None
+      Some(Fixed.Text(s)) where Fixed.is_long(s) -> None
+      value                                      -> Option.map(value, node_of)
     }
     _                          -> None
   }
 }
 
-## The Float with the value of the Int `n`.
-fn real_of(n: Int) -> Node {
-  if n == 0 {
-    Real(0, 0)
-  } else {
-    sign = Int.bit_and(n, Int.shift_left(1, 31))
-    size = if n < 0 { -n } else { n }
-    # How far the highest 1 has to go up to get to bit 31.
-    up = loop go(size: size, up: 0) {
-      if size < 0 { up } else { go(Int.shift_left(size, 1), up + 1) }
+## What is known of an array or a field, also of an object that is a field itself.
+fn part(c: Context, e: Core, depth: Int) -> Option[Fixed] {
+  e match {
+    Part(record, index) where depth > 0 -> {
+      part(c, record, depth - 1) |> Option.and_then(|value| List.get(Fixed.fields_of(value), index))
     }
-    # Without that 1, the rest are the first of 52 bits, 20 of them in `hi`.
-    rest = Int.shift_left(Int.shift_left(size, up), 1)
-    exponent = Int.shift_left(1023 + 31 - up, 20)
-    hi = Int.bit_or(Int.bit_or(sign, exponent), Int.shift_right_unsigned(rest, 12))
-    Real(hi, Int.shift_left(rest, 20))
+    _ -> known_in(c, e, depth) match {
+      Some(Constant(value)) -> Some(value)
+      _                     -> None
+    }
   }
+}
+
+pub fn node_of(value: Fixed) -> Node {
+  value match {
+    Fixed.Word(0, n)       -> Word(n)
+    Fixed.Word(hi, lo)     -> Real(Int.bit_xor(hi, -0x10000), lo)
+    Fixed.Text(s)          -> Text(s)
+    Fixed.Box(tag, hi, lo) -> Long(if tag == -3 { SIGNED } else { UNSIGNED }, hi, lo)
+    _                      -> Constant(value)
+  }
+}
+
+## The value of a field. A Float that the loop holds is still a literal.
+fn fixed(c: Context, node: Node) -> Option[Fixed] {
+  node match {
+    Word(n)            -> Some(Fixed.small(n))
+    Long(form, hi, lo) -> Some(Fixed.box(hi, lo, form == UNSIGNED))
+    Real(hi, lo)       -> Some(Fixed.real(hi, lo))
+    Text(s)            -> Some(Fixed.Text(s))
+    Constant(value)    -> Some(value)
+    Use(id) where id >= LITERALS_FROM -> {
+      index = List.length(c.reals) - 1 - (id - LITERALS_FROM)
+      List.get(c.reals, index) |> Option.map(|(hi, lo)| Fixed.real(hi, lo))
+    }
+    _                  -> None
+  }
+}
+
+fn fixed_object[A](tag: Int, args: List[A], field: fn(A) -> Option[Fixed]) -> Option[Node] {
+  loop go(rest: args, fields: []) {
+    rest match {
+      [] -> Some(Constant(Fixed.object(tag, List.reverse(fields))))
+      [a, ..more] -> field(a) match {
+        Some(value) -> go(more, [value, ..fields])
+        None        -> None
+      }
+    }
+  }
+}
+
+## Before planning a body, find the names that need no place in it.
+fn named(c: Context, e: Core) -> Option[Node] {
+  e match {
+    Make(shape, args) where !List.is_empty(args) -> {
+      fixed_object(shape.tag, args, |a| Option.and_then(named(c, a), |node| fixed(c, node)))
+    }
+    _ -> literal(c, e)
+  }
+}
+
+## Where the local `id` is another name for `node`.
+fn with_name(c: Context, id: Int, node: Node) -> Context {
+  node = node match {
+    Constant(value) -> Constant(Fixed.shared(value))
+    _               -> node
+  }
+  Context(names: Table.set(c.names, id, node), ..c)
+}
+
+fn real_of(n: Int) -> Node {
+  (hi, lo) = Fixed.real_of(n)
+  Real(hi, lo)
 }
 
 fn first(nodes: List[Node]) -> Node {
@@ -504,8 +593,8 @@ fn operands(c: Context, live: Live, args: List[Core], forms: List[Int]) -> Opera
 fn steps(c: Context, live: Live, e: Core, is_last: Bool) -> Planned {
   (c, todo, last) = loop down(c: c, e: e, todo: []) {
     e match {
-      Let(id, bound, body) -> literal(c, bound) match {
-        Some(node) -> down(Context(names: Table.set(c.names, id, node), ..c), body, todo)
+      Let(id, bound, body) -> named(c, bound) match {
+        Some(node) -> down(with_name(c, id, node), body, todo)
         None -> {
           c = if is_size(c, bound) { Context(sizes: [id, ..c.sizes], ..c) } else { c }
           down(c, body, [(id, bound), ..todo])
@@ -870,7 +959,7 @@ fn select(c: Context, live: Live, e: Core, id: Int, cases: List[Case], is_last: 
     }
     Some(Use(other)) -> select(c, live, e, other, cases, is_last)
     Some(node) -> {
-      # A match on a number that is written down: it gets a place, as if it was not known.
+      # A match on a literal: it gets a place, as if it was not known.
       here = Context(names: Table.set(c.names, id, Use(id)), ..c)
       m = plan_cases(here, live, id, cases, is_last)
       before = before_arms(live, m.live)
@@ -1031,7 +1120,7 @@ fn whole_loop(
   is_last: Bool,
 ) -> Planned {
   (outside, ends, inits) = lasting(c, label, inits, body)
-  seen = look(body, Seen(Table.empty(), Table.empty(), Table.empty(), [], False))
+  seen = look(body, Seen(outside, Table.empty(), Table.empty(), Table.empty(), [], False))
   ids = List.map(inits, |(id, _)| id)
   (c, held) = if seen.has_calls { (outside, []) } else { with_reals(outside, seen.reals) }
   inside = only_in(outer_locals(c, seen), ids)
@@ -1085,12 +1174,11 @@ fn lasting(
         _              -> False
       },
     )
-    (if stays { literal(c, init) } else { None }) match {
+    (if stays { named(c, init) } else { None }) match {
       Some(Use(x)) where x == id -> (c, [OBJECT, ..ends], rest, i + 1)
       Some(node) -> {
-        names = Table.set(c.names, id, node)
         sizes = if is_size(c, init) { [id, ..c.sizes] } else { c.sizes }
-        (Context(names:, sizes:, ..c), [OBJECT, ..ends], rest, i + 1)
+        (Context(sizes:, ..with_name(c, id, node)), [OBJECT, ..ends], rest, i + 1)
       }
       None                       -> (c, [id, ..ends], [(id, init), ..rest], i + 1)
     }
@@ -1160,7 +1248,7 @@ fn gives(c: Context, live: Live, e: Core) -> Int {
 }
 
 fn lambda(c: Context, live: Live, own: Int, params: List[Int], body: Core) -> Planned {
-  seen = look(body, Seen(Table.empty(), Table.empty(), Table.empty(), [], False))
+  seen = look(body, Seen(c, Table.empty(), Table.empty(), Table.empty(), [], False))
   used = only_in(outer_locals(c, seen), [own, ..params])
   # In the new function, `OBJECT` is another one than here.
   is_nested = has(used, OBJECT)
@@ -1175,6 +1263,7 @@ fn lambda(c: Context, live: Live, own: Int, params: List[Int], body: Core) -> Pl
 ## What a walk over an expression finds: the locals that it uses, and those that get their values in
 ## it, the forms in which it wants locals, its Float literals, and whether it calls something.
 type Seen(
+  context: Context,
   used: Table[Int, Bool],
   inner: Table[Int, Bool],
   forms: Table[Int, Int],
@@ -1212,9 +1301,42 @@ fn with_call(seen: Seen) -> Seen {
   if seen.has_calls { seen } else { Seen(has_calls: True, ..seen) }
 }
 
+## Look at each field once. Only an object made in the loop needs its Floats in registers.
+fn look_at_object(args: List[Core], seen: Seen) -> (Seen, Bool) {
+  (seen, all, reals) = List.fold(args, from: (seen, True, []), f: |(seen, all, reals), a| {
+    a match {
+      Make(_, fields) -> {
+        (seen, known) = look_at_object(fields, seen)
+        (seen, all && known, reals)
+      }
+      _ -> literal(seen.context, a) match {
+        Some(Real(hi, lo)) -> (seen, all, [(hi, lo), ..reals])
+        Some(Use(_))       -> (look(a, seen), False, reals)
+        Some(_)            -> (seen, all, reals)
+        None               -> (look(a, seen), False, reals)
+      }
+    }
+  })
+  if all {
+    (seen, True)
+  } else {
+    (
+      List.fold(List.reverse(reals), from: seen, f: |seen, (hi, lo)| look(FloatVal(hi, lo), seen)),
+      False,
+    )
+  }
+}
+
 fn look(e: Core, seen: Seen) -> Seen {
   e match {
-    Local(id)         -> use_of(seen, id)
+    Make(_, args) -> {
+      (seen, _) = look_at_object(args, seen)
+      seen
+    }
+    Local(id) -> Table.at(seen.context.names, id) match {
+      Some(Real(hi, lo)) -> look(FloatVal(hi, lo), seen)
+      _                  -> use_of(seen, id)
+    }
     Num(_)            -> seen
     FloatVal(hi, lo) -> {
       if has_real(seen.reals, hi, lo) {
@@ -1222,6 +1344,11 @@ fn look(e: Core, seen: Seen) -> Seen {
       } else {
         Seen(reals: [(hi, lo), ..seen.reals], ..seen)
       }
+    }
+    Part(_, _) -> literal(seen.context, e) match {
+      Some(Real(hi, lo)) -> look(FloatVal(hi, lo), seen)
+      Some(_)            -> seen
+      None               -> Core.fold_parts(e, from: seen, f: |seen, x| look(x, seen))
     }
     Prim(name, args)  -> look_at_operands(name, args, seen)
     CallFn(name:, args:, ..) -> rounding(name, args) match {
@@ -1233,7 +1360,15 @@ fn look(e: Core, seen: Seen) -> Seen {
     }
     Apply(f, args, _) -> List.fold([f, ..args], from: with_call(seen), f: |seen, a| look(a, seen))
     Join(parts)       -> List.fold(parts, from: with_call(seen), f: |seen, a| look(a, seen))
-    Let(id, bound, body) -> look(body, local_in(look(bound, seen), id))
+    Let(id, bound, body) -> {
+      c = seen.context
+      before = named(c, bound) match {
+        Some(Use(_)) -> look(bound, seen)
+        Some(node)   -> Seen(context: with_name(c, id, node), ..seen)
+        None         -> look(bound, seen)
+      }
+      look(body, local_in(before, id))
+    }
     Select(id, cases) -> look_at_cases(cases, use_of(seen, id))
     Closure(own:, params:, body:, ..) -> {
       # Its literals and calls are those of another function.
@@ -1268,7 +1403,7 @@ fn look_at_all(args: List[Core], forms: List[Int], seen: Seen) -> Seen {
   List.fold(List.zip(args, forms), from: seen, f: |seen, (a, form)| {
     a match {
       Local(id) where form != WORD && Option.is_none(Table.at(seen.forms, id)) -> {
-        use_of(Seen(forms: Table.set(seen.forms, id, form), ..seen), id)
+        look(a, Seen(forms: Table.set(seen.forms, id, form), ..seen))
       }
       _ -> look(a, seen)
     }
@@ -1284,4 +1419,108 @@ fn look_at_cases(cases: List[Case], seen: Seen) -> Seen {
     }
     look(one.body, seen)
   })
+}
+
+# ---- Tests ----
+
+fn plan_of(body: Core) -> Node {
+  known = Known(Table.empty(), Table.empty(), |name| name)
+  home = Home("f", Table.empty(), known, OBJECT)
+  f = Lifted("f", OBJECT, [1], [], body, False, Table.empty())
+  plan_function(home, f).body
+}
+
+@test
+fn a_name_for_an_object_needs_no_place() {
+  pair = |x, y| Make(Scope.tuple_shape(2), [x, y])
+  body = Let(2, Str("a"), Let(3, pair(Num(1), Local(2)), pair(Local(3), FnValue("g", []))))
+  assert plan_of(body) match {
+    Constant(value) -> {
+      inner = Fixed.object(0, [Fixed.small(1), Fixed.Text("a")])
+      value == Fixed.object(0, [inner, Fixed.Function("g")])
+    }
+    _ -> False
+  }
+}
+
+@test
+fn a_known_value_is_found_through_a_few_operations() {
+  times = |n, e, f| List.fold(List.range(0, n), from: e, f: |e, _| f(e))
+  pair = |x| Make(Scope.tuple_shape(2), [Num(7), x])
+  last = times(Fixed.DEEPEST + 1, Num(5), pair)
+  # Whether the object with `e` in it is a constant. The local 2 has pairs, one in the other.
+  is_known = |e| plan_of(Let(2, last, pair(e))) match {
+    Constant(_) -> True
+    _           -> False
+  }
+  second = |n| times(n, Local(2), |e| Part(e, 1))
+  negated = |n| times(n, FloatVal(0, 1), |e| Prim("Float.neg", [e]))
+  assert !is_known(second(1)) && is_known(Part(second(Fixed.DEEPEST - 1), 0))
+  assert !is_known(Part(second(Fixed.DEEPEST), 0))
+  assert is_known(negated(Fixed.DEEPEST)) && !is_known(negated(Fixed.DEEPEST + 1))
+}
+
+@test
+fn a_long_text_stays_in_the_object_that_has_it() {
+  pair = |x, y| Make(Scope.tuple_shape(2), [x, y])
+  # Whether an object with a text of `n` letters, which it gets from another object, is a constant.
+  is_known = |n| {
+    text = Str(String.concat(List.map(List.range(0, n), |_| "a")))
+    plan_of(Let(2, pair(Num(7), text), pair(Num(1), Part(Local(2), 1)))) match {
+      Constant(_) -> True
+      _           -> False
+    }
+  }
+  assert is_known(100) && !is_known(101)
+}
+
+@test
+fn a_long_list_with_a_local_at_its_end_is_made_in_the_function() {
+  shape = cons_shape()
+  list = List.fold(List.range(0, 300), from: Local(1), f: |rest, n| Make(shape, [Num(n), rest]))
+  assert plan_of(list) match {
+    Object(fields: [Word(299), Object(..)], ..) -> True
+    _                                           -> False
+  }
+}
+
+@test
+fn the_loop_holds_only_the_float_it_needs_outside_the_object() {
+  x = FloatVal(0x3FF00000, 0)
+  pair = Make(Scope.tuple_shape(2), [x, FloatVal(0x40000000, 0)])
+  body = Repeat(1, [], Make(Scope.tuple_shape(3), [Local(1), x, pair]))
+  assert plan_of(body) match {
+    Loop(
+      literals: [(_, Real(0x3FF00000, 0))],
+      body: Object(fields: [Use(1), Use(_), Constant(value)], ..),
+      ..,
+    ) -> {
+      value == Fixed.object(0, [Fixed.real(0x3FF00000, 0), Fixed.real(0x40000000, 0)])
+    }
+    _ -> False
+  }
+}
+
+@test
+fn a_constant_that_stays_in_a_loop_is_not_captured() {
+  pair = Make(Scope.tuple_shape(2), [Num(2), Str("x")])
+  f = Closure(3, [], Local(2), False)
+  body = Repeat(1, [(2, pair)], Branch(Local(1), Again(1, [Local(2)]), f))
+  assert plan_of(body) match {
+    Loop(params: [], inits: [], body: If(no: Arm(body: Lambda(fields: [], ..), ..), ..), ..) -> True
+    _ -> False
+  }
+}
+
+@test
+fn a_named_float_can_be_both_a_field_and_an_operand() {
+  x = FloatVal(0x3FF00000, 0)
+  pair = Make(Scope.tuple_shape(2), [Local(2), Local(3)])
+  sum = Prim("Float.+", [Local(2), Local(1)])
+  both = Make(Scope.tuple_shape(2), [pair, sum])
+  body = Repeat(1, [], Let(2, x, Let(3, FloatVal(0x40000000, 0), both)))
+  assert plan_of(body) match {
+    Loop(literals: [(_, Real(0x3FF00000, 0))], ..) -> True
+    _                                              -> False
+  }
 }

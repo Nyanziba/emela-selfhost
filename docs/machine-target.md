@@ -29,8 +29,10 @@ can be there. Linkers for macOS begin above it anyway. This option is the one th
 linkers of GNU and LLVM, but it is only for the code, and some of them put read-only data before that. So the
 constants are in `.text` too.
 
-An assembler makes the same instructions as `emelac`. On arm64 they have the same bytes too. On x86-64 there is
-more than one encoding for many instructions, and assemblers choose others, so that the addresses differ.
+On Linux arm64 the instructions and constants have the same bytes as in the file that `emelac` writes, before
+any changes that the linker makes to the instructions. On macOS the linker can put the objects at another
+distance from the code. On x86-64 there is more than one encoding for many instructions, and assemblers
+choose others, so that the addresses differ.
 
 ## The text
 
@@ -51,6 +53,7 @@ as `allocate`. A name with other characters than letters, digits, `_` and `.` is
 | --- | --- |
 | `text_N` | the object of a text: the tag -1, the number of bytes, and the bytes up to a multiple of 8 |
 | `int64_N` | the object of an `Int64` or a `UInt64`: the tag -3 or -4, the size, and the number |
+| `object_N` | a fixed object, such as a list, a record or an array, also a function without captures on arm64 |
 | `float_N` | a `Float`, which is also there in decimal (x86-64) |
 | `function_N` | the object of a function that has captured nothing (x86-64) |
 | `.Lsign` | the bit for the sign of a `Float` (x86-64) |
@@ -59,6 +62,34 @@ For arm64 the instructions are written as LLVM shows them. A few that clang refu
 register twice, are there as `.inst`. For x86-64 they have the syntax of Intel. `.Lmemory` is the memory of the
 runtime, 1 GiB after the code. Every `call collect_live` has a `.short` after it, which the collector reads: it
 says which registers have values.
+
+## Objects in the program file
+
+When all fields of an object are known, the code gets its address with `adrp` and `add` on arm64 or `lea` on
+x86-64. In `[x, 2, 3]` the tail `[2, 3]` is in the file and the code makes only the first cell. A const with such a
+value needs no initializer, and neither does one with an array of a list that is known, unless the list ends
+with another const: many lists can, and each array would have all items of that one again. The header has the
+shared mark, so the object is never written. The collector passes over it, as it does over a text. A change
+to a literal array makes a copy. On arm64 the last object has three spare words after it because the routine
+that copies arrays reads four words at a time. On x86-64 it reads exactly as many words as the array has.
+
+A number that the compiler knows is not read from the file: with `const SIZES = Sizes(10, [1, 2])`, the code
+has the number 10 for the first field, and for the size of a known array its number of elements.
+
+The same object is there once, also when several functions have it. Only a const has a place of its own, and
+so has the array of its items, which is there once for all who make one. What is in an object comes right
+after it, as its own copy, except for consts and for what a local stands for if that has more than four
+words, or a text or a name of more than 100 bytes: the object has the address of those. On x86-64 a function
+has one place too, whether the code uses it or an object.
+
+The objects follow the texts and the 64-bit numbers. Each starts at a multiple of 8 bytes. An address in
+one is a `.quad` with the name of a text, a number, a function or another object. An object inside one
+has an offset from its start, as in `.quad l_object_3 + 24`.
+
+On Linux the objects stay in `.text` and the addresses are final. On macOS the assembly puts them in
+`__DATA,__const`. In the executable that `emelac` writes they have a segment of their own,
+`__DATA_CONST`, after `__TEXT`. The loader moves the addresses listed in `__LINKEDIT` with the program
+and then makes the segment read-only.
 
 ## What it is made from
 
