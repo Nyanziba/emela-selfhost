@@ -1,6 +1,6 @@
 # IR v2 Stack and C11 Runtime v2
 
-This repository includes the independent, additive Phase 2 IR v2 stack (`src/ir2_*.emel`, 34 modules) alongside the hardened ISO C11 runtime headers (`runtime/emela_rt.h`, `runtime/emela_conc_rt.h`, `runtime/emela_cycle_gc.h`). The default Phase 1 IR pipeline (`src/ir_pipeline.emel`) remains unchanged until an explicit switch-over.
+This repository includes the independent, additive Phase 2 IR v2 stack (`src/ir2_*.emel`, 34 modules) alongside the hardened ISO C11 runtime headers (`runtime/emela_rt.h`, `runtime/emela_conc_rt.h`, `runtime/emela_cycle_gc.h`). The default Phase 1 IR pipeline (`src/ir_pipeline.emel`) remains unchanged until an explicit switch-over, except for one part that the compiler uses already: `IrPipeline` calls `Ir2LiveNeon`, which plans vector code for arm64 with `Ir2Simd` and `Ir2Machine`. This does not go through the exits below.
 
 ## Modules (`src/ir2_*.emel`, 34 files)
 
@@ -35,6 +35,7 @@ Core -- value_stage --+--> Ir2JsExit                         types frozen
 
 - `Ir2Driver` knows none of the exits. An exit gives the stages a function, `point`, that says where it adopts the fast path of a request, or `None` if the request is for another exit.
 - Each exit has its own `point`, its own last check (`verify`) and its own way to publish the function. The plan of the vector code (`Ir2Simd`) with its `TargetSpec` and the lifetimes of the buffers (`Ir2Machine`) are only for `Ir2MachineExit`, the outline of the C code (`Ir2C11Outline`) only for `Ir2C11Exit`.
+- Where the evidence of a request comes from does not matter: it may be from a program for any target.
 - An exit imports neither another exit nor a module that is only for another one, directly or through others. `ir2_exit_tests.emel` checks this on the files in `src/`, where the tests can read them.
 
 ## C11 Runtime Headers (`runtime/`)
