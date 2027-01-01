@@ -113,38 +113,38 @@ else
   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
+BIN="${PREFIX}/bin/emelac"
+LIB="${PREFIX}/lib/emelac"
 # These are not an emelac, so they stay.
-if [ -d "${PREFIX}/bin/emelac" ]; then
-  echo "error: ${PREFIX}/bin/emelac is a folder" >&2
+if [ -d "$BIN" ]; then
+  echo "error: ${BIN} is a folder" >&2
   exit 1
 fi
-if [ -e "${PREFIX}/lib/emelac" ] && [ ! -d "${PREFIX}/lib/emelac" ]; then
-  echo "error: ${PREFIX}/lib/emelac is not a folder" >&2
+if [ -e "$LIB" ] && [ ! -d "$LIB" ]; then
+  echo "error: ${LIB} is not a folder" >&2
   exit 1
 fi
 
-TMP_DIR="" STAGE_BIN="" STAGE_LIB="" MOVING=""
-LOCK="${PREFIX}/lib/.emelac.lock"
+TMP_DIR="" STAGE_BIN="" STAGE_LIB="" LOCK=""
 cleanup() {
-  trap '' HUP INT TERM
-  if [ -n "$MOVING" ]; then
-    # The program moves last. As long as it did not, what was there before comes back.
-    if [ -e "$STAGE_BIN" ]; then
-      if [ ! -e "$STAGE_LIB/new" ]; then rm -rf "${PREFIX}/lib/emelac"; fi
-      if [ -e "$STAGE_LIB/old" ] || [ -L "$STAGE_LIB/old" ]; then
-        if ! mv "$STAGE_LIB/old" "${PREFIX}/lib/emelac"; then
-          echo "error: the old library is in ${STAGE_LIB}/old now" >&2
-          STAGE_LIB=""
-        fi
-      fi
-    fi
-    rm -rf "$LOCK"
-  fi
-  rm -rf ${TMP_DIR:+"$TMP_DIR"} ${STAGE_BIN:+"$STAGE_BIN"} ${STAGE_LIB:+"$STAGE_LIB"}
+  unstoppable
+  if [ -n "$LOCK" ]; then rmdir "$LOCK" || true; fi
+  LOCK=""
+  rm -rf ${TMP_DIR:+"$TMP_DIR"} ${STAGE_BIN:+"$STAGE_BIN"} ${STAGE_LIB:+"$STAGE_LIB"} || true
 }
+
+# A signal ends the installation, but not at the moments when that would leave something behind.
+stoppable() {
+  trap 'cleanup; exit 1' HUP INT QUIT PIPE TERM
+}
+unstoppable() {
+  trap '' HUP INT QUIT PIPE TERM
+}
+
 trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
+unstoppable
 TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t emelac)
+stoppable
 
 echo "Installing emelac (${TARGET}, ${VERSION}) into ${PREFIX}..."
 download "$ARCHIVE"
@@ -168,33 +168,68 @@ echo "Verified SHA-256: ${ACTUAL}"
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
 
-# The new files are next to the old ones before those go, so a full disk leaves the old version as it is.
-mkdir -p "${PREFIX}/bin" "${PREFIX}/lib"
-STAGE_BIN=$(mktemp "${PREFIX}/bin/.emelac.XXXXXX")
-STAGE_LIB=$(mktemp -d "${PREFIX}/lib/.emelac.XXXXXX")
-cp "${TMP_DIR}/bin/emelac" "$STAGE_BIN"
-chmod 755 "$STAGE_BIN"
-cp -R "${TMP_DIR}/lib/emelac" "$STAGE_LIB/new"
-
-# One installation at a time moves its files. That takes no time, so a lock that is still there after ten
-# seconds is one that was left over.
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if mkdir "$LOCK" 2>/dev/null; then break; fi
-  sleep 1
-done
-MOVING=yes
-
-IS_FIRST=yes
-if [ -e "${PREFIX}/bin/emelac" ]; then IS_FIRST=""; fi
-OLD=$(version_of "${PREFIX}/lib/emelac")
-NEW=$(version_of "$STAGE_LIB/new")
+NEW=$(version_of "${TMP_DIR}/lib/emelac")
 if [ -z "$NEW" ] && [ "$VERSION" != "latest" ]; then NEW="$VERSION"; fi
 
-if [ -e "${PREFIX}/lib/emelac" ] || [ -L "${PREFIX}/lib/emelac" ]; then
-  mv "${PREFIX}/lib/emelac" "$STAGE_LIB/old"
+# The new files are next to the old ones before those go, so a full disk leaves the old version as it is.
+mkdir -p "${PREFIX}/bin" "${PREFIX}/lib"
+unstoppable
+STAGE_BIN=$(mktemp "${PREFIX}/bin/.emelac.XXXXXX")
+STAGE_LIB=$(mktemp -d "${PREFIX}/lib/.emelac.XXXXXX")
+stoppable
+cp "${TMP_DIR}/bin/emelac" "$STAGE_BIN"
+chmod 755 "$STAGE_BIN"
+cp -R "${TMP_DIR}/lib/emelac" "${STAGE_LIB}/new"
+
+has_old() {
+  [ -e "${STAGE_LIB}/old" ] || [ -L "${STAGE_LIB}/old" ]
+}
+
+# The program moves last. If one of them cannot move, those that did go back.
+replace() {
+  if [ -e "$LIB" ] || [ -L "$LIB" ]; then
+    mv "$LIB" "${STAGE_LIB}/old" || return 1
+  fi
+  if mv "${STAGE_LIB}/new" "$LIB"; then
+    if mv -f "$STAGE_BIN" "$BIN"; then return 0; fi
+    mv "$LIB" "${STAGE_LIB}/new" || return 1
+  fi
+  if has_old; then mv "${STAGE_LIB}/old" "$LIB"; fi
+  return 1
+}
+
+# One installation at a time moves its files, and no signal stops it half way: this takes no time.
+lock="${PREFIX}/lib/.emelac.lock"
+tries=1
+while
+  unstoppable
+  ! mkdir "$lock" 2> "${TMP_DIR}/lock"
+do
+  stoppable
+  if [ "$tries" = 10 ]; then
+    cat "${TMP_DIR}/lock" >&2
+    if [ -e "$lock" ]; then
+      echo "error: another installation into ${PREFIX} is at work. If there is none, remove ${lock}" >&2
+    fi
+    exit 1
+  fi
+  tries=$((tries + 1))
+  sleep 1
+done
+LOCK="$lock"
+IS_FIRST=yes
+if [ -e "$BIN" ]; then IS_FIRST=""; fi
+OLD=$(version_of "$LIB")
+if ! replace; then
+  kept=""
+  # It is the only one then, so `cleanup` must not have it.
+  if has_old; then kept="${STAGE_LIB}/old" STAGE_LIB=""; fi
+  echo "error: could not move the new files to their places${kept:+. The old library is in ${kept} now}" >&2
+  exit 1
 fi
-mv "$STAGE_LIB/new" "${PREFIX}/lib/emelac"
-mv -f "$STAGE_BIN" "${PREFIX}/bin/emelac"
+rmdir "$LOCK" || true
+LOCK=""
+stoppable
 
 echo ""
 if [ -n "$NEW" ] && [ "$OLD" = "$NEW" ]; then
@@ -202,8 +237,8 @@ if [ -n "$NEW" ] && [ "$OLD" = "$NEW" ]; then
 else
   echo "Installed emelac${NEW:+ ${NEW}}${OLD:+ in the place of ${OLD}}:"
 fi
-echo "  binary: ${PREFIX}/bin/emelac"
-echo "  stdlib: ${PREFIX}/lib/emelac"
+echo "  binary: ${BIN}"
+echo "  stdlib: ${LIB}"
 
 case ":${PATH}:" in
   *":${PREFIX}/bin:"*) ;;
