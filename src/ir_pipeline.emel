@@ -19,6 +19,7 @@ import IrFactRemap
 import IrFastPath
 import IrFacts.{FactTable}
 import IrFusion
+import IrHandoff
 import IrHints
 import IrInline
 import IrMachineVerify
@@ -34,11 +35,12 @@ import Scope.{Globals, INT, no_globals}
 import Syntax.{RecordKind}
 import Table
 import Target.{Target}
+import WideCalls
 
-## The metadata records decisions at the verification boundary, before inlining.
-## It describes the input declarations and must not be used to justify new rewrites.
-## Replay facts against verified. Only program goes to WideCalls and the backend.
-pub type PipelineOutput(program: Program, verified: Program, meta: ProgramMeta, facts: FactTable, remarks: List[OptRemark])
+## The immutable proof carries resource bindings and late transformations
+## through argument packing. Remarks are never inputs to verification.
+pub type PipelineOutput(program: Program, verified: Program, meta: ProgramMeta, facts: FactTable,
+  remarks: List[OptRemark], proof: IrHandoff.Proof)
 
 pub fn run(
   source: Program,
@@ -60,7 +62,7 @@ pub fn run_with_globals(
   entry_name: String,
   emit_remarks: Bool,
 ) -> PipelineOutput fails VerifyError {
-  run_gated(source, globals, policy, target, entry_name, emit_remarks, False)
+  run_gated(source, globals, policy, target, entry_name, emit_remarks, True)
 }
 
 fn run_gated(
@@ -68,17 +70,17 @@ fn run_gated(
   entry_name: String, emit_remarks: Bool, enable_scan: Bool,
 ) -> PipelineOutput fails VerifyError {
   (out, _, _) = checked(source, globals, policy, target, entry_name, emit_remarks, enable_scan)
-  program = IrConcatLower.lower(out.verified, target)
-  program = Ir2LiveNeon.lower(program, policy, target)
-  (program, loop_remarks) = IrBce.with_vectors(program, policy, emit_remarks, Option.is_some(IrVector.enabled(policy, target)))
-  program = IrContract.with_own_rounding(source, program)
-  () = verify_packed(program, target)
-  PipelineOutput(program:, remarks: List.append(out.remarks, loop_remarks), ..out)
+  policy = with_harvest(policy)
+  program = IrConcatLower.lower_selected(out.verified, target, policy.emit_facts)
+  neon = Ir2LiveNeon.lower(program, policy, target)
+  vectors = Option.is_some(IrVector.enabled(policy, target))
+  (program, loop_remarks) = IrBce.with_vectors(neon, policy, emit_remarks, vectors)
+  (proof, program) = IrHandoff.seal(out.proof, out.facts, neon, program)
+  PipelineOutput(program:, proof:, remarks: List.append(out.remarks, loop_remarks), ..out)
 }
 
-pub fn verify_after_pack(before: Program, packed: Program, target: Target) -> () fails VerifyError {
-  () = verify_packed(packed, target)
-  if !IrMachineVerify.same_dense(before, packed) { fail VerifyError("dense owner changed during packing") }
+pub fn verify_after_pack(out: PipelineOutput, packed: Program, target: Target) -> () fails VerifyError {
+  IrHandoff.verify(out.proof, out.facts, packed, target)
 }
 
 pub fn verify_packed(program: Program, target: Target) -> () fails VerifyError {
@@ -86,6 +88,12 @@ pub fn verify_packed(program: Program, target: Target) -> () fails VerifyError {
     Some((owner, name)) -> fail VerifyError("invalid machine primitive #{name} in #{owner}")
     None -> ()
   }
+}
+
+# Preserve the selected profile, target limits and budgets. Only passes which
+# produce or consume optional evidence are gated here.
+fn with_harvest(policy: Policy) -> Policy {
+  if policy.enable_fact_harvest { policy } else { Policy(emit_facts: False, ..policy) }
 }
 
 fn checked(
@@ -99,11 +107,30 @@ fn checked(
   if !OptPolicy.consistent(policy) {
     fail VerifyError("inconsistent fact policy")
   }
-  policy = if policy.enable_fact_harvest { policy } else { OptPolicy.derive(OptPolicy.Dev, target) }
+  if !policy.enable_fact_harvest {
+    facts = IrFacts.empty()
+    meta = IrMeta.empty_program_meta()
+    () = IrVerify.verify_with_facts(source, source, meta, facts)
+    # Keep O(1) set even when inlining would erase the declaration pattern.
+    canonical = IrShare.canonical_updates(source)
+    owned = IrShare.mark(IrInline.inline(canonical, policy, target, entry_name), entry_name)
+    remarks = if emit_remarks { IrHints.hints(source) } else { [] }
+    bindings = IrFactRemap.empty(0, 1)
+    proof = IrHandoff.start(source, owned, bindings, [], target, with_harvest(policy))
+    (PipelineOutput(owned, owned, meta, facts, remarks, proof), bindings, [])
+  } else {
+    optimized_path(source, globals, policy, target, entry_name, emit_remarks, enable_scan)
+  }
+}
+
+fn optimized_path(
+  source: Program, globals: Globals, policy: Policy, target: Target,
+  entry_name: String, emit_remarks: Bool, enable_scan: Bool,
+) -> (PipelineOutput, IrFactRemap.Remap, List[IrFactRemap.Origin]) fails VerifyError {
   fused = IrFusion.fuse(source, policy.optimize, target)
   optimized = IrOpt.optimize_for(fused.program, policy, target)
   meta = IrMeta.both(fused.meta, optimized.meta)
-  facts = if policy.enable_fact_harvest { IrFacts.harvest(source, meta) } else { IrFacts.empty() }
+  facts = IrFacts.harvest(source, meta)
   () = IrVerify.verify_with_facts(source, optimized.program, meta, facts)
   (lowered, fills, proofs) = if policy.emit_facts {
     IrBulkFill.lower_with_diagnostics(source, optimized.program, facts, target, emit_remarks)
@@ -133,15 +160,17 @@ fn checked(
   () = IrBulkCompare.verify_lowered(lowered, compare_proofs)
   snapshot = IrOpt.Optimized(meta:, ..optimized)
   reservations = IrDenseLower.reserve(source, snapshot, facts, policy, target, lowered)
-  lowered = if policy.optimize { IrConcatGrowth.lists(lowered) } else { lowered }
-  kernels = if policy.optimize && (Target.is_machine(target) || target == Target.Js) {
-    IrContract.byte_kernels(lowered)
-  } else { lowered }
-  inlined = IrInline.preserving(kernels, policy, target, entry_name, |f| {
-    IrDenseLower.reserved(reservations, f.name)
-  })
-  # The array ownership lowering is mandatory even with optional optimization off.
-  owned = IrShare.mark(inlined, entry_name)
+  own = |program| {
+    lowered = if policy.optimize { IrConcatGrowth.lists(program) } else { program }
+    kernels = if policy.optimize && (Target.is_machine(target) || target == Target.Js) {
+      IrContract.byte_kernels(lowered)
+    } else { lowered }
+    inlined = IrInline.preserving(kernels, policy, target, entry_name, |f| {
+      IrDenseLower.reserved(reservations, f.name)
+    })
+    IrShare.mark(inlined, entry_name)
+  }
+  owned = own(lowered)
   before = 0
   generation = 1
   expected = IrFactRemap.old_sites(before, owned)
@@ -156,8 +185,8 @@ fn checked(
   (verified, rebuilt, compare_rows) = IrBulkCompare.finish_with_bindings(
     source, appended, rebuilt, globals, policy, target, compare_proofs,
   )
-  (verified, rebuilt, scan_rows) = IrBulkScan.finish_with_bindings(
-    source, owned, verified, rebuilt, globals, policy, target, scans, entry_name,
+  (verified, rebuilt, scan_rows) = IrBulkScan.finish_replaying(
+    source, owned, verified, rebuilt, globals, policy, target, scans, own,
   )
   (verified, rebuilt, join_rows, withdrawn) = IrConcat.finish_with_facts(
     source, verified, rebuilt, globals, policy, target, join_proofs,
@@ -201,11 +230,12 @@ fn checked(
     []
   }
   meta = IrMeta.both(IrMeta.both(IrMeta.both(meta, fills), copies), appends)
-  (PipelineOutput(dense.program, dense.program, meta, dense.facts, remarks), dense.bindings, dense.origins)
+  proof = IrHandoff.start(source, dense.program, dense.bindings, dense.origins, target, policy)
+  (PipelineOutput(dense.program, dense.program, meta, dense.facts, remarks, proof), dense.bindings, dense.origins)
 }
 
-# W3E-R3 Minor 3: this snapshot detects mutations AFTER operand extraction.
-# The guarantee ends at the IR boundary, before WideCalls.pack and the backend.
+# Bind each independently numbered resource operation to its actual operands.
+# IrHandoff projects this snapshot through late transforms and packing.
 fn attach(
   program: Program, before: Int, generation: Int, fills: List[IrBulkFill.Binding],
   copies: List[IrBulkFill.Binding], appends: List[IrBulkFill.Binding], compares: List[IrBulkFill.Binding], scans: List[IrBulkFill.Binding],
@@ -267,6 +297,10 @@ fn only_optimized_typed_repeat_sites_get_zero_fills() {
   assert Table.is_empty(dev.meta.plans)
   assert !List.any(dev.remarks, |r| r.kind == IrMeta.FastPathAdopted)
   assert IrMeta.plans_of(dev.meta, name) == []
+  assert Table.get(dev.program.functions, "Std.Array.repeat") match {
+    Some(Core.CoreFn(_, _, _, Core.Prim("$ir.array_fill", [_, _]), _, _)) -> True
+    _ -> False
+  }
   assert Option.map(Table.get(dev.program.functions, name), |g| g.body) == Some(repeat(7))
   targets = ["macos-arm64", "linux-arm64", "linux-x86_64", "js", "wasm"]
   assert List.all(targets, |platform| {
@@ -911,6 +945,7 @@ fn six_operations_share_counts_only_at_exit() {
   assert IrFactRemap.verify(m, 0, 1, expected, final.verified, final.facts, target)
   assert count(final, name, "$ir.concat_parts") == 2 && count(final, name, "$ir.concat_fits") == 0
   assert !IrFactRemap.verify(m, 0, 1, expected, final.program, final.facts, target)
+  () = verify_after_pack(final, WideCalls.pack(final.program), target) escape { VerifyError(msg) -> panic(msg) }
 }
 
 fn pair_of_owners(a: Core.Core, b: Core.Core, constant: Bool) -> Program {
@@ -1081,6 +1116,7 @@ fn seven_operations_share_counts_only_at_exit() {
   final = run_gated(source, g, policy, target, name, True, True) escape { VerifyError(msg) -> panic(msg) }
   assert IrFactRemap.verify(m, 0, 1, expected, final.verified, final.facts, target)
   assert !IrFactRemap.verify(m, 0, 1, expected, final.program, final.facts, target)
+  () = verify_after_pack(final, WideCalls.pack(final.program), target) escape { VerifyError(msg) -> panic(msg) }
 }
 
 @test
@@ -1115,4 +1151,18 @@ fn append_clones_and_moves_to_const_across_targets() {
     }
     assert const_appends == 1
   })
+}
+
+@test
+fn disabling_harvest_preserves_independent_budgets() {
+  f = function("Main.main", [], repeat(9))
+  source = program_of([f])
+  target = Target.MacOsArm64
+  base = OptPolicy.derive(OptPolicy.Speed, target)
+  off = OptPolicy.Policy(enable_fact_harvest: False, ..base)
+  assert with_harvest(off) == OptPolicy.Policy(emit_facts: False, ..off)
+  out = run(source, off, target, f.name, True) escape { VerifyError(msg) -> panic(msg) }
+  assert IrFacts.live_count(out.facts) == 0 && Table.is_empty(out.meta.plans)
+  assert count(out, f.name, "$ir.array_zero") == 0
+  assert IrFacts.count_problems(out.program, out.facts) == []
 }
