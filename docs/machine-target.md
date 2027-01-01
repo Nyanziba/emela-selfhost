@@ -79,8 +79,8 @@ the number 10 for the first field, and for the size of a known array its number 
 The same object is there once, also when several functions have it. Only a const has a place of its own, and
 so has the array of its items, which is there once for all who make one. What is in an object comes right
 after it, as its own copy, except for consts and for what a local stands for if that has more than four
-words: the object has the address of those. On x86-64 a function has one place too, whether the code uses it
-or an object.
+words or a long text: the object has the address of those. On x86-64 a function has one place too, whether
+the code uses it or an object.
 
 The objects follow the texts and the 64-bit numbers. Each starts at a multiple of 8 bytes. An address in
 one is a `.quad` with the name of a text, a number, a function or another object. An object inside one
