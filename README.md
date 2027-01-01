@@ -27,8 +27,18 @@ file, and `machine` stands for one of the first three.
 curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | sh
 ```
 
-Installs `~/.local/bin/emelac` and `~/.local/lib/emelac/`, verifying SHA-256 checksums against the
-GitHub Release (`EMELAC_VERSION`, `EMELAC_PREFIX`, and `EMELAC_TARGET` override defaults).
+Installs the newest release as `~/.local/bin/emelac` and `~/.local/lib/emelac/`, verifying SHA-256
+checksums against the GitHub Release. Run it again to put the newest version in the place of the old one.
+
+The channel `nightly` has the newest build of `develop`, which is there some minutes after every merge. Until
+the next release it is the better choice, because v0.2.0 does not find its library when it is started by its name:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
+```
+
+`EMELAC_VERSION` (the tag of a release, whatever the channel is), `EMELAC_PREFIX`, and `EMELAC_TARGET`
+override defaults.
 
 ## Bootstrap From Auditable Text Seed (Zero Native Binaries Required)
 
@@ -178,6 +188,7 @@ program of it.
 bin/bootstrap --seed                     # bootstrap from seed/emelac.mjs across all targets
 bin/bootstrap --selfhost build/stage2    # pure self-hosted bootstrap on macOS and Linux (Docker)
 bin/conformance --linux build/stage2-linux-arm64 build/stage2
+bin/channel-check                        # which version install.sh takes, and how it replaces the old one
 bin/c-conformance build/stage2           # the programs of tests/programs by way of C, and the command line
 bin/c-runtime-test build/stage2          # the C code that every such program has
 bin/machine-conformance build/stage2     # the programs of tests/programs made again from their assembly
@@ -190,6 +201,15 @@ and `ubuntu-24.04-arm` (`linux-arm64`), runs the self-tests, and asserts via `di
 produce byte-for-byte identical files. CI does so for every target, and it also tests all programs of
 `tests/programs` as machine code, from their assembly, as JS and Wasm, and by way of C. The compiler made by
 way of C, and the one made from its assembly, have to write the same bytes as the one in machine code.
+
+## Branches and Releases
+
+Pull requests go to `develop`. After every merge `.github/workflows/release.yml` builds it on the three
+runners, and if their files are the same and the self-tests pass, they become the prerelease `nightly`. The
+other checks of CI run at the same time, and do not hold it back.
+
+`main` moves only for a release, and `install.sh` comes from there. To make a release, merge `develop` into
+`main` and push a tag `v*` of it.
 
 ## Optional WASI TCP linker
 

@@ -1,19 +1,36 @@
 #!/bin/sh
-# 1-line installer for emelac.
+# 1-line installer for emelac. Run it again to put the newest version in the place of the old one.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | sh
 #
+# With the newest build of the branch `develop`, which every merge makes, instead of the newest release:
+#   curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
+#
 # Environment overrides:
-#   EMELAC_VERSION  Release tag (e.g. v0.1.0) or "latest" (default: latest)
+#   EMELAC_CHANNEL  stable (default) or nightly
+#   EMELAC_VERSION  Release tag (e.g. v0.2.0), whatever the channel is
 #   EMELAC_PREFIX   Install prefix (default: $HOME/.local)
 #   EMELAC_TARGET   Target override: macos-arm64, linux-arm64, linux-x86_64, js
+
+{ # `sh` reads up to the brace at the end before it starts, so half of a download does nothing.
 
 set -eu
 
 REPO="Nyanziba/emelac"
-VERSION="${EMELAC_VERSION:-latest}"
+VERSION="${EMELAC_VERSION:-}"
 PREFIX="${EMELAC_PREFIX:-$HOME/.local}"
+
+if [ -z "$VERSION" ]; then
+  case "${EMELAC_CHANNEL:-stable}" in
+    stable) VERSION="latest" ;;
+    nightly) VERSION="nightly" ;;
+    *)
+      echo "error: there is no EMELAC_CHANNEL '${EMELAC_CHANNEL}', only stable and nightly" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -64,6 +81,29 @@ sha256_file() {
   fi
 }
 
+download() {
+  # The exit code of curl does not tell a missing file from a bad network: both can be 56.
+  if ! answer=$(curl -fsSL "${BASE_URL}/$1" -o "${TMP_DIR}/$1" -w '%{http_code}'); then
+    echo "error: could not download ${BASE_URL}/$1" >&2
+    if [ "$answer" = 404 ]; then hint; fi
+    exit 1
+  fi
+}
+
+# For some seconds after a merge there is no nightly, or only a part of what was downloaded is the new one.
+hint() {
+  if [ "$VERSION" = "nightly" ]; then
+    echo "  A new nightly may be taking the place of the old one: try again in a minute." >&2
+  fi
+}
+
+# What the library in the folder $1 tells about its version. Older releases tell nothing.
+version_of() {
+  if [ -f "$1/VERSION" ]; then
+    sed -n 's/^version=//p' "$1/VERSION"
+  fi
+}
+
 TARGET=$(detect_target)
 ARCHIVE="emelac-${TARGET}.tar.gz"
 
@@ -73,12 +113,42 @@ else
   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
+BIN="${PREFIX}/bin/emelac"
+LIB="${PREFIX}/lib/emelac"
+# These are not an emelac, so they stay.
+if [ -d "$BIN" ]; then
+  echo "error: ${BIN} is a folder" >&2
+  exit 1
+fi
+if [ -e "$LIB" ] && [ ! -d "$LIB" ]; then
+  echo "error: ${LIB} is not a folder" >&2
+  exit 1
+fi
+
+TMP_DIR="" STAGE_BIN="" STAGE_LIB="" LOCK=""
+cleanup() {
+  unstoppable
+  if [ -n "$LOCK" ]; then rmdir "$LOCK" || true; fi
+  LOCK=""
+  rm -rf ${TMP_DIR:+"$TMP_DIR"} ${STAGE_BIN:+"$STAGE_BIN"} ${STAGE_LIB:+"$STAGE_LIB"} || true
+}
+
+# A signal ends the installation, but not at the moments when that would leave something behind.
+stoppable() {
+  trap 'cleanup; exit 1' HUP INT QUIT PIPE TERM
+}
+unstoppable() {
+  trap '' HUP INT QUIT PIPE TERM
+}
+
+trap cleanup EXIT
+unstoppable
 TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t emelac)
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+stoppable
 
 echo "Installing emelac (${TARGET}, ${VERSION}) into ${PREFIX}..."
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+download "$ARCHIVE"
+download SHA256SUMS.txt
 
 EXPECTED=$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) {print $1; exit}' "${TMP_DIR}/SHA256SUMS.txt")
 if [ -z "$EXPECTED" ]; then
@@ -91,29 +161,84 @@ if [ "$ACTUAL" != "$EXPECTED" ]; then
   echo "error: SHA-256 mismatch for ${ARCHIVE}" >&2
   echo "  expected: ${EXPECTED}" >&2
   echo "  actual:   ${ACTUAL}" >&2
+  hint
   exit 1
 fi
 echo "Verified SHA-256: ${ACTUAL}"
 
-mkdir -p "${PREFIX}/bin" "${PREFIX}/lib/emelac"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
 
-if [ -f "${TMP_DIR}/bin/emelac" ]; then
-  rm -f "${PREFIX}/bin/emelac"
-  cp "${TMP_DIR}/bin/emelac" "${PREFIX}/bin/emelac"
-  chmod 755 "${PREFIX}/bin/emelac"
-fi
+NEW=$(version_of "${TMP_DIR}/lib/emelac")
+if [ -z "$NEW" ] && [ "$VERSION" != "latest" ]; then NEW="$VERSION"; fi
 
-if [ -d "${TMP_DIR}/lib/emelac" ]; then
-  rm -rf "${PREFIX}/lib/emelac"
-  mkdir -p "${PREFIX}/lib/emelac"
-  cp -R "${TMP_DIR}/lib/emelac/." "${PREFIX}/lib/emelac/"
+# The new files are next to the old ones before those go, so a full disk leaves the old version as it is.
+mkdir -p "${PREFIX}/bin" "${PREFIX}/lib"
+unstoppable
+STAGE_BIN=$(mktemp "${PREFIX}/bin/.emelac.XXXXXX")
+STAGE_LIB=$(mktemp -d "${PREFIX}/lib/.emelac.XXXXXX")
+stoppable
+cp "${TMP_DIR}/bin/emelac" "$STAGE_BIN"
+chmod 755 "$STAGE_BIN"
+cp -R "${TMP_DIR}/lib/emelac" "${STAGE_LIB}/new"
+
+has_old() {
+  [ -e "${STAGE_LIB}/old" ] || [ -L "${STAGE_LIB}/old" ]
+}
+
+# The program moves last. If one of them cannot move, those that did go back.
+replace() {
+  if [ -e "$LIB" ] || [ -L "$LIB" ]; then
+    mv "$LIB" "${STAGE_LIB}/old" || return 1
+  fi
+  if mv "${STAGE_LIB}/new" "$LIB"; then
+    if mv -f "$STAGE_BIN" "$BIN"; then return 0; fi
+    mv "$LIB" "${STAGE_LIB}/new" || return 1
+  fi
+  if has_old; then mv "${STAGE_LIB}/old" "$LIB"; fi
+  return 1
+}
+
+# One installation at a time moves its files, and no signal stops it half way: this takes no time.
+lock="${PREFIX}/lib/.emelac.lock"
+tries=1
+while
+  unstoppable
+  ! mkdir "$lock" 2> "${TMP_DIR}/lock"
+do
+  stoppable
+  if [ "$tries" = 10 ]; then
+    cat "${TMP_DIR}/lock" >&2
+    if [ -e "$lock" ]; then
+      echo "error: another installation into ${PREFIX} is at work. If there is none, remove ${lock}" >&2
+    fi
+    exit 1
+  fi
+  tries=$((tries + 1))
+  sleep 1
+done
+LOCK="$lock"
+IS_FIRST=yes
+if [ -e "$BIN" ]; then IS_FIRST=""; fi
+OLD=$(version_of "$LIB")
+if ! replace; then
+  kept=""
+  # It is the only one then, so `cleanup` must not have it.
+  if has_old; then kept="${STAGE_LIB}/old" STAGE_LIB=""; fi
+  echo "error: could not move the new files to their places${kept:+. The old library is in ${kept} now}" >&2
+  exit 1
 fi
+rmdir "$LOCK" || true
+LOCK=""
+stoppable
 
 echo ""
-echo "Installed:"
-echo "  binary: ${PREFIX}/bin/emelac"
-echo "  stdlib: ${PREFIX}/lib/emelac"
+if [ -n "$NEW" ] && [ "$OLD" = "$NEW" ]; then
+  echo "Installed emelac ${NEW} again:"
+else
+  echo "Installed emelac${NEW:+ ${NEW}}${OLD:+ in the place of ${OLD}}:"
+fi
+echo "  binary: ${BIN}"
+echo "  stdlib: ${LIB}"
 
 case ":${PATH}:" in
   *":${PREFIX}/bin:"*) ;;
@@ -124,8 +249,12 @@ case ":${PATH}:" in
     ;;
 esac
 
-echo ""
-echo "Quick start:"
-echo "  ${PREFIX}/bin/emelac build hello.emel -o hello && ./hello"
-echo "  ${PREFIX}/bin/emelac build hello.emel --target js -o hello.mjs && node hello.mjs"
-echo "  ${PREFIX}/bin/emelac build hello.emel --target wasm -o hello.wasm && wasmtime hello.wasm"
+if [ -n "$IS_FIRST" ]; then
+  echo ""
+  echo "Quick start:"
+  echo "  emelac build hello.emel -o hello && ./hello"
+  echo "  emelac build hello.emel --target js -o hello.mjs && node hello.mjs"
+  echo "  emelac build hello.emel --target wasm -o hello.wasm && wasmtime hello.wasm"
+fi
+
+}
