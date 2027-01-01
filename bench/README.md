@@ -11,6 +11,19 @@ bench/run --list        # the areas, with what is in them
 bench/run --list sort   # the benchmarks of an area with their small and full sizes
 ```
 
+## Results so far
+
+Interim results of 2027-01-01, with the time of the programs of the official compiler 0.30.0 as 1. Less is
+faster.
+
+| | macOS, Apple M4 | Linux, Xeon 8581C |
+| --- | ---: | ---: |
+| by way of C (`native`) | 0.99 | 1.10 |
+| machine code of this compiler (`machine`) | 1.18 | 1.52 |
+
+[results/2027-01-01.md](results/2027-01-01.md) has the areas, the memory, the times to build, and how this
+was measured. The files next to it have every benchmark.
+
 ## Running
 
 ```sh
