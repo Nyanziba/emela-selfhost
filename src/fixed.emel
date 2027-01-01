@@ -1,0 +1,335 @@
+# Values that are the same each time and that no code has to make. The targets with machine code keep them in
+# the program file, next to the texts.
+#
+# An object among them has the mark of `IrShare`, so nobody writes to it. It is not in the heap, so the
+# collector passes over it, and nothing in it can be in the heap.
+
+import Core.{Core, CoreFn, FloatVal, FnValue, Global, Local, Make, Num, Num64, NumU32, Shape, Str}
+import Std.Bytes
+import Table
+import Table.{Table}
+
+pub enum Fixed {
+  ## A number, a Float or a constructor without fields: the two halves of its word.
+  Word(hi: Int, lo: Int)
+  Text(String)
+  ## An `Int64` or a `UInt64`, which have the tags -3 and -4.
+  Box(tag: Int, hi: Int, lo: Int)
+  ## The value of a function that has captured nothing, by the name of its routine.
+  Function(String)
+  Object(tag: Int, fields: List[Fixed])
+  ## The value of a const. It is there once, however often the const is used.
+  Const(name: String, value: Fixed)
+}
+  derive Eq
+
+## The mark of an object that others can see too, above the 16 bits of its tag (`Runtime`).
+const MARK = 0x10000
+
+const CLOSURE = 0xFFFE
+
+# ---- From Core ----
+
+pub fn small(n: Int) -> Fixed {
+  Word(0, n)
+}
+
+## The word of a Float has the upper 16 bits turned over. All that are not a number have the same one.
+pub fn real(hi: Int, lo: Int) -> Fixed {
+  size = Int.bit_and(hi, 0x7FFFFFFF)
+  is_nan = size > 0x7FF00000 || size == 0x7FF00000 && lo != 0
+  (hi, lo) = if is_nan { (0x7FF80000, 0) } else { (hi, lo) }
+  Word(Int.bit_xor(hi, -0x10000), lo)
+}
+
+pub fn box(hi: Int, lo: Int, is_unsigned: Bool) -> Fixed {
+  Box(if is_unsigned { -4 } else { -3 }, hi, lo)
+}
+
+## The value of `e`, if it is fixed: an object is, when all that is in it are. `consts` has the values of the
+## consts that are (`of_consts`), and `routine` the name of the code that a function has as a value.
+pub fn of_core(
+  e: Core,
+  consts: Table[String, Fixed],
+  routine: fn(String) -> String,
+) -> Option[Fixed] {
+  e match {
+    Num(n)                     -> Some(small(n))
+    NumU32(n)                  -> Some(small(n))
+    Num64(hi, lo, is_unsigned) -> Some(box(hi, lo, is_unsigned))
+    FloatVal(hi, lo)           -> Some(real(hi, lo))
+    Str(s)                     -> Some(Text(s))
+    FnValue(name, _)           -> Some(Function(routine(name)))
+    Global(name, _)            -> Table.get(consts, name)
+    Make(shape, args) -> loop go(rest: args, fields: []) {
+      rest match {
+        [] -> Some(object(shape.tag, List.reverse(fields)))
+        [a, ..rest] -> of_core(a, consts, routine) match {
+          Some(f) -> go(rest, [f, ..fields])
+          None    -> None
+        }
+      }
+    }
+    _                          -> None
+  }
+}
+
+pub fn object(tag: Int, fields: List[Fixed]) -> Fixed {
+  if List.is_empty(fields) { small(tag) } else { Object(tag, fields) }
+}
+
+## The values of the consts that are fixed. One can have others in it, but not itself.
+pub fn of_consts(
+  consts: Table[String, CoreFn],
+  routine: fn(String) -> String,
+) -> Table[String, Fixed] {
+  (values, _) = List.fold(
+    Table.keys(consts),
+    from: (Table.empty(), Table.empty()),
+    f: |known, name| with_const(known, consts, routine, name),
+  )
+  values
+}
+
+## `known` has the values that were found, and the names of all consts that were looked at.
+fn with_const(
+  known: (Table[String, Fixed], Table[String, Bool]),
+  consts: Table[String, CoreFn],
+  routine: fn(String) -> String,
+  name: String,
+) -> (Table[String, Fixed], Table[String, Bool]) {
+  (values, seen) = known
+  Table.get(consts, name) match {
+    Some(c) where !Table.contains(seen, name) -> {
+      known = (values, Table.insert(seen, name, True))
+      (values, seen) = List.fold(consts_in(c.body), from: known, f: |known, other| {
+        with_const(known, consts, routine, other)
+      })
+      of_core(c.body, values, routine) match {
+        Some(Object(tag:, fields:)) -> {
+          (Table.insert(values, name, Const(name, Object(tag, fields))), seen)
+        }
+        Some(Function(f)) -> (Table.insert(values, name, Const(name, Function(f))), seen)
+        Some(value)       -> (Table.insert(values, name, value), seen)
+        None              -> (values, seen)
+      }
+    }
+    _ -> known
+  }
+}
+
+## The consts that `e` has in it, or none if it has something that is not fixed.
+fn consts_in(e: Core) -> List[String] {
+  loop go(work: [e], acc: []) {
+    work match {
+      []                        -> List.reverse(acc)
+      [Global(name, _), ..rest] -> go(rest, [name, ..acc])
+      [Make(_, args), ..rest]   -> go(List.append(args, rest), acc)
+      [Num(_), ..rest]          -> go(rest, acc)
+      [NumU32(_), ..rest]       -> go(rest, acc)
+      [Num64(..), ..rest]       -> go(rest, acc)
+      [FloatVal(..), ..rest]    -> go(rest, acc)
+      [Str(_), ..rest]          -> go(rest, acc)
+      [FnValue(..), ..rest]     -> go(rest, acc)
+      _                         -> []
+    }
+  }
+}
+
+# ---- In memory ----
+
+## Eight bytes of an object.
+pub enum Cell {
+  Bits(hi: Int, lo: Int)
+  ## The address of another constant: a `Text`, a `Box` or a `Const`.
+  At(Fixed)
+  ## The address of the code of a routine.
+  Code(String)
+  ## The address of the cell with this number, where an object inside of this one begins.
+  Inside(Int)
+}
+  derive Eq
+
+## The cells of an object, a function, or a const that is one of them. Those of the objects in it come after its
+## own, in the order in which they are found, so a list has its items one after the other.
+pub fn cells(value: Fixed) -> List[Cell] {
+  value = value match {
+    Const(value:, ..) -> value
+    _                 -> value
+  }
+  loop go(now: [value], later: [], end: size_of(value), acc: []) {
+    now match {
+      [] -> later match {
+        [] -> List.reverse(acc)
+        _  -> go(List.reverse(later), [], end, acc)
+      }
+      [Function(name), ..rest] -> go(rest, later, end, [Code(name), Bits(1, MARK + CLOSURE), ..acc])
+      [Object(tag:, fields:), ..rest] -> {
+        head = Bits(List.length(fields), MARK + tag)
+        (later, end, acc) = List.fold(
+          fields,
+          from: (later, end, [head, ..acc]),
+          f: |(later, end, acc), f| {
+            f match {
+              Word(hi, lo) -> (later, end, [Bits(hi, lo), ..acc])
+              Function(_)  -> ([f, ..later], end + size_of(f), [Inside(end), ..acc])
+              Object(_, _) -> ([f, ..later], end + size_of(f), [Inside(end), ..acc])
+              _            -> (later, end, [At(f), ..acc])
+            }
+          },
+        )
+        go(rest, later, end, acc)
+      }
+      _                        -> panic("this constant has no cells")
+    }
+  }
+}
+
+## In cells, without the objects in it.
+fn size_of(value: Fixed) -> Int {
+  value match {
+    Function(_)         -> 2
+    Object(fields:, ..) -> 1 + List.length(fields)
+    _                   -> panic("this constant has no cells")
+  }
+}
+
+## The same for constants that are the same, and different for others.
+pub fn key(value: Fixed) -> String {
+  value match {
+    Word(hi, lo)     -> "#{hi}:#{lo}"
+    Text(s)          -> "\"#{s}"
+    Box(tag, hi, lo) -> "#{tag}:#{hi}:#{lo}"
+    Function(name)   -> "fn #{name}"
+    Const(name, _)   -> "const #{name}"
+    Object(_, _)     -> String.concat(["object ", ..List.map(cells(value), cell_key)])
+  }
+}
+
+## With its size before a name or a text, so that it ends where it does in no other key.
+fn cell_key(cell: Cell) -> String {
+  cell match {
+    Bits(hi, lo) -> "#{hi}:#{lo};"
+    At(value) -> {
+      own = key(value)
+      "@#{Bytes.size(Bytes.encode_utf8(own))} #{own}"
+    }
+    Code(name)   -> "$#{Bytes.size(Bytes.encode_utf8(name))} #{name}"
+    Inside(n)    -> "+#{n};"
+  }
+}
+
+# ---- Tests ----
+
+const CONS = Shape(1, 2, [(0, 0), (1, 2)])
+
+fn value_of(e: Core) -> Option[Fixed] {
+  of_core(e, Table.empty(), |name| "$thunk$#{name}")
+}
+
+fn list_of(items: List[Core], end: Core) -> Core {
+  List.fold(List.reverse(items), from: end, f: |rest, x| Make(CONS, [x, rest]))
+}
+
+@test
+fn a_list_has_its_items_one_after_the_other() {
+  head = Bits(2, 0x10001)
+  assert Option.map(value_of(list_of([Num(7), Num(8)], Num(0))), cells)
+    == Some([head, Bits(0, 7), Inside(3), head, Bits(0, 8), Bits(0, 0)])
+}
+
+@test
+fn the_objects_in_an_object_come_after_it_in_their_order() {
+  pair = |a, b| Make(Shape(0, 2, [(0, 2)]), [a, b])
+  e = pair(pair(Num(1), Str("a")), pair(FnValue("M.f", []), Num64(-1, 5, True)))
+  head = Bits(2, 0x10000)
+  assert Option.map(value_of(e), cells)
+    == Some(
+      [
+        head,
+        Inside(3),
+        Inside(6),
+        head,
+        Bits(0, 1),
+        At(Text("a")),
+        head,
+        Inside(9),
+        At(Box(-4, -1, 5)),
+        Bits(1, 0x1FFFE),
+        Code("$thunk$M.f"),
+      ],
+    )
+}
+
+@test
+fn a_float_has_its_upper_bits_turned_over_and_there_is_one_nan() {
+  upper = |n| Int.shift_left(n, 16)
+  nan = Word(upper(0x8007), 0)
+  assert real(upper(0x3FF0), 5) == Word(upper(0xC00F), 5)
+  assert real(0, 0) == Word(upper(0xFFFF), 0)
+  assert real(upper(0x7FF0), 0) == Word(upper(0x800F), 0)
+  assert real(upper(0x7FF8), 0) == nan
+  assert real(upper(0xFFF0), 1) == nan
+}
+
+@test
+fn only_the_same_constants_have_the_same_key() {
+  object = |fields| key(Object(1, fields))
+  assert object([small(1), small(2)]) == object([small(1), small(2)])
+  values = [
+    object([small(1), small(2)]),
+    object([small(12)]),
+    object([Text("a"), Text("b")]),
+    object([Text("a@2 \"b")]),
+    object([Function("a")]),
+    object([Text("a")]),
+    object([Object(1, [small(1)]), small(1)]),
+    object([small(1), Object(1, [small(1)])]),
+    object([Const("M.A", Object(1, [small(1)]))]),
+    key(Object(2, [small(12)])),
+    key(Text("fn a")),
+    key(Function("a")),
+    key(Const("M.A", Object(1, [small(1)]))),
+  ]
+  assert List.all(List.enumerate(values), |(i, a)| {
+    List.all(List.enumerate(values), |(j, b)| i == j || a != b)
+  })
+}
+
+@test
+fn a_long_list_takes_no_more_than_its_size() {
+  e = list_of(List.map(List.range(0, 50000), |n| Num(n)), Num(0))
+  value = value_of(e) |> Option.or(small(0))
+  assert List.length(cells(value)) == 150000
+  assert Some(key(value)) == Option.map(value_of(e), key)
+  assert value_of(list_of(List.map(List.range(0, 50000), |n| Num(n)), Local(1))) == None
+}
+
+@test
+fn a_const_can_have_others_in_it_but_not_itself() {
+  pair = |a, b| Make(Shape(0, 2, [(0, 2)]), [a, b])
+  consts = List.fold(
+    [
+      ("M.a", pair(Global("M.b", []), Global("M.number", []))),
+      ("M.b", pair(Num(1), Num(2))),
+      ("M.c", Global("M.b", [])),
+      ("M.f", FnValue("M.g", [])),
+      ("M.made", pair(Num(1), Local(3))),
+      ("M.number", Num(5)),
+      ("M.of_made", pair(Global("M.made", []), Num(1))),
+      ("M.one", pair(Num(1), Global("M.other", []))),
+      ("M.other", pair(Num(2), Global("M.one", []))),
+      ("M.self", pair(Num(1), Global("M.self", []))),
+    ],
+    from: Table.empty(),
+    f: |t, (name, body)| Table.insert(t, name, CoreFn(name, [], [], body, False, Table.empty())),
+  )
+  values = of_consts(consts, |name| name)
+  b = Const("M.b", Object(0, [small(1), small(2)]))
+  assert cells(b) == cells(Object(0, [small(1), small(2)])) && key(b) == "const M.b"
+  assert cells(Object(0, [b])) == [Bits(1, 0x10000), At(b)]
+  assert Table.get(values, "M.a") == Some(Const("M.a", Object(0, [b, small(5)])))
+  assert Table.get(values, "M.c") == Some(b)
+  assert Table.get(values, "M.f") == Some(Const("M.f", Function("M.g")))
+  assert List.sort(Table.keys(values)) == ["M.a", "M.b", "M.c", "M.f", "M.number"]
+}
