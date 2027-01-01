@@ -154,6 +154,8 @@ error: Main:3:13: `Dep.now` cannot be used: Dep:6:23: there is no module `Std.Cl
 `@external(js, "./host.mjs", "read")` loads a named export. Relative paths start in the
 declaring file's directory. Single-file builds copy the referenced files. Project builds
 copy sibling assets under `emela_project/` so imports between them survive relocation.
+Existing copies with identical contents are reused. A link or a different file at the
+destination stops the build. Remove the old copy or choose a new output directory.
 Dependency directories currently use the resolved module root as their name. Files outside
 the source root may still depend on their original location.
 

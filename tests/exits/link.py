@@ -39,6 +39,18 @@ pub fn example() -> Int { lookup() }
     target = root / 'output'
     p = compile_js(project, target / 'main.mjs')
     assert p.returncode == 0, p
+    assert compile_js(project, target / 'main.mjs').returncode == 0
+    dest = target / 'emela_project' / 'sibling.mjs'
+    original = dest.read_bytes()
+    dest.write_text('keep')
+    assert compile_js(project, target / 'main.mjs').returncode == 1
+    assert dest.read_text() == 'keep'
+    dest.unlink()
+    dest.symlink_to(folder.resolve() / 'sibling.mjs')
+    assert compile_js(project, target / 'main.mjs').returncode == 1
+    assert (folder / 'sibling.mjs').read_bytes() == original
+    dest.unlink()
+    dest.write_bytes(original)
     relocated = root / 'moved'
     target.rename(relocated)
     project.rename(root / 'old')
