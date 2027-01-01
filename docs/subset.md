@@ -164,9 +164,15 @@ adds a property to the default object. Importing the module leaves `main` idle. 
 calls it when the module is the entry. An export called while Emela is running throws a
 `Defect`. Synchronous callbacks may call back into Emela. A callback failure exposes
 `Symbol.for("emela.fail")` with the shown error followed by any notes, one per line.
-Direct exports must have empty error and effect sets. Host exceptions become defects.
-The executable also handles a later uncaught timer exception. An imported library leaves
-the host's process-wide exception handling alone.
+Direct exports must have empty error and effect sets. They may use `dbg` and `SystemConsole`.
+Synchronous host exceptions become defects. An imported library leaves the host's
+process-wide exception handling alone.
+
+When an executable uses the JS boundary, returning from `main` lets Node finish pending
+work. A live interval keeps it running. Uncaught exceptions and unhandled rejections after
+`main` returns leave its status unchanged. On a defect the launcher uncorks both output
+streams and waits for queued writes before printing the diagnostic and exiting with 101.
+This preserves output that the official 0.30.0 launcher can truncate on a slow pipe.
 
 The boundary accepts the numeric primitives, Bool, String, Bytes, unit, host objects,
 functions, and arrays of boundary values other than functions. Convert Option and records

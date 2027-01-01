@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
+const listeners = process.listeners('uncaughtException');
 const m = await import(pathToFileURL(process.argv[2]));
+assert.deepEqual(process.listeners('uncaughtException'), listeners);
 const host = globalThis.host = { get: () => host.value, reenter: () => m.abs(-3) };
 const defect = (f, message) => assert.throws(f, {name:'Defect',message});
 assert.equal(m.default.magnitude(-2), 2);
