@@ -15,6 +15,9 @@ with tempfile.TemporaryDirectory(dir='build/exits') as tmp:
   }
   setTimeout(() => console.log("later"), 20);
 }
+export function micro() {
+  Promise.resolve().then(() => console.log("micro"));
+}
 export function cork() {
   for (const stream of [process.stdout, process.stderr]) {
     stream.cork();
@@ -29,6 +32,7 @@ export function cork() {
         ('code', 23, 'start()\n  Process.exit_code(23)'),
         ('normal', 0, 'start()'),
         ('defect', 101, 'start()\n  panic("stop")'),
+        ('micro', 101, 'micro()\n  panic("stop")'),
         ('cork', 101, 'cork()\n  panic("stop")'),
         ('cork-code', 23, 'cork()\n  Process.exit_code(23)'),
     ]:
@@ -44,6 +48,9 @@ pure fn err(s: String) -> ()
 @external(js, "./timer.mjs", "start")
 pure fn start() -> ()
 
+@external(js, "./timer.mjs", "micro")
+pure fn micro() -> ()
+
 @external(js, "./timer.mjs", "cork")
 pure fn cork() -> ()
 
@@ -52,7 +59,7 @@ pub fn main()''' + result + r''' {
   log(s)
   err(s)
   ''' + ending + '\n}\n')
-        if mode.startswith('cork'):
+        if mode.startswith('cork') or mode == 'micro':
             text = text.replace('  log(s)\n  err(s)\n', '')
         src.write_text(text)
         sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out],
@@ -66,7 +73,9 @@ pub fn main()''' + result + r''' {
                 p.communicate()
                 raise
         assert p.returncode == status, (mode, p.returncode, stderr[-200:])
-        if mode == 'cork':
+        if mode == 'micro':
+            assert (stdout, stderr) == (b'micro\n', b'defect: stop\n')
+        elif mode == 'cork':
             assert (stdout, stderr) == (b'pending', b'pendingdefect: stop\n')
         elif mode == 'cork-code':
             assert stdout in (b'', b'pending') and stderr in (b'', b'pending')
