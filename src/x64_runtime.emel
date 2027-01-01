@@ -179,6 +179,9 @@ const FLAT = 0x10110
 ## registers of the program.
 const LONG = 0x10118
 const SAVED_REALS = 0x10120
+## The stack below this address is as the system gave it, but for the calls since the last collection
+## (`clean_stack_code`).
+const DEEPEST = 0x10140
 ## The places in old objects that may have got the address of a young one: from here, up to there.
 const NOTES = 0x11010
 const NOTES_END = 0x211010
@@ -194,6 +197,8 @@ pub fn routines(const_count: Int, entry_name: String, returns_code: Bool) -> Lis
     written("map", map_code()),
     written("map_heap", map_heap_code()),
     written("collect", collect_code()),
+    written("collect_young", collect_young_code()),
+    written("clean_stack", clean_stack_code()),
     written("collect_live", collect_live_code()),
     written("trace", trace_code(const_count)),
     written("note_slot", note_slot_code()),
@@ -248,6 +253,7 @@ pub fn routines(const_count: Int, entry_name: String, returns_code: Bool) -> Lis
     written("fs_unlink", fs_unlink_code()),
     written("divided by zero", divided_code()),
     written("sys_map", sys_map_code()),
+    written("sys_renew", sys_renew_code()),
     written("sys_unmap", sys_unmap_code()),
     written("sys_huge", sys_huge_code()),
     written("sys_write", sys_write_code()),
@@ -274,6 +280,19 @@ fn sys_map_code() -> List[Ins] {
     load_int(RDI, 0),
     load_int(RDX, 3),
     load_int(R10, 0x4022),
+    mov_simm32(R8, -1),
+    load_int(R9, 0),
+    load_int(RAX, 9),
+    syscall_ins(),
+    ret(),
+  ]
+}
+
+## mmap(rdi, rsi, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED|MAP_NORESERVE, -1, 0)
+fn sys_renew_code() -> List[Ins] {
+  [
+    load_int(RDX, 3),
+    load_int(R10, 0x4032),
     mov_simm32(R8, -1),
     load_int(R9, 0),
     load_int(RAX, 9),
@@ -369,9 +388,8 @@ fn exit_code() -> List[Ins] {
 ## Unwinds to the innermost handler of defects, or prints `defect: <msg>\n` to stderr and
 ## exits 101 if uncaught. Inputs: `rax` = msg (`String`), `rcx` = is_cycle (`0` or `1`).
 ##
-## What the frames that it leaves hold stays there, as after a return. To clear them here would be
-## wrong: the collector stops to clear the stack where there are many zeros (`collect_code`), and then
-## the addresses further below would stay.
+## What the frames that it leaves hold stays there, as after a return. To clean them here would be wrong:
+## the next collection would stop there (`clean_stack_code`), and the addresses further below would stay.
 fn throw_defect_code() -> List[Ins] {
   l_uncaught = 0
   [
@@ -468,11 +486,12 @@ fn cycle_defect_code() -> List[Ins] {
 }
 
 fn start_code(entry_name: String, returns_code: Bool) -> List[Ins] {
-  after = if returns_code {
+  exits = if returns_code {
     [load64(RAX, RAX, 8), JumpTo("exit")]
   } else {
     [load_int(RAX, 0), JumpTo("exit")]
   }
+  after = List.append(exits, [Mark(0), text_at(RAX, "out of memory"), JumpTo("Prelude.panic")])
   List.append(
     [
       mov_rr(RBX, RSP),
@@ -495,6 +514,7 @@ fn start_code(entry_name: String, returns_code: Bool) -> List[Ins] {
       CallTo("map"),
       add64_ri(RAX, 0x40000000),
       near(STORE, RAX, AtGlobal(STACK_TOP)),
+      near(STORE, RAX, AtGlobal(DEEPEST)),
       mov_rr(RSP, RAX),
       # The place of the young objects, which starts with a page of 2 MiB. The heap for the old ones
       # comes with the first collection, at a lower address. What is not touched takes no memory.
@@ -502,6 +522,8 @@ fn start_code(entry_name: String, returns_code: Bool) -> List[Ins] {
       mov_rr(RBX, RAX),
       add64_ri(RAX, 0x200000),
       CallTo("map_heap"),
+      test64_rr(RAX, RAX),
+      Jcc(CC_S, 0),
       rm(LEA, RBP, RAX, 0x1FFFFF),
       shr64_ri(RBP, 21),
       shl64_ri(RBP, 21),
@@ -537,19 +559,23 @@ fn start_code(entry_name: String, returns_code: Bool) -> List[Ins] {
 
 # ---- Memory & GC ----
 
-## Memory for a heap of rax bytes. The first use of a page costs a fault, whatever its size is, and a
-## heap is used from its start to its end: with pages of 2 MiB there are 512 times fewer.
+## Memory for a heap of rax bytes, or a negative number if there is none. The first use of a page costs a
+## fault, whatever its size is, and a heap is used from its start to its end: with pages of 2 MiB there
+## are 512 times fewer.
 fn map_heap_code() -> List[Ins] {
   [
     sub64_ri(RSP, 16),
     store64(RSP, 0, RAX),
     store64_zero(RSP, 8),
-    CallTo("map"),
+    CallTo("sys_map"),
+    test64_rr(RAX, RAX),
+    Jcc(CC_S, 0),
     load64(RSI, RSP, 0),
     store64(RSP, 0, RAX),
     mov_rr(RDI, RAX),
     CallTo("sys_huge"),
     load64(RAX, RSP, 0),
+    Mark(0),
     store64_zero(RSP, 0),
     add64_ri(RSP, 16),
     ret(),
@@ -579,80 +605,218 @@ fn map_code() -> List[Ins] {
 ## changed: the program puts these places in the list `NOTES` (`X64Values.put_item`). There is no other
 ## way to an address in an object that is older than what is there.
 ##
-## The young objects get 8 times the room of those that were alive, from half up to twice of what they
-## had, because many that are alive soon will not be: more room is better then, although it is outside
-## of the caches. They get 4 times the size of the stack too, which every collection has to look at.
-##
 ## If more than a quarter was alive, the program is making something large, and to copy this would be in vain:
 ## then new objects go to the heap, as old ones, until that is full (`FLAT`).
 ##
-## If there is too much in the heap after this, the objects that are alive there go to another heap.
-## The one that is left stays with the process: new memory from the system costs a fault for every page
-## and the time to clear it, which was more than all the copying. It only goes back when the program
-## needs a larger one, or 8 times less than it has. So what is free in a heap is not 0. Then the old
-## objects get twice what is alive and 16 MiB, so the time for this stays in proportion to what the
-## program allocates.
+## If there is too much in the heap after this, the objects that are alive there go to another heap. If there
+## is too much in it before, the young ones go straight to the other heap too. The heap that is left stays
+## with the process: new memory from the system costs a fault for every page and the time to clear it, which
+## was more than all the copying. It only goes back when the program needs a larger one, or 8 times less than
+## it has. So what is free in a heap is not 0. Then the old objects get twice what is alive and 16 MiB, so
+## the time for this stays in proportion to what the program allocates.
 ##
-## The words of the stack below `rsp` are set to zero, so that no later frame starts with an address
-## of before: a frame does not clear its slots, so a slot may hold what was there before. This comes
-## before any object moves, because a program can catch `out of memory` and go on. Every frame that was
-## there since the last collection has the address where it returns to, so 64 KiB of zeros, which is
-## more than any frame, are only below all of them.
+## A program can catch `out of memory` and go on, again and again. So the stack is clean before any object
+## moves, and no object moves if there is no memory for a large one. If there is none for a small one, the
+## young objects go to the heap as long as it has room, so that the program has some for what it does next.
 fn collect_code() -> List[Ins] {
   l_young = 0
   l_old = 1
-  l_twice = 2
-  l_half = 3
-  l_stack = 4
-  l_least = 5
-  l_most = 6
-  l_other = 7
-  l_fresh = 8
-  l_mapped = 9
-  l_copied = 10
-  l_limit = 11
-  l_done = 12
-  l_more = 13
-  l_clear = 14
-  l_dirty = 15
-  l_flat = 16
-  l_full = 17
+  l_other = 2
+  l_fresh = 3
+  l_mapped = 4
+  l_all_old = 5
+  l_copied = 6
+  l_limit = 7
+  l_done = 8
+  l_flat = 9
+  l_full = 10
+  l_no_memory = 11
+  l_given = 12
   [
     near(STORE, RAX, AtGlobal(NEED)),
-    mov_rr(RCX, RSP),
-    Mark(l_more),
-    load_int(RDX, 0x10000 / 32),
-    Mark(l_clear),
-    sub64_ri(RCX, 32),
-    load64(RAX, RCX, 0),
-    rm(OR + WIDE, RAX, RCX, 8),
-    rm(OR + WIDE, RAX, RCX, 16),
-    rm(OR + WIDE, RAX, RCX, 24),
-    Jcc(CC_NE, l_dirty),
-    sub64_ri(RDX, 1),
-    Jcc(CC_NE, l_clear),
+    CallTo("clean_stack"),
     near(LOAD, RAX, AtGlobal(FLAT)),
     test64_rr(RAX, RAX),
     Jcc(CC_NE, l_flat),
     near(LOAD, R9, AtGlobal(OLD_END)),
     test64_rr(R9, R9),
     Jcc(CC_E, l_old),
+    near(LOAD, RAX, AtGlobal(NEED)),
+    add64_rr(RAX, R9),
+    near(CMP + WIDE, RAX, AtGlobal(OLD_LIMIT)),
+    Jcc(CC_A, l_old),
+    # The heap has room for all the young objects there can be after its limit.
     Mark(l_young),
-    near(LOAD, R13, AtGlobal(PLACE)),
-    mov_rr(RBX, RBP),
+    CallTo("collect_young"),
+    near(STORE, R9, AtGlobal(OLD_END)),
+    near(LOAD, RAX, AtGlobal(NEED)),
+    add64_rr(RAX, R9),
+    near(LOAD, R12, AtGlobal(OLD_LIMIT)),
+    cmp64_rr(RAX, R12),
+    Jcc(CC_A, l_old),
+    # Was more than a quarter alive, of at least half of the least room?
+    near(LOAD, RDX, AtGlobal(YOUNG_LEAST)),
+    shr64_ri(RDX, 1),
+    cmp64_rr(RBX, RDX),
+    Jcc(CC_B, l_done),
+    sub64_rr(R8, R9),
+    rx(LEA, RAX, RBX, R8, 2, 0),
+    test64_rr(RAX, RAX),
+    Jcc(CC_NS, l_done),
+    mov_simm32(RAX, -1),
+    near(STORE, RAX, AtGlobal(YOUNG)),
+    near(STORE, RAX, AtGlobal(FLAT)),
+    mov_rr(RBP, R9),
+    mov_rr(R15, R12),
+    Mark(l_done),
+    ret(),
+    Mark(l_flat),
+    near(STORE, RBP, AtGlobal(OLD_END)),
+    load_int(RAX, 0),
+    near(STORE, RAX, AtGlobal(FLAT)),
+    near(LOAD, RBP, AtGlobal(PLACE)),
+    near(STORE, RBP, AtGlobal(YOUNG)),
+    mov_rr(R15, RBP),
+    near(ADD + WIDE, R15, AtGlobal(YOUNG_LEAST)),
+    Mark(l_old),
+    # rdx: what the program can use after what is alive: the object, and 16 MiB.
+    near(LOAD, RDX, AtGlobal(NEED)),
+    add64_ri(RDX, 0x01000000),
+    near(STORE, RDX, AtGlobal(KEEP_FREE)),
+    near(LOAD, R13, AtGlobal(HEAP_START)),
+    near(LOAD, RBX, AtGlobal(OLD_END)),
     sub64_rr(RBX, R13),
-    # The heap has room for all of them, but for a program that went on after there was no memory for
-    # another heap. Up to three words more than an object has are copied.
+    # rcx: the least size of the other heap: the words in use, rdx, and room for all the young objects
+    # there can be. rsi: a new one gets three times the words in use, also those of the young objects.
+    near(LOAD, RCX, AtGlobal(YOUNG_END)),
+    near(SUB + WIDE, RCX, AtGlobal(PLACE)),
+    rx(LEA, RCX, RCX, RDX, 0, 0x40000),
+    add64_rr(RCX, RBX),
+    mov_rr(R14, RCX),
+    shr64_ri(R14, 16),
+    shl64_ri(R14, 16),
+    mov_rr(RSI, RBP),
+    near(SUB + WIDE, RSI, AtGlobal(PLACE)),
+    rx(LEA, RSI, RSI, RSI, 1, 0),
+    add64_rr(RSI, RCX),
+    rx(LEA, RSI, RSI, RBX, 1, 0),
+    shr64_ri(RSI, 16),
+    shl64_ri(RSI, 16),
+    near(LOAD, R8, AtGlobal(OTHER_START)),
+    near(LOAD, RAX, AtGlobal(OTHER_SIZE)),
+    cmp64_rr(RAX, RCX),
+    Jcc(CC_B, l_other),
+    mov_rr(RCX, RAX),
+    shr64_ri(RCX, 3),
+    cmp64_rr(RCX, RSI),
+    Jcc(CC_BE, l_mapped),
+    Mark(l_other),
+    # There is no other heap until the system gives one.
+    mov_rr(R12, RSI),
+    load_int(RCX, 0),
+    near(STORE, RCX, AtGlobal(OTHER_START)),
+    near(STORE, RCX, AtGlobal(OTHER_SIZE)),
+    test64_rr(R8, R8),
+    Jcc(CC_E, l_fresh),
+    mov_rr(RDI, R8),
+    mov_rr(RSI, RAX),
+    CallTo("sys_unmap"),
+    Mark(l_fresh),
+    mov_rr(RAX, R12),
+    CallTo("map_heap"),
+    test64_rr(RAX, RAX),
+    Jcc(CC_NS, l_given),
+    # The least size can be there if more is not.
+    cmp64_rr(R12, R14),
+    Jcc(CC_BE, l_full),
+    mov_rr(R12, R14),
+    Jmp(l_fresh),
+    Mark(l_given),
+    near(STORE, RAX, AtGlobal(OTHER_START)),
+    near(STORE, R12, AtGlobal(OTHER_SIZE)),
+    mov_rr(R8, RAX),
+    Mark(l_mapped),
+    mov_rr(R9, R8),
+    # There is nothing to move the first time.
+    test64_rr(R13, R13),
+    Jcc(CC_E, l_copied),
+    near(CMP + WIDE, RBP, AtGlobal(PLACE)),
+    Jcc(CC_E, l_all_old),
+    CallTo("collect_young"),
+    near(LOAD, R13, AtGlobal(HEAP_START)),
+    near(LOAD, RBX, AtGlobal(OLD_END)),
+    sub64_rr(RBX, R13),
+    Mark(l_all_old),
+    CallTo("trace"),
+    Mark(l_copied),
+    near(LOAD, RAX, AtGlobal(HEAP_SIZE)),
+    near(LOAD, R12, AtGlobal(OTHER_SIZE)),
+    near(STORE, R13, AtGlobal(OTHER_START)),
+    near(STORE, RAX, AtGlobal(OTHER_SIZE)),
+    near(STORE, R8, AtGlobal(HEAP_START)),
+    near(STORE, R12, AtGlobal(HEAP_SIZE)),
+    near(STORE, R9, AtGlobal(OLD_END)),
+    # The limit: three times what is alive and what has to be free, but before the room for all the
+    # young objects there can be.
+    mov_rr(RCX, R9),
+    sub64_rr(RCX, R8),
+    rx(LEA, RCX, RCX, RCX, 1, 0),
+    near(ADD + WIDE, RCX, AtGlobal(KEEP_FREE)),
+    near(ADD + WIDE, R12, AtGlobal(PLACE)),
+    near(SUB + WIDE, R12, AtGlobal(YOUNG_END)),
+    sub64_ri(R12, 0x20000),
+    cmp64_rr(RCX, R12),
+    Jcc(CC_BE, l_limit),
+    mov_rr(RCX, R12),
+    Mark(l_limit),
+    add64_rr(RCX, R8),
+    near(STORE, RCX, AtGlobal(OLD_LIMIT)),
+    # The first time, the young objects come after the heap for them.
+    near(CMP + WIDE, RBP, AtGlobal(PLACE)),
+    Jcc(CC_NE, l_young),
+    ret(),
+    Mark(l_full),
+    near(LOAD, RAX, AtGlobal(NEED)),
+    test64_rr(RAX, RAX),
+    Jcc(CC_NE, l_no_memory),
+    near(LOAD, R9, AtGlobal(OLD_END)),
+    test64_rr(R9, R9),
+    Jcc(CC_E, l_no_memory),
+    # Up to three words more than an object has are copied.
     near(LOAD, RCX, AtGlobal(HEAP_START)),
     near(ADD + WIDE, RCX, AtGlobal(HEAP_SIZE)),
     sub64_rr(RCX, R9),
-    mov_rr(RDX, RBX),
+    mov_rr(RDX, RBP),
+    near(SUB + WIDE, RDX, AtGlobal(PLACE)),
     add64_ri(RDX, 32),
     cmp64_rr(RCX, RDX),
-    Jcc(CC_B, l_full),
+    Jcc(CC_B, l_no_memory),
+    CallTo("collect_young"),
+    near(STORE, R9, AtGlobal(OLD_END)),
+    Mark(l_no_memory),
+    text_at(RAX, "out of memory"),
+    JumpTo("Prelude.panic"),
+  ]
+}
+
+## Moves the young objects that are alive to r9, and gives the end in r9 and the start in r8. Then their
+## place is free, and rbx is what was in use there.
+##
+## The next young objects get 8 times the room of those that were alive, from half up to twice of what they
+## had, because many that are alive soon will not be: more room is better then, although it is outside
+## of the caches. They get 4 times the size of the stack too, which every collection has to look at.
+fn collect_young_code() -> List[Ins] {
+  l_twice = 0
+  l_half = 1
+  l_stack = 2
+  l_least = 3
+  l_most = 4
+  [
+    near(LOAD, R13, AtGlobal(PLACE)),
+    mov_rr(RBX, RBP),
+    sub64_rr(RBX, R13),
     mov_rr(R8, R9),
     CallTo("trace"),
-    near(STORE, R9, AtGlobal(OLD_END)),
     mov_rr(RBP, R13),
     load_int(RAX, 0),
     near(STORE, RAX, AtGlobal(LARGE)),
@@ -691,116 +855,93 @@ fn collect_code() -> List[Ins] {
     Jcc(CC_AE, l_most),
     mov_rr(R15, RCX),
     Mark(l_most),
-    near(LOAD, RAX, AtGlobal(NEED)),
-    add64_rr(RAX, R9),
-    near(LOAD, R12, AtGlobal(OLD_LIMIT)),
-    cmp64_rr(RAX, R12),
-    Jcc(CC_A, l_old),
-    # Was more than a quarter alive, of at least half of the least room?
-    near(LOAD, RDX, AtGlobal(YOUNG_LEAST)),
-    shr64_ri(RDX, 1),
-    cmp64_rr(RBX, RDX),
-    Jcc(CC_B, l_done),
-    sub64_rr(R8, R9),
-    rx(LEA, RAX, RBX, R8, 2, 0),
-    test64_rr(RAX, RAX),
-    Jcc(CC_NS, l_done),
-    mov_simm32(RAX, -1),
-    near(STORE, RAX, AtGlobal(YOUNG)),
-    near(STORE, RAX, AtGlobal(FLAT)),
-    mov_rr(RBP, R9),
-    mov_rr(R15, R12),
+    ret(),
+  ]
+}
+
+## Puts the same number in every word of the stack below `rsp`. A frame does not set its slots, so a slot can
+## hold what was there before, and that must not be an address from before a collection. The number has the
+## bits that the address of the top of the stack does not have, so no program has it in a word.
+##
+## A call puts at least the address where it returns to in its frame, and a frame has less than 64 KiB. Later
+## calls can put something else there, but never the number. So 64 KiB with nothing but the number were not
+## used since the last collection, and the stack below them was not either. With zeros this would be wrong:
+## the calls on the way back from a deep recursion can leave any number of them above addresses.
+##
+## Below `DEEPEST` the words are 0 if they were not used, which says nothing about those further below. So
+## the number goes 64 KiB beyond what seems to be used there, and the system gives new memory for the rest.
+## This is only needed when the stack gets larger than it ever was.
+fn clean_stack_code() -> List[Ins] {
+  l_more = 0
+  l_next = 1
+  l_used = 2
+  l_deeper = 3
+  l_far = 4
+  l_word = 5
+  l_lowest = 6
+  l_done = 7
+  [
+    near(LOAD, RSI, AtGlobal(STACK_TOP)),
+    mov_rr(RBX, RSI),
+    Amd64.unary(Amd64.NOT, True, RBX),
+    near(LOAD, R9, AtGlobal(DEEPEST)),
+    mov_rr(RCX, RSP),
+    Mark(l_more),
+    load_int(RDX, 0x10000 / 32),
+    Mark(l_next),
+    sub64_ri(RCX, 32),
+    cmp64_rr(RCX, R9),
+    Jcc(CC_B, l_deeper),
+    rm(CMP + WIDE, RBX, RCX, 0),
+    Jcc(CC_NE, l_used),
+    rm(CMP + WIDE, RBX, RCX, 8),
+    Jcc(CC_NE, l_used),
+    rm(CMP + WIDE, RBX, RCX, 16),
+    Jcc(CC_NE, l_used),
+    rm(CMP + WIDE, RBX, RCX, 24),
+    Jcc(CC_NE, l_used),
+    sub64_ri(RDX, 1),
+    Jcc(CC_NE, l_next),
     Mark(l_done),
     ret(),
-    Mark(l_dirty),
-    store64_zero(RCX, 0),
-    store64_zero(RCX, 8),
-    store64_zero(RCX, 16),
-    store64_zero(RCX, 24),
+    Mark(l_used),
+    store64(RCX, 0, RBX),
+    store64(RCX, 8, RBX),
+    store64(RCX, 16, RBX),
+    store64(RCX, 24, RBX),
     Jmp(l_more),
-    Mark(l_flat),
-    near(STORE, RBP, AtGlobal(OLD_END)),
+    Mark(l_deeper),
+    # rdi: the lowest address of the stack, without the part that goes back at the start of the program.
+    rm(LEA, RDI, RSI, -0x3FFF0000),
+    add64_ri(RCX, 32),
+    Mark(l_far),
+    load_int(RDX, 0x10000 / 8),
+    Mark(l_word),
+    cmp64_rr(RCX, RDI),
+    Jcc(CC_BE, l_lowest),
+    sub64_ri(RCX, 8),
+    load64(RAX, RCX, 0),
+    store64(RCX, 0, RBX),
+    test64_rr(RAX, RAX),
+    Jcc(CC_NE, l_far),
+    sub64_ri(RDX, 1),
+    Jcc(CC_NE, l_word),
+    # Down to the start of a page.
+    load_int(RDX, 1),
+    mov32_rr(RAX, RCX),
+    Amd64.and32_ri(RAX, 0xFFF),
+    Jcc(CC_NE, l_word),
+    Mark(l_lowest),
+    near(STORE, RCX, AtGlobal(DEEPEST)),
+    mov_rr(RSI, RCX),
+    sub64_rr(RSI, RDI),
+    Jcc(CC_E, l_done),
+    CallTo("sys_renew"),
+    test64_rr(RAX, RAX),
+    Jcc(CC_NS, l_done),
+    # No program can go on after this.
     load_int(RAX, 0),
-    near(STORE, RAX, AtGlobal(FLAT)),
-    near(LOAD, RBP, AtGlobal(PLACE)),
-    near(STORE, RBP, AtGlobal(YOUNG)),
-    mov_rr(R15, RBP),
-    near(ADD + WIDE, R15, AtGlobal(YOUNG_LEAST)),
-    Mark(l_old),
-    # rdx: what the program can use after what is alive: the object, and 16 MiB.
-    near(LOAD, RDX, AtGlobal(NEED)),
-    add64_ri(RDX, 0x01000000),
-    near(STORE, RDX, AtGlobal(KEEP_FREE)),
-    near(LOAD, R13, AtGlobal(HEAP_START)),
-    near(LOAD, RBX, AtGlobal(OLD_END)),
-    sub64_rr(RBX, R13),
-    # rcx: the least size of the other heap: the words in use, rdx, and room for all the young objects
-    # there can be. rsi: a new one gets three times the words in use.
-    near(LOAD, RCX, AtGlobal(YOUNG_END)),
-    near(SUB + WIDE, RCX, AtGlobal(PLACE)),
-    rx(LEA, RCX, RCX, RDX, 0, 0x40000),
-    add64_rr(RCX, RBX),
-    rx(LEA, RSI, RCX, RBX, 1, 0),
-    shr64_ri(RSI, 16),
-    shl64_ri(RSI, 16),
-    near(LOAD, R8, AtGlobal(OTHER_START)),
-    near(LOAD, RAX, AtGlobal(OTHER_SIZE)),
-    cmp64_rr(RAX, RCX),
-    Jcc(CC_B, l_other),
-    mov_rr(RCX, RAX),
-    shr64_ri(RCX, 3),
-    cmp64_rr(RCX, RSI),
-    Jcc(CC_BE, l_mapped),
-    Mark(l_other),
-    # There is no other heap until the system gives one: a program can catch `out of memory` and go on.
-    mov_rr(R12, RSI),
-    load_int(RCX, 0),
-    near(STORE, RCX, AtGlobal(OTHER_START)),
-    near(STORE, RCX, AtGlobal(OTHER_SIZE)),
-    test64_rr(R8, R8),
-    Jcc(CC_E, l_fresh),
-    mov_rr(RDI, R8),
-    mov_rr(RSI, RAX),
-    CallTo("sys_unmap"),
-    Mark(l_fresh),
-    mov_rr(RAX, R12),
-    CallTo("map_heap"),
-    near(STORE, R12, AtGlobal(OTHER_SIZE)),
-    mov_rr(R8, RAX),
-    Mark(l_mapped),
-    mov_rr(R9, R8),
-    # There is nothing to move the first time.
-    test64_rr(RBX, RBX),
-    Jcc(CC_E, l_copied),
-    CallTo("trace"),
-    Mark(l_copied),
-    near(LOAD, RAX, AtGlobal(HEAP_SIZE)),
-    near(LOAD, R12, AtGlobal(OTHER_SIZE)),
-    near(STORE, R13, AtGlobal(OTHER_START)),
-    near(STORE, RAX, AtGlobal(OTHER_SIZE)),
-    near(STORE, R8, AtGlobal(HEAP_START)),
-    near(STORE, R12, AtGlobal(HEAP_SIZE)),
-    near(STORE, R9, AtGlobal(OLD_END)),
-    # The limit: three times what is alive and what has to be free, but before the room for all the
-    # young objects there can be.
-    mov_rr(RCX, R9),
-    sub64_rr(RCX, R8),
-    rx(LEA, RCX, RCX, RCX, 1, 0),
-    near(ADD + WIDE, RCX, AtGlobal(KEEP_FREE)),
-    near(ADD + WIDE, R12, AtGlobal(PLACE)),
-    near(SUB + WIDE, R12, AtGlobal(YOUNG_END)),
-    sub64_ri(R12, 0x20000),
-    cmp64_rr(RCX, R12),
-    Jcc(CC_BE, l_limit),
-    mov_rr(RCX, R12),
-    Mark(l_limit),
-    add64_rr(RCX, R8),
-    near(STORE, RCX, AtGlobal(OLD_LIMIT)),
-    # The first time, the young objects come after the heap for them.
-    near(CMP + WIDE, RBP, AtGlobal(PLACE)),
-    Jcc(CC_NE, l_young),
-    ret(),
-    Mark(l_full),
+    near(STORE, RAX, AtGlobal(HANDLER)),
     text_at(RAX, "out of memory"),
     JumpTo("Prelude.panic"),
   ]
