@@ -101,8 +101,12 @@ the data of Unicode 17 (`lib/std/graphemes.emel`, `lib/UNICODE-LICENSE.txt`).
 There is no file with a path that contains a NUL byte, and none can be made.
 On `--target wasm` (WASI preview1), `Std.Fs` operations are stubbed and return `None` / `False`.
 
-`Std.Process` additionally provides `program_path()` (`argv[0]`) and
-`run_program(command: List[String]) -> Int`. Neither is in the official library.
+`Std.Process` additionally provides `program_path()` (`argv[0]`, on `--target js` the path of the script
+as Node.js got it), `executable_path() -> Option[String]` and `run_program(command: List[String]) -> Int`.
+None of them is in the official library.
+`executable_path` gives the file that runs as an absolute path without links, whatever name started it.
+On `--target js` that is the script. It is `None` on WASI, on Linux if there is no `/proc`, and before
+Node.js 20.11. Linux puts ` (deleted)` after the path if the file is gone.
 `run_program` runs the file named by the first argument without searching `PATH`, passes the
 remaining arguments as they are, and waits. The child inherits the environment and standard input,
 output and error. The result is the exit code or 128 plus the signal number. It is 127 if the

@@ -303,6 +303,10 @@ static void defects(Word *sp) {
 static void process(Word *sp) {
   assert(em_arg_count() == 3);
   SAME(em_program_path(sp), "./test");
+  Word path = em_own_path(sp);
+  uint32_t n = em_size(path);
+  assert(n > 5 && em_byte(path, 0) == '/' && em_exists(path));
+  SAME(em_slice(sp, path, n - 5, n), "/test");
   SAME(em_arg_at(sp, 0), "unit");
   SAME(em_arg_at(sp, 1), "");
   SAME(em_arg_at(sp, 2), "a b");
