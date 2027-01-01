@@ -103,14 +103,14 @@ Options:
 - `--opt-profile NAME` selects `speed`, `balanced`, `size`, `low-memory`, or `dev`. The default is
   `balanced` on every target (`size` is available explicitly). `dev` skips optional optimizations. All profiles use
   the same calling conventions and representation of values.
-- `--symbols FILE.symbols` writes a line for each routine of a machine code target: where it starts, in
-  bytes from the start of the code (the address 0x100001000), and its name. Profilers need it, because
-  the executable has no names. What is there already has to be a file of symbols, not a link, and it is
-  written last, when the output is there.
+- `--symbols FILE.symbols` writes a line for each routine: where it starts, in bytes from the start of the
+  code (the address 0x100001000), and its name. Profilers need it, because the executable has no names. It
+  needs a target of machine code: `native`, `js` and `wasm` have no such places. What is there already has
+  to be a file of symbols, not a link to a file, and it is written last, when the output is there.
 - `--opt-remarks FILE.jsonl` records optimization decisions and suggestions, one JSON object per
   line. When a callback loop would exceed its budget, `evidence` gives the requested growth and
   the limit. The name has to end in `.jsonl`. What is there already has to be a file of remarks, not a
-  link. They are written last, when the output is there.
+  link to a file. They are written last, when the output is there.
 
 ## Dependencies
 
@@ -140,10 +140,10 @@ them has to find it out again from calls and lists:
 | `Array.fold`, `map`, `each`, `find_index` with a callback that is written in the call | a loop with the callback in it |
 | Supported list and array operations followed by a single traversal | a loop that avoids the intermediate collection when evaluation order permits it |
 | `Array.map`, `Array.repeat`, `Array.set` | one array, without a list of its elements |
-| `Array.append` and two-element `Array.concat([a, b])` on raw-word elements | checked bulk append, reusing private capacity on native targets |
-| `String.append`, `Bytes.append`, `String.concat([..])` and `"#{..}"` in one another | one join of all the pieces, with native growth for private loop accumulators |
+| `Array.append` and two-element `Array.concat([a, b])` on raw-word elements | checked bulk append, reusing private capacity on machine code targets |
+| `String.append`, `Bytes.append`, `String.concat([..])` and `"#{..}"` in one another | one join of all the pieces, which grows in place for private loop accumulators on machine code targets |
 | `List.append(xs, [x])` as the only use of an initially empty accumulator until return | prepend each item and reverse once |
-| `String.split`, `contains`, `starts_with`, UTF-8 validation | native byte search, comparison and ASCII scanning in 16-byte blocks |
+| `String.split`, `contains`, `starts_with`, UTF-8 validation | byte search, comparison and ASCII scanning in blocks of 16 bytes on machine code targets |
 | `Math.Root.sqrt` (from `x/math`, matching its exact contract) | hardware / target `sqrt` (`fsqrt`, `sqrtsd`, `Math.sqrt`, `f64.sqrt`) |
 | `/`, `%`, and shifts by a number | the operation without its check |
 
