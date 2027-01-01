@@ -36,7 +36,8 @@ The channel `nightly` has the newest build of `develop`, which is there some min
 curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
 ```
 
-`EMELAC_VERSION` (the tag of a release), `EMELAC_PREFIX`, and `EMELAC_TARGET` override defaults.
+`EMELAC_VERSION` (the tag of a release, whatever the channel is), `EMELAC_PREFIX`, and `EMELAC_TARGET`
+override defaults.
 
 ## Bootstrap From Auditable Text Seed (Zero Native Binaries Required)
 
@@ -203,9 +204,10 @@ way of C, and the one made from its assembly, have to write the same bytes as th
 ## Branches and Releases
 
 Pull requests go to `develop`. After every merge `.github/workflows/release.yml` builds it on the three
-runners, and if their files are the same and the self-tests pass, they become the prerelease `nightly`.
+runners, and if their files are the same and the self-tests pass, they become the prerelease `nightly`. The
+other checks of CI run at the same time, and do not hold it back.
 
-`main` is the newest release, and `install.sh` comes from there. To make a release, merge `develop` into
+`main` moves only for a release, and `install.sh` comes from there. To make a release, merge `develop` into
 `main` and push a tag `v*` of it.
 
 ## Optional WASI TCP linker
