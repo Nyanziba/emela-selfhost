@@ -67,7 +67,8 @@ says which registers have values.
 
 When all fields of an object are known, the code gets its address with `adrp` and `add` on arm64 or `lea` on
 x86-64. In `[x, 2, 3]` the tail `[2, 3]` is in the file and the code makes only the first cell. A const with such a
-value needs no initializer, and neither does one with an array of a list that is known. The header has the
+value needs no initializer, and neither does one with an array of a list that is known, unless the list ends
+with another const: many lists can, and each array would have all items of that one again. The header has the
 shared mark, so the object is never written. The collector passes over it, as it does over a text. A change
 to a literal array makes a copy. On arm64 the last object has three spare words after it because the routine
 that copies arrays reads four words at a time. On x86-64 it reads exactly as many words as the array has.
@@ -75,10 +76,11 @@ that copies arrays reads four words at a time. On x86-64 it reads exactly as man
 Nothing is read from the file that the compiler knows: with `const SIZES = Sizes(10, [1, 2])`, the code has
 the number 10 for the first field, and for the size of a known array its number of elements.
 
-The same object is there once, also when several functions have it. What is in an object comes right after
-it, as its own copy. Only the value of a const has one place to which all others refer, and so has an object
-of more than four words that a local stands for, or that an array gets from the list of a const. On x86-64 a
-function has one place too, whether the code uses it or an object.
+The same object is there once, also when several functions have it. Only a const has a place of its own, and
+so has the array of its items, which is there once for all who make one. What is in an object comes right
+after it, as its own copy, except for consts and for what a local stands for if that has more than four
+words: the object has the address of those. On x86-64 a function has one place too, whether the code uses it
+or an object.
 
 The objects follow the texts and the 64-bit numbers. Each starts at a multiple of 8 bytes. An address in
 one is a `.quad` with the name of a text, a number, a function or another object. An object inside one
