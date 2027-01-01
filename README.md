@@ -105,7 +105,8 @@ Options:
   the same calling conventions and representation of values.
 - `--symbols FILE.symbols` writes a line for each routine of a machine code target: where it starts, in
   bytes from the start of the code (the address 0x100001000), and its name. Profilers need it, because
-  the executable has no names.
+  the executable has no names. What is there already has to be a file of symbols, not a link, and it is
+  written last, when the output is there.
 - `--opt-remarks FILE.jsonl` records optimization decisions and suggestions, one JSON object per
   line. When a callback loop would exceed its budget, `evidence` gives the requested growth and
   the limit. The name has to end in `.jsonl`. What is there already has to be a file of remarks, not a
