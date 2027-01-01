@@ -1,0 +1,1947 @@
+# The AArch64 code of the body of a function, from its plan (`ArmPlan`). `ArmState` knows where the
+# values are, and `ArmOps` has the instructions of the operations.
+#
+# Arguments are in x0 to x7, the result is in x0, and a function value is called with its object in
+# x9. A function that can fail also gives x1: 0, or the error. All function values do so.
+#
+# A frame is only opened on the ways that need one.
+
+import Aarch
+import Aarch.{
+  AddressOf,
+  AddressOfLabel,
+  CallTo,
+  EQ,
+  Goto,
+  GotoIf,
+  HI,
+  IfNotZero,
+  IfZero,
+  Ins,
+  JumpTo,
+  LO,
+  Leave,
+  Mark,
+  NE,
+  SP,
+  ZERO,
+  mov,
+  movz,
+}
+import ArmOps
+import ArmOps.{At, Flags, Is, NotZero, Operand, Outcome, Zero, load_literal, read_word}
+import ArmPlan
+import ArmPlan.{
+  ALWAYS,
+  Always,
+  Arm,
+  Bind,
+  Call,
+  Catch,
+  CatchDefect,
+  ConstValue,
+  Do,
+  Facts,
+  Fail,
+  Field,
+  FunctionValue,
+  Home,
+  If,
+  Ignore,
+  Invoke,
+  IsLong,
+  IsObject,
+  IsText,
+  IsWord,
+  Lambda,
+  Lifted,
+  Long,
+  Loop,
+  Match,
+  MatchCase,
+  NEVER,
+  Named,
+  Next,
+  Node,
+  OBJECT,
+  Object,
+  Param,
+  Pattern,
+  Real,
+  Result,
+  SOMETIMES,
+  Step,
+  Steps,
+  Text,
+  Use,
+  Word,
+}
+import ArmPrims.{
+  Flip,
+  Item,
+  Operation,
+  PutItem,
+  REAL,
+  Routine,
+  SIGNED,
+  Same,
+  SetItem,
+  Share,
+  ShareIf,
+  Test,
+  TestReal,
+  TestText,
+  Unique,
+  WORD,
+}
+import ArmState
+import ArmState.{
+  Head,
+  Made,
+  NONE,
+  RESULT,
+  State,
+  Value,
+  Way,
+  bind,
+  claim,
+  exit_to,
+  find,
+  give_back,
+  has,
+  is_lost,
+  lost,
+  meet,
+  new_join,
+  new_label,
+  new_temp,
+  opened,
+  put,
+  put_all,
+  ready,
+  register,
+  release,
+  room_for,
+  take,
+  taken,
+  word_at,
+}
+import Core.{MOST_SLOTS, Shape}
+import Table.{Table}
+
+## The tag of a function value.
+const CLOSURE_TAG = 0xFFFE
+
+## What the code of a function needs to know of the program: where the consts are, in words from
+## x27, and which functions can fail.
+pub type Known(consts: Table[String, Int], can_fail: Table[String, Bool])
+
+type Context(
+  known: Known,
+  home: Home,
+  can_fail: Bool,
+  ## The place where the errors meet, or `NONE` if they go to the caller.
+  catcher: Int,
+  heads: List[Head],
+  ## The words of the frame with the defect handlers that are set here, the last one first.
+  handlers: List[Int],
+)
+
+## What happens with the value of a node.
+enum Target {
+  Return
+  ## It goes to a place where ways meet. The form can be `NOTHING`.
+  To(way: Way, form: Int)
+  ## It is a Bool, and tells where to go. One of the places comes next.
+  Decide(yes: Way, no: Way, is_yes_next: Bool)
+}
+
+## The form of a value that nobody needs.
+const NOTHING = -1
+
+## The form of an operand that can be a word or a number.
+const ANY = -2
+
+# ---- Functions ----
+
+## The code of the function `f`, before the frame has its size.
+pub fn write_function(known: Known, home: Home, f: Lifted) -> State {
+  plan = ArmPlan.plan_function(home, f)
+  arguments = List.filter_map(List.enumerate(plan.params), |(i, p)| {
+    if p.is_used { Some(Value(p.id, i, NONE, WORD, NONE, NONE)) } else { None }
+  })
+  needs_object = plan.is_object_used || !List.is_empty(plan.captures)
+  near = if needs_object {
+    [Value(OBJECT, 9, NONE, WORD, NONE, NONE), ..arguments]
+  } else {
+    arguments
+  }
+  far = List.map(
+    List.enumerate(plan.captures),
+    |(i, p)| Value(p.id, NONE, NONE, WORD, -2 - i, NONE),
+  )
+  s = store_lasting(ArmState.first_state(near, far, plan.is_object_used), plan.params)
+  run(s, Context(known, home, f.can_fail, NONE, [], []), plan.body, Return)
+}
+
+## The code that leaves the value of the body of a const in x0. `s` is where it starts.
+pub fn write_const(s: State, known: Known, home: Home, f: Lifted) -> State {
+  plan = ArmPlan.plan_function(home, f)
+  value(s, Context(known, home, False, NONE, [], []), plan.body, WORD, 0)
+}
+
+fn store_lasting(s: State, params: List[Param]) -> State {
+  List.fold(params, from: s, f: |s, p| {
+    if p.is_used && p.stays { ArmState.store_local(s, p.id) } else { s }
+  })
+}
+
+# ---- Nodes ----
+
+## Writes `node` and brings its value to `to`.
+fn run(s: State, c: Context, node: Node, to: Target) -> State {
+  if is_lost(s) {
+    s
+  } else {
+    node match {
+      Steps(steps, last)         -> run(all_steps(s, c, steps), c, last, to)
+      If(test:, yes:, no:, ..)   -> branch(s, c, test, yes, no, to)
+      Match(on:, cases:, ..)     -> matched(s, c, on, in_good_order(cases), to, False)
+      Loop(..)                   -> whole_loop(s, c, node, to)
+      Next(label:, args:, ends:) -> next(s, c, label, args, ends)
+      Fail(of:, ends:)           -> failed(s, c, of, ends)
+      Catch(..)                  -> caught(s, c, node, to)
+      CatchDefect(..)            -> caught_defect(s, c, node, to)
+      _                          -> deliver(s, c, node, to)
+    }
+  }
+}
+
+fn is_control(node: Node) -> Bool {
+  node match {
+    If(..)          -> True
+    Match(..)       -> True
+    Loop(..)        -> True
+    Next(..)        -> True
+    Fail(..)        -> True
+    Catch(..)       -> True
+    CatchDefect(..) -> True
+    _               -> False
+  }
+}
+
+fn deliver(s: State, c: Context, node: Node, to: Target) -> State {
+  to match {
+    Return -> node match {
+      Call(name:, args:, can_fail:, ..) where can_be_last(c, can_fail, False) -> {
+        last_call(s, c, Function(name), args)
+      }
+      Invoke(args:, can_fail:, ..) where can_be_last(c, can_fail, True) -> {
+        last_call(s, c, FunctionObject, args)
+      }
+      _ -> hand_on(value(s, c, node, WORD, 0), c, WORD, to)
+    }
+    To(way:, form:) -> if form == NOTHING {
+      hand_on(done_only(s, c, node), c, form, to)
+    } else {
+      hand_on(value(s, c, node, form, ArmState.result_at(s, way.label)), c, form, to)
+    }
+    Decide(yes:, no:, is_yes_next:) -> decide(s, c, node, yes, no, is_yes_next)
+  }
+}
+
+## Brings the value in `reg`, which has the form `form`, to `to`.
+fn hand_on(s: State, c: Context, form: Int, to: Target) -> State {
+  if is_lost(s) {
+    s
+  } else {
+    to match {
+      Return -> {
+        result = if s.reg == 0 { [] } else { [mov(0, s.reg)] }
+        no_error = if c.can_fail { [movz(1, 0, 0)] } else { [] }
+        lost(leave_with(put_all(put_all(s, result), no_error), Aarch.ret()))
+      }
+      To(way:, ..) -> {
+        s = if form == NOTHING { s } else { bind(s, RESULT, form, s.reg) }
+        go_to(s, way)
+      }
+      Decide(yes:, no:, is_yes_next:) -> {
+        r = s.reg
+        split(give_back(s, WORD, r), NotZero(r), yes, no, is_yes_next)
+      }
+    }
+  }
+}
+
+fn go_to(s: State, way: Way) -> State {
+  (mark, s) = exit_to(s, way, True)
+  lost(put(s, Goto(mark)))
+}
+
+fn leave_with(s: State, i: Ins) -> State {
+  put_all(s, if s.frame.is_open { [Leave, i] } else { [i] })
+}
+
+## The same target for a body after which the locals `ids` are not needed.
+fn ending(to: Target, ids: List[Int]) -> Target {
+  more = |w: Way| Way(w.label, List.append(ids, w.ends))
+  to match {
+    Return                          -> Return
+    To(way:, form:)                 -> To(more(way), form)
+    Decide(yes:, no:, is_yes_next:) -> Decide(more(yes), more(no), is_yes_next)
+  }
+}
+
+fn all_steps(s: State, c: Context, steps: List[Step]) -> State {
+  steps match {
+    []             -> s
+    [step, ..more] -> if is_lost(s) { s } else { all_steps(one_step(s, c, step), c, more) }
+  }
+}
+
+fn one_step(s: State, c: Context, step: Step) -> State {
+  step match {
+    Bind(id:, form:, stays:, of:) -> {
+      # What goes to the frame at once goes there as a word.
+      form = if stays && form_of(of) == WORD { WORD } else { form }
+      s = value(s, c, of, form, NONE)
+      if is_lost(s) {
+        s
+      } else {
+        s = bind(s, id, form, s.reg)
+        if stays { ArmState.store_local(s, id) } else { s }
+      }
+    }
+    Ignore(node) -> done_only(s, c, node)
+  }
+}
+
+## Runs `node` for what it does.
+fn done_only(s: State, c: Context, node: Node) -> State {
+  if is_lost(s) {
+    s
+  } else {
+    node match {
+      Steps(steps, last) -> done_only(all_steps(s, c, steps), c, last)
+      Do(operation: Operation(how: PutItem, ..), args:, ends:) -> put_item(s, c, args, ends)
+      Result(ends:, ..)  -> release(s, ends)
+      Word(_)            -> s
+      _ -> if is_control(node) {
+        (label, s) = new_join(s)
+        s = run(s, c, node, To(Way(label, []), NOTHING))
+        meet(s, label, calls_after(node))
+      } else {
+        form = form_of(node)
+        s = value(s, c, node, form, NONE)
+        if is_lost(s) { s } else { give_back(s, form, s.reg) }
+      }
+    }
+  }
+}
+
+fn calls_after(node: Node) -> Int {
+  node match {
+    If(calls:, ..)          -> calls
+    Match(calls:, ..)       -> calls
+    Loop(facts:, ..)        -> facts.calls
+    Catch(calls:, ..)       -> calls
+    CatchDefect(calls:, ..) -> calls
+    _                       -> SOMETIMES
+  }
+}
+
+## The form in which the value of a node comes.
+fn form_of(node: Node) -> Int {
+  node match {
+    Real(..)          -> REAL
+    Long(form:, ..)   -> form
+    Result(of:, ..)   -> form_of(of)
+    Do(operation:, ..) -> operation.gives
+    Steps(_, last)    -> form_of(last)
+    If(yes:, no:, ..) -> Int.max(form_of(yes.body), form_of(no.body))
+    Match(cases:, ..) -> List.fold(
+      cases,
+      from: WORD,
+      f: |form, one| Int.max(form, form_of(one.arm.body)),
+    )
+    Loop(body:, ..)   -> form_of(body)
+    _                 -> WORD
+  }
+}
+
+## The value of `node` in the form `form`. Its register is in `reg`: in `hint` if that is free. It has
+## to get a name before the next value, because the collector only knows those with one.
+fn value(s: State, c: Context, node: Node, form: Int, hint: Int) -> State {
+  if is_lost(s) {
+    s
+  } else {
+    node match {
+      Use(id)                          -> used(s, id, [], form, hint)
+      Result(of: Use(id), ends:)       -> used(s, id, ends, form, hint)
+      Result(of:, ends:)               -> literal(release(s, ends), of, form, hint)
+      Do(operation:, args:, ends:)     -> operated(s, c, operation, args, ends, form, hint)
+      Steps(steps, last)               -> value(all_steps(s, c, steps), c, last, form, hint)
+      Object(tag:, fields:, ends:)     -> object(s, c, tag, "", fields, ends, hint)
+      Field(object: of, index:, ends:) -> field(s, c, of, index, ends, form, hint)
+      Lambda(function:, fields:, ends:) -> {
+        (n, s) = new_label(s)
+        name = "#{c.home.name}$#{n}"
+        lifted = [Lifted(name:, ..function), ..s.made.lifted]
+        s = State(made: Made(lifted:, ..s.made), ..s)
+        object(s, c, CLOSURE_TAG, name, fields, ends, hint)
+      }
+      FunctionValue(name) -> {
+        can_fail = Table.get(c.known.can_fail, name) |> Option.or(False)
+        object(s, c, CLOSURE_TAG, if can_fail { name } else { "$thunk$#{name}" }, [], [], hint)
+      }
+      ConstValue(name)                 -> const_value(s, c, name, form, hint)
+      Call(name:, args:, can_fail:, dies:, ..) -> {
+        converted(call(s, c, Function(name), args, can_fail, dies), WORD, form, hint)
+      }
+      Invoke(args:, can_fail:, dies:, ..) -> {
+        converted(call(s, c, FunctionObject, args, can_fail, dies), WORD, form, hint)
+      }
+      _ -> if is_control(node) {
+        (label, s) = new_join(s)
+        s = run(s, c, node, To(Way(label, []), form))
+        s = meet(s, label, calls_after(node))
+        if is_lost(s) { s } else { ArmState.taken_result(s, form) }
+      } else {
+        literal(s, node, form, hint)
+      }
+    }
+  }
+}
+
+fn literal(s: State, node: Node, form: Int, hint: Int) -> State {
+  s = take(s, form, hint, [])
+  put_all(s, load_literal(node, form, s.reg))
+}
+
+## The value of the local `id`. It gives its register away if it is one of `ends`.
+fn used(s: State, id: Int, ends: List[Int], form: Int, hint: Int) -> State {
+  if has(ends, id) {
+    s = taken(ready(s, id, form, hint, []), id, form)
+    r = s.reg
+    State(reg: r, ..release(s, ends))
+  } else {
+    s = release(s, ends)
+    s = if form == WORD { with_word(s, id, []) } else { s }
+    s = take(s, form, hint, [id])
+    want = if form == WORD {
+      Value(id, s.reg, NONE, WORD, NONE, NONE)
+    } else {
+      Value(id, NONE, s.reg, form, NONE, NONE)
+    }
+    object = ArmState.look_up(s, OBJECT)
+    out = ArmState.arrange(s.out, ArmState.moves_to(want, find(s, id), []), object)
+    State(out:, ..s)
+  }
+}
+
+## Makes sure that the word of the local `id` is somewhere: a 64-bit number may need an object first.
+fn with_word(s: State, id: Int, others: List[Int]) -> State {
+  v = find(s, id)
+  if v.word >= 0 || v.slot != NONE || (v.raw >= 0 && v.form == REAL) {
+    s
+  } else {
+    ready(s, id, WORD, NONE, others)
+  }
+}
+
+## Brings the value in `reg`, which has the form `have`, into the form `form`.
+fn converted(s: State, have: Int, form: Int, hint: Int) -> State {
+  if is_lost(s) || have == form {
+    s
+  } else {
+    r = s.reg
+    s = if form == WORD && have != REAL { room_for(s, 16) } else { s }
+    s = take(s, form, hint, [])
+    d = s.reg
+    code = if have == REAL {
+      ArmState.word_of_real(d, r)
+    } else if have != WORD {
+      if form == WORD { ArmState.box(d, r, have) } else { [mov(d, r)] }
+    } else if form == REAL {
+      ArmState.real_of_word(d, r)
+    } else {
+      [Aarch.ldr(d, r, 1)]
+    }
+    give_back(put_all(s, code), have, r)
+  }
+}
+
+# ---- Operands ----
+
+## Operands that need no more code: numbers and texts that are written down, and uses of locals.
+## `temps` are those that only stand for the value of an operand.
+type Settled(args: List[Node], temps: List[Int], state: State)
+
+fn is_simple(node: Node) -> Bool {
+  node match {
+    Word(_)  -> True
+    Long(..) -> True
+    Real(..) -> True
+    Text(_)  -> True
+    Use(_)   -> True
+    _        -> False
+  }
+}
+
+## Evaluates the operands, from the first to the last. `forms` are the wanted ones, and `hints` the
+## registers for them. Without one it is `ANY` or `NONE`.
+fn settle(s: State, c: Context, args: List[Node], forms: List[Int], hints: List[Int]) -> Settled {
+  if List.all(args, is_simple) {
+    Settled(args, [], s)
+  } else {
+    loop go(rest: args, forms: forms, hints: hints, s: s, done: [], temps: []) {
+      rest match {
+        [] -> Settled(List.reverse(done), temps, s)
+        [a, ..more] -> {
+          (form, forms) = head_and_tail(forms, ANY)
+          (hint, hints) = head_and_tail(hints, NONE)
+          if is_simple(a) {
+            go(more, forms, hints, s, [a, ..done], temps)
+          } else {
+            form = if form == ANY { form_of(a) } else { form }
+            s = value(s, c, a, form, hint)
+            if is_lost(s) {
+              Settled([], temps, s)
+            } else {
+              (t, s) = new_temp(s)
+              go(more, forms, hints, bind(s, t, form, s.reg), [Use(t), ..done], [t, ..temps])
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn head_and_tail(xs: List[Int], default: Int) -> (Int, List[Int]) {
+  xs match {
+    []          -> (default, [])
+    [x, ..more] -> (x, more)
+  }
+}
+
+fn ids_of(args: List[Node]) -> List[Int] {
+  List.filter_map(args, |a| {
+    a match {
+      Use(id) -> Some(id)
+      _       -> None
+    }
+  })
+}
+
+## Brings all operands into registers, in the forms `forms`.
+fn all_ready(s: State, args: List[Node], forms: List[Int]) -> State {
+  ids = ids_of(args)
+  List.fold(List.zip(args, forms), from: s, f: |s, (a, form)| {
+    a match {
+      Use(id) -> ready(s, id, form, NONE, ids)
+      _       -> s
+    }
+  })
+}
+
+fn place_of(s: State, a: Node, form: Int) -> Operand {
+  a match {
+    Use(id) -> At(register(s, id, form))
+    _       -> Is(a)
+  }
+}
+
+fn places(s: State, args: List[Node], forms: List[Int]) -> List[Operand] {
+  List.map(List.zip(args, forms), |(a, form)| place_of(s, a, form))
+}
+
+# ---- Operations ----
+
+fn operated(
+  s: State,
+  c: Context,
+  o: Operation,
+  args: List[Node],
+  ends: List[Int],
+  form: Int,
+  hint: Int,
+) -> State {
+  o.how match {
+    Routine(name) -> converted(call(s, c, Of(name), args, False, ends), WORD, form, hint)
+    SetItem       -> set_item(s, c, args, ends, hint)
+    Unique        -> unique(s, c, args, ends, hint)
+    ShareIf       -> share_if(s, c, args, ends, form, hint)
+    PutItem -> {
+      s = put_item(s, c, args, ends)
+      if is_lost(s) { s } else { literal(s, Word(0), form, hint) }
+    }
+    _ -> {
+      t = settle(s, c, args, o.takes, [])
+      if is_lost(t.state) {
+        t.state
+      } else {
+        s = o.how match {
+          TestText(_) -> opened(t.state)
+          _           -> t.state
+        }
+        s = all_ready(s, t.args, o.takes)
+        operands = places(s, t.args, o.takes)
+        s = release(release(s, ends), t.temps)
+        o.how match {
+          Item -> item(s, operands, form, hint)
+          _    -> simple_operation(s, o, operands, form, hint)
+        }
+      }
+    }
+  }
+}
+
+fn simple_operation(
+  s: State,
+  o: Operation,
+  operands: List[Operand],
+  form: Int,
+  hint: Int,
+) -> State {
+  # The bits stay where they are, if they can.
+  wish = (o.how, operands) match {
+    (Same, [At(r)]) where ArmState.is_free(s, o.gives, r) -> r
+    (Share, [At(r)]) where ArmState.is_free(s, o.gives, r) -> r
+    _ -> if o.gives == form { hint } else { NONE }
+  }
+  s = take(s, o.gives, wish, [])
+  d = s.reg
+  s = o.how match {
+    TestText(condition) -> {
+      (label, s) = new_label(s)
+      s = compared_texts(s, operands, label)
+      put_all(s, [Mark(label), Aarch.cset(d, condition)])
+    }
+    Share -> {
+      same = Operation(o.takes, o.gives, Same)
+      s = ArmOps.compute(s, same, operands, d)
+      operands match {
+        [At(_)] -> ArmOps.share(s, d)
+        _       -> s
+      }
+    }
+    _ -> ArmOps.compute(s, o, operands, d)
+  }
+  converted(State(reg: d, ..s), o.gives, form, hint)
+}
+
+fn compared_texts(s: State, operands: List[Operand], different: Int) -> State {
+  operands match {
+    [a, b] -> ArmOps.compare_texts(s, a, b, different)
+    _      -> panic("a comparison has two operands")
+  }
+}
+
+fn item(s: State, operands: List[Operand], form: Int, hint: Int) -> State {
+  operands match {
+    [At(n), i] -> {
+      s = take(s, form, hint, [])
+      ArmOps.read_item(s, n, i, form, s.reg)
+    }
+    _ -> panic("an array is written down")
+  }
+}
+
+## The operand `a` for a store, and its form: the word, or a Float that is in a register.
+fn for_store(s: State, a: Node) -> (Operand, Int) {
+  a match {
+    Use(id) -> {
+      v = find(s, id)
+      if v.word < 0 && v.raw >= 0 && v.form == REAL {
+        (At(v.raw), REAL)
+      } else {
+        (At(v.word), WORD)
+      }
+    }
+    _ -> (Is(a), WORD)
+  }
+}
+
+fn ready_for_store(s: State, a: Node, others: List[Int]) -> State {
+  a match {
+    Use(id) -> {
+      v = find(s, id)
+      if v.word < 0 && v.raw >= 0 && v.form == REAL { s } else { ready(s, id, WORD, NONE, others) }
+    }
+    _ -> s
+  }
+}
+
+## The operands of a write to an array: the local with the array and its register, the index and the
+## value.
+type Write(
+  id: Int,
+  array: Int,
+  index: Operand,
+  x: Operand,
+  form: Int,
+  keep: List[Int],
+  temps: List[Int],
+  state: State,
+)
+
+fn settle_write(s: State, c: Context, args: List[Node]) -> Write {
+  t = settle(s, c, args, [WORD, WORD, ANY], [])
+  t.args match {
+    [Use(a), i, x] where !is_lost(t.state) -> {
+      ids = ids_of(t.args)
+      s = ready_for_store(t.state, x, ids)
+      s = ready(s, a, WORD, NONE, ids)
+      s = i match {
+        Use(id) -> ready(s, id, WORD, NONE, ids)
+        _       -> s
+      }
+      (x, form) = for_store(s, x)
+      Write(a, register(s, a, WORD), place_of(s, i, WORD), x, form, ids, t.temps, s)
+    }
+    _ -> Write(NONE, NONE, Is(Word(0)), Is(Word(0)), WORD, [], [], lost(t.state))
+  }
+}
+
+fn put_item(s: State, c: Context, args: List[Node], ends: List[Int]) -> State {
+  w = settle_write(s, c, args)
+  if is_lost(w.state) {
+    w.state
+  } else {
+    s = release(release(w.state, ends), w.temps)
+    ArmOps.write_item(s, w.array, w.index, w.x, w.form)
+  }
+}
+
+## Writes into the array, or into a copy of it if it has the mark. The copy has none.
+fn set_item(s: State, c: Context, args: List[Node], ends: List[Int], hint: Int) -> State {
+  w = settle_write(s, c, args)
+  if is_lost(w.state) {
+    w.state
+  } else {
+    s = without_mark(w.state, w.id, w.array, w.keep, List.append(w.temps, ends), hint)
+    d = s.reg
+    State(reg: d, ..ArmOps.write_item(s, d, w.index, w.x, w.form))
+  }
+}
+
+## Gives the array, or a copy of it if it has the mark. The copy has none.
+fn unique(s: State, c: Context, args: List[Node], ends: List[Int], hint: Int) -> State {
+  t = settle(s, c, args, [WORD], [])
+  t.args match {
+    [Use(id)] where !is_lost(t.state) -> {
+      s = all_ready(t.state, t.args, [WORD])
+      without_mark(s, id, register(s, id, WORD), [id], List.append(t.temps, ends), hint)
+    }
+    _ -> lost(t.state)
+  }
+}
+
+## The array `id` in the register `array`, or a copy if it has the mark, in the register `reg` of the
+## state. Only the locals in `keep` stay pinned in registers; `over` are not needed after this.
+fn without_mark(
+  s: State,
+  id: Int,
+  array: Int,
+  keep: List[Int],
+  over: List[Int],
+  hint: Int,
+) -> State {
+  (copy, s) = new_label(s)
+  (back, s) = new_label(s)
+  # The result gets the register of the array, if nothing else needs that.
+  s = if has(over, id) {
+    s
+  } else {
+    take(s, WORD, hint, keep)
+  }
+  d = if has(over, id) { array } else { s.reg }
+  # All registers get their values back, those of the operands too.
+  (around, s) = ArmState.around_call(s, [mov(0, array), CallTo("array_copy"), mov(17, 0)])
+  s = release(s, over)
+  s = if d == array { claim(s, WORD, d) } else { s }
+  s = in_cold_part(s, copy, List.append(around, [mov(d, 17)]), back)
+  s = put_all(s, [Aarch.ldr_h(16, array, 1), IfNotZero(16, copy)])
+  s = if d == array { s } else { put(s, mov(d, array)) }
+  State(reg: d, ..put(s, Mark(back)))
+}
+
+fn in_cold_part(s: State, label: Int, code: List[Ins], back: Int) -> State {
+  ArmState.in_cold(s, |s| put_all(s, [Mark(label), ..List.append(code, [Goto(back)])]))
+}
+
+fn share_if(
+  s: State,
+  c: Context,
+  args: List[Node],
+  ends: List[Int],
+  form: Int,
+  hint: Int,
+) -> State {
+  t = settle(s, c, args, [WORD, WORD], [])
+  if is_lost(t.state) {
+    t.state
+  } else {
+    s = all_ready(t.state, t.args, [WORD, WORD])
+    operands = places(s, t.args, [WORD, WORD])
+    s = operands match {
+      [At(holder), At(r)] -> {
+        (mark, s) = new_label(s)
+        (back, s) = new_label(s)
+        s = ArmState.in_cold(s, |s| put(ArmOps.share(put(s, Mark(mark)), r), Goto(back)))
+        put_all(s, [Aarch.ldr_h(16, holder, 1), IfNotZero(16, mark), Mark(back)])
+      }
+      # What is written down never needs the mark.
+      _ -> s
+    }
+    s = release(release(s, ends), t.temps)
+    simple_operation(s, Operation([WORD], WORD, Same), List.drop(operands, 1), form, hint)
+  }
+}
+
+# ---- Objects and consts ----
+
+fn field(
+  s: State,
+  c: Context,
+  object: Node,
+  index: Int,
+  ends: List[Int],
+  form: Int,
+  hint: Int,
+) -> State {
+  t = settle(s, c, [object], [WORD], [])
+  if is_lost(t.state) {
+    t.state
+  } else {
+    s = all_ready(t.state, t.args, [WORD])
+    places(s, t.args, [WORD]) match {
+      [At(n)] -> {
+        s = take(release(release(s, ends), t.temps), form, hint, [])
+        read_word(s, n, index + 1, form, s.reg)
+      }
+      _ -> panic("a value that is written down has no fields")
+    }
+  }
+}
+
+## An object with `fields`. The first word of a function value is the address of the code `function`.
+fn object(
+  s: State,
+  c: Context,
+  tag: Int,
+  function: String,
+  fields: List[Node],
+  ends: List[Int],
+  hint: Int,
+) -> State {
+  t = settle(s, c, fields, [], [])
+  if is_lost(t.state) {
+    t.state
+  } else if List.length(fields) >= MOST_SLOTS {
+    # An instruction does not reach the last of them.
+    literal(ArmState.refused(release(release(t.state, ends), t.temps)), Word(0), WORD, hint)
+  } else {
+    s = List.fold(ids_of(t.args), from: t.state, f: |s, id| with_word(s, id, []))
+    s = with_object_for(s, ids_of(t.args))
+    is_function = function != ""
+    count = List.length(fields) + if is_function { 1 } else { 0 }
+    size = count * 8 + 8
+    s = put_all(room_for(s, size), Aarch.load_bits(16, count, tag))
+    s = if is_function {
+      code = [AddressOf(17, function), Aarch.stp(16, 17, 28, 0)]
+      store_fields(put_all(s, code), t.args, 2)
+    } else {
+      t.args match {
+        [first, ..more] -> store_fields(store_two(s, At(16), WORD, first, 0), more, 2)
+        []              -> put(s, Aarch.str(16, 28, 0))
+      }
+    }
+    s = take(release(release(s, ends), t.temps), WORD, hint, [])
+    d = s.reg
+    step = if size < 4096 {
+      [Aarch.add_i(28, 28, size)]
+    } else {
+      List.append(Aarch.load_int(16, size), [Aarch.add(28, 28, 16)])
+    }
+    put_all(put(s, mov(d, 28)), step)
+  }
+}
+
+## Makes sure that the object of the function is in a register, if one of the locals `ids` is only
+## there.
+fn with_object_for(s: State, ids: List[Int]) -> State {
+  is_only_there = |id: Int| {
+    v = find(s, id)
+    v.word < 0 && v.slot < NONE && !(v.raw >= 0 && v.form == REAL)
+  }
+  if List.any(ids, is_only_there) { ready(s, OBJECT, WORD, NONE, ids) } else { s }
+}
+
+## Stores the words of an object from the word `index` on, two at a time.
+fn store_fields(s: State, fields: List[Node], index: Int) -> State {
+  fields match {
+    [] -> s
+    [a] -> {
+      (x, form, s) = fetched(s, a, 16)
+      (r, load) = ArmOps.word_for_store(x, form, 16, 30)
+      s = put_all(s, load)
+      put(s, if form == REAL { Aarch.str_d(r, 28, index) } else { Aarch.str(r, 28, index) })
+    }
+    [a, b, ..more] -> {
+      (x, form, s) = fetched(s, a, 16)
+      store_fields(store_two(s, x, form, b, index), more, index + 2)
+    }
+  }
+}
+
+fn store_two(s: State, a: Operand, form: Int, b: Node, index: Int) -> State {
+  (b, other, s) = fetched(s, b, 17)
+  (x, first) = ArmOps.word_for_store(a, form, 16, 30)
+  (y, second) = ArmOps.word_for_store(b, other, 17, 29)
+  s = put_all(put_all(s, first), second)
+  if form == other && index < 63 {
+    put(s, if form == REAL { Aarch.stp_d(x, y, 28, index) } else { Aarch.stp(x, y, 28, index) })
+  } else {
+    store = |r, form, at| if form == REAL { Aarch.str_d(r, 28, at) } else { Aarch.str(r, 28, at) }
+    put_all(s, [store(x, form, index), store(y, other, index + 1)])
+  }
+}
+
+## The operand `a` for a store. A word that is in no register comes to `spare`.
+fn fetched(s: State, a: Node, spare: Int) -> (Operand, Int, State) {
+  a match {
+    Use(id) -> {
+      v = find(s, id)
+      if v.word >= 0 || (v.raw >= 0 && v.form == REAL) {
+        (x, form) = for_store(s, a)
+        (x, form, s)
+      } else if v.slot >= 0 {
+        out = ArmState.load_from(s.out, spare, SP, word_at(v.slot))
+        (At(spare), WORD, State(out:, ..s))
+      } else {
+        out = ArmState.load_from(s.out, spare, register(s, OBJECT, WORD), 0 - v.slot)
+        (At(spare), WORD, State(out:, ..s))
+      }
+    }
+    _ -> (Is(a), WORD, s)
+  }
+}
+
+## The state of a const is 2 once it has its value. Before that its initializer is called.
+fn const_value(s: State, c: Context, name: String, form: Int, hint: Int) -> State {
+  index = Table.get(c.known.consts, name) |> Option.or(0)
+  (first, s) = new_label(s)
+  (back, s) = new_label(s)
+  (around, s) = ArmState.around_call(s, [CallTo(name)])
+  s = in_cold_part(s, first, around, back)
+  test = [Aarch.ldr(16, 27, index + 1), Aarch.cmp_i(16, 2), GotoIf(NE, first), Mark(back)]
+  s = take(put_all(s, test), form, hint, [])
+  State(room: 0, ..read_word(s, 27, index, form, s.reg))
+}
+
+# ---- Calls ----
+
+enum Callee {
+  Function(String)
+  ## A routine of the runtime.
+  Of(String)
+  ## The first argument is the function value.
+  FunctionObject
+}
+
+const ARGUMENTS = [0, 1, 2, 3, 4, 5, 6, 7]
+const ARGUMENTS_AFTER_OBJECT = [9, 0, 1, 2, 3, 4, 5, 6, 7]
+
+fn argument_registers(callee: Callee) -> List[Int] {
+  callee match {
+    FunctionObject -> ARGUMENTS_AFTER_OBJECT
+    _              -> ARGUMENTS
+  }
+}
+
+## True if a call can be the last thing that the function does, so that it is a jump. The error of
+## the called function then goes to the caller of this one, which looks at x1 only if this one can
+## fail too. Function values always set it.
+fn can_be_last(c: Context, can_fail: Bool, is_value: Bool) -> Bool {
+  if can_fail { c.catcher == NONE && c.can_fail } else { is_value || !c.can_fail }
+}
+
+fn last_call(s: State, c: Context, callee: Callee, args: List[Node]) -> State {
+  registers = argument_registers(callee)
+  t = settle(s, c, args, [], registers)
+  if is_lost(t.state) {
+    t.state
+  } else {
+    s = with_arguments(all_with_words(t.state, t.args), t.args, registers)
+    s = callee match {
+      FunctionObject -> leave_with(put(s, Aarch.ldr(16, 9, 1)), Aarch.br(16))
+      Function(name) -> leave_with(s, JumpTo(name))
+      Of(name)       -> leave_with(s, JumpTo(name))
+    }
+    lost(s)
+  }
+}
+
+## A call with the result in x0. The locals of `dies` are not needed after it.
+fn call(
+  s: State,
+  c: Context,
+  callee: Callee,
+  args: List[Node],
+  can_fail: Bool,
+  dies: List[Int],
+) -> State {
+  registers = argument_registers(callee)
+  t = settle(s, c, args, [], registers)
+  if is_lost(t.state) {
+    t.state
+  } else {
+    s = all_with_words(t.state, t.args)
+    if comes_back(callee) {
+      over = List.append(t.temps, dies)
+      s = with_arguments(opened(ArmState.kept(s, over)), t.args, registers)
+      code = callee match {
+        FunctionObject -> [Aarch.ldr(16, 9, 1), Aarch.blr(16)]
+        Function(name) -> [CallTo(name)]
+        Of(name)       -> [CallTo(name)]
+      }
+      s = ArmState.after_call(release(put_all(s, code), over))
+      claim(if can_fail { checked(s, c) } else { s }, WORD, 0)
+    } else {
+      jump = callee match {
+        Function(name) -> [JumpTo(name)]
+        Of(name)       -> [JumpTo(name)]
+        _              -> []
+      }
+      lost(put_all(with_arguments(s, t.args, registers), jump))
+    }
+  }
+}
+
+fn comes_back(callee: Callee) -> Bool {
+  callee match {
+    Function(name) -> !ArmPlan.never_returns(name)
+    Of(name)       -> name != "exit"
+    FunctionObject -> True
+  }
+}
+
+## Every argument has its word somewhere, and none is only in the object of the function.
+fn all_with_words(s: State, args: List[Node]) -> State {
+  ids = ids_of(args)
+  List.fold(ids, from: s, f: |s, id| {
+    v = find(s, id)
+    if v.slot < NONE && v.word < 0 { ready(s, id, WORD, NONE, ids) } else { with_word(s, id, ids) }
+  })
+}
+
+## Moves the arguments to their registers.
+fn with_arguments(s: State, args: List[Node], registers: List[Int]) -> State {
+  if List.length(args) > List.length(registers) { panic("a call has too many arguments") }
+  (moves, last) = List.fold(List.zip(args, registers), from: ([], []), f: |(moves, last), (a, r)| {
+    a match {
+      Use(id) -> {
+        want = Value(id, r, NONE, WORD, NONE, NONE)
+        (ArmState.moves_to(want, find(s, id), moves), last)
+      }
+      _ -> (moves, List.append(load_literal(a, WORD, r), last))
+    }
+  })
+  out = ArmState.arrange(s.out, moves, ArmState.look_up(s, OBJECT))
+  State(out: ArmState.onto(out, last), ..s)
+}
+
+## After a call that can fail: goes away with the error in x1, if there is one.
+fn checked(s: State, c: Context) -> State {
+  if c.catcher == NONE {
+    (label, s) = ArmState.stub(s, "")
+    put(s, IfNotZero(1, label))
+  } else {
+    (mark, away) = exit_to(bind(claim(s, WORD, 1), RESULT, WORD, 1), Way(c.catcher, []), False)
+    put(State(made: away.made, ..s), IfNotZero(1, mark))
+  }
+}
+
+## Goes away with the error `of`.
+fn failed(s: State, c: Context, of: Node, ends: List[Int]) -> State {
+  of = if is_simple(of) { Result(of, ends) } else { of }
+  if c.catcher == NONE {
+    s = value(s, c, of, WORD, 1)
+    if is_lost(s) {
+      s
+    } else {
+      s = if s.reg == 1 { s } else { put(s, mov(1, s.reg)) }
+      lost(leave_with(s, Aarch.ret()))
+    }
+  } else {
+    s = value(s, c, of, WORD, ArmState.result_at(s, c.catcher))
+    if is_lost(s) { s } else { go_to(bind(s, RESULT, WORD, s.reg), Way(c.catcher, [])) }
+  }
+}
+
+# ---- Conditions ----
+
+## Goes to `yes` if `node` is True, and else to `no`.
+fn decide(s: State, c: Context, node: Node, yes: Way, no: Way, is_yes_next: Bool) -> State {
+  if is_lost(s) {
+    s
+  } else {
+    node match {
+      Word(n) -> go_to(s, if n != 0 { yes } else { no })
+      Result(of: Word(n), ends:) -> go_to(release(s, ends), if n != 0 { yes } else { no })
+      Result(of: Use(id), ends:) -> {
+        s = ready(s, id, WORD, NONE, [])
+        r = register(s, id, WORD)
+        split(release(s, ends), NotZero(r), yes, no, is_yes_next)
+      }
+      Do(operation: Operation(how: Flip, ..), args: [x], ends:) -> {
+        x = if is_simple(x) { Result(x, ends) } else { x }
+        run(s, c, x, Decide(no, yes, !is_yes_next))
+      }
+      Do(operation:, args:, ends:) where is_test(operation) -> {
+        t = settle(s, c, args, operation.takes, [])
+        if is_lost(t.state) {
+          t.state
+        } else {
+          test(t, operation, ends, yes, no, is_yes_next)
+        }
+      }
+      _       -> hand_on(value(s, c, node, WORD, NONE), c, WORD, Decide(yes, no, is_yes_next))
+    }
+  }
+}
+
+fn is_test(o: Operation) -> Bool {
+  o.how match {
+    Test(..)    -> True
+    TestReal(_) -> True
+    TestText(_) -> True
+    _           -> False
+  }
+}
+
+fn test(t: Settled, o: Operation, ends: List[Int], yes: Way, no: Way, is_yes_next: Bool) -> State {
+  is_of_texts = o.how match {
+    TestText(_) -> True
+    _           -> False
+  }
+  s = all_ready(if is_of_texts { opened(t.state) } else { t.state }, t.args, o.takes)
+  operands = places(s, t.args, o.takes)
+  s = release(release(s, ends), t.temps)
+  (o.how, operands) match {
+    (Test(is_long: False, condition:), [At(r), Is(Word(0))]) where condition == EQ -> {
+      split(s, Zero(r), yes, no, is_yes_next)
+    }
+    (Test(is_long: False, condition:), [At(r), Is(Word(0))]) where condition == NE -> {
+      split(s, NotZero(r), yes, no, is_yes_next)
+    }
+    (TestText(condition), _) -> {
+      (mark, s) = exit_to(s, if condition == EQ { no } else { yes }, False)
+      split(compared_texts(s, operands, mark), Flags(condition), yes, no, is_yes_next)
+    }
+    _ -> {
+      (condition, s) = ArmOps.compare(s, o, operands)
+      split(s, Flags(condition), yes, no, is_yes_next)
+    }
+  }
+}
+
+## Goes to `yes` or to `no`, of which one comes next.
+fn split(s: State, o: Outcome, yes: Way, no: Way, is_yes_next: Bool) -> State {
+  (far, near, o) = if is_yes_next { (no, yes, ArmOps.opposite(o)) } else { (yes, no, o) }
+  (mark, s) = exit_to(s, far, False)
+  go_to(put(s, ArmOps.jump_if(o, mark)), near)
+}
+
+## The way to an arm. An arm that is only True or False goes right on to where that leads.
+type Entry(way: Way, is_direct: Bool)
+
+fn entry(s: State, a: Arm, to: Target) -> (Entry, State) {
+  (to, a.body) match {
+    (Decide(yes:, no:, ..), Word(n)) -> (direct(a, [], if n != 0 { yes } else { no }), s)
+    (Decide(yes:, no:, ..), Result(of: Word(n), ends:)) -> {
+      (direct(a, ends, if n != 0 { yes } else { no }), s)
+    }
+    _ -> {
+      (label, s) = new_join(s)
+      (Entry(Way(label, if a.returns { a.ends } else { [] }), False), s)
+    }
+  }
+}
+
+fn direct(a: Arm, ends: List[Int], way: Way) -> Entry {
+  Entry(Way(way.label, List.flatten([a.ends, ends, way.ends])), True)
+}
+
+fn branch(s: State, c: Context, test: Node, yes: Arm, no: Arm, to: Target) -> State {
+  (to_yes, s) = entry(s, yes, to)
+  (to_no, s) = entry(s, no, to)
+  is_yes_first = if to_yes.is_direct && to_no.is_direct {
+    to match {
+      Decide(is_yes_next:, ..) -> is_yes_next
+      _                        -> True
+    }
+  } else if to_yes.is_direct || to_no.is_direct {
+    to_no.is_direct
+  } else if yes.returns != no.returns {
+    yes.returns
+  } else {
+    yes.goes_on || !no.goes_on
+  }
+  s = run(s, c, test, Decide(to_yes.way, to_no.way, is_yes_first))
+  if is_yes_first {
+    s = arm(s, c, to_yes, yes, to)
+    second_arm(s, c, to_no, no, to, yes.returns)
+  } else {
+    s = arm(s, c, to_no, no, to)
+    second_arm(s, c, to_yes, yes, to, no.returns)
+  }
+}
+
+fn arm(s: State, c: Context, e: Entry, a: Arm, to: Target) -> State {
+  if e.is_direct {
+    s
+  } else {
+    s = meet(s, e.way.label, SOMETIMES)
+    if is_lost(s) {
+      s
+    } else {
+      run(if a.returns { s } else { ArmState.only(s, a.ends) }, c, a.body, to)
+    }
+  }
+}
+
+## An arm that never comes back is behind the function, if the other one does.
+fn second_arm(s: State, c: Context, e: Entry, a: Arm, to: Target, is_other_usual: Bool) -> State {
+  if !a.returns && is_other_usual && !e.is_direct {
+    lost(ArmState.in_cold(s, |s| arm(s, c, e, a, to)))
+  } else {
+    arm(s, c, e, a, to)
+  }
+}
+
+# ---- Matches ----
+
+## A name that a pattern gives to the field `index` of the object that the local `object` is.
+type Name(id: Int, form: Int, object: Int, index: Int)
+
+## What has been found out about a value. `temps` stand for the objects in it.
+type Checks(state: State, temps: List[Int], names: List[Name])
+
+## The cases of a match on `on`: the value, the tag of it if it has a place, and the label for values
+## that do not match. If the number `is_known`, the value has the one of the pattern.
+type Trial(on: Int, tag: Int, next: Int, is_sure: Bool, is_error: Bool, is_known: Bool)
+
+## If there are two cases for two constructors, the one that is taken more often comes first.
+fn in_good_order(cases: List[MatchCase]) -> List[MatchCase] {
+  cases match {
+    [a, b] where Option.is_none(a.guard) && Option.is_none(b.guard) && are_two(a, b) -> {
+      if (b.arm.returns && !a.arm.returns) || (b.arm.goes_on && !a.arm.goes_on) {
+        [b, a]
+      } else {
+        cases
+      }
+    }
+    _ -> cases
+  }
+}
+
+fn are_two(a: MatchCase, b: MatchCase) -> Bool {
+  (a.pattern, b.pattern) match {
+    (IsObject(shape:, fields:), IsObject(shape: other, fields: others)) -> {
+      shape.tag != other.tag && !List.any(List.append(fields, others), |(_, p)| can_miss(p))
+    }
+    _ -> False
+  }
+}
+
+## True if a value may not match the pattern.
+fn can_miss(p: Pattern) -> Bool {
+  p match {
+    Always    -> False
+    Named(..) -> False
+    IsObject(shape:, fields:) -> {
+      List.length(shape.all) > 1 || List.any(fields, |(_, p)| can_miss(p))
+    }
+    _         -> True
+  }
+}
+
+fn has_names(p: Pattern) -> Bool {
+  p match {
+    Named(..)             -> True
+    IsObject(fields:, ..) -> List.any(fields, |(_, p)| has_names(p))
+    _                     -> False
+  }
+}
+
+## Tries the cases in their order. The last one takes what gets to it, but no error has to match: it
+## then goes on to the next place for errors.
+fn matched(
+  s: State,
+  c: Context,
+  on: Int,
+  cases: List[MatchCase],
+  to: Target,
+  is_error: Bool,
+) -> State {
+  numbered = if is_error { None } else { by_number(cases) }
+  numbered match {
+    Some(by) -> by_jumps(s, c, on, by, to)
+    None -> {
+      (tag, s) = if is_error { (NONE, s) } else { with_tag(s, on, cases) }
+      s = loop go(s: s, rest: cases) {
+        rest match {
+          [] -> s
+          [one, ..more] -> {
+            (next, s) = new_join(s)
+            t = Trial(on, tag, next, List.is_empty(more) && !is_error, is_error, False)
+            s = meet(one_case(s, c, t, one, to), next, SOMETIMES)
+            if is_lost(s) { s } else { go(s, more) }
+          }
+        }
+      }
+      if is_error && !is_lost(s) { failed(s, c, Use(on), [on]) } else { s }
+    }
+  }
+}
+
+## The first cases of a match by their numbers: the words that they ask for, or the tags of their
+## constructors. `numbers` has each of them once, and `others` are the cases from the first one
+## without a number on. The numbers go from `first` to `last`.
+type ByNumber(
+  numbers: List[Int],
+  cases: Table[Int, List[MatchCase]],
+  first: Int,
+  last: Int,
+  others: List[MatchCase],
+)
+
+## As many numbers make a table of jumps worth its place and its time.
+const MANY_NUMBERS = 8
+
+## The cases by their numbers, if there are many and most numbers between them have a case.
+fn by_number(cases: List[MatchCase]) -> Option[ByNumber] {
+  (found, others) = loop go(rest: cases, found: []) {
+    rest match {
+      [] -> (found, [])
+      [one, ..more] -> number_of(one.pattern) match {
+        Some(n) -> go(more, [(n, one), ..found])
+        None    -> (found, rest)
+      }
+    }
+  }
+  if List.length(found) < MANY_NUMBERS {
+    None
+  } else {
+    # From the last case to the first, so that the first one gets to the front.
+    (numbers, cases) = List.fold(found, from: ([], Table.empty()), f: |(numbers, cases), (n, one)| {
+      Table.at(cases, n) match {
+        Some(others) -> (numbers, Table.set(cases, n, [one, ..others]))
+        None         -> ([n, ..numbers], Table.set(cases, n, [one]))
+      }
+    })
+    first = List.fold(numbers, from: List.head(numbers) |> Option.or(0), f: Int.min)
+    last = List.fold(numbers, from: first, f: Int.max)
+    count = List.length(numbers)
+    # The instructions take numbers below 4096. A difference that is no Int is negative.
+    is_dense = last - first < Int.min(count * 2, 4096) && last - first >= 0
+    if count >= MANY_NUMBERS && is_dense && first > -4096 && first < 4096 {
+      Some(ByNumber(numbers, cases, first, last, others))
+    } else {
+      None
+    }
+  }
+}
+
+fn number_of(p: Pattern) -> Option[Int] {
+  p match {
+    IsWord(n)            -> Some(n)
+    IsObject(shape:, ..) -> Some(shape.tag)
+    _                    -> None
+  }
+}
+
+## Goes to the first case for the number of the local `on` with one jump to a table of jumps. From a
+## case that fails it goes to the next one with the same number, and then to the cases without one.
+fn by_jumps(s: State, c: Context, on: Int, by: ByNumber, to: Target) -> State {
+  (tag, s) = with_tag(s, on, List.flat_map(Table.values(by.cases), |cases| cases))
+  (at, temps) = if tag == NONE { (on, []) } else { (tag, [tag]) }
+  s = ready(s, at, WORD, NONE, [])
+  r = register(s, at, WORD)
+  (other, s) = new_join(s)
+  (missing, s) = exit_to(s, Way(other, temps), False)
+  (marks, s) = List.fold(by.numbers, from: (Table.empty(), s), f: |(marks, s), n| {
+    (mark, s) = new_label(s)
+    (Table.set(marks, n, mark), s)
+  })
+  (index, s) = if by.first == 0 {
+    (r, s)
+  } else if by.first < 0 {
+    (16, put(s, Aarch.add_wi(16, r, -by.first)))
+  } else {
+    (16, put(s, Aarch.sub_wi(16, r, by.first)))
+  }
+  # Without other cases there is no other number.
+  s = if List.is_empty(by.others) {
+    s
+  } else {
+    put_all(s, [Aarch.cmp_wi(index, by.last - by.first), GotoIf(HI, missing)])
+  }
+  table = List.map(
+    List.range(by.first, by.last + 1),
+    |n| Goto(Table.at(marks, n) |> Option.or(missing)),
+  )
+  jump = [
+    Aarch.adr(17, 12),
+    Aarch.with_shift(Aarch.word(0x8B00, 0), 17, 17, index, 2),
+    Aarch.br(17),
+  ]
+  s = put_all(put_all(s, jump), table)
+  start = release(s, temps)
+  s = List.fold(by.numbers, from: lost(s), f: |s, n| {
+    s = put(s, Mark(Table.at(marks, n) |> Option.or(missing)))
+    cases = Table.at(by.cases, n) |> Option.or([])
+    same_number(State(out: s.out, made: s.made, ..start), c, on, cases, other, by.others, to)
+  })
+  s = meet(s, other, SOMETIMES)
+  if is_lost(s) || List.is_empty(by.others) {
+    lost(s)
+  } else {
+    matched(s, c, on, by.others, to, False)
+  }
+}
+
+## The cases for one number. After the last one it goes on at `other` with the cases `others`.
+fn same_number(
+  s: State,
+  c: Context,
+  on: Int,
+  cases: List[MatchCase],
+  other: Int,
+  others: List[MatchCase],
+  to: Target,
+) -> State {
+  cases match {
+    [] -> lost(s)
+    [one] -> {
+      one_case(s, c, Trial(on, NONE, other, List.is_empty(others), False, True), one, to)
+    }
+    [one, ..more] -> {
+      (next, s) = new_join(s)
+      s = meet(one_case(s, c, Trial(on, NONE, next, False, False, True), one, to), next, SOMETIMES)
+      if is_lost(s) { s } else { same_number(s, c, on, more, other, others, to) }
+    }
+  }
+}
+
+fn one_case(s: State, c: Context, t: Trial, one: MatchCase, to: Target) -> State {
+  k = check(Checks(s, [], []), t, one.pattern, t.on)
+  ends = if one.arm.returns { one.arm.ends } else { [] }
+  names = List.reverse(k.names)
+  dies = one.guard match {
+    None    -> List.append(ends, k.temps)
+    Some(_) -> k.temps
+  }
+  s = release(name_fields(k.state, names, dies), k.temps)
+  s = one.guard match {
+    None -> s
+    Some(g) -> {
+      (label, s) = new_join(s)
+      s = run(
+        s,
+        c,
+        if is_simple(g) { Result(g, []) } else { g },
+        Decide(Way(label, []), Way(t.next, List.map(names, |n| n.id)), True),
+      )
+      meet(s, label, SOMETIMES)
+    }
+  }
+  if is_lost(s) {
+    s
+  } else {
+    s = if t.tag == NONE { s } else { release(s, [t.tag]) }
+    s = if one.arm.returns { release(s, ends) } else { ArmState.only(s, one.arm.ends) }
+    run(s, c, one.arm.body, to)
+  }
+}
+
+## Binds the names of a pattern. The object of the last of them gives its register away if it is one
+## of `dies`.
+fn name_fields(s: State, names: List[Name], dies: List[Int]) -> State {
+  names match {
+    [] -> s
+    [n, ..more] -> {
+      s = ready(s, n.object, WORD, NONE, [])
+      r = register(s, n.object, WORD)
+      is_last = has(dies, n.object) && !List.any(more, |m| m.object == n.object)
+      s = if is_last { release(s, [n.object]) } else { s }
+      s = take(s, n.form, NONE, if is_last { [] } else { [n.object] })
+      s = read_word(s, r, n.index + 1, n.form, s.reg)
+      name_fields(bind(s, n.id, n.form, s.reg), more, dies)
+    }
+  }
+}
+
+## Goes to the next case unless the value of `at` matches. The names are only collected.
+fn check(k: Checks, t: Trial, p: Pattern, at: Int) -> Checks {
+  p match {
+    Always    -> k
+    Named(..) -> panic("a name has no field")
+    IsWord(n) -> if t.is_sure || t.is_known {
+      k
+    } else {
+      s = ready(k.state, at, WORD, NONE, [])
+      r = register(s, at, WORD)
+      (mark, s) = away(s, k, t)
+      if n == 0 {
+        Checks(state: put(s, IfNotZero(r, mark)), ..k)
+      } else {
+        (_, s) = ArmOps.compare(
+          s,
+          Operation([WORD, WORD], WORD, Test(False, EQ)),
+          [At(r), Is(Word(n))],
+        )
+        Checks(state: put(s, GotoIf(NE, mark)), ..k)
+      }
+    }
+    IsLong(form:, hi:, lo:) -> if t.is_sure {
+      k
+    } else {
+      s = ready(k.state, at, form, NONE, [])
+      r = register(s, at, form)
+      (mark, s) = away(s, k, t)
+      test = Operation([form, form], WORD, Test(True, EQ))
+      (_, s) = ArmOps.compare(s, test, [At(r), Is(Long(form, hi, lo))])
+      Checks(state: put(s, GotoIf(NE, mark)), ..k)
+    }
+    IsText(text) -> if t.is_sure {
+      k
+    } else {
+      s = ready(opened(k.state), at, WORD, NONE, [])
+      r = register(s, at, WORD)
+      (mark, s) = away(s, k, t)
+      s = ArmOps.compare_texts(s, At(r), Is(Text(text)), mark)
+      Checks(state: put(s, GotoIf(NE, mark)), ..k)
+    }
+    IsObject(shape:, fields:) -> {
+      k = if t.is_sure || t.is_known { k } else { check_tag(k, t, shape, at) }
+      (tested, plain) = List.partition(fields, |(_, p)| can_miss(p))
+      List.fold(List.append(tested, plain), from: k, f: |k, (i, p)| check_field(k, t, p, at, i))
+    }
+  }
+}
+
+fn check_field(k: Checks, t: Trial, p: Pattern, at: Int, index: Int) -> Checks {
+  p match {
+    Named(id, form) -> Checks(names: [Name(id, form, at, index), ..k.names], ..k)
+    _ -> if t.is_sure && !has_names(p) {
+      k
+    } else {
+      form = p match {
+        IsLong(form:, ..) -> form
+        _                 -> WORD
+      }
+      s = ready(k.state, at, WORD, NONE, [])
+      n = register(s, at, WORD)
+      s = take(s, form, NONE, [at])
+      s = read_word(s, n, index + 1, form, s.reg)
+      (temp, s) = new_temp(s)
+      s = bind(s, temp, form, s.reg)
+      # What is known about errors is only true for the error itself.
+      inside = Trial(tag: NONE, is_error: False, is_known: False, ..t)
+      check(Checks(s, [temp, ..k.temps], k.names), inside, p, temp)
+    }
+  }
+}
+
+## The mark for jumps to the next case.
+fn away(s: State, k: Checks, t: Trial) -> (Int, State) {
+  exit_to(s, Way(t.next, k.temps), False)
+}
+
+fn check_tag(k: Checks, t: Trial, shape: Shape, at: Int) -> Checks {
+  if List.length(shape.all) == 1 && !t.is_error {
+    k
+  } else if t.tag != NONE {
+    s = ready(k.state, t.tag, WORD, NONE, [])
+    r = register(s, t.tag, WORD)
+    (mark, s) = away(s, k, t)
+    s = if shape.tag == 0 {
+      put(s, IfNotZero(r, mark))
+    } else {
+      put(ArmOps.compare_word(s, r, shape.tag), GotoIf(NE, mark))
+    }
+    Checks(state: s, ..k)
+  } else {
+    s = ready(k.state, at, WORD, NONE, [])
+    r = register(s, at, WORD)
+    (mark, s) = away(s, k, t)
+    words = List.filter(shape.all, |(_, arity)| arity == 0)
+    s = if shape.arity == 0 {
+      if shape.tag == 0 {
+        put(s, IfNotZero(r, mark))
+      } else {
+        put(ArmOps.compare_word(s, r, shape.tag), GotoIf(NE, mark))
+      }
+    } else {
+      s = if t.is_error || List.length(words) > 1 {
+        # A tag is far below 65536, and the address of an object far above.
+        put_all(s, [Aarch.cmp_pages(r, 16), GotoIf(LO, mark)])
+      } else {
+        words match {
+          [(0, _)] -> put(s, IfZero(r, mark))
+          []       -> s
+          _        -> put_all(s, [Aarch.cmp_pages(r, 16), GotoIf(LO, mark)])
+        }
+      }
+      if t.is_error || List.length(shape.all) - List.length(words) > 1 {
+        s = ArmOps.compare_word(put(s, Aarch.ldr_h(16, r, 0)), 16, shape.tag)
+        put(s, GotoIf(NE, mark))
+      } else {
+        s
+      }
+    }
+    Checks(state: s, ..k)
+  }
+}
+
+## Loads the tag of the local `on` once, if more than one case needs it. The number for it is `NONE`
+## if not.
+fn with_tag(s: State, on: Int, cases: List[MatchCase]) -> (Int, State) {
+  shapes = List.filter_map(cases, |one| {
+    one.pattern match {
+      IsObject(shape:, ..) -> Some(shape)
+      _                    -> None
+    }
+  })
+  shapes match {
+    [shape, _, _, ..] where List.length(shape.all) > 2 && List.any(shape.all, has_fields) -> {
+      s = ready(s, on, WORD, NONE, [])
+      r = register(s, on, WORD)
+      s = take(s, WORD, NONE, [on])
+      d = s.reg
+      s = if List.all(shape.all, has_fields) {
+        put(s, Aarch.ldr_h(d, r, 0))
+      } else {
+        # A constructor without fields is its tag.
+        (is_word, s) = new_label(s)
+        put_all(
+          s,
+          [
+            mov(d, r),
+            Aarch.cmp_pages(r, 16),
+            GotoIf(LO, is_word),
+            Aarch.ldr_h(d, r, 0),
+            Mark(is_word),
+          ],
+        )
+      }
+      (tag, s) = new_temp(s)
+      (tag, bind(s, tag, WORD, d))
+    }
+    _ -> (NONE, s)
+  }
+}
+
+fn has_fields(constructor: (Int, Int)) -> Bool {
+  (_, arity) = constructor
+  arity > 0
+}
+
+# ---- Loops ----
+
+## The most parameters of a loop that get registers.
+const MOST_GENERAL = 12
+const MOST_REAL = 20
+
+fn whole_loop(s: State, c: Context, node: Node, to: Target) -> State {
+  node match {
+    Loop(label:, params:, inits:, ends:, literals:, body:, facts:) -> {
+      t = settle(s, c, inits, List.map(params, |p| p.form), [])
+      if is_lost(t.state) {
+        t.state
+      } else {
+        s = if facts.rounds == NEVER { t.state } else { opened(t.state) }
+        s = with_params(s, params, t.args, List.append(ends, t.temps))
+        s = with_outer(s, List.map(params, |p| p.id), facts)
+        words = List.filter(facts.inside, |(_, form)| form == WORD)
+        s = ArmState.with_lasting_words(s, List.map(words, |(id, _)| id))
+        s = List.fold(literals, from: s, f: |s, (id, node)| {
+          s = literal(s, node, REAL, NONE)
+          bind(s, id, REAL, s.reg)
+        })
+        s = State(room: 0, ..ArmState.with_fixed_slots(ArmState.without_idle_object(s)))
+        (mark, s) = new_label(s)
+        ids = List.map(params, |p| p.id)
+        places = List.map(params, |p| if p.is_used { find(s, p.id) } else { UNUSED })
+        others = List.filter(s.near, |v| !has(ids, v.id))
+        head = Head(label, mark, places, others, s.frame.is_open, List.length(c.handlers))
+        s = put(s, Mark(mark))
+        s = if s.frame.is_open { store_lasting(s, params) } else { s }
+        run(s, Context(heads: [head, ..c.heads], ..c), body, to)
+      }
+    }
+    _ -> panic("this is no loop")
+  }
+}
+
+## The place of a parameter that the body does not use.
+const UNUSED = Value(-100, NONE, NONE, WORD, NONE, NONE)
+
+## Gives each parameter a register or a slot of its own, with its first value. The locals of `dies`
+## are not needed any more.
+fn with_params(s: State, params: List[Param], inits: List[Node], dies: List[Int]) -> State {
+  (s, homes, _, _) = loop go(params: params, inits: inits, acc: (s, [], 0, 0)) {
+    (params, inits) match {
+      ([p, ..more], [init, ..others]) -> {
+        (s, homes, general, real) = acc
+        if !p.is_used {
+          go(more, others, acc)
+        } else {
+          s = init match {
+            Use(id) -> {
+              ends = if has(dies, id) && !has(ids_of(others), id) { [id] } else { [] }
+              used(s, id, ends, p.form, NONE)
+            }
+            _ -> literal(s, init, p.form, NONE)
+          }
+          (home, s) = new_temp(s)
+          s = bind(s, home, p.form, s.reg)
+          is_real = p.form == REAL
+          has_room = if is_real { real < MOST_REAL } else { general < MOST_GENERAL }
+          s = if has_room { s } else { only_stored(s, home) }
+          general = if is_real { general } else { general + 1 }
+          real = if is_real { real + 1 } else { real }
+          go(more, others, (s, [(home, p.id), ..homes], general, real))
+        }
+      }
+      _ -> acc
+    }
+  }
+  s = release(s, dies)
+  List.fold(homes, from: s, f: |s, (home, id)| ArmState.renamed(s, home, id))
+}
+
+fn only_stored(s: State, id: Int) -> State {
+  s = ArmState.store_local(s, id)
+  ArmState.unload(s, find(s, id))
+}
+
+## Before a loop with the parameters `ids`: finds places for the values from outside, so that no round
+## has to store them or to load them, if it can be.
+fn with_outer(s: State, ids: List[Int], facts: Facts) -> State {
+  is_param = |v: Value| has(ids, v.id)
+  is_inside = |v: Value| List.any(facts.inside, |(id, _)| id == v.id) || v.id == OBJECT
+  is_crowded = List.length(s.near) + List.length(facts.inside) > 14
+  if facts.rounds == NEVER && !is_crowded {
+    with_inside(s, facts)
+  } else {
+    s = ArmState.kept(opened(s), ids)
+    s = List.fold(s.near, from: s, f: |s, v| {
+      is_away = facts.rounds == ALWAYS || !is_inside(v)
+      if !is_param(v) && is_away { ArmState.unload(s, find(s, v.id)) } else { s }
+    })
+    if facts.rounds == ALWAYS { s } else { with_inside(s, facts) }
+  }
+}
+
+## Loads the locals that the loop uses in the form that it wants, as long as there are registers.
+fn with_inside(s: State, facts: Facts) -> State {
+  List.fold(facts.inside, from: s, f: |s, (id, form)| {
+    free = if form == REAL { s.free_real } else { s.free }
+    v = ArmState.look_up(s, id)
+    if v.id != id || !ArmState.has_many(free) {
+      s
+    } else if form == WORD && v.raw >= 0 {
+      s
+    } else {
+      ArmState.without_word(ready(s, id, form, NONE, []), id)
+    }
+  })
+}
+
+## The next round of a loop.
+fn next(s: State, c: Context, label: Int, args: List[Node], ends: List[Int]) -> State {
+  head = List.find(c.heads, |h| h.label == label) match {
+    Some(h) -> h
+    None    -> panic("a loop of #{c.home.name} is not known")
+  }
+  hints = List.map(head.params, |v| if v.raw >= 0 { v.raw } else { v.word })
+  forms = List.map(head.params, |v| {
+    if v.id == UNUSED.id { ANY } else if v.raw >= 0 || v.wide >= 0 { v.form } else { WORD }
+  })
+  t = settle(s, c, args, forms, hints)
+  if is_lost(t.state) {
+    t.state
+  } else {
+    pairs = List.zip(head.params, t.args)
+    s = List.fold(pairs, from: t.state, f: |s, (want, a)| {
+      a match {
+        Use(id) where want.word >= 0 || want.slot >= 0 -> with_word(s, id, ids_of(t.args))
+        _                                              -> s
+      }
+    })
+    (moves, last) = List.fold(pairs, from: ([], []), f: |(moves, last), (want, a)| {
+      a match {
+        Use(id) -> (ArmState.moves_to(want, find(s, id), moves), last)
+        _       -> (moves, List.append(set_place(want, a), last))
+      }
+    })
+    # The first handler of those that are left here knows the one that was there before.
+    s = List.get(c.handlers, List.length(c.handlers) - head.handlers - 1) match {
+      Some(at) -> put_all(s, drop_handler(at))
+      None     -> s
+    }
+    ArmState.go_round(s, head, moves, last)
+  }
+}
+
+## Brings something that is written down to the place of a parameter.
+fn set_place(want: Value, node: Node) -> List[Ins] {
+  if want.word >= 0 {
+    load_literal(node, WORD, want.word)
+  } else if want.raw >= 0 {
+    load_literal(node, want.form, want.raw)
+  } else if want.slot >= 0 {
+    List.append(load_literal(node, WORD, 16), [Aarch.str(16, SP, word_at(want.slot))])
+  } else if want.wide >= 0 {
+    List.append(load_literal(node, want.form, 17), ArmState.split(17, want.wide))
+  } else {
+    []
+  }
+}
+
+# ---- Errors and defects ----
+
+fn caught(s: State, c: Context, node: Node, to: Target) -> State {
+  node match {
+    Catch(body:, kept:, after:, caught:, cases:, ..) -> {
+      temps = s.made.temps
+      (errors, s) = new_join(s)
+      s = run(s, Context(catcher: errors, ..c), body, ending(to, after))
+      s = ArmState.meet_with(s, errors, kept, temps)
+      if is_lost(s) {
+        s
+      } else {
+        s = ArmState.renamed(ready(s, RESULT, WORD, NONE, []), RESULT, caught)
+        matched(s, c, caught, cases, to, True)
+      }
+    }
+    _ -> panic("this catches no error")
+  }
+}
+
+## The defect handler is a record in four slots: the one before it, sp, x29 and the address to go on
+## at (`throw_defect`). Everything that is needed after a defect is in slots before the body starts.
+fn caught_defect(s: State, c: Context, node: Node, to: Target) -> State {
+  node match {
+    CatchDefect(body:, kept:, after:, caught:, on_defect:, ..) -> {
+      s = ArmState.take_slots(ArmState.after_call(ArmState.kept(opened(s), [])), 4)
+      at = word_at(s.reg)
+      temps = s.made.temps
+      (way_out, s) = new_label(s)
+      (errors, s) = new_join(s)
+      (done, s) = new_join(s)
+      start = s
+      form = to match {
+        To(form:, ..) -> form
+        _             -> WORD
+      }
+      s = run(
+        put_all(s, set_handler(at, way_out)),
+        Context(catcher: errors, handlers: [at, ..c.handlers], ..c),
+        body,
+        To(Way(done, after), form),
+      )
+      # Each way out of the body takes the handler away.
+      s = meet(s, done, SOMETIMES)
+      s = if is_lost(s) {
+        s
+      } else {
+        s = if form == NOTHING { s } else { ArmState.taken_result(s, form) }
+        hand_on(put_all(s, drop_handler(at)), c, form, to)
+      }
+      s = ArmState.meet_with(s, errors, kept, temps)
+      s = if is_lost(s) {
+        s
+      } else {
+        s = ready(put_all(s, drop_handler(at)), RESULT, WORD, NONE, [])
+        failed(s, c, Use(RESULT), [RESULT])
+      }
+      s = State(out: [Mark(way_out), ..s.out], made: s.made, ..start)
+      s = if caught == OBJECT { s } else { bind(claim(s, WORD, 0), caught, WORD, 0) }
+      s = if on_defect.returns {
+        release(s, on_defect.ends)
+      } else {
+        ArmState.only(s, on_defect.ends)
+      }
+      run(s, c, on_defect.body, to)
+    }
+    _ -> panic("this catches no defect")
+  }
+}
+
+## Puts a handler at the word `at` of the frame.
+pub fn set_handler(at: Int, way_out: Int) -> List[Ins] {
+  offset = at * 8
+  address = if offset < 4096 {
+    [Aarch.add_i(16, SP, offset)]
+  } else {
+    [Aarch.add_pages(16, SP, offset / 4096), Aarch.add_i(16, 16, offset % 4096)]
+  }
+  List.flatten(
+    [
+      [Aarch.ldr(16, 27, 2), Aarch.str(16, SP, at)],
+      [Aarch.add_i(16, SP, 0), Aarch.str(16, SP, at + 1), Aarch.str(29, SP, at + 2)],
+      [AddressOfLabel(17, way_out), Aarch.str(17, SP, at + 3)],
+      address,
+      [Aarch.str(16, 27, 2)],
+    ],
+  )
+}
+
+pub fn drop_handler(at: Int) -> List[Ins] {
+  [Aarch.ldr(16, SP, at), Aarch.str(16, 27, 2)]
+}
+
+@test
+fn settle_write_keeps_reloaded_value_under_pressure() {
+  # Occupy 19 of 20 GP regs (`x0..x15, x19..x21`), leaving only `x22` free.
+  # Array (id 20) and value (id 21) live only in stack slots; index (id 0) is in `x0`.
+  regs = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 19, 20, 21]
+  near = List.map(List.enumerate(regs), |(id, r)| ArmState.Value(id, r, NONE, WORD, NONE, NONE))
+  far = [
+    ArmState.Value(20, NONE, NONE, WORD, 0, NONE),
+    ArmState.Value(21, NONE, NONE, WORD, 1, NONE),
+  ]
+  s0 = State(frame: ArmState.Frame(True, 2, 0, []), ..ArmState.first_state(near, far, False))
+  c = Context(
+    Known(Table.empty(), Table.empty()),
+    Home("", Table.empty(), Table.empty(), NONE),
+    False,
+    NONE,
+    [],
+    [],
+  )
+  w = settle_write(s0, c, [Use(20), Use(0), Use(21)])
+  assert !is_lost(w.state)
+  idx = find(w.state, 0).word
+  val = find(w.state, 21).word
+  assert w.array >= 0 && w.array == find(w.state, 20).word
+  assert idx >= 0 && idx != w.array && (w.index match {
+    At(r) -> r == idx
+    _     -> False
+  })
+  assert val >= 0 && val != w.array && val != idx && (w.x match {
+    At(r) -> r == val
+    _     -> False
+  })
+  assert !is_lost(put_item(s0, c, [Use(20), Use(0), Use(21)], []))
+  s_set = set_item(s0, c, [Use(20), Use(0), Use(21)], [], NONE)
+  assert !is_lost(s_set) && s_set.reg >= 0
+  s_u = unique(s0, c, [Use(20)], [], NONE)
+  assert !is_lost(s_u) && s_u.reg >= 0
+}

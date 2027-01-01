@@ -1,6 +1,7 @@
 # Selective monomorphization of type-sensitive polymorphic functions and consts (definitions whose
 # type parameters flow into `Compare`, `ShowOf`, `CallTrait`, or another type-sensitive function or
-# const), plus lowering of all `CallTrait` nodes to direct `CallFn` calls.
+# const), plus lowering of all `CallTrait` nodes to direct `CallFn` calls. All other generic functions
+# get copies only for types that can hold an array or a function (`Holders`).
 
 import Core.{
   Again,
@@ -34,6 +35,8 @@ import Core.{
   Ty,
   resolve,
 }
+import Holders
+import Holders.{HELD, PLAIN}
 import Infer.{assign, replace, satisfies_concrete}
 import Scope.{Globals, UNIT, impl_key}
 import Table.{Table}
@@ -42,6 +45,9 @@ pub error MonoError(message: String)
 
 const MAX_TYPE_DEPTH = 24
 const MAX_SPECS_PER_DEF = 512
+
+## After so many copies of a function, all other types that can hold an array share one.
+const MAX_COPIES_PER_DEF = 64
 
 type SpecJob(is_const: Bool, orig: String, type_args: List[Ty], mangled: String)
 
@@ -57,6 +63,8 @@ type MonoState(
   queued: Table[String, Bool],
   counts: Table[String, Int],
   err: Option[String],
+  ## The types that can hold an array or a function. It is empty if no function gets a copy for them.
+  holders: Table[String, Bool],
 )
 
 ## Canonical string key for a concrete type.
@@ -93,8 +101,12 @@ fn has_type_param(ty: Ty) -> Bool {
 }
 
 fn finalize_ty(types: Table[Int, Ty], subst: Table[String, Ty], ty: Ty) -> Ty {
-  r = replace(subst, resolve(types, ty))
-  default_open(r)
+  default_open(keep_ty(types, subst, ty))
+}
+
+## The same, but a type that nothing determined stays `Open`. `()` would claim to know its elements.
+fn keep_ty(types: Table[Int, Ty], subst: Table[String, Ty], ty: Ty) -> Ty {
+  replace(subst, resolve(types, ty))
 }
 
 fn default_open(ty: Ty) -> Ty {
@@ -141,18 +153,26 @@ fn expr_is_sensitive(
         List.any(args, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
     )
     CallFn(name:, type_args:, args:, ..) -> {
-      call_sens = (
-        Table.contains(sens_fns, name) &&
-          List.any(type_args, |t| has_type_param(resolve(types, t)))
-      )
+      call_sens = sensitive_ref(types, sens_fns, name, type_args)
       call_sens || List.any(args, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
     }
-    FnValue(name:, type_args:) -> {
-      Table.contains(sens_fns, name) && List.any(type_args, |t| has_type_param(resolve(types, t)))
-    }
-    Global(name:, type_args:) -> {
-      Table.contains(sens_consts, name) && List.any(type_args, |t| has_type_param(resolve(types, t)))
-    }
+    FnValue(name:, type_args:) -> sensitive_ref(types, sens_fns, name, type_args)
+    Global(name:, type_args:) -> sensitive_ref(types, sens_consts, name, type_args)
+    _ -> children_are_sensitive(types, sens_fns, sens_consts, e)
+  }
+}
+
+fn sensitive_ref(types: Table[Int, Ty], sensitive: Table[String, Bool], name: String, args: List[Ty]) -> Bool {
+  Table.contains(sensitive, name) && List.any(args, |t| has_type_param(resolve(types, t)))
+}
+
+fn children_are_sensitive(
+  types: Table[Int, Ty],
+  sens_fns: Table[String, Bool],
+  sens_consts: Table[String, Bool],
+  e: Core,
+) -> Bool {
+  e match {
     Prim(_, args) -> List.any(args, |a| expr_is_sensitive(types, sens_fns, sens_consts, a))
     Apply(f, args, _) -> (
       expr_is_sensitive(types, sens_fns, sens_consts, f) ||
@@ -227,6 +247,11 @@ pub fn specialize(globals: Globals, program: Program) -> Program fails MonoError
   all_fns = Table.values(program.functions)
   all_consts = Table.values(program.consts)
   (sens_fns, sens_consts) = find_sensitive(all_fns, all_consts)
+  holders = if Holders.has_arrays(program.functions) {
+    Holders.of_types(globals.types)
+  } else {
+    Table.empty()
+  }
   st0 = MonoState(
     globals,
     sens_fns,
@@ -239,6 +264,7 @@ pub fn specialize(globals: Globals, program: Program) -> Program fails MonoError
     Table.empty(),
     Table.empty(),
     None,
+    holders,
   )
   # Rewrite all non-sensitive functions.
   st1 = List.fold(all_fns, from: st0, f: |st, f| {
@@ -260,8 +286,17 @@ pub fn specialize(globals: Globals, program: Program) -> Program fails MonoError
       MonoState(done_consts: Table.insert(st_next.done_consts, c.name, nc), ..st_next)
     }
   })
+  # Later passes can call these for the values of the other copies.
+  st3 = if List.is_empty(st2.queue) || Table.is_empty(holders) {
+    st2
+  } else {
+    List.fold(LATER_COPIES, from: st2, f: |st, (name, outlines)| {
+      (_, st) = enqueue_copy(st, False, name, outlines)
+      st
+    })
+  }
   # Drain specialization queue.
-  st_final = drain_queue(st2)
+  st_final = drain_queue(st3)
   st_final.err match {
     Some(msg) -> fail MonoError(msg)
     None      -> Program(st_final.done_fns, st_final.done_consts)
@@ -286,49 +321,62 @@ fn enqueue_custom_impls_for_ty(
       st
     } else {
       visited1 = Table.insert(visited, key, True)
-      ty match {
-        Con("()", ts) -> List.fold(ts, from: st, f: |s, t| {
-          enqueue_custom_impls_for_ty(s, trait_name, visited1, t)
-        })
-        Con(name, args) -> {
-          Table.get(st.globals.impls, impl_key(name, trait_name)) match {
-            Some(imp) where satisfies_concrete(st.globals, trait_name, ty) -> {
-              mname = if trait_name == "Eq.Eq" {
-                "eq"
-              } else if trait_name == "Ord.Ord" {
-                "compare"
-              } else {
-                "show"
-              }
-              Table.get(imp.methods, mname) match {
-                Some(fname) where Table.contains(st.sens_fns, fname) -> {
-                  (_, st1) = enqueue_spec(st, False, fname, args)
-                  st1
-                }
-                _ -> st
-              }
+      enqueue_type_children(st, trait_name, visited1, ty)
+    }
+  }
+}
+
+fn enqueue_type_children(
+  st: MonoState,
+  trait_name: String,
+  visited1: Table[String, Bool],
+  ty: Ty,
+) -> MonoState {
+  ty match {
+    Con("()", ts) -> List.fold(ts, from: st, f: |s, t| {
+      enqueue_custom_impls_for_ty(s, trait_name, visited1, t)
+    })
+    Con(name, args) -> {
+      Table.get(st.globals.impls, impl_key(name, trait_name)) match {
+        Some(imp) where satisfies_concrete(st.globals, trait_name, ty) -> {
+          mname = custom_method_name(trait_name)
+          Table.get(imp.methods, mname) match {
+            Some(fname) where Table.contains(st.sens_fns, fname) -> {
+              (_, st1) = enqueue_spec(st, False, fname, args)
+              st1
             }
-            _ -> {
-              st1 = List.fold(args, from: st, f: |s, t| {
-                enqueue_custom_impls_for_ty(s, trait_name, visited1, t)
-              })
-              Table.get(st1.globals.types, name) match {
-                Some(info) -> {
-                  given = assign(info.params, args)
-                  List.fold(info.constructors, from: st1, f: |s, ctor| {
-                    List.fold(ctor.fields, from: s, f: |s0, (_, fty)| {
-                      enqueue_custom_impls_for_ty(s0, trait_name, visited1, replace(given, fty))
-                    })
-                  })
-                }
-                None -> st1
-              }
-            }
+            _ -> st
           }
         }
-        _ -> st
+        _ -> {
+          st1 = List.fold(args, from: st, f: |s, t| {
+            enqueue_custom_impls_for_ty(s, trait_name, visited1, t)
+          })
+          Table.get(st1.globals.types, name) match {
+            Some(info) -> {
+              given = assign(info.params, args)
+              List.fold(info.constructors, from: st1, f: |s, ctor| {
+                List.fold(ctor.fields, from: s, f: |s0, (_, fty)| {
+                  enqueue_custom_impls_for_ty(s0, trait_name, visited1, replace(given, fty))
+                })
+              })
+            }
+            None -> st1
+          }
+        }
       }
     }
+    _ -> st
+  }
+}
+
+fn custom_method_name(trait_name: String) -> String {
+  if trait_name == "Eq.Eq" {
+    "eq"
+  } else if trait_name == "Ord.Ord" {
+    "compare"
+  } else {
+    "show"
   }
 }
 
@@ -342,35 +390,37 @@ fn drain_queue(st: MonoState) -> MonoState {
       [] -> st
       [job, ..rest] -> {
         st1 = MonoState(queue: rest, ..st)
-        if job.is_const {
-          if Table.contains(st1.done_consts, job.mangled) {
-            drain_queue(st1)
-          } else {
-            Table.get(st1.orig_consts, job.orig) match {
-              None -> drain_queue(st1)
-              Some(c) -> {
-                subst = assign(c.type_params, job.type_args)
-                (body, st2) = rewrite(c.types, subst, st1, c.body)
-                nc = CoreFn(job.mangled, [], c.params, body, False, Table.empty())
-                drain_queue(
-                  MonoState(done_consts: Table.insert(st2.done_consts, job.mangled, nc), ..st2),
-                )
-              }
-            }
-          }
-        } else if Table.contains(st1.done_fns, job.mangled) {
-          drain_queue(st1)
-        } else {
-          Table.get(st1.orig_fns, job.orig) match {
-            None -> drain_queue(st1)
-            Some(f) -> {
-              subst = assign(f.type_params, job.type_args)
-              (body, st2) = rewrite(f.types, subst, st1, f.body)
-              nf = CoreFn(job.mangled, [], f.params, body, f.can_fail, Table.empty())
-              drain_queue(MonoState(done_fns: Table.insert(st2.done_fns, job.mangled, nf), ..st2))
-            }
-          }
+        drain_queue(process_job(st1, job))
+      }
+    }
+  }
+}
+
+fn process_job(st1: MonoState, job: SpecJob) -> MonoState {
+  if job.is_const {
+    if Table.contains(st1.done_consts, job.mangled) {
+      st1
+    } else {
+      Table.get(st1.orig_consts, job.orig) match {
+        None -> st1
+        Some(c) -> {
+          subst = assign(c.type_params, job.type_args)
+          (body, st2) = rewrite(c.types, subst, st1, c.body)
+          nc = CoreFn(job.mangled, [], c.params, body, False, Table.empty())
+          MonoState(done_consts: Table.insert(st2.done_consts, job.mangled, nc), ..st2)
         }
+      }
+    }
+  } else if Table.contains(st1.done_fns, job.mangled) {
+    st1
+  } else {
+    Table.get(st1.orig_fns, job.orig) match {
+      None -> st1
+      Some(f) -> {
+        subst = assign(f.type_params, job.type_args)
+        (body, st2) = rewrite(f.types, subst, st1, f.body)
+        nf = CoreFn(job.mangled, [], f.params, body, f.can_fail, Table.empty())
+        MonoState(done_fns: Table.insert(st2.done_fns, job.mangled, nf), ..st2)
       }
     }
   }
@@ -406,6 +456,72 @@ fn enqueue_spec(
         ),
       )
     }
+  }
+}
+
+const LATER_COPIES: List[(String, List[Ty])] = [
+  ("List.reverse", [HELD]),
+  ("List.reverse_onto", [HELD]),
+  ("Std.Array.to_list", [HELD]),
+  ("Std.Map.to_list", [PLAIN, HELD]),
+  ("Std.Map.to_list", [HELD, PLAIN]),
+  ("Std.Map.to_list", [HELD, HELD]),
+]
+
+## The name of the function or const `name`, which does not depend on its types, for these ones.
+fn for_types(
+  types: Table[Int, Ty],
+  subst: Table[String, Ty],
+  st: MonoState,
+  is_const: Bool,
+  name: String,
+  type_args: List[Ty],
+) -> (String, MonoState) {
+  if List.is_empty(type_args) || Table.is_empty(st.holders) {
+    (name, st)
+  } else {
+    outlines = List.map(
+      type_args,
+      |t| Holders.outline(st.holders, finalize_ty(types, subst, t)),
+    )
+    if List.all(outlines, |t| t == PLAIN) {
+      (name, st)
+    } else {
+      enqueue_copy(st, is_const, name, outlines)
+    }
+  }
+}
+
+fn enqueue_copy(
+  st: MonoState,
+  is_const: Bool,
+  name: String,
+  outlines: List[Ty],
+) -> (String, MonoState) {
+  copy = Holders.copy_name(name, outlines)
+  if Table.contains(st.queued, copy) {
+    (copy, st)
+  } else if !Table.contains(if is_const { st.orig_consts } else { st.orig_fns }, name) {
+    (name, st)
+  } else {
+    counter = Holders.copy_name(name, [HELD])
+    count = Table.get(st.counts, counter) |> Option.or(0)
+    if count == MAX_COPIES_PER_DEF {
+      any = List.map(outlines, |t| if t == PLAIN { PLAIN } else { HELD })
+      with_copy(st, SpecJob(is_const, name, any, Holders.copy_name(name, any)))
+    } else {
+      st = MonoState(counts: Table.insert(st.counts, counter, count + 1), ..st)
+      with_copy(st, SpecJob(is_const, name, outlines, copy))
+    }
+  }
+}
+
+fn with_copy(st: MonoState, job: SpecJob) -> (String, MonoState) {
+  if Table.contains(st.queued, job.mangled) {
+    (job.mangled, st)
+  } else {
+    queued = Table.insert(st.queued, job.mangled, True)
+    (job.mangled, MonoState(queue: [job, ..st.queue], queued:, ..st))
   }
 }
 
@@ -450,6 +566,138 @@ fn rewrite_cases(
   }
 }
 
+# A replacement library can keep exactly the same body but declare the value
+# as Option[A]. Its type argument A alone would not identify an Int element.
+fn direct_repeat(g: Globals, name: String) -> Bool {
+  name == "Std.Array.repeat" && (Table.get(g.functions, name) match {
+    Some(f) -> (f.type_params, f.params) match {
+      ([a], [(_, value), (_, count)]) -> {
+        element = Con("'#{a.name}", [])
+        value == element && count == Con("Int.Int", []) && f.returns == Con("Std.Array.Array", [element])
+      }
+      _ -> False
+    }
+    None -> False
+  })
+}
+
+# The same for the array of `slice`: its elements have to be of the type argument.
+fn direct_slice(g: Globals, name: String) -> Bool {
+  name == "Std.Array.slice" && (Table.get(g.functions, name) match {
+    Some(f) -> (f.type_params, f.params) match {
+      ([a], [(_, array), (_, from), (_, to)]) -> {
+        elements = Con("Std.Array.Array", [Con("'#{a.name}", [])])
+        int = Con("Int.Int", [])
+        array == elements && from == int && to == int && f.returns == elements
+      }
+      _ -> False
+    }
+    None -> False
+  })
+}
+
+# The same for the calls that `IrKernel` makes a loop of. `IrDenseKernel` takes the first type argument
+# for the type of the elements, and the second one of `fold` for the type of the accumulator. What a
+# callback can do is no part of that.
+fn direct_map(g: Globals, name: String) -> Bool {
+  name == "Std.Array.map" && (Table.get(g.functions, name) match {
+    Some(f) -> (f.type_params, f.params) match {
+      ([a, b], [(_, array), (_, Fun([x], y, _, _))]) -> {
+        (old, new) = (Con("'#{a.name}", []), Con("'#{b.name}", []))
+        array == Con("Std.Array.Array", [old]) && x == old && y == new && f.returns == Con("Std.Array.Array", [new])
+      }
+      _ -> False
+    }
+    None -> False
+  })
+}
+
+fn direct_fold(g: Globals, name: String) -> Bool {
+  name == "Std.Array.fold" && (Table.get(g.functions, name) match {
+    Some(f) -> (f.type_params, f.params) match {
+      ([a, b], [(_, array), (_, from), (_, Fun([acc, x], next, _, _))]) -> {
+        (element, state) = (Con("'#{a.name}", []), Con("'#{b.name}", []))
+        array == Con("Std.Array.Array", [element]) && x == element
+          && from == state && acc == state && next == state && f.returns == state
+      }
+      _ -> False
+    }
+    None -> False
+  })
+}
+
+fn direct_find_index(g: Globals, name: String) -> Bool {
+  name == "Std.Array.find_index" && (Table.get(g.functions, name) match {
+    Some(f) -> (f.type_params, f.params) match {
+      ([a], [(_, array), (_, Fun([x], found, _, _))]) -> {
+        element = Con("'#{a.name}", [])
+        array == Con("Std.Array.Array", [element]) && x == element && found == Con("Bool.Bool", [])
+          && f.returns == Con("Option.Option", [Con("Int.Int", [])])
+      }
+      _ -> False
+    }
+    None -> False
+  })
+}
+
+fn standard_find_effects(f: Scope.FnInfo) -> Bool {
+  f.io_param_count == 1 && f.fail_param_count == 1 && List.is_empty(f.fails)
+    && List.is_empty(f.effects) && List.is_empty(f.externals) && !f.is_intrinsic
+}
+
+pub fn strict_find_index(g: Globals, name: String) -> Bool {
+  direct_find_index(g, name) && (Table.get(g.functions, name) match {
+    Some(f) -> (f.type_params, f.params) match {
+      ([a], [_, (_, callback)]) -> f.name == name && f.module == "Std.Array"
+        && List.is_empty(a.bounds) && callback == Fun([Con("'#{a.name}", [])], Scope.BOOL, -1, -1)
+        && standard_find_effects(f)
+      _ -> False
+    }
+    None -> False
+  })
+}
+
+fn standard_plain_effects(f: Scope.FnInfo) -> Bool {
+  f.module == "Std.Array" && f.io_param_count == 0 && f.fail_param_count == 0
+    && List.is_empty(f.fails) && List.is_empty(f.effects) && List.is_empty(f.externals)
+    && !f.is_intrinsic
+}
+
+fn direct_append(g: Globals, name: String) -> Bool {
+  name == "Std.Array.append" && (Table.get(g.functions, name) match {
+    Some(f) -> (f.type_params, f.params) match {
+      ([a], [(_, left), (_, right)]) -> {
+        elements = Con("Std.Array.Array", [Con("'#{a.name}", [])])
+        List.is_empty(a.bounds) && standard_plain_effects(f)
+          && left == elements && right == elements && f.returns == elements
+      }
+      _ -> False
+    }
+    None -> False
+  })
+}
+
+fn direct_concat(g: Globals, name: String) -> Bool {
+  name == "Std.Array.concat" && (Table.get(g.functions, name) match {
+    Some(f) -> (f.type_params, f.params) match {
+      ([a], [(_, parts)]) -> {
+        elements = Con("Std.Array.Array", [Con("'#{a.name}", [])])
+        List.is_empty(a.bounds) && standard_plain_effects(f)
+          && parts == Con("List.List", [elements]) && f.returns == elements
+      }
+      _ -> False
+    }
+    None -> False
+  })
+}
+
+fn keeps_its_types(g: Globals, name: String) -> Bool {
+  List.any(
+    [direct_repeat, direct_slice, direct_append, direct_concat, direct_map, direct_fold, direct_find_index],
+    |keeps| keeps(g, name),
+  )
+}
+
 fn rewrite(
   types: Table[Int, Ty],
   subst: Table[String, Ty],
@@ -458,80 +706,10 @@ fn rewrite(
 ) -> (Core, MonoState) {
   e match {
     CallFn(name:, type_args:, args:, can_fail:) -> {
-      (nargs, st1) = rewrite_list(types, subst, st, args)
-      if Table.contains(st1.sens_fns, name) {
-        cargs = List.map(type_args, |t| finalize_ty(types, subst, t))
-        (mangled, st2) = enqueue_spec(st1, False, name, cargs)
-        (CallFn(mangled, [], nargs, can_fail), st2)
-      } else {
-        (CallFn(name, [], nargs, can_fail), st1)
-      }
+      rewrite_direct_call(types, subst, st, name, type_args, args, can_fail)
     }
     CallTrait(trait_name:, method_name:, self_ty:, type_args:, args:, can_fail:) -> {
-      (nargs, st1) = rewrite_list(types, subst, st, args)
-      cself = finalize_ty(types, subst, self_ty)
-      cmargs = List.map(type_args, |t| finalize_ty(types, subst, t))
-      if trait_name == "Eq.Eq" && method_name == "eq" {
-        st2 = enqueue_custom_impls_for_ty(st1, "Eq.Eq", Table.empty(), cself)
-        nargs match {
-          [l, r] -> (Compare("==", cself, l, r), st2)
-          _      -> (e, MonoState(err: Some("internal error: bad Eq.eq arity"), ..st2))
-        }
-      } else if trait_name == "Ord.Ord" && method_name == "compare" {
-        st2 = enqueue_custom_impls_for_ty(st1, "Ord.Ord", Table.empty(), cself)
-        nargs match {
-          [l, r] -> (Compare("ord", cself, l, r), st2)
-          _      -> (e, MonoState(err: Some("internal error: bad Ord.compare arity"), ..st2))
-        }
-      } else if trait_name == "Show.Show" && method_name == "show" {
-        st2 = enqueue_custom_impls_for_ty(st1, "Show.Show", Table.empty(), cself)
-        nargs match {
-          [a] -> (ShowOf(0, cself, a), st2)
-          _   -> (e, MonoState(err: Some("internal error: bad Show.show arity"), ..st2))
-        }
-      } else {
-        cself match {
-          Con(tname, stargs) -> {
-            Table.get(st1.globals.impls, impl_key(tname, trait_name)) match {
-              Some(imp) -> Table.get(imp.methods, method_name) match {
-                Some(fname) -> {
-                  all_targs = List.append(stargs, cmargs)
-                  actual_cf = Table.get(st1.orig_fns, fname) |> Option.map(|f| f.can_fail) |> Option.or(can_fail)
-                  if Table.contains(st1.sens_fns, fname) {
-                    (mangled, st2) = enqueue_spec(st1, False, fname, all_targs)
-                    (CallFn(mangled, [], nargs, actual_cf), st2)
-                  } else {
-                    (CallFn(fname, [], nargs, actual_cf), st1)
-                  }
-                }
-                None -> (
-                  e,
-                  MonoState(
-                    err: Some("internal error: missing impl method `#{method_name}`"),
-                    ..st1
-                  ),
-                )
-              }
-              None -> (
-                e,
-                MonoState(
-                  err: Some(
-                    "internal error: no impl of `#{trait_name}` for `#{tname}` during monomorphization",
-                  ),
-                  ..st1
-                ),
-              )
-            }
-          }
-          _ -> (
-            e,
-            MonoState(
-              err: Some("internal error: non-concrete Self in CallTrait during monomorphization"),
-              ..st1
-            ),
-          )
-        }
-      }
+      rewrite_trait_call(types, subst, st, e, trait_name, method_name, self_ty, type_args, args, can_fail)
     }
     FnValue(name:, type_args:) -> {
       if Table.contains(st.sens_fns, name) {
@@ -539,6 +717,7 @@ fn rewrite(
         (mangled, st1) = enqueue_spec(st, False, name, cargs)
         (FnValue(mangled, []), st1)
       } else {
+        (name, st) = for_types(types, subst, st, False, name, type_args)
         (FnValue(name, []), st)
       }
     }
@@ -548,6 +727,7 @@ fn rewrite(
         (mangled, st1) = enqueue_spec(st, True, name, cargs)
         (Global(mangled, []), st1)
       } else {
+        (name, st) = for_types(types, subst, st, True, name, type_args)
         (Global(name, []), st)
       }
     }
@@ -575,22 +755,7 @@ fn rewrite(
       (Apply(nf, nargs, cf), st2)
     }
     Make(sh, [h, t]) -> {
-      loop cons_go(cur_sh: sh, cur_h: h, cur_t: t, frames: [], s: st) {
-        (nh, s1) = rewrite(types, subst, s, cur_h)
-        cur_t match {
-          Make(next_sh, [next_h, next_t]) -> cons_go(next_sh, next_h, next_t, [(cur_sh, nh), ..frames], s1)
-          _ -> {
-            (nt, s2) = rewrite(types, subst, s1, cur_t)
-            res = loop rebuild(fs: [(cur_sh, nh), ..frames], tail: nt) {
-              fs match {
-                []             -> tail
-                [(fsh, fh), ..more] -> rebuild(more, Make(fsh, [fh, tail]))
-              }
-            }
-            (res, s2)
-          }
-        }
-      }
+      rewrite_cons_chain(types, subst, st, sh, h, t)
     }
     Make(sh, args) -> {
       (nargs, st1) = rewrite_list(types, subst, st, args)
@@ -601,40 +766,10 @@ fn rewrite(
       (Part(nr, i), st1)
     }
     Let(id, a, b) -> {
-      loop let_go(cur_id: id, cur_a: a, cur_b: b, frames: [], s: st) {
-        (na, s1) = rewrite(types, subst, s, cur_a)
-        cur_b match {
-          Let(nid, next_a, next_b) -> let_go(nid, next_a, next_b, [(cur_id, na), ..frames], s1)
-          _ -> {
-            (nb, s2) = rewrite(types, subst, s1, cur_b)
-            res = loop rebuild(fs: [(cur_id, na), ..frames], body: nb) {
-              fs match {
-                []              -> body
-                [(fid, fa), ..more] -> rebuild(more, Let(fid, fa, body))
-              }
-            }
-            (res, s2)
-          }
-        }
-      }
+      rewrite_let_chain(types, subst, st, id, a, b)
     }
     Seq(a, b) -> {
-      loop seq_go(cur_a: a, cur_b: b, frames: [], s: st) {
-        (na, s1) = rewrite(types, subst, s, cur_a)
-        cur_b match {
-          Seq(next_a, next_b) -> seq_go(next_a, next_b, [na, ..frames], s1)
-          _ -> {
-            (nb, s2) = rewrite(types, subst, s1, cur_b)
-            res = loop rebuild(fs: [na, ..frames], body: nb) {
-              fs match {
-                []          -> body
-                [fa, ..more] -> rebuild(more, Seq(fa, body))
-              }
-            }
-            (res, s2)
-          }
-        }
-      }
+      rewrite_seq_chain(types, subst, st, a, b)
     }
     Branch(c, y, n) -> {
       (nc, st1) = rewrite(types, subst, st, c)
@@ -682,4 +817,318 @@ fn rewrite(
     }
     _ -> (e, st)
   }
+}
+
+fn rewrite_direct_call(
+  types: Table[Int, Ty],
+  subst: Table[String, Ty],
+  st: MonoState,
+  name: String, type_args: List[Ty], args: List[Core], can_fail: Bool,
+) -> (Core, MonoState) {
+  (nargs, st1) = rewrite_list(types, subst, st, args)
+  if Table.contains(st1.sens_fns, name) {
+    cargs = List.map(type_args, |t| finalize_ty(types, subst, t))
+    (mangled, st2) = enqueue_spec(st1, False, name, cargs)
+    (CallFn(mangled, [], nargs, can_fail), st2)
+  } else {
+    (name, st2) = for_types(types, subst, st1, False, name, type_args)
+    # A zero word can also be an enum tag, and not every element can be copied as a word.
+    # Keep the resolved element type until these calls have passed the decision about a
+    # fill or a copy, which depends on the representation. An unknown one has to stay unknown.
+    kept = if keeps_its_types(st1.globals, name) {
+      List.map(type_args, |t| keep_ty(types, subst, t))
+    } else {
+      []
+    }
+    (CallFn(name, kept, nargs, can_fail), st2)
+  }
+}
+
+fn resolve_trait_method(
+  types: Table[Int, Ty],
+  subst: Table[String, Ty],
+  st1: MonoState, e: Core, trait_name: String, method_name: String,
+  cself: Ty, cmargs: List[Ty], nargs: List[Core], can_fail: Bool,
+) -> (Core, MonoState) {
+  cself match {
+    Con(tname, stargs) -> {
+      Table.get(st1.globals.impls, impl_key(tname, trait_name)) match {
+        Some(imp) -> Table.get(imp.methods, method_name) match {
+          Some(fname) -> {
+            all_targs = List.append(stargs, cmargs)
+            actual_cf = Table.get(st1.orig_fns, fname) |> Option.map(|f| f.can_fail) |> Option.or(can_fail)
+            if Table.contains(st1.sens_fns, fname) {
+              (mangled, st2) = enqueue_spec(st1, False, fname, all_targs)
+              (CallFn(mangled, [], nargs, actual_cf), st2)
+            } else {
+              (fname, st2) = for_types(types, subst, st1, False, fname, all_targs)
+              (CallFn(fname, [], nargs, actual_cf), st2)
+            }
+          }
+          None -> (
+            e,
+            MonoState(
+              err: Some("internal error: missing impl method `#{method_name}`"),
+              ..st1
+            ),
+          )
+        }
+        None -> (
+          e,
+          MonoState(
+            err: Some(
+              "internal error: no impl of `#{trait_name}` for `#{tname}` during monomorphization",
+            ),
+            ..st1
+          ),
+        )
+      }
+    }
+    _ -> (
+      e,
+      MonoState(
+        err: Some("internal error: non-concrete Self in CallTrait during monomorphization"),
+        ..st1
+      ),
+    )
+  }
+}
+
+fn rewrite_trait_call(
+  types: Table[Int, Ty],
+  subst: Table[String, Ty],
+  st: MonoState,
+  e: Core, trait_name: String, method_name: String, self_ty: Ty, type_args: List[Ty], args: List[Core], can_fail: Bool,
+) -> (Core, MonoState) {
+  (nargs, st1) = rewrite_list(types, subst, st, args)
+  cself = finalize_ty(types, subst, self_ty)
+  cmargs = List.map(type_args, |t| finalize_ty(types, subst, t))
+  if trait_name == "Eq.Eq" && method_name == "eq" {
+    st2 = enqueue_custom_impls_for_ty(st1, "Eq.Eq", Table.empty(), cself)
+    nargs match {
+      [l, r] -> (Compare("==", cself, l, r), st2)
+      _      -> (e, MonoState(err: Some("internal error: bad Eq.eq arity"), ..st2))
+    }
+  } else if trait_name == "Ord.Ord" && method_name == "compare" {
+    st2 = enqueue_custom_impls_for_ty(st1, "Ord.Ord", Table.empty(), cself)
+    nargs match {
+      [l, r] -> (Compare("ord", cself, l, r), st2)
+      _      -> (e, MonoState(err: Some("internal error: bad Ord.compare arity"), ..st2))
+    }
+  } else if trait_name == "Show.Show" && method_name == "show" {
+    st2 = enqueue_custom_impls_for_ty(st1, "Show.Show", Table.empty(), cself)
+    nargs match {
+      [a] -> (ShowOf(0, cself, a), st2)
+      _   -> (e, MonoState(err: Some("internal error: bad Show.show arity"), ..st2))
+    }
+  } else {
+    resolve_trait_method(types, subst, st1, e, trait_name, method_name, cself, cmargs, nargs, can_fail)
+  }
+}
+
+fn rewrite_cons_chain(
+  types: Table[Int, Ty],
+  subst: Table[String, Ty],
+  st: MonoState,
+  sh: Core.Shape, h: Core, t: Core,
+) -> (Core, MonoState) {
+  loop cons_go(cur_sh: sh, cur_h: h, cur_t: t, frames: [], s: st) {
+    (nh, s1) = rewrite(types, subst, s, cur_h)
+    cur_t match {
+      Make(next_sh, [next_h, next_t]) -> cons_go(next_sh, next_h, next_t, [(cur_sh, nh), ..frames], s1)
+      _ -> {
+        (nt, s2) = rewrite(types, subst, s1, cur_t)
+        res = loop rebuild(fs: [(cur_sh, nh), ..frames], tail: nt) {
+          fs match {
+            []             -> tail
+            [(fsh, fh), ..more] -> rebuild(more, Make(fsh, [fh, tail]))
+          }
+        }
+        (res, s2)
+      }
+    }
+  }
+}
+
+fn rewrite_let_chain(
+  types: Table[Int, Ty],
+  subst: Table[String, Ty],
+  st: MonoState,
+  id: Int, a: Core, b: Core,
+) -> (Core, MonoState) {
+  loop let_go(cur_id: id, cur_a: a, cur_b: b, frames: [], s: st) {
+    (na, s1) = rewrite(types, subst, s, cur_a)
+    cur_b match {
+      Let(nid, next_a, next_b) -> let_go(nid, next_a, next_b, [(cur_id, na), ..frames], s1)
+      _ -> {
+        (nb, s2) = rewrite(types, subst, s1, cur_b)
+        res = loop rebuild(fs: [(cur_id, na), ..frames], body: nb) {
+          fs match {
+            []              -> body
+            [(fid, fa), ..more] -> rebuild(more, Let(fid, fa, body))
+          }
+        }
+        (res, s2)
+      }
+    }
+  }
+}
+
+fn rewrite_seq_chain(
+  types: Table[Int, Ty],
+  subst: Table[String, Ty],
+  st: MonoState,
+  a: Core, b: Core,
+) -> (Core, MonoState) {
+  loop seq_go(cur_a: a, cur_b: b, frames: [], s: st) {
+    (na, s1) = rewrite(types, subst, s, cur_a)
+    cur_b match {
+      Seq(next_a, next_b) -> seq_go(next_a, next_b, [na, ..frames], s1)
+      _ -> {
+        (nb, s2) = rewrite(types, subst, s1, cur_b)
+        res = loop rebuild(fs: [na, ..frames], body: nb) {
+          fs match {
+            []          -> body
+            [fa, ..more] -> rebuild(more, Seq(fa, body))
+          }
+        }
+        (res, s2)
+      }
+    }
+  }
+}
+
+@test
+fn only_a_slice_with_the_types_of_the_library_keeps_its_element() {
+  name = "Std.Array.slice"
+  a = Scope.ResolvedTypeParam("A", [])
+  int = Con("Int.Int", [])
+  array = |ty| Con("Std.Array.Array", [ty])
+  whole = array(Con("'A", []))
+  keeps = |name, type_params, params, returns| {
+    params = List.map(params, |ty| ("x", ty))
+    f = Scope.FnInfo(
+      name, "Std.Array", type_params, params, returns, 0, [], [], 0, [], [], [], [], [], True, False, [], False, [], True, True,
+      [], [],
+    )
+    g = Scope.no_globals()
+    direct_slice(Globals(functions: Table.insert(g.functions, name, f), ..g), name)
+  }
+  assert keeps(name, [a], [whole, int, int], whole)
+  assert !keeps("Main.slice", [a], [whole, int, int], whole)
+  assert !keeps(name, [], [whole, int, int], whole) && !keeps(name, [a, a], [whole, int, int], whole)
+  assert !keeps(name, [a], [whole, int], whole) && !keeps(name, [a], [whole, int, int, int], whole)
+  assert !keeps(name, [a], [array(int), int, int], array(int))
+  assert !keeps(name, [a], [whole, int, int], Con("Option.Option", [whole]))
+  assert !keeps(name, [a], [whole, Con("UInt.UInt", []), int], whole)
+  assert !direct_slice(Scope.no_globals(), name)
+}
+
+@test
+fn only_append_and_concat_with_library_types_keep_elements() {
+  a = Scope.ResolvedTypeParam("A", [])
+  array = |ty| Con("Std.Array.Array", [ty])
+  whole = array(Con("'A", []))
+  int = Con("Int.Int", [])
+  with_info = |name, module, is_intrinsic, type_params, params, returns, check| {
+    f = Scope.FnInfo(
+      name, module, type_params, List.map(params, |ty| ("x", ty)), returns, 0, [], [], 0, [], [], [], [], [], True,
+      False, [], is_intrinsic, [], True, True, [], [],
+    )
+    g = Scope.no_globals()
+    check(Globals(functions: Table.insert(g.functions, name, f), ..g), name)
+  }
+  with_sig = |name, type_params, params, returns, check| {
+    with_info(name, "Std.Array", False, type_params, params, returns, check)
+  }
+  bounded = Scope.ResolvedTypeParam("A", ["Ord"])
+  assert with_sig("Std.Array.append", [a], [whole, whole], whole, direct_append)
+  assert !with_sig("Std.Array.append", [bounded], [whole, whole], whole, direct_append)
+  assert !with_info("Std.Array.append", "Other", False, [a], [whole, whole], whole, direct_append)
+  assert !with_info("Std.Array.append", "Std.Array", True, [a], [whole, whole], whole, direct_append)
+  assert !with_sig("Std.Array.append", [a], [array(int), whole], whole, direct_append)
+  assert !with_sig("Std.Array.append", [], [array(int), array(int)], array(int), direct_append)
+  assert with_sig("Std.Array.concat", [a], [Con("List.List", [whole])], whole, direct_concat)
+  assert !with_sig("Std.Array.concat", [bounded], [Con("List.List", [whole])], whole, direct_concat)
+  assert !with_info("Std.Array.concat", "Other", False, [a], [Con("List.List", [whole])], whole, direct_concat)
+  assert !with_info("Std.Array.concat", "Std.Array", True, [a], [Con("List.List", [whole])], whole, direct_concat)
+  assert !with_sig("Std.Array.concat", [a], [Con("List.List", [array(int)])], whole, direct_concat)
+}
+
+@test
+fn an_element_type_that_is_not_known_stays_open() {
+  a = Scope.ResolvedTypeParam("A", [])
+  int = Con("Int.Int", [])
+  element = Con("'A", [])
+  array = Con("Std.Array.Array", [element])
+  info = |name, params| Scope.FnInfo(
+    name, "Std.Array", [a], List.map(params, |ty| ("x", ty)), array, 0, [], [], 0, [], [], [], [], [], True, False, [], False,
+    [], True, True, [], [],
+  )
+  functions = Table.empty()
+    |> Table.insert("Std.Array.slice", info("Std.Array.slice", [array, int, int]))
+    |> Table.insert("Std.Array.repeat", info("Std.Array.repeat", [element, int]))
+  st = MonoState(
+    Globals(functions:, ..Scope.no_globals()), Table.empty(), Table.empty(), Table.empty(), Table.empty(), Table.empty(),
+    Table.empty(), [], Table.empty(), Table.empty(), None, Table.empty(),
+  )
+  types = Table.set(Table.set(Table.empty(), 1, int), 2, Open(7))
+  subst = Table.insert(Table.empty(), "'B", UNIT)
+  List.each(["Std.Array.slice", "Std.Array.repeat"], |name| {
+    kept = |ty| {
+      (e, _) = rewrite(types, subst, st, CallFn(name, [ty], [], False))
+      e match {
+        CallFn(_, [ty], [], False) -> ty
+        _ -> panic("another call")
+      }
+    }
+    assert kept(Open(7)) == Open(7) && kept(Open(2)) == Open(7)
+    assert kept(Con("Option.Option", [Open(2)])) == Con("Option.Option", [Open(7)])
+    # What is known is resolved as before, also an explicit `()`.
+    assert kept(UNIT) == Con("()", []) && kept(Con("'B", [])) == Con("()", []) && kept(Open(1)) == int
+  })
+  # All other uses still take `()` for it.
+  assert finalize_ty(types, subst, Open(7)) == UNIT
+}
+
+@test
+fn only_loops_with_the_types_of_the_library_keep_them() {
+  (a, b) = (Scope.ResolvedTypeParam("A", []), Scope.ResolvedTypeParam("B", []))
+  (old, new) = (Con("'A", []), Con("'B", []))
+  (int, bool) = (Con("Int.Int", []), Con("Bool.Bool", []))
+  array = |ty| Con("Std.Array.Array", [ty])
+  call = |ps, r| Fun(ps, r, 0, 0)
+  globals = |name, type_params, params, returns| {
+    f = Scope.FnInfo(
+      name, "Std.Array", type_params, List.map(params, |ty| ("x", ty)), returns, 0, [], [], 0, [], [], [], [], [], True,
+      False, [], False, [], True, True, [], [],
+    )
+    g = Scope.no_globals()
+    Globals(functions: Table.insert(g.functions, name, f), ..g)
+  }
+  map = |ps, r| direct_map(globals("Std.Array.map", [a, b], ps, r), "Std.Array.map")
+  assert map([array(old), call([old], new)], array(new))
+  assert !map([array(old), call([old], new)], array(old))
+  assert !map([array(Con("Option.Option", [old])), call([old], new)], array(new))
+  assert !map([array(old), call([new], new)], array(new))
+  fold = |ps, r| direct_fold(globals("Std.Array.fold", [a, b], ps, r), "Std.Array.fold")
+  assert fold([array(old), new, call([new, old], new)], new)
+  assert !fold([array(old), new, call([old, new], new)], new)
+  assert !fold([array(new), old, call([old, new], old)], old)
+  assert !fold([array(old), int, call([new, old], new)], new)
+  find = |ps, r| direct_find_index(globals("Std.Array.find_index", [a], ps, r), "Std.Array.find_index")
+  assert find([array(old), call([old], bool)], Con("Option.Option", [int]))
+  assert !find([array(old), call([old], int)], Con("Option.Option", [int]))
+  assert !find([array(old), call([old], bool)], Con("Option.Option", [old]))
+  assert !keeps_its_types(globals("Main.map", [a, b], [array(old), call([old], new)], array(new)), "Main.map")
+  assert !keeps_its_types(Scope.no_globals(), "Std.Array.map")
+  # The types survive the rewriting of a call, and an unknown one stays unknown.
+  g = globals("Std.Array.fold", [a, b], [array(old), new, call([new, old], new)], new)
+  st = MonoState(
+    g, Table.empty(), Table.empty(), Table.empty(), Table.empty(), Table.empty(), Table.empty(), [], Table.empty(),
+    Table.empty(), None, Table.empty(),
+  )
+  types = Table.set(Table.empty(), 1, int)
+  (e, _) = rewrite(types, Table.empty(), st, CallFn("Std.Array.fold", [Open(1), Open(7)], [], True))
+  assert e == CallFn("Std.Array.fold", [int, Open(7)], [], True)
 }

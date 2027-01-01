@@ -1,0 +1,1729 @@
+# Stage 2.1 representation and layout analysis (Emela IR DRAFT 05.6 §1.1 / Stage 2.1).
+#
+# One-stage Repr determination: recursive type SCCs are cut to BoxedHeap first, then the remaining
+# acyclic types are laid out deterministically from logical types and target ABI only (never
+# OptPolicy).  The three representation predicates are kept strictly separate:
+#   TRIVIAL_BITWISE_COPY(ReprId)
+#   BITWISE_EQ_SAFE(TypeId, EqImplId, ReprId, TargetABI)
+#   ZERO_BIT_VALID(ReprId)
+
+import Core.{Con, Core, FloatVal, Fun, Make, Num, Num64, NumU32, Open, Shape, Ty}
+import Mono.{type_key}
+import Scope.{CtorInfo, Globals, ImplInfo, TypeInfo, impl_key}
+import Syntax.{EnumKind, ErrorKind, Kind, RecordKind}
+import Table.{Table}
+import Target.{Js, MacOsArm64, Target, Wasm}
+
+pub enum ReprKind {
+  ReprScalar
+  ReprUnboxedValue
+  ReprNewtypeErased(Int)
+  ReprMixedUnboxed
+  ReprInlineSSO
+  ReprBoxedHeap
+  ReprFlatArray(Int)
+  ReprOpaqueBoxed
+  ReprUniformClosure
+}
+  derive Eq
+
+pub type FieldLayout(
+  logical_index: Int,
+  phys_index: Int,
+  name: String,
+  offset: Int,
+  size: Int,
+  align: Int,
+  has_rc: Bool,
+)
+  derive Eq
+
+pub type NicheInfo(unused_tags: Int, uses_null_niche: Bool)
+  derive Eq
+
+pub type TypeLayout(
+  repr_id: Int,
+  type_name: String,
+  kind: ReprKind,
+  size: Int,
+  align: Int,
+  has_rc: Bool,
+  has_padding: Bool,
+  has_inactive_payload: Bool,
+  is_recursive_scc: Bool,
+  is_external: Bool,
+  fields: List[FieldLayout],
+  niche: NicheInfo,
+)
+  derive Eq
+
+pub type LayoutWitness(
+  repr_id: Int,
+  stride: Int,
+  align: Int,
+  needs_rc: Bool,
+  can_direct_witness: Bool,
+)
+  derive Eq
+
+pub type ModuleReprTable(
+  target: Target,
+  by_key: Table[String, Int],
+  layouts: Table[Int, TypeLayout],
+  zero_fields: Table[Int, (Shape, List[Ty])],
+  next_id: Int,
+)
+
+# ---- Internal layout-building records ----
+
+type LField(
+  logical_index: Int,
+  name: String,
+  size: Int,
+  align: Int,
+  has_rc: Bool,
+  child_padding: Bool,
+  child_inactive: Bool,
+)
+
+type PayloadInfo(
+  size: Int,
+  align: Int,
+  has_rc: Bool,
+  has_padding: Bool,
+  has_inactive_payload: Bool,
+  fields: List[FieldLayout],
+  single_kind: Option[ReprKind],
+  single_external: Bool,
+)
+
+type CtorBuilt(field_count: Int, payload: PayloadInfo)
+
+# ---- Small numeric / record helpers ----
+
+# Negative sizes propagate an unrepresentable layout to every enclosing value.
+fn size_sum(a: Int, b: Int) -> Int {
+  if a < 0 || b < 0 || a > 2147483647 - b { -1 } else { a + b }
+}
+
+fn align_up(n: Int, a: Int) -> Int {
+  if n < 0 || a <= 0 {
+    -1
+  } else if a == 1 {
+    n
+  } else {
+    r = n % a
+    if r == 0 { n } else { size_sum(n, a - r) }
+  }
+}
+
+pub fn empty_repr_table(target: Target) -> ModuleReprTable {
+  ModuleReprTable(
+    target: target,
+    by_key: Table.empty(),
+    layouts: Table.empty(),
+    zero_fields: Table.empty(),
+    next_id: 0,
+  )
+}
+
+pub fn ptr_size(target: Target) -> Int {
+  target match {
+    Wasm -> 4
+    _    -> 8
+  }
+}
+
+fn scalar_builtin(name: String, size: Int, align: Int, niche: NicheInfo) -> TypeLayout {
+  TypeLayout(
+    repr_id: 0,
+    type_name: name,
+    kind: ReprScalar,
+    size: size,
+    align: align,
+    has_rc: False,
+    has_padding: False,
+    has_inactive_payload: False,
+    is_recursive_scc: False,
+    is_external: False,
+    fields: [],
+    niche: niche,
+  )
+}
+
+## The current selfhost stores an Int in a zero-extended word in an array.
+## JS uses element indices only, so the range there is in logical Int bytes.
+## Do not change the scalar layout of Int or assume the same encoding for Float.
+pub fn int_array_slot(target: Target) -> (TypeLayout, ModuleReprTable) {
+  width = if target == Js { 4 } else { 8 }
+  slot = scalar_builtin("Int.Int", width, width, NicheInfo(0, False))
+  register_layout(empty_repr_table(target), "Array[Int].slot", slot)
+}
+
+## The slot of an element in an array of the current selfhost, if the elements can be copied as they
+## are: native and Wasm have a word of eight bytes for every one of these types, also for `()`. JS
+## copies elements, so the width there is the logical one, and never 0. The other 64-bit integers
+## can be boxed, and everything else can hold an object. None for them, and for a type that is not
+## known.
+pub fn array_slot(target: Target, ty: Ty) -> Option[(TypeLayout, ModuleReprTable)] {
+  key = ty match {
+    Con("()", [])          -> Some("Unit")
+    Con("Int.Int", [])     -> Some("Int.Int")
+    Con("UInt.UInt", [])   -> Some("UInt.UInt")
+    Con("UInt8.UInt8", []) -> Some("UInt8.UInt8")
+    Con("Bool.Bool", [])   -> Some("Bool.Bool")
+    Con("Float.Float", []) -> Some("Float.Float")
+    _                      -> None
+  }
+  key |> Option.and_then(|key| builtin_layout(key, target)) |> Option.map(|l| {
+    if l.type_name == "Int.Int" {
+      int_array_slot(target)
+    } else {
+      width = if target == Js { Int.max(l.size, 1) } else { 8 }
+      slot = scalar_builtin(l.type_name, width, width, l.niche)
+      register_layout(empty_repr_table(target), "Array[#{l.type_name}].slot", slot)
+    }
+  })
+}
+
+fn inline_sso_builtin(name: String, size: Int, align: Int) -> TypeLayout {
+  TypeLayout(
+    repr_id: 0,
+    type_name: name,
+    kind: ReprInlineSSO,
+    size: size,
+    align: align,
+    has_rc: True,
+    has_padding: False,
+    has_inactive_payload: False,
+    is_recursive_scc: False,
+    is_external: False,
+    fields: [],
+    niche: NicheInfo(0, False),
+  )
+}
+
+fn builtin_layout(name: String, target: Target) -> Option[TypeLayout] {
+  ptr = ptr_size(target)
+  sso = if ptr == 4 { 16 } else { 24 }
+  name match {
+    "Int.Int" -> Some(scalar_builtin(name, 4, 4, NicheInfo(0, False)))
+    "UInt.UInt" -> Some(scalar_builtin(name, 4, 4, NicheInfo(0, False)))
+    "Int64.Int64" -> Some(scalar_builtin(name, 8, 8, NicheInfo(0, False)))
+    "UInt64.UInt64" -> Some(scalar_builtin(name, 8, 8, NicheInfo(0, False)))
+    "Float.Float" -> Some(scalar_builtin(name, 8, 8, NicheInfo(0, False)))
+    "UInt8.UInt8" -> Some(scalar_builtin(name, 1, 1, NicheInfo(0, False)))
+    "Bool.Bool" -> Some(scalar_builtin(name, 1, 1, NicheInfo(254, False)))
+    "Unit" -> Some(scalar_builtin(name, 0, 1, NicheInfo(0, False)))
+    "String.String" -> Some(inline_sso_builtin(name, sso, ptr))
+    "Std.Bytes.Bytes" -> Some(inline_sso_builtin(name, sso, ptr))
+    _ -> None
+  }
+}
+
+fn register_builtins(rt: ModuleReprTable, target: Target) -> ModuleReprTable {
+  names = [
+    "Int.Int",
+    "UInt.UInt",
+    "Int64.Int64",
+    "UInt64.UInt64",
+    "Float.Float",
+    "UInt8.UInt8",
+    "Bool.Bool",
+    "Unit",
+    "String.String",
+    "Std.Bytes.Bytes",
+  ]
+  List.fold(names, from: rt, f: |rt_acc, name| {
+    builtin_layout(name, target) match {
+      Some(l) -> {
+        (_, rt_next) = register_layout(rt_acc, name, l)
+        rt_next
+      }
+      None -> rt_acc
+    }
+  })
+}
+
+fn register_layout(
+  rt: ModuleReprTable,
+  key: String,
+  layout: TypeLayout,
+) -> (TypeLayout, ModuleReprTable) {
+  id = rt.next_id
+  laid = TypeLayout(repr_id: id, ..layout)
+  rt1 = ModuleReprTable(
+    target: rt.target,
+    by_key: Table.insert(rt.by_key, key, id),
+    layouts: Table.set(rt.layouts, id, laid),
+    zero_fields: rt.zero_fields,
+    next_id: id + 1,
+  )
+  (laid, rt1)
+}
+
+fn store_layout(
+  rt: ModuleReprTable,
+  key: String,
+  layout: TypeLayout,
+) -> (TypeLayout, ModuleReprTable) {
+  Table.get(rt.by_key, key) match {
+    Some(id) -> Table.at(rt.layouts, id) match {
+      Some(existing) -> (existing, rt)
+      None           -> register_layout(rt, key, layout)
+    }
+    None -> register_layout(rt, key, layout)
+  }
+}
+
+fn boxed_layout(
+  kind: ReprKind,
+  key: String,
+  ptr: Int,
+  recursive: Bool,
+  external: Bool,
+) -> TypeLayout {
+  TypeLayout(
+    repr_id: 0,
+    type_name: key,
+    kind: kind,
+    size: ptr,
+    align: ptr,
+    has_rc: True,
+    has_padding: False,
+    has_inactive_payload: False,
+    is_recursive_scc: recursive,
+    is_external: external,
+    fields: [],
+    niche: NicheInfo(0, False),
+  )
+}
+
+fn subst_ty(subst: Table[String, Ty], ty: Ty) -> Ty {
+  ty match {
+    Con(name, args) -> {
+      if List.is_empty(args) {
+        Table.get(subst, name) match {
+          Some(t) -> t
+          None    -> ty
+        }
+      } else {
+        Con(name, List.map(args, |a| subst_ty(subst, a)))
+      }
+    }
+    Fun(ps, r, io, fl) -> {
+      Fun(List.map(ps, |p| subst_ty(subst, p)), subst_ty(subst, r), io, fl)
+    }
+    Open(_) -> ty
+  }
+}
+
+fn param_subst(params: List[String], args: List[Ty]) -> Table[String, Ty] {
+  List.fold(List.zip(params, args), from: Table.empty(), f: |m, pair| {
+    (p, a) = pair
+    Table.insert(m, "'#{p}", a)
+  })
+}
+
+# ---- Type dependency graph and recursive SCC detection ----
+
+fn collect_ty_names(ty: Ty, acc: List[String]) -> List[String] {
+  ty match {
+    Con(name, args) -> {
+      head = if name == "()" { acc } else { [name, ..acc] }
+      List.fold(args, from: head, f: |a, t| collect_ty_names(t, a))
+    }
+    Fun(ps, r, _, _) -> {
+      a1 = List.fold(ps, from: acc, f: |a, t| collect_ty_names(t, a))
+      collect_ty_names(r, a1)
+    }
+    Open(_) -> acc
+  }
+}
+
+fn build_edges(g: Globals, names: List[String]) -> Table[String, List[String]] {
+  List.fold(names, from: Table.empty(), f: |edges, name| {
+    deps = Table.get(g.types, name) match {
+      Some(info) -> {
+        raw = List.fold(info.constructors, from: [], f: |acc, c| {
+          List.fold(c.fields, from: acc, f: |a, pair| {
+            (_, fty) = pair
+            collect_ty_names(fty, a)
+          })
+        })
+        unique = List.fold(raw, from: [], f: |acc, n| {
+          if Table.contains(g.types, n) && !List.any(acc, |x| x == n) {
+            [n, ..acc]
+          } else {
+            acc
+          }
+        })
+        unique
+      }
+      None -> []
+    }
+    Table.insert(edges, name, deps)
+  })
+}
+
+fn reaches(
+  edges: Table[String, List[String]],
+  cur: String,
+  target: String,
+  visited: Table[String, Bool],
+) -> Bool {
+  loop go(work: [cur], seen: visited) {
+    work match {
+      [] -> False
+      [n, ..rest] -> {
+        if n == target {
+          True
+        } else if Table.contains(seen, n) {
+          go(rest, seen)
+        } else {
+          next = Table.get(edges, n) |> Option.or([])
+          go(List.append(next, rest), Table.insert(seen, n, True))
+        }
+      }
+    }
+  }
+}
+
+fn in_cycle(edges: Table[String, List[String]], name: String) -> Bool {
+  nbrs = Table.get(edges, name) match {
+    Some(ns) -> ns
+    None     -> []
+  }
+  List.any(nbrs, |n| reaches(edges, n, name, Table.empty()))
+}
+
+fn recursive_names(
+  edges: Table[String, List[String]],
+  names: List[String],
+) -> Table[String, Bool] {
+  List.fold(names, from: Table.empty(), f: |acc, name| {
+    if in_cycle(edges, name) {
+      Table.insert(acc, name, True)
+    } else {
+      acc
+    }
+  })
+}
+
+# ---- Field placement / record / enum layout ----
+
+fn to_lfield(logical_index: Int, pair: (String, TypeLayout)) -> LField {
+  (fname, l) = pair
+  LField(
+    logical_index: logical_index,
+    name: fname,
+    size: l.size,
+    align: l.align,
+    has_rc: l.has_rc,
+    child_padding: l.has_padding,
+    child_inactive: l.has_inactive_payload,
+  )
+}
+
+fn make_lfields(typed: List[(String, TypeLayout)]) -> List[LField] {
+  List.map(List.enumerate(typed), |(i, pair)| to_lfield(i, pair))
+}
+
+fn field_order(a: LField, b: LField) -> Ordering {
+  if a.align != b.align {
+    if a.align > b.align { Less } else { Greater }
+  } else if a.has_rc != b.has_rc {
+    if a.has_rc { Less } else { Greater }
+  } else {
+    Ord.compare(a.logical_index, b.logical_index)
+  }
+}
+
+fn place_fields(
+  fields: List[LField],
+  cursor: Int,
+  phys: Int,
+  max_align: Int,
+  pad: Bool,
+) -> (List[FieldLayout], Int, Int, Bool) {
+  fields match {
+    [] -> ([], cursor, max_align, pad)
+    [f, ..rest] -> {
+      off = align_up(cursor, f.align)
+      gap = off > cursor
+      fl = FieldLayout(
+        logical_index: f.logical_index,
+        phys_index: phys,
+        name: f.name,
+        offset: off,
+        size: f.size,
+        align: f.align,
+        has_rc: f.has_rc,
+      )
+      (rest_placed, end_cursor, ma, rest_pad) = place_fields(
+        rest,
+        size_sum(off, f.size),
+        phys + 1,
+        Int.max(max_align, f.align),
+        pad || gap,
+      )
+      ([fl, ..rest_placed], end_cursor, ma, rest_pad)
+    }
+  }
+}
+
+fn make_record_layout(key: String, lfields: List[LField]) -> TypeLayout {
+  sorted = List.sort_by(lfields, field_order)
+  (placed, cursor, max_align, own_pad) = place_fields(sorted, 0, 0, 1, False)
+  align = Int.max(1, max_align)
+  size = align_up(cursor, align)
+  tail_pad = size > cursor
+  has_pad = own_pad || tail_pad || List.any(lfields, |f| f.child_padding)
+  has_rc = List.any(lfields, |f| f.has_rc)
+  has_inactive = List.any(lfields, |f| f.child_inactive)
+  kind = if has_rc { ReprMixedUnboxed } else { ReprUnboxedValue }
+  TypeLayout(
+    repr_id: 0,
+    type_name: key,
+    kind: kind,
+    size: size,
+    align: align,
+    has_rc: has_rc,
+    has_padding: has_pad,
+    has_inactive_payload: has_inactive,
+    is_recursive_scc: False,
+    is_external: False,
+    fields: placed,
+    niche: NicheInfo(0, False),
+  )
+}
+
+fn layout_newtype(key: String, field_name: String, inner: TypeLayout) -> TypeLayout {
+  fl = FieldLayout(
+    logical_index: 0,
+    phys_index: 0,
+    name: field_name,
+    offset: 0,
+    size: inner.size,
+    align: inner.align,
+    has_rc: inner.has_rc,
+  )
+  TypeLayout(
+    repr_id: 0,
+    type_name: key,
+    kind: ReprNewtypeErased(inner.repr_id),
+    size: inner.size,
+    align: inner.align,
+    has_rc: inner.has_rc,
+    has_padding: inner.has_padding,
+    has_inactive_payload: inner.has_inactive_payload,
+    is_recursive_scc: False,
+    is_external: False,
+    fields: [fl],
+    niche: inner.niche,
+  )
+}
+
+fn make_payload(typed: List[(String, TypeLayout)]) -> PayloadInfo {
+  lfields = make_lfields(typed)
+  l = make_record_layout("", lfields)
+  (single_kind, single_external) = typed match {
+    [pair] -> {
+      (_, tl) = pair
+      (Some(tl.kind), tl.is_external)
+    }
+    _ -> (None, False)
+  }
+  PayloadInfo(
+    size: l.size,
+    align: l.align,
+    has_rc: l.has_rc,
+    has_padding: l.has_padding,
+    has_inactive_payload: l.has_inactive_payload,
+    fields: l.fields,
+    single_kind: single_kind,
+    single_external: single_external,
+  )
+}
+
+fn is_unit_ctor(c: CtorBuilt) -> Bool {
+  c.field_count == 0
+}
+
+fn is_niche_ctor(c: CtorBuilt) -> Bool {
+  c.field_count == 1 && !c.payload.single_external && (c.payload.single_kind match {
+    Some(ReprBoxedHeap) -> True
+    _                   -> False
+  })
+}
+
+fn niche_enum_layout(key: String, payload: PayloadInfo, ptr: Int) -> TypeLayout {
+  kind = if payload.has_rc { ReprMixedUnboxed } else { ReprUnboxedValue }
+  TypeLayout(
+    repr_id: 0,
+    type_name: key,
+    kind: kind,
+    size: ptr,
+    align: ptr,
+    has_rc: payload.has_rc,
+    has_padding: False,
+    has_inactive_payload: False,
+    is_recursive_scc: False,
+    is_external: False,
+    fields: payload.fields,
+    niche: NicheInfo(0, True),
+  )
+}
+
+fn representative_fields(built: List[CtorBuilt], max_size: Int) -> List[FieldLayout] {
+  built match {
+    [] -> []
+    [c, ..rest] -> {
+      if c.payload.size == max_size && max_size > 0 {
+        c.payload.fields
+      } else {
+        representative_fields(rest, max_size)
+      }
+    }
+  }
+}
+
+fn shift_fields(fields: List[FieldLayout], delta: Int) -> List[FieldLayout] {
+  if delta == 0 {
+    fields
+  } else {
+    List.map(fields, |f| FieldLayout(offset: size_sum(f.offset, delta), ..f))
+  }
+}
+
+fn tagged_enum_layout(key: String, built: List[CtorBuilt], ptr: Int) -> TypeLayout {
+  n = List.length(built)
+  tag_size = if n <= 256 { 1 } else { 4 }
+  max_size = List.fold(built, from: 0, f: |m, c| Int.max(m, c.payload.size))
+  max_align = List.fold(built, from: 1, f: |m, c| Int.max(m, c.payload.align))
+  payload_off = align_up(tag_size, max_align)
+  align = Int.max(tag_size, max_align)
+  end = if List.any(built, |c| c.payload.size < 0) { -1 } else { size_sum(payload_off, max_size) }
+  size = align_up(end, align)
+  has_rc = List.any(built, |c| c.payload.has_rc)
+  has_pad = (
+    payload_off > tag_size || size > end || List.any(built, |c| c.payload.has_padding)
+  )
+  has_inactive = List.any(built, |c| {
+    c.payload.size < max_size || c.payload.has_inactive_payload
+  })
+  kind = if has_rc { ReprMixedUnboxed } else { ReprUnboxedValue }
+  unused = if tag_size == 1 { Int.max(256 - n, 0) } else { 0 }
+  raw_fields = representative_fields(built, max_size)
+  fields = shift_fields(raw_fields, payload_off)
+  TypeLayout(
+    repr_id: 0,
+    type_name: key,
+    kind: kind,
+    size: size,
+    align: align,
+    has_rc: has_rc,
+    has_padding: has_pad,
+    has_inactive_payload: has_inactive,
+    is_recursive_scc: False,
+    is_external: False,
+    fields: fields,
+    niche: NicheInfo(unused, False),
+  )
+}
+
+fn enum_layout(key: String, built: List[CtorBuilt], ptr: Int) -> TypeLayout {
+  built match {
+    [a, b] -> {
+      if is_unit_ctor(a) && is_niche_ctor(b) {
+        niche_enum_layout(key, b.payload, ptr)
+      } else if is_unit_ctor(b) && is_niche_ctor(a) {
+        niche_enum_layout(key, a.payload, ptr)
+      } else {
+        tagged_enum_layout(key, built, ptr)
+      }
+    }
+    _ -> tagged_enum_layout(key, built, ptr)
+  }
+}
+
+# ---- Typed field layout threading ----
+
+fn layout_fields_typed(
+  g: Globals,
+  rt: ModuleReprTable,
+  subst: Table[String, Ty],
+  visiting: Table[String, Bool],
+  fields: List[(String, Ty)],
+) -> (List[(String, TypeLayout)], ModuleReprTable) {
+  (rt1, rev) = List.fold(fields, from: (rt, []), f: |(rt_acc, acc), pair| {
+    (fname, fty) = pair
+    (l, rt_next) = layout_ty_in(g, rt_acc, subst, visiting, fty)
+    (rt_next, [(fname, l), ..acc])
+  })
+  (List.reverse(rev), rt1)
+}
+
+fn layout_enum_named(
+  g: Globals,
+  rt: ModuleReprTable,
+  subst: Table[String, Ty],
+  visiting: Table[String, Bool],
+  info: TypeInfo,
+  key: String,
+) -> (TypeLayout, ModuleReprTable) {
+  (rt1, rev) = List.fold(info.constructors, from: (rt, []), f: |(rt_acc, acc), c| {
+    (typed, rt_next) = layout_fields_typed(g, rt_acc, subst, visiting, c.fields)
+    p = make_payload(typed)
+    built = CtorBuilt(field_count: List.length(c.fields), payload: p)
+    (rt_next, [built, ..acc])
+  })
+  built_list = List.reverse(rev)
+  l = enum_layout(key, built_list, ptr_size(rt.target))
+  store_layout(rt1, key, l)
+}
+
+fn layout_record_named(
+  g: Globals,
+  rt: ModuleReprTable,
+  subst: Table[String, Ty],
+  visiting: Table[String, Bool],
+  info: TypeInfo,
+  key: String,
+) -> (TypeLayout, ModuleReprTable) {
+  info.constructors match {
+    [c] -> {
+      fields = c.fields
+      n = List.length(fields)
+      fields match {
+        [] -> {
+          l = make_record_layout(key, [])
+          store_layout(rt, key, l)
+        }
+        [pair] -> {
+          (fname, fty) = pair
+          (inner, rt1) = layout_ty_in(g, rt, subst, visiting, fty)
+          l = layout_newtype(key, fname, inner)
+          store_layout(rt1, key, l)
+        }
+        _ -> {
+          (typed, rt1) = layout_fields_typed(g, rt, subst, visiting, fields)
+          l = make_record_layout(key, make_lfields(typed))
+          store_layout(rt1, key, l)
+        }
+      }
+    }
+    _ -> layout_enum_named(g, rt, subst, visiting, info, key)
+  }
+}
+
+fn layout_named_ty(
+  g: Globals,
+  rt: ModuleReprTable,
+  subst: Table[String, Ty],
+  visiting: Table[String, Bool],
+  name: String,
+  args: List[Ty],
+  key: String,
+) -> (TypeLayout, ModuleReprTable) {
+  ptr = ptr_size(rt.target)
+  Table.get(g.types, name) match {
+    None -> {
+      l = boxed_layout(ReprOpaqueBoxed, key, ptr, False, False)
+      store_layout(rt, key, l)
+    }
+    Some(info) -> {
+      if info.kind == ErrorKind {
+        l = boxed_layout(ReprBoxedHeap, key, ptr, False, False)
+        store_layout(rt, key, l)
+      } else if info.is_opaque && List.is_empty(info.constructors) {
+        l = boxed_layout(ReprOpaqueBoxed, key, ptr, False, True)
+        store_layout(rt, key, l)
+      } else if List.is_empty(info.constructors) {
+        l = boxed_layout(ReprOpaqueBoxed, key, ptr, False, False)
+        store_layout(rt, key, l)
+      } else {
+        subst1 = param_subst(info.params, args)
+        vis = Table.insert(visiting, key, True)
+        (layout, built) = info.kind match {
+          EnumKind -> layout_enum_named(g, rt, subst1, vis, info, key)
+          _        -> layout_record_named(g, rt, subst1, vis, info, key)
+        }
+        # Only single-constructor records have a proved tag-zero encoding here.
+        (info.kind, info.constructors) match {
+          (RecordKind, [c]) where c.shape.tag == 0 -> {
+            fields = List.map(c.fields, |(_, ty)| subst_ty(subst1, ty))
+            evidence = Table.set(built.zero_fields, layout.repr_id, (c.shape, fields))
+            (layout, ModuleReprTable(zero_fields: evidence, ..built))
+          }
+          _ -> (layout, built)
+        }
+      }
+    }
+  }
+}
+
+fn layout_option(
+  g: Globals,
+  rt: ModuleReprTable,
+  subst: Table[String, Ty],
+  visiting: Table[String, Bool],
+  inner_ty: Ty,
+  key: String,
+) -> (TypeLayout, ModuleReprTable) {
+  (inner, rt1) = layout_ty_in(g, rt, subst, visiting, inner_ty)
+  ptr = ptr_size(rt1.target)
+  nullable = inner.kind match {
+    ReprBoxedHeap -> !inner.is_external
+    _             -> False
+  }
+  if nullable {
+    fl = FieldLayout(
+      logical_index: 0,
+      phys_index: 0,
+      name: "0",
+      offset: 0,
+      size: ptr,
+      align: ptr,
+      has_rc: True,
+    )
+    l = TypeLayout(
+      repr_id: 0,
+      type_name: key,
+      kind: ReprMixedUnboxed,
+      size: ptr,
+      align: ptr,
+      has_rc: True,
+      has_padding: False,
+      has_inactive_payload: False,
+      is_recursive_scc: False,
+      is_external: False,
+      fields: [fl],
+      niche: NicheInfo(0, True),
+    )
+    store_layout(rt1, key, l)
+  } else {
+    some_payload = make_payload([("0", inner)])
+    none_payload = make_payload([])
+    built = [
+      CtorBuilt(field_count: 0, payload: none_payload),
+      CtorBuilt(field_count: 1, payload: some_payload),
+    ]
+    l = enum_layout(key, built, ptr)
+    store_layout(rt1, key, l)
+  }
+}
+
+fn layout_uncached(
+  g: Globals,
+  rt: ModuleReprTable,
+  subst: Table[String, Ty],
+  visiting: Table[String, Bool],
+  ty: Ty,
+  key: String,
+) -> (TypeLayout, ModuleReprTable) {
+  ty match {
+    Con(name, args) -> {
+      if name == "()" && List.is_empty(args) {
+        l = scalar_builtin("Unit", 0, 1, NicheInfo(0, False))
+        store_layout(rt, key, l)
+      } else if name == "()" {
+        tuple_fields = List.map(List.enumerate(args), |(i, a)| ("#{i}", a))
+        (typed, rt1) = layout_fields_typed(g, rt, subst, visiting, tuple_fields)
+        l = make_record_layout(key, make_lfields(typed))
+        store_layout(rt1, key, l)
+      } else if String.starts_with(name, "'") {
+        l = boxed_layout(ReprOpaqueBoxed, key, ptr_size(rt.target), False, False)
+        store_layout(rt, key, l)
+      } else if name == "Std.Array.Array" {
+        args match {
+          [elem] -> {
+            (el, rt1) = layout_ty_in(g, rt, subst, visiting, elem)
+            p = ptr_size(rt1.target)
+            l = TypeLayout(
+              repr_id: 0,
+              type_name: key,
+              kind: ReprFlatArray(el.repr_id),
+              size: p,
+              align: p,
+              has_rc: True,
+              has_padding: False,
+              has_inactive_payload: False,
+              is_recursive_scc: False,
+              is_external: False,
+              fields: [],
+              niche: NicheInfo(0, False),
+            )
+            store_layout(rt1, key, l)
+          }
+          _ -> {
+            l = boxed_layout(ReprOpaqueBoxed, key, ptr_size(rt.target), False, False)
+            store_layout(rt, key, l)
+          }
+        }
+      } else {
+        layout_builtin_or_named(g, rt, subst, visiting, name, args, key)
+      }
+    }
+    Fun(_, _, _, _) -> {
+      p = ptr_size(rt.target)
+      l = TypeLayout(
+        repr_id: 0,
+        type_name: key,
+        kind: ReprUniformClosure,
+        size: p,
+        align: p,
+        has_rc: True,
+        has_padding: False,
+        has_inactive_payload: False,
+        is_recursive_scc: False,
+        is_external: False,
+        fields: [],
+        niche: NicheInfo(0, False),
+      )
+      store_layout(rt, key, l)
+    }
+    Open(_) -> invalid_layout(rt)
+  }
+}
+
+fn layout_builtin_or_named(
+  g: Globals,
+  rt: ModuleReprTable,
+  subst: Table[String, Ty],
+  visiting: Table[String, Bool],
+  name: String,
+  args: List[Ty],
+  key: String,
+) -> (TypeLayout, ModuleReprTable) {
+  builtin_layout(name, rt.target) match {
+    Some(bl) -> args match {
+      [] -> store_layout(rt, key, bl)
+      _  -> layout_named_ty(g, rt, subst, visiting, name, args, key)
+    }
+    None -> if name == "Option.Option" {
+      args match {
+        [inner_ty] -> layout_option(g, rt, subst, visiting, inner_ty, key)
+        _          -> layout_named_ty(g, rt, subst, visiting, name, args, key)
+      }
+    } else {
+      base_rec = Table.get(rt.by_key, name) match {
+        Some(base_id) -> Table.at(rt.layouts, base_id) match {
+          Some(bl) -> bl.is_recursive_scc
+          None     -> False
+        }
+        None -> False
+      }
+      if base_rec || Table.contains(visiting, key) {
+        l = boxed_layout(ReprBoxedHeap, key, ptr_size(rt.target), True, False)
+        store_layout(rt, key, l)
+      } else {
+        layout_named_ty(g, rt, subst, visiting, name, args, key)
+      }
+    }
+  }
+}
+
+fn invalid_layout(rt: ModuleReprTable) -> (TypeLayout, ModuleReprTable) {
+  l = boxed_layout(ReprOpaqueBoxed, "", ptr_size(rt.target), False, True)
+  (TypeLayout(repr_id: -1, size: -1, ..l), rt)
+}
+
+fn closed_ty(t: Ty) -> Bool {
+  t match {
+    Open(_) -> False
+    Con(_, args) -> List.all(args, closed_ty)
+    Fun(args, result, _, _) -> closed_ty(result) && List.all(args, closed_ty)
+  }
+}
+
+fn layout_ty_in(
+  g: Globals,
+  rt: ModuleReprTable,
+  subst: Table[String, Ty],
+  visiting: Table[String, Bool],
+  ty: Ty,
+) -> (TypeLayout, ModuleReprTable) {
+  t = subst_ty(subst, ty)
+  if !closed_ty(t) {
+    invalid_layout(rt)
+  } else {
+    key = type_key(t)
+    Table.get(rt.by_key, key) match {
+      Some(id) -> Table.at(rt.layouts, id) match {
+        Some(l) -> (l, rt)
+        None -> layout_uncached(g, rt, subst, visiting, t, key)
+      }
+      None -> layout_uncached(g, rt, subst, visiting, t, key)
+    }
+  }
+}
+
+pub fn analyze_module(g: Globals, target: Target) -> ModuleReprTable {
+  rt0 = register_builtins(empty_repr_table(target), target)
+  names = List.sort(Table.keys(g.types))
+  edges = build_edges(g, names)
+  rec = recursive_names(edges, names)
+  ptr = ptr_size(target)
+
+  # First cut every recursive SCC (including mutually recursive 1-field types) to BoxedHeap.
+  rt1 = List.fold(names, from: rt0, f: |rt_acc, name| {
+    if Table.contains(rec, name) && !Table.contains(rt_acc.by_key, name) {
+      l = boxed_layout(ReprBoxedHeap, name, ptr, True, False)
+      (_, rt_next) = store_layout(rt_acc, name, l)
+      rt_next
+    } else {
+      rt_acc
+    }
+  })
+
+  # Then determine the remaining acyclic DAG layouts in deterministic sorted order.
+  List.fold(names, from: rt1, f: |rt_acc, name| {
+    if Table.contains(rt_acc.by_key, name) || name == "Std.Array.Array" {
+      rt_acc
+    } else {
+      (_, rt_next) = layout_ty_in(
+        g,
+        rt_acc,
+        Table.empty(),
+        Table.empty(),
+        Con(name, []),
+      )
+      rt_next
+    }
+  })
+}
+
+pub fn layout_for_ty(
+  g: Globals,
+  rt: ModuleReprTable,
+  ty: Ty,
+) -> (TypeLayout, ModuleReprTable) {
+  layout_ty_in(g, rt, Table.empty(), Table.empty(), ty)
+}
+
+pub fn layout_by_id(rt: ModuleReprTable, repr_id: Int) -> Option[TypeLayout] {
+  Table.at(rt.layouts, repr_id)
+}
+
+# ---- Three strictly separated representation predicates ----
+
+pub fn trivial_bitwise_copy(rt: ModuleReprTable, repr_id: Int) -> Bool {
+  Table.at(rt.layouts, repr_id) match {
+    None -> False
+    Some(l) -> {
+      if l.size < 0 || l.align <= 0 || l.has_rc {
+        False
+      } else {
+        l.kind match {
+          ReprScalar            -> True
+          ReprUnboxedValue      -> True
+          ReprNewtypeErased(_)  -> True
+          _                     -> False
+        }
+      }
+    }
+  }
+}
+
+fn eq_children(g: Globals, ty: Ty) -> Option[List[Ty]] {
+  ty match {
+    Con(name, args) -> {
+      if String.starts_with(name, "'") || Table.contains(g.impls, impl_key(name, "Eq.Eq")) {
+        None
+      } else {
+        name match {
+          "Int.Int" -> Some([])
+          "Int64.Int64" -> Some([])
+          "UInt.UInt" -> Some([])
+          "UInt64.UInt64" -> Some([])
+          "UInt8.UInt8" -> Some([])
+          "Bool.Bool" -> Some([])
+          "()" -> Some(args)
+          "Float.Float" -> None
+          "String.String" -> None
+          "Std.Bytes.Bytes" -> None
+          "Std.Array.Array" -> None
+          "Std.Map.Map" -> None
+          _ -> Table.get(g.types, name) match {
+            Some(info) where (info.kind != ErrorKind && !List.is_empty(info.constructors)
+              && List.any(info.derives, |d| d == "Eq") && List.length(info.params) == List.length(args)) -> {
+              subst = param_subst(info.params, args)
+              Some(List.flat_map(info.constructors, |c| List.map(c.fields, |(_, t)| subst_ty(subst, t))))
+            }
+            _ -> None
+          }
+        }
+      }
+    }
+    _ -> None
+  }
+}
+
+# A pending key on the current path is a cycle. Completed keys can be reused by siblings.
+fn eq_safe_ty(g: Globals, ty: Ty) -> Bool {
+  loop go(work: [(ty, False)], seen: Table.empty()) {
+    work match {
+      [] -> True
+      [(t, done), ..rest] -> {
+        key = type_key(t)
+        if done {
+          go(rest, Table.insert(seen, key, True))
+        } else if !closed_ty(t) {
+          False
+        } else {
+          eq_visit(g, t, rest, seen, key) match {
+            None -> False
+            Some((work, seen)) -> go(work, seen)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn eq_visit(
+  g: Globals,
+  t: Ty,
+  rest: List[(Ty, Bool)],
+  seen: Table[String, Bool],
+  key: String,
+) -> Option[(List[(Ty, Bool)], Table[String, Bool])] {
+  Table.get(seen, key) match {
+    Some(True) -> Some((rest, seen))
+    Some(False) -> None
+    None -> eq_work(g, t, rest) |> Option.map(|next| (next, Table.insert(seen, key, False)))
+  }
+}
+
+fn eq_work(g: Globals, t: Ty, rest: List[(Ty, Bool)]) -> Option[List[(Ty, Bool)]] {
+  eq_children(g, t) |> Option.map(|children| {
+    List.fold(children, from: [(t, True), ..rest], f: |xs, c| [(c, False), ..xs])
+  })
+}
+
+pub fn bitwise_eq_safe(
+  g: Globals,
+  rt: ModuleReprTable,
+  ty: Ty,
+  repr_id: Int,
+  target: Target,
+) -> Bool {
+  Table.at(rt.layouts, repr_id) match {
+    None -> False
+    Some(l) -> {
+      if (
+        !closed_ty(ty) || !valid_eq_layout(l) || rt.target != target || l.repr_id != repr_id
+          || Table.get(rt.by_key, type_key(ty)) != Some(repr_id) || l.type_name != type_key(ty)
+      ) {
+        False
+      } else {
+        eq_safe_ty(g, ty)
+      }
+    }
+  }
+}
+
+fn valid_eq_layout(l: TypeLayout) -> Bool {
+  kind_ok = l.kind match {
+    ReprScalar           -> True
+    ReprUnboxedValue     -> True
+    ReprNewtypeErased(_) -> True
+    _                    -> False
+  }
+  (l.size >= 0 && l.align > 0 && !l.has_rc && !l.has_padding && !l.has_inactive_payload
+    && !l.is_external && !l.is_recursive_scc && kind_ok)
+}
+
+fn child_id(rt: ModuleReprTable, parent: Int, ty: Ty) -> Option[Int] {
+  # Layouts are registered in dependency order. Reject cycles and unknown fields.
+  Table.get(rt.by_key, type_key(ty)) match {
+    Some(id) where id < parent && closed_ty(ty) -> Some(id)
+    _ -> None
+  }
+}
+
+fn valid_scalar(rt: ModuleReprTable, repr_id: Int, l: TypeLayout) -> Bool {
+  builtin_layout(l.type_name, rt.target) match {
+    Some(base) -> {
+      if Table.get(rt.by_key, "Array[Int].slot") == Some(repr_id) {
+        width = if rt.target == Js { 4 } else { 8 }
+        l.type_name == "Int.Int" && l == TypeLayout(repr_id:, size: width, align: width, ..base)
+      } else {
+        l == TypeLayout(repr_id:, ..base)
+      }
+    }
+    None -> False
+  }
+}
+
+fn zero_children(rt: ModuleReprTable, repr_id: Int) -> Option[List[Int]] {
+  Table.at(rt.layouts, repr_id) match {
+    Some(l) where valid_zero_layout(l, repr_id) -> l.kind match {
+      ReprScalar where valid_scalar(rt, repr_id, l) -> Some([])
+      ReprNewtypeErased(inner) where inner < repr_id -> Some([inner])
+      ReprUnboxedValue -> Table.at(rt.zero_fields, repr_id) match {
+        Some((shape, fields)) where shape.tag == 0 && shape.arity == List.length(fields) -> {
+          ids = List.filter_map(fields, |ty| child_id(rt, repr_id, ty))
+          if List.length(ids) == shape.arity { Some(ids) } else { None }
+        }
+        _ -> None
+      }
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+fn valid_zero_layout(l: TypeLayout, repr_id: Int) -> Bool {
+  (l.size >= 0 && l.align > 0 && l.repr_id == repr_id && !l.has_rc && !l.is_external
+    && !l.is_recursive_scc && !l.niche.uses_null_niche && !l.has_inactive_payload)
+}
+
+pub fn zero_bit_valid(rt: ModuleReprTable, repr_id: Int) -> Bool {
+  loop go(work: [repr_id], seen: Table.empty()) {
+    work match {
+      [] -> True
+      [id, ..rest] -> {
+        if Option.is_some(Table.at(seen, id)) {
+          go(rest, seen)
+        } else {
+          zero_children(rt, id) match {
+            Some(ids) -> go(List.append(ids, rest), Table.set(seen, id, True))
+            None -> False
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn is_all_zero_fill_constant(rt: ModuleReprTable, expr: Core, ty: Ty, repr_id: Int) -> Bool {
+  zero_bit_valid(rt, repr_id) && zero_constant(rt, expr, ty, repr_id, 4096)
+}
+
+# A shared expression can expand exponentially even when its layout is memoized.
+fn zero_constant(rt: ModuleReprTable, expr: Core, ty: Ty, repr_id: Int, budget: Int) -> Bool {
+  key = type_key(ty)
+  registered = (Table.get(rt.by_key, key) == Some(repr_id)
+    || (key == "Int.Int" && Table.get(rt.by_key, "Array[Int].slot") == Some(repr_id)))
+  Table.at(rt.layouts, repr_id) match {
+    Some(l) where budget > 0 && closed_ty(ty) && registered && l.type_name == key -> {
+      zero_value(rt, expr, ty, repr_id, budget)
+    }
+    _ -> False
+  }
+}
+
+fn zero_value(rt: ModuleReprTable, expr: Core, ty: Ty, repr_id: Int, budget: Int) -> Bool {
+  (expr, ty) match {
+    (Num(0), Con(name, [])) -> name == "Int.Int" || name == "Bool.Bool" || name == "UInt8.UInt8"
+    (NumU32(0), Con("UInt.UInt", [])) -> True
+    (Num64(0, 0, unsigned), Con(name, [])) -> name == (if unsigned { "UInt64.UInt64" } else { "Int64.Int64" })
+    (FloatVal(0, 0), Con("Float.Float", [])) -> True
+    (Make(shape, args), Con(_, _)) where rt.target != Js -> zero_fields_match(rt, repr_id, shape, args, budget)
+    _ -> False
+  }
+}
+
+fn zero_fields_match(rt: ModuleReprTable, repr_id: Int, shape: Shape, args: List[Core], budget: Int) -> Bool {
+  Table.at(rt.zero_fields, repr_id) match {
+    Some((expected, fields)) where (shape == expected && shape.arity == List.length(args)
+      && List.length(args) == List.length(fields)) -> {
+      share = (budget - 1) / Int.max(1, shape.arity)
+      List.all(List.zip(args, fields), |(arg, field)| child_id(rt, repr_id, field) match {
+        Some(id) -> zero_constant(rt, arg, field, id, share)
+        None -> False
+      })
+    }
+    _ -> False
+  }
+}
+
+pub fn layout_witness(rt: ModuleReprTable, repr_id: Int) -> LayoutWitness {
+  Table.at(rt.layouts, repr_id) match {
+    None -> LayoutWitness(
+      repr_id: repr_id,
+      stride: 0,
+      align: 1,
+      needs_rc: False,
+      can_direct_witness: False,
+    )
+    Some(l) -> l.kind match {
+      ReprFlatArray(elem_id) -> Table.at(rt.layouts, elem_id) match {
+        Some(el) -> LayoutWitness(
+          repr_id: repr_id,
+          stride: el.size,
+          align: el.align,
+          needs_rc: el.has_rc,
+          can_direct_witness: el.size >= 0 && el.align > 0 && !el.is_external,
+        )
+        None -> LayoutWitness(
+          repr_id: repr_id,
+          stride: 0,
+          align: 1,
+          needs_rc: False,
+          can_direct_witness: False,
+        )
+      }
+      _ -> {
+        direct = l.size >= 0 && l.align > 0 && !l.is_external && (l.kind match {
+          ReprOpaqueBoxed -> False
+          _               -> True
+        })
+        LayoutWitness(
+          repr_id: repr_id,
+          stride: l.size,
+          align: l.align,
+          needs_rc: l.has_rc,
+          can_direct_witness: direct,
+        )
+      }
+    }
+  }
+}
+
+# ---- Tests ----
+
+fn test_globals(types: List[(String, TypeInfo)]) -> Globals {
+  t = List.fold(types, from: Table.empty(), f: |acc, pair| {
+    (name, info) = pair
+    Table.insert(acc, name, info)
+  })
+  Globals(
+    types: t,
+    constructors: Table.empty(),
+    functions: Table.empty(),
+    consts: Table.empty(),
+    traits: Table.empty(),
+    impls: Table.empty(),
+  )
+}
+
+fn test_record(name: String, fields: List[(String, Ty)]) -> TypeInfo {
+  arity = List.length(fields)
+  c = CtorInfo(
+    name: "#{name}.#{name}",
+    type_name: name,
+    type_params: [],
+    fields: fields,
+    field_keys: [],
+    tag_attr: None,
+    shape: Shape(0, arity, [(0, arity)]),
+  )
+  TypeInfo(name, "", RecordKind, [], [], [c], True, False)
+}
+
+fn test_enum(name: String, variants: List[(String, List[(String, Ty)])]) -> TypeInfo {
+  all = List.map(List.enumerate(variants), |(i, v)| {
+    (_, fields) = v
+    (i, List.length(fields))
+  })
+  ctors = List.map(List.enumerate(variants), |(i, v)| {
+    (vname, fields) = v
+    CtorInfo(
+      name: "#{name}.#{vname}",
+      type_name: name,
+      type_params: [],
+      fields: fields,
+      field_keys: [],
+      tag_attr: None,
+      shape: Shape(i, List.length(fields), all),
+    )
+  })
+  TypeInfo(name, "", EnumKind, [], [], ctors, True, False)
+}
+
+fn test_with_eq_impl(g: Globals, type_name: String) -> Globals {
+  info = ImplInfo("Eq.Eq", type_name, "", [], Table.empty(), 0)
+  key = impl_key(type_name, "Eq.Eq")
+  Globals(impls: Table.insert(g.impls, key, info), ..g)
+}
+
+@test
+fn mutual_recursive_one_field_types_cut_to_boxed_heap() -> () {
+  g = test_globals([
+    ("A", test_record("A", [("b", Con("B", []))])),
+    ("B", test_record("B", [("a", Con("A", []))])),
+  ])
+  rt = analyze_module(g, MacOsArm64)
+  (la, rt1) = layout_for_ty(g, rt, Con("A", []))
+  (lb, _) = layout_for_ty(g, rt1, Con("B", []))
+  assert la.kind == ReprBoxedHeap
+  assert la.is_recursive_scc
+  assert la.size == 8
+  assert la.align == 8
+  assert la.has_rc
+  assert la.niche == NicheInfo(0, False)
+  assert lb.kind == ReprBoxedHeap
+  assert lb.is_recursive_scc
+  assert lb.size == 8
+  assert lb.align == 8
+  assert lb.has_rc
+}
+
+@test
+fn non_recursive_one_field_type_is_newtype_erased() -> () {
+  g = test_globals([
+    ("Wrap", test_record("Wrap", [("n", Con("Int.Int", []))])),
+  ])
+  rt = analyze_module(g, MacOsArm64)
+  (int_l, rt1) = layout_for_ty(g, rt, Con("Int.Int", []))
+  (wrap_l, _) = layout_for_ty(g, rt1, Con("Wrap", []))
+  assert wrap_l.kind == ReprNewtypeErased(int_l.repr_id)
+  assert wrap_l.size == 4
+  assert wrap_l.align == 4
+  assert !wrap_l.has_rc
+  assert !wrap_l.has_padding
+}
+
+@test
+fn custom_eq_impl_on_newtype_is_not_bitwise_eq_safe() -> () {
+  g0 = test_globals([
+    ("Ci", test_record("Ci", [("b", Con("UInt8.UInt8", []))])),
+  ])
+  g = test_with_eq_impl(g0, "Ci")
+  rt = analyze_module(g, MacOsArm64)
+  (ci_l, rt1) = layout_for_ty(g, rt, Con("Ci", []))
+  assert ci_l.size == 1
+  assert ci_l.align == 1
+  assert !bitwise_eq_safe(g, rt1, Con("Ci", []), ci_l.repr_id, MacOsArm64)
+}
+
+@test
+fn float_eq_safety_and_zero_fill_minus_zero() -> () {
+  g = test_globals([])
+  rt = analyze_module(g, MacOsArm64)
+  (fl, rt1) = layout_for_ty(g, rt, Con("Float.Float", []))
+  assert fl.kind == ReprScalar
+  assert fl.size == 8
+  assert fl.align == 8
+  assert !bitwise_eq_safe(g, rt1, Con("Float.Float", []), fl.repr_id, MacOsArm64)
+  assert zero_bit_valid(rt1, fl.repr_id)
+  assert is_all_zero_fill_constant(
+    rt1,
+    FloatVal(0, 0),
+    Con("Float.Float", []),
+    fl.repr_id,
+  )
+  assert !is_all_zero_fill_constant(
+    rt1,
+    FloatVal(-2147483647 - 1, 0),
+    Con("Float.Float", []),
+    fl.repr_id,
+  )
+}
+
+@test
+fn multi_field_record_reorders_fields_for_alignment() -> () {
+  g = test_globals([
+    (
+      "Tri",
+      test_record("Tri", [
+        ("a", Con("UInt8.UInt8", [])),
+        ("b", Con("Int64.Int64", [])),
+        ("c", Con("UInt8.UInt8", [])),
+      ]),
+    ),
+  ])
+  rt = analyze_module(g, MacOsArm64)
+  (l, _) = layout_for_ty(g, rt, Con("Tri", []))
+  assert l.kind == ReprUnboxedValue
+  assert l.size == 16
+  assert l.align == 8
+  assert l.has_padding
+  assert !l.has_rc
+  l.fields match {
+    [f0, f1, f2] -> {
+      assert f0.name == "b"
+      assert f0.logical_index == 1
+      assert f0.phys_index == 0
+      assert f0.offset == 0
+      assert f1.name == "a"
+      assert f1.logical_index == 0
+      assert f1.phys_index == 1
+      assert f1.offset == 8
+      assert f2.name == "c"
+      assert f2.logical_index == 2
+      assert f2.phys_index == 2
+      assert f2.offset == 9
+    }
+    _ -> assert False
+  }
+}
+
+@test
+fn option_of_non_external_boxed_heap_uses_null_niche() -> () {
+  g = test_globals([
+    ("Rec", test_record("Rec", [("next", Con("Rec", []))])),
+  ])
+  rt = analyze_module(g, MacOsArm64)
+  (rec_l, rt1) = layout_for_ty(g, rt, Con("Rec", []))
+  assert rec_l.kind == ReprBoxedHeap
+  assert rec_l.is_recursive_scc
+  assert !rec_l.is_external
+  (opt_l, rt2) = layout_for_ty(
+    g,
+    rt1,
+    Con("Option.Option", [Con("Rec", [])]),
+  )
+  assert opt_l.niche.uses_null_niche
+  assert opt_l.size == 8
+  assert opt_l.align == 8
+  assert !zero_bit_valid(rt2, opt_l.repr_id)
+}
+
+@test
+fn string_is_inline_sso_and_not_bitwise_safe() -> () {
+  g = test_globals([])
+  rt = analyze_module(g, MacOsArm64)
+  (sl, rt1) = layout_for_ty(g, rt, Con("String.String", []))
+  assert sl.kind == ReprInlineSSO
+  assert sl.size == 24
+  assert sl.align == 8
+  assert sl.has_rc
+  assert !trivial_bitwise_copy(rt1, sl.repr_id)
+  assert !bitwise_eq_safe(
+    g,
+    rt1,
+    Con("String.String", []),
+    sl.repr_id,
+    MacOsArm64,
+  )
+}
+
+@test
+fn wasm_pointer_size_changes_sso_width() -> () {
+  assert ptr_size(Wasm) == 4
+  assert ptr_size(MacOsArm64) == 8
+  g = test_globals([])
+  rt = analyze_module(g, Wasm)
+  (sl, _) = layout_for_ty(g, rt, Con("String.String", []))
+  assert sl.kind == ReprInlineSSO
+  assert sl.size == 16
+  assert sl.align == 4
+}
+
+@test
+fn array_is_flat_array_of_element_repr() -> () {
+  g = test_globals([])
+  rt = analyze_module(g, MacOsArm64)
+  (int_l, rt1) = layout_for_ty(g, rt, Con("Int.Int", []))
+  (arr_l, rt2) = layout_for_ty(
+    g,
+    rt1,
+    Con("Std.Array.Array", [Con("Int.Int", [])]),
+  )
+  assert arr_l.kind == ReprFlatArray(int_l.repr_id)
+  w = layout_witness(rt2, arr_l.repr_id)
+  assert w.stride == 4
+  assert w.align == 4
+  assert !w.needs_rc
+  assert w.can_direct_witness
+}
+
+@test
+fn zero_and_equality_require_the_exact_type_and_layout() {
+  i = Con("Int.Int", [])
+  f = Con("Float.Float", [])
+  record = test_record("Pair", [("i", i), ("f", f)])
+  g = test_globals([("Pair", record)])
+  ty = Con("Pair", [])
+  (l, rt) = layout_for_ty(g, analyze_module(g, MacOsArm64), ty)
+  make = |v| Make(Shape(0, 2, [(0, 2)]), [Num(0), v])
+  assert is_all_zero_fill_constant(rt, make(FloatVal(0, 0)), ty, l.repr_id)
+  assert !is_all_zero_fill_constant(rt, make(Num(0)), ty, l.repr_id)
+  assert !zero_bit_valid(ModuleReprTable(zero_fields: Table.empty(), ..rt), l.repr_id)
+  assert List.all(["Float.Float", "UInt.UInt", "Int64.Int64", "UInt64.UInt64"], |name| {
+    (scalar, layouts) = layout_for_ty(g, rt, Con(name, []))
+    !is_all_zero_fill_constant(layouts, Num(0), Con(name, []), scalar.repr_id)
+      && !is_all_zero_fill_constant(layouts, Num(0), i, scalar.repr_id)
+  })
+  (il, rt) = layout_for_ty(g, rt, i)
+  assert bitwise_eq_safe(g, rt, i, il.repr_id, MacOsArm64)
+  assert !bitwise_eq_safe(g, rt, i, il.repr_id, Js)
+  assert !bitwise_eq_safe(g, rt, i, l.repr_id, MacOsArm64)
+}
+
+@test
+fn structural_equality_requires_a_derive() {
+  wrap = test_record("Wrap", [("n", Con("Int.Int", []))])
+  safe = |info| {
+    g = test_globals([("Wrap", info)])
+    ty = Con("Wrap", [])
+    (l, rt) = layout_for_ty(g, analyze_module(g, Js), ty)
+    bitwise_eq_safe(g, rt, ty, l.repr_id, Js)
+  }
+  assert !safe(wrap)
+  assert safe(TypeInfo(derives: ["Eq"], ..wrap))
+}
+
+@test
+fn unproved_enum_tags_and_forged_word_slots_are_rejected() {
+  g = test_globals([("Flag", test_enum("Flag", [("Off", []), ("On", [])]))])
+  ty = Con("Flag", [])
+  (l, rt) = layout_for_ty(g, analyze_module(g, MacOsArm64), ty)
+  assert !zero_bit_valid(rt, l.repr_id)
+  assert !is_all_zero_fill_constant(rt, Make(Shape(0, 0, [(0, 0), (1, 0)]), []), ty, l.repr_id)
+  (slot, slots) = int_array_slot(MacOsArm64)
+  wrong = TypeLayout(size: 4, align: 4, ..slot)
+  forged = ModuleReprTable(layouts: Table.set(slots.layouts, slot.repr_id, wrong), ..slots)
+  assert !is_all_zero_fill_constant(forged, Num(0), Con("Int.Int", []), slot.repr_id)
+}
+
+@test
+fn an_open_argument_cannot_reuse_a_unit_layout() {
+  wrap = test_record("Wrap", [("x", Con("'a", []))])
+  g = test_globals([("Wrap", TypeInfo(params: ["a"], derives: ["Eq"], ..wrap))])
+  open_ty = Con("Wrap", [Open(3)])
+  unit_ty = Con("Wrap", [Con("()", [])])
+  (bad, rt) = layout_for_ty(g, empty_repr_table(MacOsArm64), open_ty)
+  assert !Table.contains(rt.by_key, type_key(unit_ty)) && !zero_bit_valid(rt, bad.repr_id)
+  (unit, rt) = layout_for_ty(g, rt, unit_ty)
+  (again, rt) = layout_for_ty(g, rt, open_ty)
+  assert again.repr_id != unit.repr_id && !trivial_bitwise_copy(rt, again.repr_id)
+  assert !bitwise_eq_safe(g, rt, open_ty, unit.repr_id, MacOsArm64)
+}
+
+@test
+fn nested_instantiations_of_one_record_are_not_a_cycle() {
+  pair = test_record("Pair", [("left", Con("'a", [])), ("right", Con("'b", []))])
+  g = test_globals([("Pair", TypeInfo(params: ["a", "b"], derives: ["Eq"], ..pair))])
+  i = Con("Int.Int", [])
+  ty = Con("Pair", [Con("Pair", [i, i]), i])
+  (l, rt) = layout_for_ty(g, analyze_module(g, MacOsArm64), ty)
+  assert bitwise_eq_safe(g, rt, ty, l.repr_id, MacOsArm64)
+  assert zero_bit_valid(rt, l.repr_id)
+}
+
+@test
+fn a_shared_record_dag_stops_at_the_signed_size_limit() {
+  types = List.map(List.range(0, 30), |i| {
+    name = "R#{i}"
+    child = if i == 0 { Con("Int.Int", []) } else { Con("R#{i - 1}", []) }
+    info = test_record(name, [("a", child), ("b", child)])
+    (name, TypeInfo(derives: ["Eq"], ..info))
+  })
+  g = test_globals(types)
+  rt = analyze_module(g, MacOsArm64)
+  small = Con("R27", [])
+  (l, rt) = layout_for_ty(g, rt, small)
+  assert l.size == 1073741824 && zero_bit_valid(rt, l.repr_id)
+  value = List.fold(List.range(0, 28), from: Num(0), f: |v, _| Make(Shape(0, 2, [(0, 2)]), [v, v]))
+  assert !is_all_zero_fill_constant(rt, value, small, l.repr_id)
+  assert bitwise_eq_safe(g, rt, small, l.repr_id, MacOsArm64)
+  large = Con("R29", [])
+  (bad, rt) = layout_for_ty(g, rt, large)
+  assert bad.size < 0 && !trivial_bitwise_copy(rt, bad.repr_id)
+  assert !zero_bit_valid(rt, bad.repr_id) && !bitwise_eq_safe(g, rt, large, bad.repr_id, MacOsArm64)
+  assert !layout_witness(rt, bad.repr_id).can_direct_witness
+  assert align_up(2147483647, 8) < 0
+}
+
+@test
+fn a_js_record_is_an_object_even_when_its_fields_are_zero() {
+  i = Con("Int.Int", [])
+  g = test_globals([("Point", test_record("Point", [("x", i), ("y", i)]))])
+  ty = Con("Point", [])
+  (l, rt) = layout_for_ty(g, analyze_module(g, Js), ty)
+  value = Make(Shape(0, 2, [(0, 2)]), [Num(0), Num(0)])
+  assert zero_bit_valid(rt, l.repr_id)
+  assert !is_all_zero_fill_constant(rt, value, ty, l.repr_id)
+}
+
+@test
+fn only_six_types_have_a_slot_that_is_copied_as_it_is() {
+  named = |name| Con(name, [])
+  scalars = [
+    (Con("()", []), "Unit", 1), (named("Int.Int"), "Int.Int", 4), (named("UInt.UInt"), "UInt.UInt", 4),
+    (named("UInt8.UInt8"), "UInt8.UInt8", 1), (named("Bool.Bool"), "Bool.Bool", 1),
+    (named("Float.Float"), "Float.Float", 8),
+  ]
+  x64 = Target.from_name("linux-x86_64") match {
+    Some(t) -> t
+    None    -> panic("linux-x86_64")
+  }
+  List.each([Js, Wasm, MacOsArm64, Target.LinuxArm64, x64], |target| {
+    List.each(scalars, |(ty, name, logical)| {
+      (slot, rt) = array_slot(target, ty) match {
+        Some(found) -> found
+        None        -> panic(name)
+      }
+      width = if target == Js { logical } else { 8 }
+      assert slot.type_name == name && slot.size == width && slot.align == width
+      assert slot.kind == ReprScalar && rt.target == target
+      assert layout_by_id(rt, slot.repr_id) == Some(slot) && trivial_bitwise_copy(rt, slot.repr_id)
+    })
+  })
+  int = named("Int.Int")
+  others = [
+    named("Int64.Int64"), named("UInt64.UInt64"), named("String.String"), named("Std.Bytes.Bytes"),
+    Con("Std.Array.Array", [int]), Con("()", [int, int]), Con("Option.Option", [int]), named("Main.Row"),
+    named("'A"), named("_"), named("$held"), named("Unit"), Con("Int.Int", [int]), Open(3), Fun([int], int, 0, 0),
+  ]
+  assert List.all(others, |ty| Option.is_none(array_slot(MacOsArm64, ty)) && Option.is_none(array_slot(Js, ty)))
+}
+
+## The slot of one element of `Array[ty]` on a native target when comparing the words of two such
+## arrays means comparing the elements: the slot is one scalar word of the target, and the value
+## type it holds is `bitwise_eq_safe`. The selfhost stores an `Int`, `UInt8` or `Bool` as a
+## zero-extended word in an array, so two slots are equal as words exactly when the values are
+## equal. None on JS and Wasm, and for every type that has no such slot or no safe equality.
+pub fn eq_safe_array_slot(
+  g: Globals,
+  rt: ModuleReprTable,
+  target: Target,
+  ty: Ty,
+) -> Option[(TypeLayout, ModuleReprTable)] {
+  if target == Js || target == Wasm {
+    None
+  } else {
+    array_slot(target, ty) |> Option.and_then(|(slot, rt_slot)| {
+      (value, rt_values) = layout_for_ty(g, rt, ty)
+      ok = valid_eq_slot(slot, value)
+        && value.size >= 0 && value.align > 0 && value.size <= slot.size
+        && rt_values.target == target
+        && trivial_bitwise_copy(rt_slot, slot.repr_id)
+        && bitwise_eq_safe(g, rt_values, ty, value.repr_id, target)
+      if ok { Some((slot, rt_slot)) } else { None }
+    })
+  }
+}
+
+fn valid_eq_slot(slot: TypeLayout, value: TypeLayout) -> Bool {
+  (slot.size == 8 && slot.align == 8 && slot.size % slot.align == 0
+    && slot.kind == ReprScalar && slot.type_name == value.type_name
+    && !slot.has_rc && !slot.has_padding && !slot.has_inactive_payload
+    && !slot.is_external && !slot.is_recursive_scc)
+}
+
+@test
+fn only_a_native_word_with_safe_equality_is_compared_as_a_word() {
+  g = test_globals([])
+  linux = Target.from_name("linux-x86_64") match {
+    Some(t) -> t
+    None -> panic("linux-x86_64")
+  }
+  List.each([MacOsArm64, Target.LinuxArm64, linux], |target| {
+    rt = analyze_module(g, target)
+    safe = |ty| {
+      eq_safe_array_slot(g, rt, target, ty) match {
+        Some(pair) -> {
+          (slot, _) = pair
+          slot.size == 8 && slot.align == 8 && slot.repr_id == 0
+        }
+        None -> False
+      }
+    }
+    assert safe(Con("Int.Int", [])) && safe(Con("UInt8.UInt8", [])) && safe(Con("Bool.Bool", []))
+    assert !safe(Con("Float.Float", [])) && !safe(Con("Int64.Int64", []))
+    assert !safe(Con("String.String", [])) && !safe(Con("Std.Bytes.Bytes", []))
+  })
+  List.each([Js, Wasm], |target| {
+    rt = analyze_module(g, target)
+    assert Option.is_none(eq_safe_array_slot(g, rt, target, Con("Int.Int", [])))
+  })
+  custom = test_with_eq_impl(g, "Int.Int")
+  rt = analyze_module(custom, MacOsArm64)
+  assert Option.is_none(eq_safe_array_slot(custom, rt, MacOsArm64, Con("Int.Int", [])))
+}

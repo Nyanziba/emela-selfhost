@@ -1,0 +1,706 @@
+# Proves again, on the program that a backend gets, that every `$ir.*` operation in it is safe.
+# These have no checks of their own, so a mistake of the optimizer would read or write outside of an
+# array. What cannot be proved is a defect of the compiler: it stops, and builds nothing.
+#
+# The proofs look at the form of the code, and share nothing with the modules that change it:
+#
+# - a division or a shift without a check has a number on its right that needs none
+# - a Float primitive has an adopted plan for the matching standard library function
+# - an element is read or written at an index that is at least 0 and less than the size of the
+#   array: conditions around it say so, and the index of a loop is at least 0 if it only counts up
+# - an array that is written into was made there, and nothing else can see it yet
+#
+# They go by the numbers of the locals, so a number stands for one value in the whole function.
+#
+# The library also reads elements, and checks its indices in its own ways. So a function may have as
+# many reads without a proof as it had in the source. The optimizer can add none, and a body that it
+# has put in place of a whole function has none.
+#
+# To change the code in a new way:
+#
+# - A new operation needs a line in `is_safe`, and in `facts_of_let` if its value is an array of a
+#   known size or that nothing else can see.
+# - A new form of a condition needs a line in `knowing`.
+# - A pass records a plan (`IrMeta`) for every function where it puts operations on arrays. If it
+#   copies a body into another function, that one gets the plans of the body too, all locals and
+#   loops of the copy get numbers that are new there, and its reads need a proof there.
+
+import Core
+import Core.{
+  Again,
+  Any,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Core,
+  CoreFn,
+  Let,
+  Local,
+  Make,
+  Num,
+  NumU32,
+  Prim,
+  Program,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  Tagged,
+}
+import IrContract
+import IrContract.{ArrayMap, BytesAppend, Contract, StringAppend}
+import IrFacts
+import IrFacts.{FactTable}
+import IrMeta
+import IrMeta.{Adopted, CallbackElsewhere, Downgraded, FastPathPlan, PlanState, ProgramMeta}
+import Scope.{INT, UINT}
+import Table.{Table}
+
+pub error VerifyError(message: String)
+
+pub fn verify(source: Program, optimized: Program, meta: ProgramMeta) -> () fails VerifyError {
+  verify_with_facts(source, optimized, meta, IrFacts.harvest(source, meta))
+}
+
+pub fn verify_with_facts(
+  source: Program,
+  optimized: Program,
+  meta: ProgramMeta,
+  facts: FactTable,
+) -> () fails VerifyError {
+  checked_problems(source, optimized, meta, facts) match {
+    [first, ..rest] -> fail VerifyError(first)
+    []           -> ()
+  }
+}
+
+fn problems(source: Program, optimized: Program, meta: ProgramMeta) -> List[String] {
+  checked_problems(source, optimized, meta, IrFacts.harvest(source, meta))
+}
+
+fn checked_problems(
+  source: Program,
+  optimized: Program,
+  meta: ProgramMeta,
+  facts: FactTable,
+) -> List[String] {
+  List.flatten([
+    problems_of_all(source.functions, optimized.functions, meta),
+    problems_of_all(source.consts, optimized.consts, meta),
+    IrFacts.empty_table_problems(facts),
+    if IrFacts.value_boundary(facts, meta) { [] } else { ["invalid value fact counters"] },
+    IrFacts.problems(source, meta, facts),
+  ])
+}
+
+fn problems_of_all(
+  source: Table[String, CoreFn],
+  fs: Table[String, CoreFn],
+  meta: ProgramMeta,
+) -> List[String] {
+  List.flat_map(Table.values(fs), |f| {
+    List.map(problems_of(Table.get(source, f.name), f, meta), |w| "#{f.name}: #{w}")
+  })
+}
+
+fn problems_of(before: Option[CoreFn], f: CoreFn, meta: ProgramMeta) -> List[String] {
+  taken = List.filter_map(IrMeta.plans_of(meta, f.name), |p| {
+    if p.state == Adopted { Some(p.contract) } else { None }
+  })
+  found = search(f.body, taken)
+  has_new_body = List.any(taken, |c| IrContract.is_about(c, f.name))
+  allowed = if found.reads == 0 || has_new_body { 0 } else { reads_in(before) }
+  said = [
+    (found.reads > allowed, "an element is read at an index that may be out of range"),
+    (
+      found.uses_arrays && !List.any(taken, changes_arrays),
+      "an operation on an array without a plan for it",
+    ),
+    (found.uses_facts && has_a_number_twice(f), "two locals or loops have the same number"),
+  ]
+  List.append(
+    List.filter_map(said, |(is_wrong, w)| if is_wrong { Some(w) } else { None }),
+    found.wrong,
+  )
+}
+
+## Whether calls of the function of the contract can become operations on arrays.
+fn changes_arrays(c: Contract) -> Bool {
+  c match {
+    StringAppend -> False
+    BytesAppend  -> False
+    IrContract.FloatMin -> False
+    IrContract.FloatMax -> False
+    IrContract.FloatAbs -> False
+    IrContract.MathSqrt -> False
+    _            -> True
+  }
+}
+
+## Locals and loops are numbered on their own.
+fn has_a_number_twice(f: CoreFn) -> Bool {
+  (locals, loops) = Core.fold_all(f.body, from: (f.params, []), f: |(locals, loops), x| {
+    x match {
+      Repeat(label:, ..) -> (List.append(Core.locals_made(x), locals), [label, ..loops])
+      # A local function, whose number the function value has too.
+      Let(n, Closure(own, _, _, _), _) where own == n -> (locals, loops)
+      _                  -> (List.append(Core.locals_made(x), locals), loops)
+    }
+  })
+  has_twice(locals) || has_twice(loops)
+}
+
+fn has_twice(numbers: List[Int]) -> Bool {
+  loop go(rest: List.sort(numbers)) {
+    rest match {
+      [a, b, ..more] -> if a == b { True } else { go([b, ..more]) }
+      _              -> False
+    }
+  }
+}
+
+fn reads_in(f: Option[CoreFn]) -> Int {
+  f match {
+    Some(f) -> Core.fold_all(f.body, from: 0, f: |n, x| {
+      x match {
+        Prim("Std.Array.item_at", _) -> n + 1
+        _                            -> n
+      }
+    })
+    None -> 0
+  }
+}
+
+# ---- Facts ----
+
+## What holds where an expression is, about locals by their numbers.
+type Facts(
+  ## The contracts of this function's rewrites, rechecked on the source by `IrFacts`.
+  taken: List[Contract],
+  ## An array, and the local with its size. A new array may have that size or, if the local is
+  ## negative, none. Then no index is less than the local.
+  sizes: List[(Int, Int)],
+  ## Locals that are at least 0.
+  natural: List[Int],
+  ## A local, and what it is less than.
+  below: List[(Int, Core)],
+  ## The arrays that nothing else can see yet.
+  hidden: List[Int],
+)
+
+## `reads` is the number of the reads without a proof. `uses_facts` is whether a proof needed what is
+## known about a local.
+type Found(reads: Int, uses_arrays: Bool, uses_facts: Bool, wrong: List[String])
+
+fn search(e: Core, taken: List[Contract]) -> Found {
+  loop go(work: [(e, Facts(taken, [], [], [], []))], found: Found(0, False, False, [])) {
+    work match {
+      [] -> found
+      [(x, facts), ..rest] -> {
+        found = x match {
+          Prim(name, args) -> judge(name, args, facts, found)
+          _                -> found
+        }
+        go(parts_with_facts(x, facts, rest), found)
+      }
+    }
+  }
+}
+
+fn judge(name: String, args: List[Core], facts: Facts, found: Found) -> Found {
+  # Only the optimizer can make the operations with such a name.
+  is_own = String.starts_with(name, "$ir.")
+  if !is_own && name != "Std.Array.item_at" {
+    found
+  } else {
+    uses_arrays = found.uses_arrays || String.starts_with(name, "$ir.array_")
+    if is_safe(name, args, facts) {
+      uses_facts = found.uses_facts || name == "Std.Array.item_at" || name == "$ir.array_put"
+      Found(uses_arrays:, uses_facts:, ..found)
+    } else if is_own {
+      wrong = ["#{name} without a proof that it is safe", ..found.wrong]
+      Found(uses_arrays:, wrong:, ..found)
+    } else {
+      Found(reads: found.reads + 1, ..found)
+    }
+  }
+}
+
+fn is_safe(name: String, args: List[Core], facts: Facts) -> Bool {
+  (name, args) match {
+    ("$ir.float_min", [_, _]) -> List.any(facts.taken, |c| c == IrContract.FloatMin)
+    ("$ir.float_max", [_, _]) -> List.any(facts.taken, |c| c == IrContract.FloatMax)
+    ("$ir.float_abs", [_])    -> List.any(facts.taken, |c| c == IrContract.FloatAbs)
+    ("$ir.float_sqrt", [_])   -> List.any(facts.taken, |c| c == IrContract.MathSqrt)
+    ("Std.Array.item_at", [Local(array), Local(index)]) -> has_element(array, index, facts)
+    ("$ir.array_fill", [_, _])                          -> True
+    ("$ir.array_copy", [_])                             -> True
+    ("$ir.array_put", [Local(array), Local(index), _]) -> {
+      List.any(facts.hidden, |n| n == array) && has_element(array, index, facts)
+    }
+    ("$ir.div_unchecked", [_, Num(n)])                  -> n != 0 && n != -1
+    ("$ir.rem_unchecked", [_, Num(n)])                  -> n != 0 && n != -1
+    ("$ir.udiv_unchecked", [_, NumU32(n)])              -> n != 0
+    ("$ir.urem_unchecked", [_, NumU32(n)])              -> n != 0
+    ("$ir.shl_in_range", [_, Num(n)])                   -> n >= 0 && n < 32
+    ("$ir.shr_arith_in_range", [_, Num(n)])             -> n >= 0 && n < 32
+    ("$ir.shr_logical_in_range", [_, Num(n)])           -> n >= 0 && n < 32
+    ("$ir.ushl_in_range", [_, Num(n)])                  -> n >= 0 && n < 32
+    ("$ir.ushr_in_range", [_, Num(n)])                  -> n >= 0 && n < 32
+    _                                                   -> False
+  }
+}
+
+fn has_element(array: Int, index: Int, facts: Facts) -> Bool {
+  List.any(facts.natural, |n| n == index)
+    && List.any(facts.below, |(n, limit)| {
+      limit match {
+        Prim("Std.Array.size", [Local(a)]) -> n == index && a == array
+        Local(size) -> n == index && List.any(facts.sizes, |s| s == (array, size))
+        _           -> False
+      }
+    })
+}
+
+## The parts of `e` with what holds in each, before `rest`.
+fn parts_with_facts(e: Core, facts: Facts, rest: List[(Core, Facts)]) -> List[(Core, Facts)] {
+  e match {
+    Let(id, bound, body) -> [(bound, facts), (body, facts_of_let(id, bound, body, facts)), ..rest]
+    Repeat(label, inits, Branch(more, go, done)) -> {
+      inside = counting(label, inits, go, [more, done], knowing(more, True, facts))
+      body = [(more, facts), (go, inside), (done, knowing(more, False, facts)), ..rest]
+      List.fold(inits, from: body, f: |work, (_, x)| [(x, facts), ..work])
+    }
+    Branch(c, yes, no) -> {
+      [(c, facts), (yes, knowing(c, True, facts)), (no, knowing(c, False, facts)), ..rest]
+    }
+    _                    -> Core.fold_parts(e, from: rest, f: |work, x| [(x, facts), ..work])
+  }
+}
+
+## What holds where the condition `c` has the value `holds`.
+fn knowing(c: Core, holds: Bool, facts: Facts) -> Facts {
+  c match {
+    # `a && b` and `a || b`
+    Branch(a, b, Num(0)) where holds  -> knowing(b, True, knowing(a, True, facts))
+    Branch(a, Num(1), b) where !holds -> knowing(b, False, knowing(a, False, facts))
+    Compare(op, ty, Local(n), right) where ty == INT && (op == "<" || op == ">=") -> {
+      if (op == "<") == holds {
+        Facts(below: [(n, right), ..facts.below], ..facts)
+      } else {
+        right match {
+          Num(low) where low >= 0 -> Facts(natural: [n, ..facts.natural], ..facts)
+          _                       -> facts
+        }
+      }
+    }
+    _                                 -> facts
+  }
+}
+
+## `facts` in the part `go` of a loop with the parts `others`, and that its indices are at least 0
+## there: the locals that start at 0 or above, and that every turn makes one larger. One that is less
+## than something does not go past the largest number that way.
+fn counting(
+  label: Int,
+  inits: List[(Int, Core)],
+  go: Core,
+  others: List[Core],
+  facts: Facts,
+) -> Facts {
+  List.fold(List.enumerate(inits), from: facts, f: |facts, (at, (n, start))| {
+    start match {
+      Num(low) where low >= 0 && List.any(facts.below, |(m, _)| m == n) -> {
+        if counts_up(label, at, n, go, others) {
+          Facts(natural: [n, ..facts.natural], ..facts)
+        } else {
+          facts
+        }
+      }
+      _ -> facts
+    }
+  })
+}
+
+## True if the loop goes on from `go` with `index` + 1 at the place `at`, and from no other part.
+fn counts_up(label: Int, at: Int, index: Int, go: Core, others: List[Core]) -> Bool {
+  next = Prim("+", [Local(index), Num(1)])
+  goes_on_with = |e: Core, is_right: fn(List[Core]) -> Bool| Core.all_in(e, |x| {
+    x match {
+      Again(l, args) -> l != label || is_right(args)
+      _              -> True
+    }
+  })
+  List.all(others, |e| goes_on_with(e, |_| False))
+    && goes_on_with(go, |args| List.get(args, at) == Some(next))
+}
+
+fn facts_of_let(id: Int, bound: Core, body: Core, facts: Facts) -> Facts {
+  bound match {
+    Prim("Std.Array.size", [Local(array)]) -> Facts(sizes: [(array, id), ..facts.sizes], ..facts)
+    Prim("$ir.array_fill", [_, Local(size)]) -> {
+      Facts(sizes: [(id, size), ..facts.sizes], hidden: hide(id, body, facts.hidden), ..facts)
+    }
+    Prim("$ir.array_copy", [Local(array)]) -> {
+      same = List.filter_map(facts.sizes, |(a, n)| if a == array { Some((id, n)) } else { None })
+      sizes = List.append(same, facts.sizes)
+      Facts(sizes:, hidden: hide(id, body, facts.hidden), ..facts)
+    }
+    _                                      -> facts
+  }
+}
+
+# ---- Arrays that nothing else can see ----
+
+fn hide(array: Int, body: Core, hidden: List[Int]) -> List[Int] {
+  if stays_hidden(array, body) { [array, ..hidden] } else { hidden }
+}
+
+## True if `e` only writes into `array`, until it may give it as its value.
+fn stays_hidden(array: Int, e: Core) -> Bool {
+  e match {
+    Local(_)             -> True
+    Let(_, bound, body)  -> only_written(array, bound) && stays_hidden(array, body)
+    Seq(first, after)    -> only_written(array, first) && stays_hidden(array, after)
+    Branch(c, yes, no) -> {
+      only_written(array, c) && stays_hidden(array, yes) && stays_hidden(array, no)
+    }
+    Repeat(_, inits, body) -> {
+      List.all(inits, |(_, x)| only_written(array, x)) && stays_hidden(array, body)
+    }
+    _ -> only_written(array, e)
+  }
+}
+
+fn only_written(array: Int, e: Core) -> Bool {
+  loop go(work: [e]) {
+    work match {
+      [] -> True
+      [x, ..rest] -> x match {
+        Local(n)                                    -> if n == array { False } else { go(rest) }
+        Select(n, _) where n == array               -> False
+        # A function could still run after the array is out.
+        Closure(_, _, body, _) -> if Core.mentions(body, array) { False } else { go(rest) }
+        Prim("$ir.array_put", [Local(_), index, value]) -> go([index, value, ..rest])
+        _ -> go(Core.fold_parts(x, from: rest, f: |work, part| [part, ..work]))
+      }
+    }
+  }
+}
+
+# ---- Tests ----
+
+fn fn_of(body: Core) -> CoreFn {
+  CoreFn("Main.f", [], [0, 1, 2], body, False, Table.empty())
+}
+
+fn program_of(body: Core) -> Program {
+  Program(Table.insert(Table.empty(), "Main.f", fn_of(body)), Table.empty())
+}
+
+fn with_plan(name: String, c: Contract, state: PlanState) -> ProgramMeta {
+  ProgramMeta(Table.insert(Table.empty(), name, [FastPathPlan(c, state)]))
+}
+
+## True if nothing is wrong with `body` where calls of `Array.map` became loops, for a source without
+## reads of its own.
+fn is_proved(body: Core) -> Bool {
+  meta = with_plan("Main.f", ArrayMap, Adopted)
+  problems_of(Some(fn_of(Num(0))), fn_of(body), meta) == []
+}
+
+fn sized(body: Core) -> Core {
+  Let(3, Prim("Std.Array.size", [Local(0)]), body)
+}
+
+fn less(left: Core, right: Core) -> Core {
+  Compare("<", INT, left, right)
+}
+
+fn plus(left: Core, n: Int) -> Core {
+  Prim("+", [left, Num(n)])
+}
+
+fn put(array: Int, index: Core) -> Core {
+  Prim("$ir.array_put", [Local(array), index, Local(1)])
+}
+
+## A loop with the index 5 that writes into the new array 4, which is as long as the parameter 0.
+fn fills(start: Core, more: Core, go: Core, next: Core) -> Core {
+  Repeat(10, [(5, start)], Branch(more, Seq(go, Again(10, [next])), Local(4)))
+}
+
+fn with_new(body: Core) -> Core {
+  sized(Let(4, Prim("$ir.array_fill", [Num(0), Local(3)]), body))
+}
+
+@test
+fn a_loop_writes_only_where_the_new_array_has_elements() {
+  more = less(Local(5), Local(3))
+  next = plus(Local(5), 1)
+  at_index = put(4, Local(5))
+  assert is_proved(with_new(fills(Num(0), more, at_index, next)))
+  assert !is_proved(with_new(fills(Num(-1), more, at_index, next)))
+  assert !is_proved(with_new(fills(Local(1), more, at_index, next)))
+  assert !is_proved(with_new(fills(Num(0), Compare("<=", INT, Local(5), Local(3)), at_index, next)))
+  assert !is_proved(with_new(fills(Num(0), less(Local(5), Local(1)), at_index, next)))
+  assert !is_proved(with_new(fills(Num(0), less(Local(1), Local(3)), at_index, next)))
+  assert !is_proved(with_new(fills(Num(0), more, at_index, plus(Local(5), 2))))
+  assert !is_proved(with_new(fills(Num(0), more, at_index, plus(Local(1), 1))))
+  assert !is_proved(with_new(fills(Num(0), more, put(4, Num(0)), next)))
+  assert !is_proved(with_new(fills(Num(0), more, put(4, next), next)))
+  # After the loop there is no element at its index.
+  after = Repeat(10, [(5, Num(0))], Branch(more, Again(10, [next]), Seq(at_index, Local(4))))
+  assert !is_proved(with_new(after))
+}
+
+@test
+fn an_index_can_be_compared_with_the_size_of_a_second_array() {
+  read = |more| {
+    second = Branch(more, Prim("Std.Array.item_at", [Local(1), Local(5)]), Num(0))
+    go = fills(Num(0), less(Local(5), Local(3)), second, plus(Local(5), 1))
+    is_proved(with_new(Let(6, Prim("Std.Array.size", [Local(1)]), go)))
+  }
+  assert read(less(Local(5), Local(6)))
+  assert !read(less(Local(5), Local(3)))
+  assert !read(less(Local(2), Local(6)))
+  assert !read(Compare("<=", INT, Local(5), Local(6)))
+  # Nothing says that the parameter 2 is not below 0.
+  alone = Branch(less(Local(2), Local(3)), Prim("Std.Array.item_at", [Local(0), Local(2)]), Num(0))
+  assert !is_proved(sized(alone))
+}
+
+@test
+fn only_an_array_that_nothing_else_sees_is_written_into() {
+  loop_into = |array| {
+    fills(Num(0), less(Local(5), Local(3)), put(array, Local(5)), plus(Local(5), 1))
+  }
+  assert is_proved(with_new(loop_into(4)))
+  assert !is_proved(with_new(loop_into(0)))
+  assert !is_proved(with_new(Let(6, Make(IrContract.some_shape(), [Local(4)]), loop_into(4))))
+  assert !is_proved(with_new(Let(6, Closure(7, [], Local(4), False), loop_into(4))))
+  assert !is_proved(with_new(Let(6, Local(4), loop_into(4))))
+  assert !is_proved(with_new(Seq(CallFn("Main.g", [], [Local(4)], False), loop_into(4))))
+  # The rest of the function sees it too.
+  assert !is_proved(sized(Let(6, Prim("$ir.array_fill", [Num(0), Local(3)]), Let(4, Local(6), loop_into(4)))))
+}
+
+@test
+fn a_changed_copy_needs_a_check_of_the_index() {
+  low = less(Local(1), Num(0))
+  high = Compare(">=", INT, Local(1), Local(3))
+  outside = Branch(low, Num(1), high)
+  copy = Prim("$ir.array_copy", [Local(0)])
+  changed = Let(4, copy, Seq(put(4, Local(1)), Local(4)))
+  assert is_proved(sized(Branch(outside, copy, changed)))
+  assert !is_proved(sized(changed))
+  assert !is_proved(sized(Branch(outside, changed, copy)))
+  assert !is_proved(sized(Branch(low, copy, changed)))
+  assert !is_proved(sized(Branch(high, copy, changed)))
+  assert !is_proved(sized(Branch(outside, copy, Seq(put(0, Local(1)), Local(0)))))
+}
+
+@test
+fn an_operation_without_a_check_has_a_number_that_needs_none() {
+  allowed = |name: String, n: Core| is_proved(Prim("$ir.#{name}", [Local(0), n]))
+  List.each(["div_unchecked", "rem_unchecked"], |name| {
+    assert allowed(name, Num(2)) && allowed(name, Num(-2))
+    assert !allowed(name, Num(0)) && !allowed(name, Num(-1)) && !allowed(name, Local(1))
+  })
+  List.each(["udiv_unchecked", "urem_unchecked"], |name| {
+    assert allowed(name, NumU32(-1)) && !allowed(name, NumU32(0))
+  })
+  shifts = [
+    "shl_in_range",
+    "shr_arith_in_range",
+    "shr_logical_in_range",
+    "ushl_in_range",
+    "ushr_in_range",
+  ]
+  List.each(shifts, |name| {
+    assert allowed(name, Num(0)) && allowed(name, Num(31))
+    assert !allowed(name, Num(-1)) && !allowed(name, Num(32)) && !allowed(name, Local(1))
+  })
+  assert !allowed("unknown", Num(1)) && !is_proved(Prim("$ir.unknown", [Local(0)]))
+}
+
+@test
+fn there_are_no_more_reads_without_a_proof_than_in_the_source() {
+  read = Prim("Std.Array.item_at", [Local(0), Local(1)])
+  none = IrMeta.empty_program_meta()
+  assert problems(program_of(read), program_of(read), none) == []
+  assert problems(program_of(read), program_of(Seq(read, read)), none) != []
+  more = less(Local(5), Local(3))
+  in_loop = Prim("Std.Array.item_at", [Local(0), Local(5)])
+  assert is_proved(sized(fills(Num(0), more, in_loop, plus(Local(5), 1))))
+  assert !is_proved(sized(fills(Num(0), more, read, plus(Local(5), 1))))
+}
+
+@test
+fn a_function_with_another_body_has_no_reads_without_a_proof() {
+  read = |index| Prim("Std.Array.item_at", [Local(0), index])
+  size = Prim("Std.Array.size", [Local(0)])
+  source = Some(fn_of(Branch(less(Num(0), size), read(Num(0)), Num(0))))
+  proved = |body, meta| problems_of(source, fn_of(body), meta) == []
+  # As `Main.f` is the function of no contract, `f` has the name of one here.
+  replaced = |body: Core| {
+    f = CoreFn(name: "Std.Array.map", ..fn_of(body))
+    problems_of(source, f, with_plan(f.name, ArrayMap, Adopted)) == []
+  }
+  assert proved(read(Num(-1)), with_plan("Main.f", ArrayMap, Adopted))
+  assert !replaced(read(Num(-1)))
+  assert !replaced(sized(fills(Num(0), less(Local(5), Local(3)), read(Num(-1)), plus(Local(5), 1))))
+  assert replaced(sized(fills(Num(0), less(Local(5), Local(3)), read(Local(5)), plus(Local(5), 1))))
+}
+
+@test
+fn a_number_stands_for_one_value() {
+  size = |n| Prim("Std.Array.size", [Local(n)])
+  more = less(Local(5), Local(3))
+  write = put(4, Local(5))
+  next = Again(10, [plus(Local(5), 1)])
+  walk = |go| Repeat(10, [(5, Num(0))], Branch(more, go, Local(4)))
+  assert is_proved(with_new(walk(Seq(write, next))))
+  # Another array, size, or index of the same number.
+  assert !is_proved(with_new(Let(4, Local(0), walk(Seq(write, next)))))
+  assert !is_proved(with_new(Repeat(11, [(4, Local(0))], walk(Seq(write, next)))))
+  assert !is_proved(with_new(Let(3, Num(9), walk(Seq(write, next)))))
+  assert !is_proved(with_new(walk(Let(5, Num(-1), Seq(write, next)))))
+  assert !is_proved(with_new(walk(Seq(write, Let(5, Num(-2), next)))))
+  # A loop in a loop.
+  inner = |label| {
+    Repeat(label, [(6, Num(0))], Branch(less(Local(6), Num(3)), Again(label, [Num(7)]), Num(0)))
+  }
+  beside = |e| is_proved(with_new(walk(Seq(e, Seq(write, next)))))
+  assert beside(inner(5)) && !beside(inner(10))
+  # A local function is one value, outside and inside.
+  function = |own| Let(6, Closure(own, [7], Local(own), False), Local(6))
+  assert beside(function(6)) && beside(function(8)) && !beside(function(7))
+  # A parameter of the function, a pattern, a function value, and an error.
+  assert beside(Let(6, Num(0), Local(6))) && !beside(Let(1, Num(0), Local(1)))
+  some = |n| Case(Tagged(IrContract.some_shape(), [Bound(n)]), None, Local(n))
+  assert beside(Select(0, [some(6), some(7)])) && !beside(Select(0, [some(6), some(6)]))
+  assert beside(Closure(6, [7, 8], Num(0), False)) && !beside(Closure(6, [7, 7], Num(0), False))
+  rescue = |caught| Let(6, size(0), Rescue(Local(6), caught, [Case(Any, None, Num(0))]))
+  assert beside(rescue(7)) && !beside(rescue(6))
+  rescue = |caught| Let(6, size(0), RescueDefect(Local(6), caught, Num(0)))
+  assert beside(rescue(7)) && !beside(rescue(6))
+  # Where no proof goes by them, the numbers do not matter.
+  assert is_proved(Seq(Let(1, Num(0), Local(1)), Prim("$ir.array_fill", [Num(0), Num(1)])))
+}
+
+@test
+fn a_loop_that_goes_on_after_its_last_index_proves_nothing() {
+  more = less(Local(5), Local(3))
+  go = Seq(put(4, Local(5)), Again(10, [plus(Local(5), 1)]))
+  loop_to = |done| with_new(Repeat(10, [(5, Num(0))], Branch(more, go, done)))
+  back = Again(10, [Num(-1)])
+  assert is_proved(loop_to(Local(4)))
+  assert !is_proved(loop_to(back))
+  assert !is_proved(loop_to(Prim("+", [back, Num(0)])))
+  assert !is_proved(loop_to(Let(6, Prim("+", [back, Num(0)]), Local(4))))
+  assert !is_proved(loop_to(RescueDefect(Local(4), 6, back)))
+  # Nor one that goes on from its condition.
+  loop_if = |also| {
+    with_new(Repeat(10, [(5, Num(0))], Branch(Branch(more, also, Num(0)), go, Local(4))))
+  }
+  assert is_proved(loop_if(Branch(Local(1), Num(0), Num(1))))
+  assert !is_proved(loop_if(Branch(Local(1), back, Num(1))))
+  # Another loop inside of it has nothing to do with it.
+  other = Repeat(11, [(6, Num(0))], Branch(less(Local(6), Num(3)), Again(11, [Num(7)]), Local(4)))
+  assert is_proved(loop_to(other))
+}
+
+@test
+fn the_index_of_a_loop_can_be_any_of_its_locals() {
+  more = less(Local(5), Local(3))
+  next = plus(Local(5), 1)
+  walk = |more, write, args| {
+    go = Seq(write, Again(10, args))
+    with_new(Repeat(10, [(6, Num(0)), (5, Num(0))], Branch(more, go, Local(4))))
+  }
+  write = put(4, Local(5))
+  assert is_proved(walk(more, write, [Num(7), next]))
+  assert !is_proved(walk(more, write, [next, Num(7)]))
+  # Without a limit it could go past the largest number, and on from the smallest.
+  if_less = Branch(more, write, Num(0))
+  assert is_proved(walk(more, if_less, [Num(7), next]))
+  assert !is_proved(walk(less(Local(6), Local(3)), if_less, [Num(7), next]))
+}
+
+@test
+fn an_operation_on_an_array_needs_a_plan() {
+  fill = fn_of(Prim("$ir.array_fill", [Num(0), Num(9)]))
+  has_problems = |meta| problems_of(None, fill, meta) != []
+  assert has_problems(IrMeta.empty_program_meta())
+  assert has_problems(with_plan("Main.g", ArrayMap, Adopted))
+  assert has_problems(with_plan("Main.f", ArrayMap, Downgraded(CallbackElsewhere)))
+  # A plan about text is about something else.
+  assert has_problems(with_plan("Main.f", StringAppend, Adopted))
+  assert !has_problems(with_plan("Main.f", ArrayMap, Adopted))
+  # Only IrBulkFill may introduce array_zero, after this verification boundary.
+  forged = fn_of(Prim("$ir.array_zero", [Num(4)]))
+  assert problems_of(None, forged, with_plan("Main.f", IrContract.ArrayRepeat, Adopted)) != []
+}
+
+@test
+fn a_condition_proves_an_index_only_where_it_holds() {
+  read = Prim("Std.Array.item_at", [Local(0), Local(1)])
+  size = Prim("Std.Array.size", [Local(0)])
+  low = Compare(">=", INT, Local(1), Num(0))
+  high = less(Local(1), size)
+  both = |a, b| Branch(a, b, Num(0))
+  assert is_proved(Branch(both(low, high), read, Num(0)))
+  assert is_proved(Branch(low, Branch(high, read, Num(0)), Num(0)))
+  assert !is_proved(Branch(both(low, high), Num(0), read))
+  assert !is_proved(Branch(low, read, Num(0)))
+  assert !is_proved(Branch(high, read, Num(0)))
+  assert !is_proved(Branch(Branch(low, Num(1), high), read, Num(0)))
+  # Less than another limit, than the size of another array, and compared as something else.
+  assert !is_proved(Branch(both(low, less(Local(1), Num(5))), read, Num(0)))
+  assert !is_proved(
+    Branch(both(low, less(Local(1), Prim("Std.Array.size", [Local(2)]))), read, Num(0)),
+  )
+  assert !is_proved(Branch(both(Compare(">=", UINT, Local(1), Num(0)), high), read, Num(0)))
+  assert !is_proved(Branch(both(Compare(">=", INT, Local(1), Num(-1)), high), read, Num(0)))
+}
+
+@test
+fn a_plan_needs_a_library_that_keeps_the_contract() {
+  program = program_of(Num(0))
+  assert problems(program, program, with_plan("Main.f", StringAppend, Adopted)) != []
+  dropped = with_plan("Main.f", StringAppend, Downgraded(CallbackElsewhere))
+  assert problems(program, program, dropped) == []
+}
+
+@test
+fn adopted_contracts_require_live_evidence_at_the_verification_boundary() {
+  source = program_of(Num(0))
+  fs = List.fold(IrContract.known_bodies(StringAppend), from: source.functions, f: |t, f| {
+    Table.insert(t, f.name, f)
+  })
+  source = Program(fs, source.consts)
+  meta = with_plan("Main.f", StringAppend, Adopted)
+  facts = IrFacts.harvest(source, meta)
+  assert checked_problems(source, source, meta, facts) == []
+  assert checked_problems(source, source, meta, IrFacts.empty()) != []
+  stale = IrFacts.invalidate(facts, "String.append")
+  assert checked_problems(source, source, meta, stale) != []
+}
+
+@test
+fn empty_facts_cannot_back_an_adopted_plan_or_forged_op() {
+  source = program_of(Num(0))
+  rejects = |program, meta| {
+    result = Some(verify_with_facts(source, program, meta, IrFacts.empty())) escape {
+      VerifyError(_) -> None
+    }
+    Option.is_none(result)
+  }
+  assert rejects(source, with_plan("Main.f", StringAppend, Adopted))
+  assert rejects(program_of(Prim("$ir.array_zero", [Num(4), Num(0)])), ProgramMeta(Table.empty()))
+}

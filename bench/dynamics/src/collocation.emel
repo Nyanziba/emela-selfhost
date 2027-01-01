@@ -1,0 +1,471 @@
+# Swing-up of a pendulum by direct collocation and sequential quadratic programming.
+#
+# - The knots k = 0..N hold the angle, the speed and the torque. The motion between two knots is
+#   the trapezoid rule for the pendulum `angle' = speed`, `speed' = -g sin(angle) + torque`.
+# - Each step of SQP solves a quadratic program by `Qp`: the cost is quadratic in the final state
+#   and the torques, the equalities are the linearized trapezoids, the torques are held inside
+#   +-limit. The step is halved until the merit `cost + mu * sum |defects|` goes down.
+# - The answer is tried with RK4 on the continuous pendulum with the torque changing linearly
+#   between the knots; its error to the top falls as h^2.
+
+import Common.Flat
+import Dense
+import Math
+import Math.{PI}
+import Qp
+import Qp.{FREE, Program}
+import Std.Array
+import Std.Array.{Array}
+
+pub const GRAVITY = 9.81
+pub const HORIZON = 0.5
+pub const TORQUE_MAX = 100.0
+pub const ANGLE_COST = 1000.0
+pub const SPEED_COST = 1000.0
+pub const TORQUE_COST = 0.01
+pub const REGULAR = 1.0e-3
+pub const PENALTY = 1000.0
+pub const SCALE = 1.0e4
+
+fn theta_at(k: Int) -> Int {
+  2 * k
+}
+
+fn omega_at(k: Int) -> Int {
+  2 * k + 1
+}
+
+fn torque_at(n: Int, k: Int) -> Int {
+  2 * (n + 1) + k
+}
+
+fn accelerate(angle: Float, torque: Float) -> Float {
+  -GRAVITY * Math.sin(angle) + torque
+}
+
+## The defects of the trapezoid rule at `z`, for `n` intervals of `horizon / n`: the two initial
+## values and then the angle and speed equations of every interval.
+pub fn defects(z: Array[Float], n: Int, horizon: Float) -> Array[Float] {
+  h = horizon / Float.from_int(n)
+  out = Array.repeat(0.0, 2 + 2 * n)
+  out = Array.set(out, 0, Flat.at(z, theta_at(0)))
+  out = Array.set(out, 1, Flat.at(z, omega_at(0)))
+  loop go(k: 0, out: out) {
+    if k == n {
+      out
+    } else {
+      (t0, t1) = (Flat.at(z, theta_at(k)), Flat.at(z, theta_at(k + 1)))
+      (w0, w1) = (Flat.at(z, omega_at(k)), Flat.at(z, omega_at(k + 1)))
+      (u0, u1) = (Flat.at(z, torque_at(n, k)), Flat.at(z, torque_at(n, k + 1)))
+      out = Array.set(out, 2 + 2 * k, t1 - t0 - 0.5 * h * (w0 + w1))
+      out = Array.set(out, 3 + 2 * k, w1 - w0 - 0.5 * h * (accelerate(t0, u0) + accelerate(t1, u1)))
+      go(k + 1, out)
+    }
+  }
+}
+
+## The largest absolute defect and the sum of their absolute values.
+pub fn defect_sizes(z: Array[Float], n: Int, horizon: Float) -> (Float, Float) {
+  d = defects(z, n, horizon)
+  loop go(i: 0, worst: 0.0, sum: 0.0) {
+    if i == Array.size(d) {
+      (worst, sum)
+    } else {
+      x = Float.abs(Flat.at(d, i))
+      go(i + 1, Float.max(worst, x), sum + x)
+    }
+  }
+}
+
+## The cost of the trajectory `z`: the final angle and speed should be at the top, and the torques
+## are kept small.
+pub fn cost(z: Array[Float], n: Int, horizon: Float) -> Float {
+  h = horizon / Float.from_int(n)
+  angle = Flat.at(z, theta_at(n)) - PI
+  speed = Flat.at(z, omega_at(n))
+  torque = loop go(k: 0, sum: 0.0) {
+    if k == n + 1 {
+      sum
+    } else {
+      u = Flat.at(z, torque_at(n, k))
+      go(k + 1, sum + u * u)
+    }
+  }
+  states = loop go(k: 0, sum: 0.0) {
+    if k == n + 1 {
+      sum
+    } else {
+      t = Flat.at(z, theta_at(k))
+      w = Flat.at(z, omega_at(k))
+      go(k + 1, sum + t * t + w * w)
+    }
+  }
+  0.5 * ANGLE_COST * angle * angle
+    + 0.5 * SPEED_COST * speed * speed
+    + 0.5 * TORQUE_COST * h * torque
+    + 0.5 * REGULAR * h * states
+}
+
+fn sparse(a: Array[Float], rows: Int, n: Int) -> Qp.Rows {
+  Qp.rows(
+    List.range(0, rows).map(|i| {
+      List.range(0, n).filter_map(|j| {
+        x = Flat.at(a, i * n + j)
+        if x == 0.0 { None } else { Some((j, x)) }
+      })
+    }),
+  )
+}
+
+fn entry(a: Qp.Rows, row: Int, col: Int) -> Float {
+  loop go(k: Flat.at(a.start, row), sum: 0.0) {
+    if k == Flat.at(a.start, row + 1) {
+      sum
+    } else if Flat.at(a.column, k) == col {
+      Flat.at(a.value, k)
+    } else {
+      go(k + 1, sum)
+    }
+  }
+}
+
+fn held_row(a: Qp.Rows, held: Array[Int], k: Int) -> Int {
+  loop go(i: 0, seen: 0) {
+    if i == a.count {
+      i - 1
+    } else if Flat.at(held, i) == 0 {
+      go(i + 1, seen)
+    } else if seen == k {
+      i
+    } else {
+      go(i + 1, seen + 1)
+    }
+  }
+}
+
+# Exact answer of the program by the LU factorization of the KKT system of the rows that hold, with
+# an active set that adds the row outside its bounds the most and drops a bound whose multiplier has
+# the wrong sign.
+pub fn exact(p: Program, a: Qp.Answer) -> Qp.Answer {
+  side0 = Flat.tabulate(p.rows.count, |i| {
+    if Flat.at(p.low, i) == Flat.at(p.high, i) { 1 } else { 0 }
+  })
+  loop go(round: 0, side: side0) {
+    held = Flat.tabulate(p.rows.count, |i| if Flat.at(side, i) != 0 { 1 } else { 0 })
+    count = List.range(0, p.rows.count).fold(0, |sum, i| sum + Flat.at(held, i))
+    index0 = Array.repeat(0, p.rows.count)
+    (_, index) = loop go2(i: 0, k: 0, index: index0) {
+      if i == p.rows.count {
+        (i, index)
+      } else if Flat.at(held, i) == 0 {
+        go2(i + 1, k, index)
+      } else {
+        go2(i + 1, k + 1, Array.set(index, i, k))
+      }
+    }
+    size = p.n + count
+    kkt = Flat.tabulate(size * size, |at| {
+      i = at / size
+      j = at % size
+      if i < p.n && j < p.n {
+        Flat.at(p.hessian, i * p.n + j)
+      } else if i < p.n {
+        entry(p.rows, held_row(p.rows, held, j - p.n), i)
+      } else if j < p.n {
+        entry(p.rows, held_row(p.rows, held, i - p.n), j)
+      } else {
+        0.0
+      }
+    })
+    rhs = Flat.tabulate(size, |i| {
+      if i < p.n {
+        -Flat.at(p.linear, i)
+      } else {
+        row = held_row(p.rows, held, i - p.n)
+        if Flat.at(side, row) > 0 { Flat.at(p.high, row) } else { Flat.at(p.low, row) }
+      }
+    })
+    sol = Dense.answer(kkt, size, rhs)
+    x = Array.slice(sol, 0, p.n)
+    y = Flat.tabulate(p.rows.count, |i| {
+      if Flat.at(held, i) == 0 { 0.0 } else { Flat.at(sol, p.n + Flat.at(index, i)) }
+    })
+    ax = Qp.times(p.rows, x)
+    (worst, add_row, add_side) = loop go3(i: 0, worst: 0.0, row: -1, sign: 0) {
+      if i == p.rows.count {
+        (worst, row, sign)
+      } else if Flat.at(side, i) != 0 {
+        go3(i + 1, worst, row, sign)
+      } else {
+        below = Flat.at(p.low, i) - Flat.at(ax, i)
+        above = Flat.at(ax, i) - Flat.at(p.high, i)
+        if below > worst {
+          go3(i + 1, below, i, -1)
+        } else if above > worst {
+          go3(i + 1, above, i, 1)
+        } else {
+          go3(i + 1, worst, row, sign)
+        }
+      }
+    }
+    if worst > 1.0e-10 && add_row >= 0 && round < 40 {
+      go(round + 1, Array.set(side, add_row, add_side))
+    } else {
+      (bad, drop_row) = loop go4(i: 0, worst: 0.0, row: -1) {
+        if i == p.rows.count {
+          (worst, row)
+        } else if Flat.at(side, i) == 1
+          && Flat.at(p.low, i) != Flat.at(p.high, i)
+          && Flat.at(y, i) < -worst {
+          go4(i + 1, -Flat.at(y, i), i)
+        } else if Flat.at(side, i) == -1 && Flat.at(y, i) > worst {
+          go4(i + 1, Flat.at(y, i), i)
+        } else {
+          go4(i + 1, worst, row)
+        }
+      }
+      if bad > 1.0e-9 && drop_row >= 0 && round < 40 {
+        go(round + 1, Array.set(side, drop_row, 0))
+      } else {
+        Qp.Answer(x:, y:, ..a)
+      }
+    }
+  }
+}
+
+## The quadratic program of one SQP step at `z`.
+pub fn program(z: Array[Float], n: Int, horizon: Float, torque_max: Float) -> Program {
+  h = horizon / Float.from_int(n)
+  nz = 3 * (n + 1)
+  eq = 2 + 2 * n
+  total = eq + n + 1
+  hessian = Flat.tabulate(nz * nz, |at| {
+    i = at / nz
+    j = at % nz
+    if i == j {
+      base = if i >= 2 * (n + 1) { TORQUE_COST * h } else { REGULAR * h }
+      if i == theta_at(n) {
+        base + ANGLE_COST
+      } else if i == omega_at(n) {
+        base + SPEED_COST
+      } else {
+        base
+      }
+    } else {
+      0.0
+    }
+  })
+  linear = Array.repeat(0.0, nz)
+  linear = Array.set(linear, theta_at(n), -ANGLE_COST * PI)
+  # Scaling keeps the digits of the small costs against the large multipliers.
+  hessian = hessian.map(|x| x * SCALE)
+  linear = linear.map(|x| x * SCALE)
+  rows = Array.repeat(0.0, total * nz)
+  low = Array.repeat(0.0, total)
+  high = Array.repeat(0.0, total)
+  # Initial state.
+  rows = Array.set(rows, 0 * nz + theta_at(0), 1.0)
+  rows = Array.set(rows, 1 * nz + omega_at(0), 1.0)
+  low = Array.set(low, 0, 0.0)
+  high = Array.set(high, 0, 0.0)
+  low = Array.set(low, 1, 0.0)
+  high = Array.set(high, 1, 0.0)
+  # Linearized trapezoids.
+  (rows, low, high) = loop go(k: 0, rows: rows, low: low, high: high) {
+    if k == n {
+      (rows, low, high)
+    } else {
+      row0 = 2 + 2 * k
+      at0 = row0 * nz
+      rows = Array.set(rows, at0 + theta_at(k + 1), 1.0)
+      rows = Array.set(rows, at0 + theta_at(k), -1.0)
+      rows = Array.set(rows, at0 + omega_at(k), -0.5 * h)
+      rows = Array.set(rows, at0 + omega_at(k + 1), -0.5 * h)
+      # The speed row: A dz = -D(z), so A z = A z - D = rhs.
+      row1 = row0 + 1
+      at1 = row1 * nz
+      (t0, t1) = (Flat.at(z, theta_at(k)), Flat.at(z, theta_at(k + 1)))
+      d0 = -GRAVITY * Math.sin(t0) + Flat.at(z, torque_at(n, k))
+      d1 = -GRAVITY * Math.sin(t1) + Flat.at(z, torque_at(n, k + 1))
+      defect = Flat.at(z, omega_at(k + 1)) - Flat.at(z, omega_at(k)) - 0.5 * h * (d0 + d1)
+      rows = Array.set(rows, at1 + omega_at(k + 1), 1.0)
+      rows = Array.set(rows, at1 + omega_at(k), -1.0)
+      rows = Array.set(rows, at1 + theta_at(k), 0.5 * h * GRAVITY * Math.cos(t0))
+      rows = Array.set(rows, at1 + theta_at(k + 1), 0.5 * h * GRAVITY * Math.cos(t1))
+      rows = Array.set(rows, at1 + torque_at(n, k), -0.5 * h)
+      rows = Array.set(rows, at1 + torque_at(n, k + 1), -0.5 * h)
+      # A z = A z0 - D(z0) for the linearization.
+      jz0 = loop go(j: 0, sum: 0.0) {
+        if j == nz {
+          sum
+        } else {
+          go(j + 1, sum + Flat.at(rows, at1 + j) * Flat.at(z, j))
+        }
+      }
+      low = Array.set(low, row1, jz0 - defect)
+      high = Array.set(high, row1, jz0 - defect)
+      go(k + 1, rows, low, high)
+    }
+  }
+  # Bounds on the torques.
+  (rows, low, high) = loop go(k: 0, rows: rows, low: low, high: high) {
+    if k == n + 1 {
+      (rows, low, high)
+    } else {
+      row = eq + k
+      rows = Array.set(rows, row * nz + torque_at(n, k), 1.0)
+      low = Array.set(low, row, -torque_max)
+      high = Array.set(high, row, torque_max)
+      go(k + 1, rows, low, high)
+    }
+  }
+  Program(n: nz, hessian:, linear:, rows: sparse(rows, total, nz), low:, high:)
+}
+
+## The answer of the transcription: the knots, the largest defect, the cost and the accepted steps.
+pub type Result(z: Array[Float], defect: Float, cost: Float, steps: Int)
+
+## The knots that solve the transcription for `n` intervals, with the torque up to `torque_max` and
+## at most `most` steps of SQP.
+pub fn solve(n: Int, horizon: Float, torque_max: Float, most: Int) -> Result {
+  nz = 3 * (n + 1)
+  z = Flat.tabulate(nz, |i| {
+    nf = Float.from_int(n)
+    if i >= 2 * (n + 1) {
+      k = i - 2 * (n + 1)
+      s = Float.from_int(k) / nf
+      angle = PI * s * s * s * (10.0 - 15.0 * s + 6.0 * s * s)
+      PI * (60.0 * s - 180.0 * s * s + 120.0 * s * s * s) / (horizon * horizon)
+        + GRAVITY * Math.sin(angle)
+    } else if i % 2 == 0 {
+      k = i / 2
+      s = Float.from_int(k) / nf
+      PI * s * s * s * (10.0 - 15.0 * s + 6.0 * s * s)
+    } else {
+      k = i / 2
+      s = Float.from_int(k) / nf
+      PI * (30.0 * s * s - 30.0 * s * s * s + 6.0 * s * s * s * s) / horizon
+    }
+  })
+  loop go(it: 0, z: z) {
+    (worst, sum) = defect_sizes(z, n, horizon)
+    c = cost(z, n, horizon)
+    if it == most || worst < 1.0e-11 {
+      Result(z:, defect: worst, cost: c, steps: it)
+    } else {
+      p = program(z, n, horizon, torque_max)
+      a = exact(p, Qp.polish(p, Qp.solve(p, z, Array.repeat(0.0, p.rows.count), 1.0e-5, 5000)))
+      step_z = Flat.tabulate(nz, |i| Flat.at(a.x, i) - Flat.at(z, i))
+      merit0 = c + PENALTY * sum
+      accepted = loop go(trial: 0) {
+        if trial == 12 {
+          (False, z, merit0)
+        } else {
+          alpha = Math.pow(0.5, Float.from_int(trial))
+          candidate = Flat.tabulate(nz, |i| Flat.at(z, i) + alpha * Flat.at(step_z, i))
+          (_, sum2) = defect_sizes(candidate, n, horizon)
+          merit2 = cost(candidate, n, horizon) + PENALTY * sum2
+          if merit2 < merit0 {
+            (True, candidate, merit2)
+          } else {
+            go(trial + 1)
+          }
+        }
+      }
+      (moved, z2, merit2) = accepted
+      if moved {
+        go(it + 1, z2)
+      } else {
+        (worst2, _) = defect_sizes(z, n, horizon)
+        Result(z:, defect: worst2, cost: c, steps: it)
+      }
+    }
+  }
+}
+
+# One trapezoid interval with the torque changing linearly between its ends, by `sub` RK4 steps.
+fn swing_through(
+  theta: Float,
+  omega: Float,
+  u0: Float,
+  u1: Float,
+  h: Float,
+  sub: Int,
+) -> (Float, Float) {
+  dt = h / Float.from_int(sub)
+  slope = |t: Float, w: Float, u: Float| (w, accelerate(t, u))
+  loop go(k: 0, theta: theta, omega: omega) {
+    if k == sub {
+      (theta, omega)
+    } else {
+      f0 = Float.from_int(k) / Float.from_int(sub)
+      f1 = Float.from_int(k + 1) / Float.from_int(sub)
+      fm = 0.5 * (f0 + f1)
+      (ta, wa) = slope(theta, omega, u0 + (u1 - u0) * f0)
+      (tb, wb) = slope(theta + 0.5 * dt * ta, omega + 0.5 * dt * wa, u0 + (u1 - u0) * fm)
+      (tc, wc) = slope(theta + 0.5 * dt * tb, omega + 0.5 * dt * wb, u0 + (u1 - u0) * fm)
+      (td, wd) = slope(theta + dt * tc, omega + dt * wc, u0 + (u1 - u0) * f1)
+      go(
+        k + 1,
+        theta + dt / 6.0 * (ta + 2.0 * tb + 2.0 * tc + td),
+        omega + dt / 6.0 * (wa + 2.0 * wb + 2.0 * wc + wd),
+      )
+    }
+  }
+}
+
+# The distance of `angle` from the top in (-pi, pi].
+fn from_top(angle: Float) -> Float {
+  loop go(x: angle - PI) {
+    if x > PI {
+      go(x - 2.0 * PI)
+    } else if x < -PI {
+      go(x + 2.0 * PI)
+    } else {
+      x
+    }
+  }
+}
+
+## The result of running the continuous pendulum with the torques of `z` between the knots, by RK4.
+pub fn rollout_error(z: Array[Float], n: Int, horizon: Float, sub: Int) -> (Float, Float, Float) {
+  h = horizon / Float.from_int(n)
+  loop go(k: 0, theta: 0.0, omega: 0.0) {
+    if k == n {
+      (from_top(theta), omega, theta)
+    } else {
+      (theta2, omega2) = swing_through(
+        theta,
+        omega,
+        Flat.at(z, torque_at(n, k)),
+        Flat.at(z, torque_at(n, k + 1)),
+        h,
+        sub,
+      )
+      go(k + 1, theta2, omega2)
+    }
+  }
+}
+
+## The pendulum swing-up on `n` intervals, and on twice as many. The defects are below 1e-9 and
+## the error to the top after RK4 falls about four times when the knots are doubled.
+pub fn collocation(n: Int) -> List[String] {
+  size = Int.max(2, n)
+  one = solve(size, HORIZON, TORQUE_MAX, 30)
+  two = solve(2 * size, HORIZON, TORQUE_MAX, 30)
+  (d1, w1, t1) = rollout_error(one.z, size, HORIZON, 8)
+  (d2, w2, t2) = rollout_error(two.z, 2 * size, HORIZON, 8)
+  e1 = Math.sqrt(d1 * d1 + w1 * w1)
+  e2 = Math.sqrt(d2 * d2 + w2 * w2)
+  ratio = if e2 > 0.0 { e1 / e2 } else { 0.0 }
+  ok = one.defect < 1.0e-9 && two.defect < 1.0e-9 && e1 < 0.2 && ratio > 2.5 && ratio < 5.5
+  [
+    "right: #{ok}",
+    "defect: #{one.defect} of #{two.defect}",
+    "error: #{e1} to #{e2}",
+    "ratio: #{ratio}",
+    "step: #{one.steps} of #{two.steps}",
+    "cost: #{one.cost}",
+    "end: #{t1}",
+  ]
+}

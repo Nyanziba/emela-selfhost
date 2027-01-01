@@ -1,0 +1,346 @@
+# Static single assignment (Cytron et al., 1991): each register gets its value at one place, and a
+# phi chooses by the block that came before.
+#
+# The dominators and their frontiers are found as by Cooper, Harvey and Kennedy (2001). A phi is only
+# placed where its register is read later. The walk that gives the new names also drops copies, folds
+# constants and uses again what a dominating block has computed. `leave` goes back to ordinary
+# registers, with the phi of a block as copies at the same time at the end of the blocks before.
+
+import Common.Flat
+import Compile.Flow
+import Compile.Flow.{
+  Branch,
+  Compute,
+  Copy,
+  Exit,
+  Fixed,
+  Graph,
+  Instruction,
+  Invoke,
+  Jump,
+  Leave,
+  Load,
+  Node,
+  Operand,
+  Phi,
+  Put,
+  Register,
+  Write,
+}
+import Compile.Optimize
+import Compile.Syntax.{Divide, Operation, Remainder}
+import Std.Array
+import Std.Array.{Array}
+import Std.Map
+import Std.Map.{Map}
+
+## The nearest block that every way to a block goes through: -1 for the first one. The blocks are in
+## reverse postorder, as `Flow.clean` leaves them.
+pub fn dominators(g: Graph) -> Array[Int] {
+  n = Array.size(g.nodes)
+  before = Optimize.predecessors(g)
+  idom = loop go(i: 1, idom: Array.set(Array.repeat(-1, n), 0, 0), changed: False) {
+    if i >= n {
+      if changed { go(1, idom, False) } else { idom }
+    } else {
+      new = Flat.at(before, i).fold(from: -1, f: |new, p| {
+        if Flat.at(idom, p) == -1 {
+          new
+        } else if new == -1 {
+          p
+        } else {
+          meet(idom, p, new)
+        }
+      })
+      go(i + 1, Array.set(idom, i, new), changed || new != Flat.at(idom, i))
+    }
+  }
+  Array.set(idom, 0, -1)
+}
+
+## The nearest block that dominates both.
+fn meet(idom: Array[Int], a: Int, b: Int) -> Int {
+  if a == b {
+    a
+  } else if a > b {
+    meet(idom, Flat.at(idom, a), b)
+  } else {
+    meet(idom, a, Flat.at(idom, b))
+  }
+}
+
+## The blocks where the dominance of each block ends: it dominates a block before them, but not them.
+pub fn frontiers(g: Graph, idom: Array[Int]) -> Array[Map[Int, ()]] {
+  n = Array.size(g.nodes)
+  List.enumerate(Array.to_list(Optimize.predecessors(g))).fold(
+    from: Array.repeat(Map.empty(), n),
+    f: |acc, (i, before)| before match {
+      [_, _, ..] -> before.fold(from: acc, f: |acc, p| {
+        loop go(runner: p, acc: acc) {
+          if runner == Flat.at(idom, i) {
+            acc
+          } else {
+            go(
+              Flat.at(idom, runner),
+              Array.set(acc, runner, Map.insert(Flat.at(acc, runner), i, ())),
+            )
+          }
+        }
+      })
+      _ -> acc
+    },
+  )
+}
+
+## The registers that need a phi at the start of each block.
+fn places(g: Graph, idom: Array[Int]) -> Array[Map[Int, ()]] {
+  n = Array.size(g.nodes)
+  frontier = frontiers(g, idom)
+  live = Optimize.liveness(g)
+  parameters = g.parameters.map(|r| (r, 0))
+  written = List.flat_map(List.enumerate(Array.to_list(g.nodes)), |(i, node)| {
+    node.instructions.filter_map(Optimize.writes).map(|r| (r, i))
+  })
+  # A phi is one more place that writes the register.
+  loop go(work: List.append(parameters, written), phis: Array.repeat(Map.empty(), n)) {
+    work match {
+      [] -> phis
+      [(r, i), ..rest] -> {
+        (work, phis) = Map.fold(Flat.at(frontier, i), from: (rest, phis), f: |(work, phis), j, _| {
+          if Map.contains(Flat.at(phis, j), r) || !Map.contains(Flat.at(live.at_start, j), r) {
+            (work, phis)
+          } else {
+            ([(r, j), ..work], Array.set(phis, j, Map.insert(Flat.at(phis, j), r, ())))
+          }
+        })
+        go(work, phis)
+      }
+    }
+  }
+}
+
+## What holds in a block and in the ones that it dominates: the values of the old registers, and where
+## the expressions are.
+type Known(values: Map[Int, Operand], made: Map[(Operation, Operand, Operand), Operand])
+
+## The new blocks, and the first number that is free.
+type Built(nodes: Array[List[Instruction]], exits: Array[Exit], next: Int)
+
+fn now(k: Known, x: Operand) -> Operand {
+  x match {
+    Register(r) -> Map.get(k.values, r) |> Option.or(Fixed(0))
+    Fixed(_)    -> x
+  }
+}
+
+fn set(k: Known, r: Int, x: Operand) -> Known {
+  Known(values: Map.insert(k.values, r, x), ..k)
+}
+
+## The instruction with its new names, unless its value is known.
+fn renamed(k: Known, next: Int, i: Instruction) -> (Known, Int, Option[Instruction]) {
+  t = Register(next)
+  i match {
+    Copy(r, x)       -> (set(k, r, now(k, x)), next, None)
+    Compute(r, o, x, y) -> {
+      (x, y) = Optimize.ordered(o, now(k, x), now(k, y))
+      known = Optimize.simplify(o, x, y) match {
+        Some(z) -> Some(z)
+        None    -> Map.get(k.made, (o, x, y))
+      }
+      known match {
+        Some(z) -> (set(k, r, z), next, None)
+        None -> {
+          k = Known(Map.insert(k.values, r, t), Map.insert(k.made, (o, x, y), t))
+          (k, next + 1, Some(Compute(next, o, x, y)))
+        }
+      }
+    }
+    Load(r, a, x)    -> (set(k, r, t), next + 1, Some(Load(next, a, now(k, x))))
+    Put(a, x, y)     -> (k, next, Some(Put(a, now(k, x), now(k, y))))
+    Invoke(r, f, xs) -> (set(k, r, t), next + 1, Some(Invoke(next, f, xs.map(|x| now(k, x)))))
+    Write(x)         -> (k, next, Some(Write(now(k, x))))
+    Phi(_, _)        -> panic("the graph has a phi already")
+  }
+}
+
+## The same function with one place for each register.
+pub fn enter(g: Graph) -> Graph {
+  n = Array.size(g.nodes)
+  idom = dominators(g)
+  phis = places(g, idom)
+  children = List.reverse(List.range(1, n)).fold(from: Array.repeat([], n), f: |acc, i| {
+    p = Flat.at(idom, i)
+    Array.set(acc, p, [i, ..Flat.at(acc, p)])
+  })
+  # The number of each phi, before the walk.
+  (names, next) = List.range(0, n).fold(
+    from: (Map.empty(), List.length(g.parameters)),
+    f: |(names, next), i| Map.fold(Flat.at(phis, i), from: (names, next), f: |(names, next), r, _| {
+      (Map.insert(names, (i, r), next), next + 1)
+    }),
+  )
+  # `ways` has what the phi of a block get, by the block and the old register.
+  fn walk(
+    built: Built,
+    ways: Map[(Int, Int), List[(Int, Operand)]],
+    k: Known,
+    i: Int,
+  ) -> (Built, Map[(Int, Int), List[(Int, Operand)]]) {
+    node = Flat.at(g.nodes, i)
+    k = Map.fold(Flat.at(phis, i), from: k, f: |k, r, _| {
+      set(k, r, Register(Map.get(names, (i, r)) |> Option.or(-1)))
+    })
+    Built(nodes:, exits:, next:) = built
+    (k, next, reversed) = node.instructions.fold(from: (k, next, []), f: |(k, next, acc), x| {
+      (k, next, x) = renamed(k, next, x)
+      x match {
+        Some(x) -> (k, next, [x, ..acc])
+        None    -> (k, next, acc)
+      }
+    })
+    exit = node.exit match {
+      Branch(x, a, b) -> Branch(now(k, x), a, b)
+      Leave(x)        -> Leave(now(k, x))
+      exit            -> exit
+    }
+    ways = Flow.targets(exit).fold(from: ways, f: |ways, t| {
+      Map.fold(Flat.at(phis, t), from: ways, f: |ways, r, _| {
+        Map.update(ways, (t, r), |old| Some([(i, now(k, Register(r))), ..old |> Option.or([])]))
+      })
+    })
+    built = Built(Array.set(nodes, i, List.reverse(reversed)), Array.set(exits, i, exit), next)
+    Flat.at(children, i).fold(from: (built, ways), f: |(built, ways), c| walk(built, ways, k, c))
+  }
+  parameters = List.range(0, List.length(g.parameters))
+  start = Known(Map.from_list(List.zip(g.parameters, parameters.map(Register))), Map.empty())
+  (built, ways) = walk(
+    Built(Array.repeat([], n), Array.repeat(Jump(0), n), next),
+    Map.empty(),
+    start,
+    0,
+  )
+  nodes = List.range(0, n).map(|i| {
+    first = Map.keys(Flat.at(phis, i)).map(|r| {
+      Phi(Map.get(names, (i, r)) |> Option.or(-1), Map.get(ways, (i, r)) |> Option.or([]))
+    })
+    (i, Node(List.append(first, Flat.at(built.nodes, i)), Flat.at(built.exits, i)))
+  })
+  Optimize.without_dead(Flow.clean(g.name, parameters, Map.from_list(nodes), built.next))
+}
+
+## The same function without a phi.
+pub fn leave(g: Graph) -> Graph {
+  before = Optimize.predecessors(g)
+  n = Array.size(g.nodes)
+  start = Map.from_list(List.enumerate(Array.to_list(g.nodes)))
+  (nodes, _, registers) = List.range(0, n).fold(
+    from: (start, n, g.registers),
+    f: |(nodes, blocks, registers), i| {
+      (phis, others) = List.partition(Flat.at(g.nodes, i).instructions, is_phi)
+      if List.is_empty(phis) {
+        (nodes, blocks, registers)
+      } else {
+        nodes = Map.update(
+          nodes,
+          i,
+          |old| old.map(|n| Node(n.instructions.filter(|x| !is_phi(x)), n.exit)),
+        )
+        Flat.at(before, i).fold(
+          from: (nodes, blocks, registers),
+          f: |(nodes, blocks, registers), p| {
+            moves = phis.filter_map(
+              |x| x match {
+                Phi(r, ways) -> List.find(ways, |(q, _)| q == p).map(|(_, x)| (r, x))
+                _            -> None
+              },
+            )
+            (copies, registers) = one_by_one(moves, registers)
+            Map.get(nodes, p) match {
+              None -> panic("the block #{p} is missing")
+              Some(b) -> Flow.targets(b.exit) match {
+                [_] -> {
+                  (
+                    Map.insert(nodes, p, Node(List.append(b.instructions, copies), Jump(i))),
+                    blocks,
+                    registers,
+                  )
+                }
+                _ -> {
+                  # The copies must not run on the other way out of `p`, so they get a block.
+                  exit = Flow.retarget(b.exit, |t| if t == i { blocks } else { t })
+                  nodes = Map.insert(nodes, p, Node(b.instructions, exit))
+                    |> Map.insert(blocks, Node(copies, Jump(i)))
+                  (nodes, blocks + 1, registers)
+                }
+              }
+            }
+          },
+        )
+      }
+    },
+  )
+  Flow.clean(g.name, g.parameters, nodes, registers)
+}
+
+fn is_phi(i: Instruction) -> Bool {
+  i match {
+    Phi(_, _) -> True
+    _         -> False
+  }
+}
+
+## Copies that do the same as `moves` all at once: a register is only written when no other move
+## reads it any more. In a circle, one value waits in a new register.
+fn one_by_one(moves: List[(Int, Operand)], registers: Int) -> (List[Instruction], Int) {
+  loop go(moves: moves.filter(|(r, x)| x != Register(r)), registers: registers, acc: []) {
+    moves match {
+      [] -> (List.reverse(acc), registers)
+      [(r, _), ..rest] -> {
+        free = |(r, _)| !List.any(moves, |(_, x)| x == Register(r))
+        List.find(moves, free) match {
+          Some((r, x)) -> go(moves.filter(|(q, _)| q != r), registers, [Copy(r, x), ..acc])
+          None -> {
+            moved = moves.map(|(q, x)| (q, if x == Register(r) { Register(registers) } else { x }))
+            go(moved, registers + 1, [Copy(registers, Register(r)), ..acc])
+          }
+        }
+      }
+    }
+  }
+}
+
+## Whether every register gets its value at one place, and every read is behind this place on all ways.
+pub fn is_valid(g: Graph) -> Bool {
+  idom = dominators(g)
+  places = List.flat_map(List.enumerate(Array.to_list(g.nodes)), |(i, node)| {
+    List.enumerate(node.instructions).filter_map(|(k, x)| Optimize.writes(x).map(|r| (r, (i, k))))
+  })
+  homes = Map.from_list(List.append(g.parameters.map(|r| (r, (0, -1))), places))
+  behind = |x: Operand, block: Int, at: Int| x match {
+    Fixed(_) -> True
+    Register(r) -> Map.get(homes, r) match {
+      Some((home, k)) -> if home == block { k < at } else { dominates(idom, home, block) }
+      None            -> False
+    }
+  }
+  before = Optimize.predecessors(g)
+  Map.size(homes) == List.length(places) + List.length(g.parameters)
+    && List.all(List.enumerate(Array.to_list(g.nodes)), |(i, node)| {
+      List.all(Optimize.exit_reads(node.exit), |x| behind(x, i, 1000000))
+        && List.all(
+          List.enumerate(node.instructions),
+          |(k, x)| x match {
+            Phi(_, ways) -> List.sort(ways.map(|(p, _)| p)) == List.sort(Flat.at(before, i))
+              && List.all(ways, |(p, x)| behind(x, p, 1000000))
+            _ -> List.all(Optimize.reads(x), |x| behind(x, i, k))
+          },
+        )
+    })
+}
+
+pub fn dominates(idom: Array[Int], a: Int, b: Int) -> Bool {
+  loop go(b: b) {
+    if a == b { True } else if b == -1 { False } else { go(Flat.at(idom, b)) }
+  }
+}

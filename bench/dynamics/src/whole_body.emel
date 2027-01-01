@@ -1,0 +1,809 @@
+# Whole-body control of the quadruped as a quadratic program (Di Carlo et al., "Dynamic Locomotion
+# in the MIT Cheetah 3 Through Convex Model-Predictive Control", 2018; Herzog et al., "Training
+# Deep Policies for Physics-Limited Nonlinear Whole-Body Control", 2018).
+#
+# - The unknowns are the accelerations of all 18 freedoms and the forces of the feet that stand,
+#   in newtons.
+# - The first six rows of M a + h - Jc' f = 0 and Jc a = -Jdot v are equalities. The pyramid of
+#   friction, the bounds on the normal force and the bounds of +-33 Nm on the 12 joints are rows of
+#   an inequality. Cost is the square of the misses of the trunk (PD to its path) and of the swing
+#   feet (along the path of `Gait.swing`), with a small penalty on the accelerations and forces.
+# - The program is solved by `Qp.solve` and made exact by `Qp.polish`, and the torques are given to
+#   the soft contact model for 2 ms at a time.
+
+import Body
+import Body.{GRAVITY}
+import Common.Flat
+import Dense
+import Gait
+import Gait.{Gait}
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Math
+import Math.{PI}
+import Qp
+import Qp.{FREE, Program}
+import Robot
+import Robot.{LEG, Robot}
+import SoftContact
+import SoftContact.{RUBBER}
+import Spatial
+import Std.Array
+import Std.Array.{Array}
+import Tree
+import Tree.{Frames}
+
+pub const CONTROL_DT = 0.02
+pub const SOFT_DT = 0.002
+pub const SUBSTEPS = 10
+pub const SWAY = 0.03
+pub const PERIOD = 2.0
+pub const HEIGHT = 0.29
+pub const BEND = 0.76
+pub const FRICTION = 0.5
+pub const MOST = 150.0
+pub const TORQUE_LIMIT = 33.0
+pub const TRUNK_WEIGHT = 200.0
+pub const SWING_WEIGHT = 0.12
+pub const SWING_HEIGHT = 0.05
+pub const SWING_KP = 400.0
+pub const SWING_KD = 40.0
+pub const KP = 100.0
+pub const KD = 20.0
+pub const ACCEL_COST = 1.0e-4
+pub const FORCE_COST = 1.0e-6
+
+## The place of the trunk on its path: it sways sideways by 3 cm with a period of 0.8 s.
+pub fn path(time: Float) -> Vec3[Float] {
+  Vec3(0.0, SWAY * Math.cos(2.0 * PI * time / PERIOD), HEIGHT)
+}
+
+## Its velocity.
+pub fn path_speed(time: Float) -> Vec3[Float] {
+  omega = 2.0 * PI / PERIOD
+  Vec3(0.0, -SWAY * omega * Math.sin(omega * time), 0.0)
+}
+
+## Its acceleration.
+pub fn path_accel(time: Float) -> Vec3[Float] {
+  omega = 2.0 * PI / PERIOD
+  Vec3(0.0, -SWAY * omega * omega * Math.cos(omega * time), 0.0)
+}
+
+## The place on the ground under the hip of `leg`, for the trunk at `time`.
+pub fn foothold_at(time: Float, leg: Int) -> Vec3[Float] {
+  p = path(time)
+  t = Body.quadruped()
+  Vec3(p.x + Robot.hip(leg).x, p.y + Flat.at(t.hips, 3 * leg + 1), 0.0)
+}
+
+fn zero3() -> Vec3[Float] {
+  Vec3(0.0, 0.0, 0.0)
+}
+
+# A fresh copy, because Robot.integrate writes into its place.
+fn copied(a: Array[Float]) -> Array[Float] {
+  Flat.tabulate(Array.size(a), |i| Flat.at(a, i))
+}
+
+## The acceleration that every point gains at a = 0: Jdot v of the trunk (six numbers) and of the
+## four feet (three numbers for each), by central differences along Robot.integrate(q, v, +-h).
+pub fn drifts(m: Robot, q: Array[Float], v: Array[Float]) -> (Array[Float], Array[Float]) {
+  h = 1.0e-5
+  qp = Robot.integrate(m, copied(q), v, h)
+  qm = Robot.integrate(m, copied(q), v, -h)
+  fp = Tree.forward_kinematics(m, qp)
+  fm = Tree.forward_kinematics(m, qm)
+  nv = m.nv
+  origin_p = Tree.point(fp, 0, zero3())
+  origin_m = Tree.point(fm, 0, zero3())
+  jtp = Tree.jacobian(m, fp, 0, origin_p)
+  jtm = Tree.jacobian(m, fm, 0, origin_m)
+  trunk = Flat.tabulate(6, |r| {
+    ap = loop go(k: 0, sum: 0.0) {
+      if k == nv { sum } else { go(k + 1, sum + Flat.at(jtp, r * nv + k) * Flat.at(v, k)) }
+    }
+    am = loop go(k: 0, sum: 0.0) {
+      if k == nv { sum } else { go(k + 1, sum + Flat.at(jtm, r * nv + k) * Flat.at(v, k)) }
+    }
+    (ap - am) / (2.0 * h)
+  })
+  feet = Flat.tabulate(12, |at| {
+    leg = at / 3
+    comp = at % 3
+    link = 3 + 3 * leg
+    local = Vec3(0.0, 0.0, -LEG)
+    pp = Tree.point(fp, link, local)
+    pm = Tree.point(fm, link, local)
+    jp = Tree.jacobian(m, fp, link, pp)
+    jm = Tree.jacobian(m, fm, link, pm)
+    vp = loop go(k: 0, sum: 0.0) {
+      if k == nv { sum } else { go(k + 1, sum + Flat.at(jp, comp * nv + k) * Flat.at(v, k)) }
+    }
+    vm = loop go(k: 0, sum: 0.0) {
+      if k == nv { sum } else { go(k + 1, sum + Flat.at(jm, comp * nv + k) * Flat.at(v, k)) }
+    }
+    (vp - vm) / (2.0 * h)
+  })
+  (trunk, feet)
+}
+
+fn sparse(a: Array[Float], rows: Int, n: Int) -> Qp.Rows {
+  Qp.rows(
+    List.range(0, rows).map(|i| {
+      List.range(0, n).filter_map(|j| {
+        x = Flat.at(a, i * n + j)
+        if x == 0.0 { None } else { Some((j, x)) }
+      })
+    }),
+  )
+}
+
+pub fn held_side(p: Program, x: Array[Float], y: Array[Float]) -> Array[Int] {
+  ax = Qp.times(p.rows, x)
+  Flat.tabulate(p.rows.count, |i| {
+    (r, f, low, high) = (Flat.at(ax, i), Flat.at(y, i), Flat.at(p.low, i), Flat.at(p.high, i))
+    if low == high {
+      1
+    } else if f > 1.0e-4 {
+      1
+    } else if f < -1.0e-4 {
+      -1
+    } else {
+      0
+    }
+  })
+}
+
+# Exact answer of a program by LU of the KKT system of the rows that hold, like the active set
+# method of `Qp.polish` but without the normal equations. One step of the active set is repeated
+# until the held rows stay the same.
+pub fn exact(p: Program, a: Qp.Answer) -> Qp.Answer {
+  # Equality rows are all those with low == high; they are the first ones of our programs.
+  side0 = Flat.tabulate(p.rows.count, |i| {
+    if Flat.at(p.low, i) == Flat.at(p.high, i) { 1 } else { 0 }
+  })
+  loop go(round: 0, side: side0) {
+    held = Flat.tabulate(p.rows.count, |i| if Flat.at(side, i) != 0 { 1 } else { 0 })
+    count = List.range(0, p.rows.count).fold(0, |sum, i| sum + Flat.at(held, i))
+    index0 = Array.repeat(0, p.rows.count)
+    (_, index) = loop go2(i: 0, k: 0, index: index0) {
+      if i == p.rows.count {
+        (i, index)
+      } else if Flat.at(held, i) == 0 {
+        go2(i + 1, k, index)
+      } else {
+        go2(i + 1, k + 1, Array.set(index, i, k))
+      }
+    }
+    size = p.n + count
+    kkt = Flat.tabulate(size * size, |at| {
+      i = at / size
+      j = at % size
+      if i < p.n && j < p.n {
+        Flat.at(p.hessian, i * p.n + j)
+      } else if i < p.n {
+        entry(p.rows, held_row(p.rows, held, j - p.n), i)
+      } else if j < p.n {
+        entry(p.rows, held_row(p.rows, held, i - p.n), j)
+      } else {
+        0.0
+      }
+    })
+    rhs = Flat.tabulate(size, |i| {
+      if i < p.n {
+        -Flat.at(p.linear, i)
+      } else {
+        row = held_row(p.rows, held, i - p.n)
+        if Flat.at(side, row) > 0 { Flat.at(p.high, row) } else { Flat.at(p.low, row) }
+      }
+    })
+    sol = Dense.answer(kkt, size, rhs)
+    x = Array.slice(sol, 0, p.n)
+    y = Flat.tabulate(p.rows.count, |i| {
+      if Flat.at(held, i) == 0 {
+        0.0
+      } else {
+        Flat.at(sol, p.n + Flat.at(index, i))
+      }
+    })
+    ax = Qp.times(p.rows, x)
+    # The inequality that is outside its bounds the most, if any.
+    (worst, add_row, add_side) = loop go2(i: 0, worst: 0.0, row: -1, sign: 0) {
+      if i == p.rows.count {
+        (worst, row, sign)
+      } else if Flat.at(side, i) != 0 {
+        go2(i + 1, worst, row, sign)
+      } else {
+        below = Flat.at(p.low, i) - Flat.at(ax, i)
+        above = Flat.at(ax, i) - Flat.at(p.high, i)
+        if below > worst {
+          go2(i + 1, below, i, -1)
+        } else if above > worst {
+          go2(i + 1, above, i, 1)
+        } else {
+          go2(i + 1, worst, row, sign)
+        }
+      }
+    }
+    if worst > 1.0e-10 && add_row >= 0 {
+      if round == 40 {
+        Qp.Answer(x: x, y: y, ..a)
+      } else {
+        go(round + 1, Array.set(side, add_row, add_side))
+      }
+    } else {
+      # Drop a held inequality whose multiplier has the wrong sign, if any.
+      (bad, drop_row) = loop go3(i: 0, bad: 0.0, row: -1) {
+        if i == p.rows.count {
+          (bad, row)
+        } else if Flat.at(side, i) == 1
+          && Flat.at(p.low, i) != Flat.at(p.high, i)
+          && Flat.at(y, i) < -bad {
+          go3(i + 1, -Flat.at(y, i), i)
+        } else if Flat.at(side, i) == -1 && Flat.at(y, i) > bad {
+          go3(i + 1, Flat.at(y, i), i)
+        } else {
+          go3(i + 1, bad, row)
+        }
+      }
+      if bad > 1.0e-9 && drop_row >= 0 && round < 40 {
+        go(round + 1, Array.set(side, drop_row, 0))
+      } else {
+        Qp.Answer(x: x, y: y, ..a)
+      }
+    }
+  }
+}
+
+fn held_row(a: Qp.Rows, held: Array[Int], k: Int) -> Int {
+  loop go(i: 0, seen: 0) {
+    if i == a.count {
+      i - 1
+    } else if Flat.at(held, i) == 0 {
+      go(i + 1, seen)
+    } else if seen == k {
+      i
+    } else {
+      go(i + 1, seen + 1)
+    }
+  }
+}
+
+fn rescaled(p: Program, factor: Float) -> Program {
+  Program(
+    n: p.n,
+    hessian: p.hessian.map(|v| v * factor),
+    linear: p.linear.map(|v| v * factor),
+    rows: p.rows,
+    low: p.low,
+    high: p.high,
+  )
+}
+
+## The exact answer of a program by `Qp.solve`, `Qp.polish` and the active set of `exact`. The cost
+## is scaled up during the solve so that the small force cost keeps its digits against the large
+## multipliers of the held rows, and the multipliers are scaled back.
+pub fn solved(
+  p: Program,
+  x: Array[Float],
+  y: Array[Float],
+  tolerance: Float,
+  most: Int,
+) -> Qp.Answer {
+  scale = 1.0e4
+  sp = rescaled(p, scale)
+  a = exact(sp, Qp.polish(sp, Qp.solve(sp, x, y, tolerance, most)))
+  Qp.Answer(x: a.x, y: a.y.map(|v| v / scale), ..a)
+}
+
+## The program of one whole-body step and the pieces that turn its answer into torques.
+pub type Wbc(
+  program: Program,
+  mass: Array[Float],
+  bias: Array[Float],
+  contact: Array[Float],
+  feet: Array[Int],
+  unit: Float,
+)
+
+# Add sum_r w_r |H_r x - rhs_r|^2 / 2 to the cost. H has `rows` rows and nv columns in the a block.
+fn add_tasks(
+  hessian: Array[Float],
+  linear: Array[Float],
+  jac: Array[Float],
+  rhs: Array[Float],
+  weights: Array[Float],
+  rows: Int,
+  nv: Int,
+  nvars: Int,
+) -> (Array[Float], Array[Float]) {
+  loop go(r: 0, hessian: hessian, linear: linear) {
+    if r == rows {
+      (hessian, linear)
+    } else {
+      w = Flat.at(weights, r)
+      linear = loop li(i: 0, linear: linear) {
+        if i == nv {
+          linear
+        } else {
+          x = Flat.at(jac, r * nv + i)
+          li(i + 1, Array.set(linear, i, Flat.at(linear, i) - w * x * Flat.at(rhs, r)))
+        }
+      }
+      hessian = loop hi(i: 0, hessian: hessian) {
+        if i == nv {
+          hessian
+        } else {
+          x = Flat.at(jac, r * nv + i)
+          summed = loop hj(j: 0, h: hessian) {
+            if j == nv {
+              h
+            } else {
+              at = i * nvars + j
+              hj(j + 1, Array.set(h, at, Flat.at(h, at) + w * x * Flat.at(jac, r * nv + j)))
+            }
+          }
+          hi(i + 1, summed)
+        }
+      }
+      go(r + 1, hessian, linear)
+    }
+  }
+}
+
+# The tasks of the trunk and the swing feet: H rows, rhs and the weight of each row.
+fn tasks(
+  m: Robot,
+  f: Frames,
+  v: Array[Float],
+  time: Float,
+  step: Int,
+  g: Gait,
+  trunk_drift: Array[Float],
+  feet_drift: Array[Float],
+) -> (Array[Float], Array[Float], Array[Float], Int) {
+  nv = m.nv
+  origin = Tree.point(f, 0, zero3())
+  jtrunk = Tree.jacobian(m, f, 0, origin)
+  tv = Flat.tabulate(6, |r| Dense.row_dot(jtrunk, r, nv, v))
+  goal = path(time)
+  goal_speed = path_speed(time)
+  goal_accel = path_accel(time)
+  rot = Spatial.mat3(f.rotation, 0)
+  angles = Vec3(Math.atan2(rot.m21, rot.m22), Math.asin(-rot.m20), Math.atan2(rot.m10, rot.m00))
+  wants = Array.from_list(
+    [
+      goal_accel.x + KP * (goal.x - origin.x) + KD * (goal_speed.x - Flat.at(tv, 0)),
+      goal_accel.y + KP * (goal.y - origin.y) + KD * (goal_speed.y - Flat.at(tv, 1)),
+      goal_accel.z + KP * (goal.z - origin.z) + KD * (goal_speed.z - Flat.at(tv, 2)),
+      -KP * angles.x - KD * Flat.at(tv, 3),
+      -KP * angles.y - KD * Flat.at(tv, 4),
+      -KP * angles.z - KD * Flat.at(tv, 5),
+    ],
+  )
+  swing_legs = Array.from_list(List.range(0, 4).filter(|leg| !Gait.stands(g, leg, step)))
+  swing_count = Array.size(swing_legs)
+  rows = 6 + 3 * swing_count
+  jac = Array.repeat(0.0, rows * nv)
+  rhs = Array.repeat(0.0, rows)
+  weights = Array.repeat(0.0, rows)
+  (jac, rhs, weights) = loop go(r: 0, jac: jac, rhs: rhs, weights: weights) {
+    if r == 6 {
+      (jac, rhs, weights)
+    } else {
+      jac = loop cp(i: 0, jac: jac) {
+        if i == nv {
+          jac
+        } else {
+          cp(i + 1, Array.set(jac, r * nv + i, Flat.at(jtrunk, r * nv + i)))
+        }
+      }
+      rhs = Array.set(rhs, r, Flat.at(wants, r) - Flat.at(trunk_drift, r))
+      weights = Array.set(weights, r, TRUNK_WEIGHT)
+      go(r + 1, jac, rhs, weights)
+    }
+  }
+  (jac, rhs, weights) = loop go(s: 0, jac: jac, rhs: rhs, weights: weights) {
+    if s == swing_count {
+      (jac, rhs, weights)
+    } else {
+      leg = Flat.at(swing_legs, s)
+      link = 3 + 3 * leg
+      point = Tree.point(f, link, Vec3(0.0, 0.0, -LEG))
+      jfoot = Tree.jacobian(m, f, link, point)
+      phase = Float.from_int(
+        Float.round(Gait.way(g, leg, step, 0.0) * Float.from_int(g.round - g.down)),
+      )
+      into = Float.max(0.0, Float.min(Float.from_int(g.round - g.down - 1), phase))
+      span = Float.from_int(g.round - g.down)
+      sw = Float.from_int(g.round - g.down)
+      s0 = Float.min(1.0, (into + 1.0) / sw)
+      remaining = span - into
+      t_from = time - into * CONTROL_DT
+      t_to = time + remaining * CONTROL_DT
+      from = foothold_at(t_from, leg)
+      to = foothold_at(t_to, leg)
+      (pos, vel, acc) = Gait.swing(from, to, SWING_HEIGHT, span * CONTROL_DT, s0)
+      foot_vel = Vec3(
+        Dense.row_dot(jfoot, 0, nv, v),
+        Dense.row_dot(jfoot, 1, nv, v),
+        Dense.row_dot(jfoot, 2, nv, v),
+      )
+      want = acc.add(pos.sub(point).scale(SWING_KP)).add(vel.sub(foot_vel).scale(SWING_KD))
+      base = 6 + 3 * s
+      jac = loop cp(r: 0, jac: jac) {
+        if r == 3 {
+          jac
+        } else {
+          jac = loop ci(c: 0, jac: jac) {
+            if c == nv {
+              jac
+            } else {
+              ci(c + 1, Array.set(jac, (base + r) * nv + c, Flat.at(jfoot, r * nv + c)))
+            }
+          }
+          cp(r + 1, jac)
+        }
+      }
+      rhs = Array.set(rhs, base, want.x - Flat.at(feet_drift, 3 * leg))
+      rhs = Array.set(rhs, base + 1, want.y - Flat.at(feet_drift, 3 * leg + 1))
+      rhs = Array.set(rhs, base + 2, want.z - Flat.at(feet_drift, 3 * leg + 2))
+      weights = Array.set(weights, base, SWING_WEIGHT)
+      weights = Array.set(weights, base + 1, SWING_WEIGHT)
+      weights = Array.set(weights, base + 2, SWING_WEIGHT)
+      go(s + 1, jac, rhs, weights)
+    }
+  }
+  (jac, rhs, weights, rows)
+}
+
+fn total_mass(m: Robot) -> Float {
+  loop go(i: 0, sum: 0.0) {
+    if i == m.n { sum } else { go(i + 1, sum + Flat.at(m.mass, i)) }
+  }
+}
+
+## The whole-body program at (q, v) for step `step` of the gait.
+pub fn program(m: Robot, q: Array[Float], v: Array[Float], step: Int, g: Gait) -> Wbc {
+  time = Float.from_int(step) * CONTROL_DT
+  nv = m.nv
+  f = Tree.forward_kinematics(m, q)
+  mass = Tree.crba(m, q)
+  bias = Tree.rnea(m, q, v, Array.repeat(0.0, nv))
+  (trunk_drift, feet_drift) = drifts(m, q, v)
+  legs = Array.from_list(List.range(0, 4).filter(|leg| Gait.stands(g, leg, step)))
+  nstand = Array.size(legs)
+  nvars = nv + 3 * nstand
+  (task_jac, task_rhs, task_weight, task_rows) = tasks(
+    m,
+    f,
+    v,
+    time,
+    step,
+    g,
+    trunk_drift,
+    feet_drift,
+  )
+  contact = loop go(s: 0, contact: Array.repeat(0.0, 3 * nstand * nv)) {
+    if s == nstand {
+      contact
+    } else {
+      leg = Flat.at(legs, s)
+      link = 3 + 3 * leg
+      point = Tree.point(f, link, Vec3(0.0, 0.0, -LEG))
+      jac = Tree.jacobian(m, f, link, point)
+      contact = loop cp(r: 0, contact: contact) {
+        if r == 3 {
+          contact
+        } else {
+          contact = loop ci(c: 0, contact: contact) {
+            if c == nv {
+              contact
+            } else {
+              ci(c + 1, Array.set(contact, (3 * s + r) * nv + c, Flat.at(jac, r * nv + c)))
+            }
+          }
+          cp(r + 1, contact)
+        }
+      }
+      go(s + 1, contact)
+    }
+  }
+  unit = 1.0
+  hessian = Flat.tabulate(nvars * nvars, |at| {
+    i = at / nvars
+    j = at % nvars
+    if i == j {
+      if i < nv { ACCEL_COST } else { FORCE_COST }
+    } else {
+      0.0
+    }
+  })
+  linear0 = Array.repeat(0.0, nvars)
+  (hessian, linear) = add_tasks(
+    hessian,
+    linear0,
+    task_jac,
+    task_rhs,
+    task_weight,
+    task_rows,
+    nv,
+    nvars,
+  )
+  eq_rows = 6 + 3 * nstand
+  ineq_rows = 5 * nstand + (nv - 6)
+  total = eq_rows + ineq_rows
+  rows0 = Array.repeat(0.0, total * nvars)
+  low0 = Array.repeat(0.0, total)
+  high0 = Array.repeat(0.0, total)
+  # Dynamics: first six rows of M a + h - unit Jc' f = 0.
+  (rows, low, high) = loop go(r: 0, rows: rows0, low: low0, high: high0) {
+    if r == 6 {
+      (rows, low, high)
+    } else {
+      rows = loop ai(i: 0, rows: rows) {
+        if i == nv {
+          rows
+        } else {
+          ai(i + 1, Array.set(rows, r * nvars + i, Flat.at(mass, r * nv + i)))
+        }
+      }
+      rows = loop fi(s: 0, rows: rows) {
+        if s == nstand {
+          rows
+        } else {
+          rows = loop fc(c: 0, rows: rows) {
+            if c == 3 {
+              rows
+            } else {
+              at = r * nvars + nv + 3 * s + c
+              fc(c + 1, Array.set(rows, at, -unit * Flat.at(contact, (3 * s + c) * nv + r)))
+            }
+          }
+          fi(s + 1, rows)
+        }
+      }
+      low = Array.set(low, r, -Flat.at(bias, r))
+      high = Array.set(high, r, -Flat.at(bias, r))
+      go(r + 1, rows, low, high)
+    }
+  }
+  # Contact accelerations: Jc a = -Jdot v.
+  (rows, low, high) = loop go(s: 0, rows: rows, low: low, high: high) {
+    if s == nstand {
+      (rows, low, high)
+    } else {
+      rows = loop go2(c: 0, rows: rows) {
+        if c == 3 {
+          rows
+        } else {
+          at = (6 + 3 * s + c) * nvars
+          rows = loop ai(i: 0, rows: rows) {
+            if i == nv {
+              rows
+            } else {
+              ai(i + 1, Array.set(rows, at + i, Flat.at(contact, (3 * s + c) * nv + i)))
+            }
+          }
+          leg = Flat.at(legs, s)
+          val = -Flat.at(feet_drift, 3 * leg + c)
+          low = Array.set(low, 6 + 3 * s + c, val)
+          high = Array.set(high, 6 + 3 * s + c, val)
+          go2(c + 1, rows)
+        }
+      }
+      go(s + 1, rows, low, high)
+    }
+  }
+  # Inequality rows: pyramid of friction, normal force, torque bounds.
+  row0 = eq_rows
+  (rows, low, high) = loop go(s: 0, rows: rows, low: low, high: high) {
+    if s == nstand {
+      (rows, low, high)
+    } else {
+      base = nv + 3 * s
+      rows = Array.set(rows, (row0 + 5 * s) * nvars + base, 1.0)
+      rows = Array.set(rows, (row0 + 5 * s) * nvars + base + 2, FRICTION)
+      rows = Array.set(rows, (row0 + 5 * s + 1) * nvars + base, -1.0)
+      rows = Array.set(rows, (row0 + 5 * s + 1) * nvars + base + 2, FRICTION)
+      rows = Array.set(rows, (row0 + 5 * s + 2) * nvars + base + 1, 1.0)
+      rows = Array.set(rows, (row0 + 5 * s + 2) * nvars + base + 2, FRICTION)
+      rows = Array.set(rows, (row0 + 5 * s + 3) * nvars + base + 1, -1.0)
+      rows = Array.set(rows, (row0 + 5 * s + 3) * nvars + base + 2, FRICTION)
+      rows = Array.set(rows, (row0 + 5 * s + 4) * nvars + base + 2, 1.0)
+      low = Array.set(low, row0 + 5 * s, 0.0)
+      low = Array.set(low, row0 + 5 * s + 1, 0.0)
+      low = Array.set(low, row0 + 5 * s + 2, 0.0)
+      low = Array.set(low, row0 + 5 * s + 3, 0.0)
+      low = Array.set(low, row0 + 5 * s + 4, 0.0)
+      high = Array.set(high, row0 + 5 * s, FREE)
+      high = Array.set(high, row0 + 5 * s + 1, FREE)
+      high = Array.set(high, row0 + 5 * s + 2, FREE)
+      high = Array.set(high, row0 + 5 * s + 3, FREE)
+      high = Array.set(high, row0 + 5 * s + 4, MOST / unit)
+      go(s + 1, rows, low, high)
+    }
+  }
+  torque_start = row0 + 5 * nstand
+  (rows, low, high) = loop go(r: 0, rows: rows, low: low, high: high) {
+    if r == nv - 6 {
+      (rows, low, high)
+    } else {
+      at = (torque_start + r) * nvars
+      rows = loop ai(i: 0, rows: rows) {
+        if i == nv {
+          rows
+        } else {
+          ai(i + 1, Array.set(rows, at + i, Flat.at(mass, (6 + r) * nv + i)))
+        }
+      }
+      rows = loop fi(s: 0, rows: rows) {
+        if s == nstand {
+          rows
+        } else {
+          rows = loop fc(c: 0, rows: rows) {
+            if c == 3 {
+              rows
+            } else {
+              at2 = at + nv + 3 * s + c
+              fc(c + 1, Array.set(rows, at2, -unit * Flat.at(contact, (3 * s + c) * nv + 6 + r)))
+            }
+          }
+          fi(s + 1, rows)
+        }
+      }
+      low = Array.set(low, torque_start + r, -TORQUE_LIMIT - Flat.at(bias, 6 + r))
+      high = Array.set(high, torque_start + r, TORQUE_LIMIT - Flat.at(bias, 6 + r))
+      go(r + 1, rows, low, high)
+    }
+  }
+  Wbc(
+    program: Program(n: nvars, hessian:, linear:, rows: sparse(rows, total, nvars), low:, high:),
+    mass:,
+    bias:,
+    contact:,
+    feet: legs,
+    unit:,
+  )
+}
+
+## The 18 generalized forces of the answer z = (a, f): zero on the six freedoms of the trunk, and
+## the 12 torques of the joints at 6..17.
+pub fn torques(w: Wbc, z: Array[Float]) -> Array[Float] {
+  nv = 18
+  Flat.tabulate(nv, |r| {
+    if r < 6 {
+      0.0
+    } else {
+      own = Dense.row_dot(w.mass, r, nv, z)
+      pull = loop go(s: 0, sum: 0.0) {
+        if s == Array.size(w.feet) {
+          sum
+        } else {
+          inside = loop go2(c: 0, sum: sum) {
+            if c == 3 {
+              sum
+            } else {
+              go2(
+                c + 1,
+                sum + Flat.at(w.contact, (3 * s + c) * nv + r) * Flat.at(z, nv + 3 * s + c),
+              )
+            }
+          }
+          go(s + 1, inside)
+        }
+      }
+      own + Flat.at(w.bias, r) - w.unit * pull
+    }
+  })
+}
+
+## One whole-body control step: the program, its exact answer and the 12 torques.
+pub fn step_control(
+  m: Robot,
+  q: Array[Float],
+  v: Array[Float],
+  step: Int,
+  g: Gait,
+  x: Array[Float],
+  y: Array[Float],
+) -> (Wbc, Qp.Answer, Array[Float]) {
+  w = program(m, q, v, step, g)
+  p = w.program
+  start_x = if Array.size(x) == p.n { x } else { Array.repeat(0.0, p.n) }
+  start_y = if Array.size(y) == p.rows.count { y } else { Array.repeat(0.0, p.rows.count) }
+  a = solved(p, start_x, start_y, 1.0e-4, 2000)
+  (w, a, torques(w, a.x))
+}
+
+fn entry(a: Qp.Rows, row: Int, col: Int) -> Float {
+  loop go(k: Flat.at(a.start, row), sum: 0.0) {
+    if k == Flat.at(a.start, row + 1) {
+      sum
+    } else if Flat.at(a.column, k) == col {
+      Flat.at(a.value, k)
+    } else {
+      go(k + 1, sum)
+    }
+  }
+}
+
+## The difference between the answer of the program and the LU answer of the KKT system where no
+## inequality holds (all four feet stand at rest, all inequalities are strictly inside).
+pub fn kkt_agreement(m: Robot, q: Array[Float], v: Array[Float]) -> Float {
+  w = program(m, q, v, 0, Gait.standing())
+  p = w.program
+  a = solved(p, Array.repeat(0.0, p.n), Array.repeat(0.0, p.rows.count), 1.0e-5, 3000)
+  eq = 6 + 3 * Array.size(w.feet)
+  size = p.n + eq
+  kkt = Flat.tabulate(size * size, |at| {
+    i = at / size
+    j = at % size
+    if i < p.n && j < p.n {
+      Flat.at(p.hessian, i * p.n + j)
+    } else if i < p.n {
+      entry(p.rows, j - p.n, i)
+    } else if j < p.n {
+      entry(p.rows, i - p.n, j)
+    } else {
+      0.0
+    }
+  })
+  b = Flat.tabulate(size, |i| {
+    if i < p.n { -Flat.at(p.linear, i) } else { Flat.at(p.high, i - p.n) }
+  })
+  answer = Dense.answer(kkt, size, b)
+  Spatial.distance(a.x, Array.slice(answer, 0, p.n))
+}
+
+## The quadruped trots in place while its trunk sways 3 cm for `n` control steps of 20 ms. The
+## answer is checked against the conditions of the programs, the path of the trunk and the LU
+## answer of the KKT system.
+pub fn whole_body(n: Int) -> List[String] {
+  m = Robot.quadruped()
+  g = Gait.trot()
+  q = Array.set(SoftContact.crouched(m, HEIGHT, BEND), 1, SWAY)
+  v = Array.repeat(0.0, m.nv)
+  kkt = kkt_agreement(m, q, v)
+  x = Array.empty()
+  y = Array.empty()
+  loop go(i: 0, q: q, v: v, x: x, y: y, worst: 0.0, path_err: 0.0, rounds: 0) {
+    if i == n {
+      ok = worst < 1.0e-7 && path_err < 0.005 && kkt < 1.0e-7
+      [
+        "right: #{ok}",
+        "violation: #{worst}",
+        "path: #{path_err}",
+        "kkt: #{kkt}",
+        "rounds: #{rounds}",
+        "height: #{Flat.at(q, 2)}",
+      ]
+    } else {
+      (w, a, tau) = step_control(m, q, v, i, g, x, y)
+      viol = Qp.violation(w.program, a.x, a.y)
+      (q2, v2) = loop run(k: 0, q: q, v: v) {
+        if k == SUBSTEPS {
+          (q, v)
+        } else {
+          (qn, vn) = SoftContact.step(m, SoftContact.paws(), RUBBER, tau, q, v, SOFT_DT)
+          run(k + 1, qn, vn)
+        }
+      }
+      time = Float.from_int(i + 1) * CONTROL_DT
+      f = Tree.forward_kinematics(m, q2)
+      place = Tree.point(f, 0, Vec3(0.0, 0.0, 0.0))
+      err = place.sub(path(time)).norm()
+      go(
+        i + 1,
+        q2,
+        v2,
+        a.x,
+        a.y,
+        Float.max(worst, viol),
+        Float.max(path_err, err),
+        rounds + a.rounds,
+      )
+    }
+  }
+}

@@ -1,0 +1,902 @@
+# Loops that look at arrays without a test of every index.
+#
+#   loop go(j: j0, a: a0) { if j >= n { .. } else { .. at(a, 3 * j + 1) .. go(j + 1, set(a, j, x)) } }
+#
+# If all indices of the loop are in the arrays, one test before the loop says so. Then a copy of the
+# loop runs that has no tests of them, and else the loop as it was. So an index that is out of the
+# range still stops the program in the same turn, with the same message.
+#
+#   if j0 >= 0 && (n <= 0 || n <= MOST_INT / 3 && 3 * n <= size(b) && n <= size(a0)) { copy } else { loop }
+#
+# What makes the test enough:
+#
+# - `j` starts at 0 or above, and goes up by one in every turn, always where `j < n` holds. So it
+#   never gets past `n`, and `0 <= j < n` holds wherever that test was passed.
+# - `0 <= scale * j + offset < scale * n` for `0 <= offset < scale`, and `scale * n` is an Int.
+#   Numbers that go round in between do not matter, because the result does not.
+# - No operation changes the size of an array. A parameter of the loop has one size in all turns if
+#   each turn gives the next one the same array, or a changed one (`array_of`).
+#
+# An array that the turns only read, and change with `$ir.array_set`, gets no mark in the loop
+# (`IrShare`): nothing puts one there but `$ir.share` and what takes the array, and `Owned` finds
+# them all. When the first turn is guaranteed to write before any exit, stop, or explicit Core
+# allocation (`0 <= j0 < n` and `writes_first`), `$ir.array_unique` before the loop does what the
+# first `$ir.array_set` would do, and the turns can write with `$ir.array_put`. Loops that may run
+# 0 times or skip the write keep `$ir.array_set` (still without bounds checks), avoiding eager
+# copies of shared arrays. The ways out of the loop can do with the array what they like, because no
+# turn comes after them. They are code of the loop too: what follows a loop often is.
+
+import Core
+import Core.{
+  Again,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Core,
+  CoreFn,
+  Let,
+  Local,
+  Num,
+  Part,
+  Pat,
+  Prim,
+  Program,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+}
+import OptPolicy
+import OptPolicy.{Policy}
+import Scope.{INT}
+import Table
+import Table.{Table}
+
+const MOST_INT = 2147483647
+
+## No scale and no offset is higher.
+const MOST_SCALE = 4096
+
+## A loop that has more expressions stays as it is.
+const MOST_SIZE = 1000
+
+## A loop that counts. `counter` is `j`, and `limit` is `n`: a number, a local from outside, or the
+## size of an array of `array_of`.
+type Loop(
+  label: Int,
+  counter: Int,
+  limit: Core,
+  ## What the locals of the loop are bound to with `Let`.
+  bound: Table[Int, Core],
+  ## All locals that are made in the loop.
+  made: Table[Int, Bool],
+  ## The parameters that have an array of the same size in all turns.
+  steady: List[Int],
+  ## The functions that never come back.
+  ends: Table[String, Bool],
+)
+
+## Every index `scale * j + offset` is in the array, or only at least 0 if there is no array.
+type Need(scale: Int, array: Option[Core])
+  derive Eq
+
+## The next free number, and how many numbers the function may still get.
+type Room(next: Int, left: Int)
+
+pub fn eliminate(program: Program, policy: Policy) -> Program {
+  if policy.optimize {
+    fs = Table.values(program.functions)
+    ends = Core.without_return(fs)
+    functions = List.fold(fs, from: program.functions, f: |t, f| {
+      if is_open(f.body) { Table.insert(t, f.name, in_function(f, policy.loop_growth, ends)) } else { t }
+    })
+    Program(functions:, ..program)
+  } else {
+    program
+  }
+}
+
+## True if there is a loop. The kernels of `IrDenseLower` stay as they were proven.
+fn is_open(e: Core) -> Bool {
+  (has_loop, has_kernel) = Core.fold_all(e, from: (False, False), f: |(has_loop, has_kernel), x| {
+    x match {
+      Repeat(_, _, _) -> (True, has_kernel)
+      Prim(name, _)   -> (has_loop, has_kernel || String.starts_with(name, "$ir.dense_"))
+      _               -> (has_loop, has_kernel)
+    }
+  })
+  has_loop && !has_kernel
+}
+
+fn in_function(f: CoreFn, growth: Int, ends: Table[String, Bool]) -> CoreFn {
+  next = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+  room = Room(next, Int.min(growth, OptPolicy.MOST_NUMBERS - next))
+  (body, _) = Core.rewrite(f.body, room, enter: |e, room| (e, room), leave: |e, room| {
+    e match {
+      Repeat(label, inits, body) where Core.size_up_to(e, MOST_SIZE) < MOST_SIZE -> {
+        in_loop(Ways(inits, body), counted(label, inits, body, ends), room) |> Option.or((e, room))
+      }
+      _ -> (e, room)
+    }
+  })
+  CoreFn(body:, ..f)
+}
+
+## The start values of a loop and its body.
+type Ways(inits: List[(Int, Core)], body: Core)
+
+fn in_loop(w: Ways, l: Option[Loop], room: Room) -> Option[(Core, Room)] {
+  l match {
+    Some(l) where is_simple(turns_only(l, w.body)) && goes_up_below(l, w.body, False) -> {
+      (fast, needs) = proven(l, w.body, False, [])
+      if List.any(needs, |need| Option.is_some(need.array)) {
+        two_ways(l, w, fast, needs, room)
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
+}
+
+## The body of a loop without the ways out of it.
+fn turns_only(l: Loop, body: Core) -> Core {
+  (round, _) = in_turns(l.label, body, (), |e, s| (e, s), |_, s| (Num(0), s))
+  round
+}
+
+## True if there is no other loop, and nothing that goes on after a defect or an error.
+fn is_simple(round: Core) -> Bool {
+  Core.all_in(round, |e| {
+    e match {
+      Repeat(_, _, _)       -> False
+      Rescue(_, _, _)       -> False
+      RescueDefect(_, _, _) -> False
+      _                     -> True
+    }
+  })
+}
+
+# ---- What is known of a loop ----
+
+fn counted(
+  label: Int,
+  inits: List[(Int, Core)],
+  body: Core,
+  ends: Table[String, Bool],
+) -> Option[Loop] {
+  turns = turns_of(label, body)
+  if List.is_empty(turns) {
+    None
+  } else {
+    made = List.fold(inits, from: made_in(body), f: |t, (id, _)| Table.set(t, id, True))
+    l = Loop(label, -1, Num(0), bound_in(body), made, List.map(inits, |(id, _)| id), ends)
+    all = |f| List.filter_map(List.enumerate(inits), |(i, (id, _))| {
+      if List.all(turns, |args| f(id, List.get(args, i) |> Option.or(Num(0)))) { Some(id) } else { None }
+    })
+    steady = all(|id, next| array_of(l, next) == Some(Local(id)))
+    l = Loop(steady:, ..l)
+    counters = all(|id, next| row_of(Loop(counter: id, ..l), next) == Some((1, 1)))
+    List.head(List.filter_map(counters, |id| with_limit(Loop(counter: id, ..l), body)))
+  }
+}
+
+fn with_limit(l: Loop, body: Core) -> Option[Loop] {
+  Core.fold_all(body, from: None, f: |found, e| {
+    if Option.is_some(found) { found } else { Option.map(test_of(l, e), |(limit, _)| limit) }
+  }) |> Option.map(|limit| Loop(limit:, ..l))
+}
+
+fn turns_of(label: Int, body: Core) -> List[List[Core]] {
+  Core.fold_all(body, from: [], f: |turns, e| {
+    e match {
+      Again(l, args) where l == label -> [args, ..turns]
+      _                               -> turns
+    }
+  })
+}
+
+fn made_in(e: Core) -> Table[Int, Bool] {
+  Core.fold_all(e, from: Table.empty(), f: |made, x| {
+    List.fold(Core.locals_made(x), from: made, f: |made, id| Table.set(made, id, True))
+  })
+}
+
+fn bound_in(e: Core) -> Table[Int, Core] {
+  Core.fold_all(e, from: Table.empty(), f: |bound, x| {
+    x match {
+      Let(id, value, _) -> Table.set(bound, id, value)
+      _                 -> bound
+    }
+  })
+}
+
+## The scale and the offset of an index, if it is `scale * j + offset`.
+fn row_of(l: Loop, e: Core) -> Option[(Int, Int)] {
+  e match {
+    Local(id) -> if id == l.counter {
+      Some((1, 0))
+    } else {
+      Table.at(l.bound, id) |> Option.and_then(|value| row_of(l, value))
+    }
+    Prim(name, [x, Num(k)]) -> row_of(l, x) |> Option.and_then(|row| changed_row(name, row, k))
+    Prim("+", [Num(k), x])  -> row_of(l, x) |> Option.and_then(|row| changed_row("+", row, k))
+    Prim("*", [Num(k), x])  -> row_of(l, x) |> Option.and_then(|row| changed_row("*", row, k))
+    _                       -> None
+  }
+}
+
+fn changed_row(name: String, row: (Int, Int), k: Int) -> Option[(Int, Int)] {
+  is_small = |n| n >= -MOST_SCALE && n <= MOST_SCALE
+  (scale, offset) = row
+  next = name match {
+    _ where !is_small(k) -> None
+    "+"                  -> Some((scale, offset + k))
+    "-"                  -> Some((scale, offset - k))
+    "*"                  -> Some((scale * k, offset * k))
+    _                    -> None
+  }
+  next match {
+    Some((s, o)) where is_small(s) && is_small(o) -> next
+    _                                             -> None
+  }
+}
+
+## The scale of an index that is in an array with `scale * n` elements.
+fn scale_of(l: Loop, e: Core) -> Option[Int] {
+  row_of(l, e) match {
+    Some((scale, offset)) where scale >= 1 && offset >= 0 && offset < scale -> Some(scale)
+    _                                                                       -> None
+  }
+}
+
+## The array whose size the value of `e` has in all turns: a steady parameter, or a local from outside
+## or a part of one.
+fn array_of(l: Loop, e: Core) -> Option[Core] {
+  loop go(work: [e], seen: Table.empty(), found: None) {
+    work match {
+      [] -> found
+      [Local(id), ..rest] where Option.is_some(Table.at(seen, id)) -> go(rest, seen, found)
+      [x, ..rest] -> {
+        seen = x match {
+          Local(id) -> Table.set(seen, id, True)
+          _         -> seen
+        }
+        origins(l, x) match {
+          Some(xs) -> go(List.append(xs, rest), seen, found)
+          None where !is_origin(l, x) -> None
+          None where found == None || found == Some(x) -> go(rest, seen, Some(x))
+          None -> None
+        }
+      }
+    }
+  }
+}
+
+## The expressions whose arrays have the size that `e` has, if `e` has it from others. A call that
+## never comes back has none.
+fn origins(l: Loop, e: Core) -> Option[List[Core]] {
+  e match {
+    Local(id)                          -> Option.map(Table.at(l.bound, id), |value| [value])
+    Prim("$ir.array_set", [array, ..]) -> Some([array])
+    Prim("$ir.array_copy", [array])    -> Some([array])
+    Prim("$ir.share", [array])         -> Some([array])
+    Let(_, _, value)                   -> Some([value])
+    Seq(_, value)                      -> Some([value])
+    Branch(_, yes, no)                 -> Some([yes, no])
+    Select(_, cases)                   -> Some(List.map(cases, |c| c.body))
+    CallFn(name, _, _, _) where Table.contains(l.ends, name) -> Some([])
+    _                                  -> None
+  }
+}
+
+## True if `array_of` can end with `e`.
+fn is_origin(l: Loop, e: Core) -> Bool {
+  e match {
+    Local(id)  -> stays(l, id)
+    Part(_, _) -> is_part_from_outside(l, e)
+    _          -> False
+  }
+}
+
+fn stays(l: Loop, id: Int) -> Bool {
+  Option.is_none(Table.at(l.made, id)) || List.any(l.steady, |p| p == id)
+}
+
+fn is_part_from_outside(l: Loop, e: Core) -> Bool {
+  e match {
+    Part(record, _) -> is_part_from_outside(l, record)
+    Local(id)       -> Option.is_none(Table.at(l.made, id))
+    _               -> False
+  }
+}
+
+## The limit in a test of `j < limit`, and whether that holds if the test does.
+fn test_of(l: Loop, e: Core) -> Option[(Core, Bool)] {
+  e match {
+    Compare(op, ty, left, right) where ty == INT -> if row_of(l, left) == Some((1, 0)) {
+      ended_by(l, op, right)
+    } else if row_of(l, right) == Some((1, 0)) {
+      ended_by(l, Core.flip_op(op), left)
+    } else {
+      None
+    }
+    _ -> None
+  }
+}
+
+fn ended_by(l: Loop, op: String, limit: Core) -> Option[(Core, Bool)] {
+  op match {
+    "<"  -> Option.map(limit_of(l, limit), |n| (n, True))
+    ">=" -> Option.map(limit_of(l, limit), |n| (n, False))
+    _    -> None
+  }
+}
+
+fn limit_of(l: Loop, e: Core) -> Option[Core] {
+  e match {
+    Num(_) -> Some(e)
+    Local(id) -> Table.at(l.bound, id) match {
+      Some(value) -> limit_of(l, value)
+      None        -> if Option.is_none(Table.at(l.made, id)) { Some(e) } else { None }
+    }
+    Prim("Std.Array.size", [array]) -> {
+      Option.map(array_of(l, array), |a| Prim("Std.Array.size", [a]))
+    }
+    _ -> None
+  }
+}
+
+## True if `j < n` holds when the test `e` is `is_true`.
+fn says_below(l: Loop, e: Core, is_true: Bool) -> Bool {
+  e match {
+    Branch(a, b, Num(0)) where is_true  -> says_below(l, a, True) || says_below(l, b, True)
+    Branch(a, Num(1), b) where !is_true -> says_below(l, a, False) || says_below(l, b, False)
+    Prim("not", [a])                    -> says_below(l, a, !is_true)
+    _ -> test_of(l, e) match {
+      Some((limit, holds)) -> limit == l.limit && holds == is_true
+      None                 -> False
+    }
+  }
+}
+
+## True if every next turn starts where `j < n` holds.
+fn goes_up_below(l: Loop, e: Core, is_below: Bool) -> Bool {
+  e match {
+    Again(label, _) where label == l.label -> is_below
+    Branch(test, yes, no) -> {
+      goes_up_below(l, test, is_below)
+        && goes_up_below(l, yes, is_below || says_below(l, test, True))
+        && goes_up_below(l, no, is_below || says_below(l, test, False))
+    }
+    _ -> Core.fold_parts(e, from: True, f: |ok, x| ok && goes_up_below(l, x, is_below))
+  }
+}
+
+# ---- The turns and the ways out ----
+
+## Puts what `turn` makes of the code in `e` that can come before another turn in its place, and what
+## `out` makes of the ways out of the loop.
+fn in_turns[S](
+  label: Int,
+  e: Core,
+  st: S,
+  turn: fn(Core, S) -> (Core, S),
+  out: fn(Core, S) -> (Core, S),
+) -> (Core, S) {
+  next = |x, st| in_turns(label, x, st, turn, out)
+  e match {
+    _ where !Core.contains_again(label, e) -> out(e, st)
+    Let(id, value, after) -> {
+      (value, st) = turn(value, st)
+      (after, st) = next(after, st)
+      (Let(id, value, after), st)
+    }
+    Seq(first, after) -> {
+      (first, st) = turn(first, st)
+      (after, st) = next(after, st)
+      (Seq(first, after), st)
+    }
+    Branch(test, yes, no) -> {
+      (test, st) = turn(test, st)
+      (yes, st) = next(yes, st)
+      (no, st) = next(no, st)
+      (Branch(test, yes, no), st)
+    }
+    Select(id, cases) where List.all(cases, |c| c.guard == None) -> {
+      Core.map_parts(Select(id, cases), st, next)
+    }
+    _ -> turn(e, st)
+  }
+}
+
+# ---- Arrays that only the loop has ----
+
+## The parameter `param`, which is the one number `index`, and all its other names.
+type Owned(l: Loop, param: Int, index: Int, names: Table[Int, Bool])
+
+fn has_name(o: Owned, id: Int) -> Bool {
+  id == o.param || Option.is_some(Table.at(o.names, id))
+}
+
+## True if the turns change the array of the parameter, only at indices that are known to be in it, and
+## do nothing else with it but look at it. `round` is the loop without the ways out of it.
+fn is_owned(l: Loop, inits: List[(Int, Core)], round: Core, param: Int) -> Bool {
+  is_it = |e| array_of(l, e) == Some(Local(param))
+  names = List.fold(Table.keys(l.bound), from: Table.empty(), f: |t, id| {
+    if is_it(Local(id)) { Table.set(t, id, True) } else { t }
+  })
+  index = List.find_index(inits, |(id, _)| id == param) |> Option.or(-1)
+  is_changed = !Core.all_in(round, |e| {
+    e match {
+      Prim("$ir.array_set", [array, ..]) -> !is_it(array)
+      _                                  -> True
+    }
+  })
+  is_changed && only_looks(Owned(l, param, index, names), round)
+}
+
+fn is_name(o: Owned, e: Core) -> Bool {
+  e match {
+    Local(id) -> has_name(o, id)
+    _         -> False
+  }
+}
+
+## True if `e` is an atom or the size of an array, which cannot change anything.
+fn is_glance(e: Core) -> Bool {
+  e match {
+    Prim("Std.Array.size", [array]) -> is_atom(array)
+    _                               -> is_atom(e)
+  }
+}
+
+## True if `e` gives the array to nobody.
+fn only_looks(o: Owned, e: Core) -> Bool {
+  e match {
+    Select(id, _) where has_name(o, id)         -> False
+    Let(id, value, after) where has_name(o, id) -> only_changes(o, value) && only_looks(o, after)
+    Prim("Std.Array.item_at", [array, index])   -> only_changes(o, array) && only_looks(o, index)
+    Prim("Std.Array.size", [array])             -> only_changes(o, array)
+    Closure(_, _, body, _)                      -> Core.all_in(body, |x| !is_name(o, x))
+    Again(label, args) where label == o.l.label -> hands_on(o, args)
+    _ where is_name(o, e)                       -> False
+    _ where is_end(o.l, e)                      -> True
+    _ -> Core.fold_parts(e, from: True, f: |ok, x| ok && only_looks(o, x))
+  }
+}
+
+## The same for the arguments of the next turn, which gets the array.
+fn hands_on(o: Owned, args: List[Core]) -> Bool {
+  List.all(List.enumerate(args), |(i, x)| {
+    if i == o.index { only_changes(o, x) } else { only_looks(o, x) }
+  })
+}
+
+## True for a call that does nothing before it, and after which nothing in the loop comes.
+fn is_end(l: Loop, e: Core) -> Bool {
+  e match {
+    CallFn(name, _, args, _) -> Table.contains(l.ends, name) && List.all(args, is_glance)
+    _                        -> False
+  }
+}
+
+## The same for an `e` whose value is the array.
+fn only_changes(o: Owned, e: Core) -> Bool {
+  e match {
+    Local(_) -> True
+    Prim("$ir.array_set", [array, index, value]) -> {
+      Option.is_some(scale_of(o.l, index)) && only_changes(o, array) && only_looks(o, value)
+    }
+    Let(id, value, after) -> {
+      value_is_fine = if has_name(o, id) { only_changes(o, value) } else { only_looks(o, value) }
+      value_is_fine && only_changes(o, after)
+    }
+    Seq(first, after)     -> only_looks(o, first) && only_changes(o, after)
+    Branch(test, yes, no) -> only_looks(o, test) && only_changes(o, yes) && only_changes(o, no)
+    Select(id, cases)     -> !has_name(o, id) && List.all(cases, |c| only_changes_in(o, c))
+    _                     -> only_looks(o, e)
+  }
+}
+
+fn only_changes_in(o: Owned, c: Case) -> Bool {
+  guard = Option.or(c.guard, Num(0))
+  only_looks(o, guard) && only_changes(o, c.body)
+}
+
+## `e` with the arrays of the parameters `owned` changed in place. The array comes before the index
+## and the value, and the write after them, as in `$ir.array_set`.
+fn with_puts(l: Loop, owned: List[Int], e: Core, next: Int) -> (Core, Int) {
+  is_owned = |array| List.any(owned, |p| array_of(l, array) == Some(Local(p)))
+  if List.is_empty(owned) {
+    (e, next)
+  } else {
+    Core.rewrite(e, next, enter: |e, next| (e, next), leave: |e, next| {
+      e match {
+        Prim("$ir.array_set", [array, index, value]) where is_owned(array) -> {
+          put = Prim("$ir.array_put", [Local(next), index, value])
+          (Let(next, array, Seq(put, Local(next))), next + 1)
+        }
+        _ -> (e, next)
+      }
+    })
+  }
+}
+
+# ---- Tests that are not needed ----
+
+## `e` without the tests that always give the same if all needs are met, and these needs.
+fn proven(l: Loop, e: Core, is_below: Bool, needs: List[Need]) -> (Core, List[Need]) {
+  e match {
+    Branch(test, yes, no) -> {
+      (known, needs) = proven(l, test, is_below, needs)
+      known match {
+        Num(n) -> proven(l, if n != 0 { yes } else { no }, is_below, needs)
+        _ -> {
+          (yes, needs) = proven(l, yes, is_below || says_below(l, test, True), needs)
+          (no, needs) = proven(l, no, is_below || says_below(l, test, False), needs)
+          (Branch(known, yes, no), needs)
+        }
+      }
+    }
+    Compare(op, ty, left, right) where is_below && ty == INT -> decided(l, op, left, right) match {
+      Some((holds, need)) -> (Num(if holds { 1 } else { 0 }), with_need(needs, need))
+      None -> Core.map_parts(e, needs, |x, needs| proven(l, x, is_below, needs))
+    }
+    _ -> Core.map_parts(e, needs, |x, needs| proven(l, x, is_below, needs))
+  }
+}
+
+fn with_need(needs: List[Need], need: Need) -> List[Need] {
+  if List.any(needs, |n| n == need) { needs } else { [need, ..needs] }
+}
+
+fn decided(l: Loop, op: String, left: Core, right: Core) -> Option[(Bool, Need)] {
+  scale_of(l, left) match {
+    Some(scale) -> in_range(l, op, scale, right)
+    None -> {
+      scale_of(l, right) |> Option.and_then(|scale| in_range(l, Core.flip_op(op), scale, left))
+    }
+  }
+}
+
+## Whether an index with this scale and `other` are in the order `op`, if that is known.
+fn in_range(l: Loop, op: String, scale: Int, other: Core) -> Option[(Bool, Need)] {
+  (op, end_of(l, other)) match {
+    (">=", Some(None))   -> Some((True, Need(scale, None)))
+    ("<", Some(None))    -> Some((False, Need(scale, None)))
+    ("<", Some(Some(a))) -> Some((True, Need(scale, Some(a))))
+    (">=", Some(Some(a))) -> Some((False, Need(scale, Some(a))))
+    _                    -> None
+  }
+}
+
+## The end of the range that `e` is: the start, or the size of an array. It has to be an expression that
+## can be left out.
+fn end_of(l: Loop, e: Core) -> Option[Option[Core]] {
+  e match {
+    Num(0) -> Some(None)
+    Local(id) -> Table.at(l.bound, id) match {
+      Some(Prim("Std.Array.size", [array])) -> Option.map(array_of(l, array), Some)
+      _                                     -> None
+    }
+    Prim("Std.Array.size", [Local(id)])     -> Option.map(array_of(l, Local(id)), Some)
+    Prim("Std.Array.size", [Part(x, i)])    -> Option.map(array_of(l, Part(x, i)), Some)
+    _                                       -> None
+  }
+}
+
+# ---- Two loops ----
+
+## What `e` always evaluates to when `j < n` holds, if that is known.
+## Note: converse direction of `says_below` (`j < n && cond` gives `None`, not `Some(True)`).
+fn below_gives(l: Loop, e: Core) -> Option[Bool] {
+  e match {
+    Prim("not", [a]) -> Option.map(below_gives(l, a), |b| !b)
+    Branch(a, b, Num(0)) -> below_gives(l, a) match {
+      Some(False) -> Some(False)
+      Some(True)  -> below_gives(l, b)
+      None        -> None
+    }
+    Branch(a, Num(1), b) -> below_gives(l, a) match {
+      Some(True)  -> Some(True)
+      Some(False) -> below_gives(l, b)
+      None        -> None
+    }
+    _ -> test_of(l, e) match {
+      Some((limit, holds)) where limit == l.limit -> Some(holds)
+      _                                           -> None
+    }
+  }
+}
+
+## True if `e` cannot stop, fail, allocate explicitly in Core, or leave the current turn.
+fn cannot_stop(e: Core) -> Bool {
+  e match {
+    Num(_)                -> True
+    Core.NumU32(_)        -> True
+    Core.FloatVal(_, _)   -> True
+    Core.Str(_)           -> True
+    Local(_)              -> True
+    Part(x, _)            -> cannot_stop(x)
+    Compare(_, _, a, b)   -> cannot_stop(a) && cannot_stop(b)
+    Prim(name, args)      -> is_quiet_prim(name) && List.all(args, cannot_stop)
+    Let(_, value, after)  -> cannot_stop(value) && cannot_stop(after)
+    Seq(first, after)     -> cannot_stop(first) && cannot_stop(after)
+    Branch(test, yes, no) -> cannot_stop(test) && cannot_stop(yes) && cannot_stop(no)
+    _                     -> False
+  }
+}
+
+fn is_quiet_prim(name: String) -> Bool {
+  name match {
+    "+"                      -> True
+    "-"                      -> True
+    "*"                      -> True
+    "neg"                    -> True
+    "not"                    -> True
+    "Ord.compare"            -> True
+    "Std.Array.size"         -> True
+    "Std.Array.item_at"      -> True
+    "Std.Bytes.size"         -> True
+    "Std.Bytes.byte_at"      -> True
+    "Float.+"                -> True
+    "Float.-"                -> True
+    "Float.*"                -> True
+    "Float./"                -> True
+    "Float.neg"              -> True
+    "Float.from_int"         -> True
+    "Float.to_bits"          -> True
+    "Float.from_bits"        -> True
+    "$ir.float_min"          -> True
+    "$ir.float_max"          -> True
+    "$ir.float_abs"          -> True
+    "$ir.float_sqrt"         -> True
+    "UInt.from_int_bits"  -> True
+    "UInt.to_int_bits"    -> True
+    "UInt8.to_int"        -> True
+    "UInt8.from_int_bits" -> True
+    _                     -> False
+  }
+}
+
+## True if evaluating `e` when `j < n` holds must execute `$ir.array_set` on `param` before any
+## exit, stop, or explicit Core allocation.
+fn writes_first(l: Loop, param: Int, e: Core) -> Bool {
+  e match {
+    Prim("$ir.array_set", [array, index, value]) -> {
+      if writes_in_order(l, param, [array, index, value]) {
+        True
+      } else {
+        array_of(l, array) == Some(Local(param))
+          && cannot_stop(array)
+          && cannot_stop(index)
+          && cannot_stop(value)
+      }
+    }
+    Prim(_, args)         -> writes_in_order(l, param, args)
+    Compare(_, _, a, b)   -> writes_in_order(l, param, [a, b])
+    Again(_, args)        -> writes_in_order(l, param, args)
+    Core.Make(_, args)    -> writes_in_order(l, param, args)
+    CallFn(_, _, args, _) -> writes_in_order(l, param, args)
+    Let(_, value, after)  -> {
+      writes_first(l, param, value) || (cannot_stop(value) && writes_first(l, param, after))
+    }
+    Seq(first, after) -> {
+      writes_first(l, param, first) || (cannot_stop(first) && writes_first(l, param, after))
+    }
+    Branch(test, yes, no) -> {
+      if writes_first(l, param, test) {
+        True
+      } else if !cannot_stop(test) {
+        False
+      } else {
+        below_gives(l, test) match {
+          Some(True)  -> writes_first(l, param, yes)
+          Some(False) -> writes_first(l, param, no)
+          None        -> writes_first(l, param, yes) && writes_first(l, param, no)
+        }
+      }
+    }
+    Select(_, cases) -> {
+      !List.is_empty(cases)
+        && List.all(cases, |c| c.guard == None && writes_first(l, param, c.body))
+    }
+    _ -> False
+  }
+}
+
+fn writes_in_order(l: Loop, param: Int, es: List[Core]) -> Bool {
+  es match {
+    []        -> False
+    [x, ..xs] -> writes_first(l, param, x) || (cannot_stop(x) && writes_in_order(l, param, xs))
+  }
+}
+
+## The loop `w` behind a test for `needs`, with its copy that has the body `fast`.
+fn two_ways(l: Loop, w: Ways, fast: Core, needs: List[Need], room: Room) -> Option[(Core, Room)] {
+  round = turns_only(l, fast)
+  owned = List.filter(l.steady, |p| is_owned(l, w.inits, round, p) && writes_first(l, p, fast))
+  put = |e, next| with_puts(l, owned, e, next)
+  (fast, next) = in_turns(l.label, fast, room.next, put, |e, next| (e, next))
+  (starts, inits, next) = at_start(w.inits, next)
+  test = guard(l, inits, needs, !List.is_empty(owned))
+  (fast, next) = renamed(Repeat(l.label, with_own(inits, owned), fast), next)
+  left = room.left - (next - room.next)
+  if test == Num(0) || left < 0 {
+    None
+  } else {
+    whole = if test == Num(1) { fast } else { Branch(test, fast, Repeat(l.label, inits, w.body)) }
+    Some((List.fold(starts, from: whole, f: |e, (id, x)| Let(id, x, e)), Room(next, left)))
+  }
+}
+
+## The start values with arrays that nobody else has for the parameters `owned`.
+fn with_own(inits: List[(Int, Core)], owned: List[Int]) -> List[(Int, Core)] {
+  List.map(inits, |(id, x)| {
+    is_owned = List.any(owned, |p| p == id)
+    (id, if is_owned { Prim("$ir.array_unique", [x]) } else { x })
+  })
+}
+
+## The start values as locals and numbers, and what these locals are, the last one first.
+fn at_start(
+  inits: List[(Int, Core)],
+  next: Int,
+) -> (List[(Int, Core)], List[(Int, Core)], Int) {
+  (starts, rev, next) = List.fold(inits, from: ([], [], next), f: |(starts, rev, next), (id, x)| {
+    if is_atom(x) {
+      (starts, [(id, x), ..rev], next)
+    } else {
+      ([(next, x), ..starts], [(id, Local(next)), ..rev], next + 1)
+    }
+  })
+  (starts, List.reverse(rev), next)
+}
+
+fn is_atom(e: Core) -> Bool {
+  e match {
+    Num(_)              -> True
+    Local(_)            -> True
+    Core.FloatVal(_, _) -> True
+    Core.Str(_)         -> True
+    _                   -> False
+  }
+}
+
+## The test before the loop. It is a number if the result is known. When `must_run` is true, at
+## least one turn (`j0 < n`) must execute so hoisted `$ir.array_unique` never copies on 0 turns.
+fn guard(l: Loop, inits: List[(Int, Core)], needs: List[Need], must_run: Bool) -> Core {
+  start = |e| first_value(inits, e)
+  j0 = start(Local(l.counter))
+  n = start(l.limit)
+  scale = List.fold(needs, from: 1, f: |most, need| Int.max(most, need.scale))
+  fits = List.fold(needs, from: at_most(n, Num(MOST_INT / scale)), f: |test, need| {
+    need.array match {
+      Some(a) -> both(test, at_most(times(n, need.scale), Prim("Std.Array.size", [start(a)])))
+      None    -> test
+    }
+  })
+  if must_run {
+    both(both(at_most(Num(0), j0), below(j0, n)), fits)
+  } else {
+    both(at_most(Num(0), j0), either(at_most(n, Num(0)), fits))
+  }
+}
+
+fn below(a: Core, b: Core) -> Core {
+  (a, b) match {
+    _ where a == b   -> Num(0)
+    (Num(x), Num(y)) -> Num(if x < y { 1 } else { 0 })
+    (Num(_), _)      -> Compare(">", INT, b, a)
+    _                -> Compare("<", INT, a, b)
+  }
+}
+
+## `e` with the start values in the place of the parameters.
+fn first_value(inits: List[(Int, Core)], e: Core) -> Core {
+  e match {
+    Local(id) -> List.find(inits, |(p, _)| p == id) match {
+      Some((_, x)) -> x
+      None         -> e
+    }
+    Prim(name, args) -> Prim(name, List.map(args, |x| first_value(inits, x)))
+    _                -> e
+  }
+}
+
+fn times(n: Core, scale: Int) -> Core {
+  n match {
+    _ where scale == 1 -> n
+    Num(k)             -> Num(k * scale)
+    _                  -> Prim("*", [n, Num(scale)])
+  }
+}
+
+fn at_most(a: Core, b: Core) -> Core {
+  (a, b) match {
+    _ where a == b || b == Num(MOST_INT) -> Num(1)
+    (Num(x), Num(y))                     -> Num(if x <= y { 1 } else { 0 })
+    (Num(_), _)                          -> Compare(">=", INT, b, a)
+    _                                    -> Compare("<=", INT, a, b)
+  }
+}
+
+fn both(a: Core, b: Core) -> Core {
+  (a, b) match {
+    (Num(1), _) -> b
+    (_, Num(1)) -> a
+    (Num(0), _) -> a
+    (_, Num(0)) -> b
+    _           -> Branch(a, b, Num(0))
+  }
+}
+
+fn either(a: Core, b: Core) -> Core {
+  (a, b) match {
+    (Num(0), _) -> b
+    (_, Num(0)) -> a
+    (Num(1), _) -> a
+    (_, Num(1)) -> b
+    _           -> Branch(a, Num(1), b)
+  }
+}
+
+# ---- Other numbers for the locals of the copy ----
+
+type Names(locals: Table[Int, Int], labels: Table[Int, Int])
+
+fn name_of(names: Table[Int, Int], id: Int) -> Int {
+  Table.at(names, id) |> Option.or(id)
+}
+
+## `e` with new numbers for all locals and loops that are made in it. Every local of a function has a
+## number of its own, and so has every loop.
+fn renamed(e: Core, next: Int) -> (Core, Int) {
+  (names, next) = Core.fold_all(e, from: (Names(Table.empty(), Table.empty()), next), f: with_names)
+  Core.rewrite(e, next, enter: |e, next| (e, next), leave: |e, next| (with_new(names, e), next))
+}
+
+fn with_names(known: (Names, Int), e: Core) -> (Names, Int) {
+  (names, next) = known
+  (labels, next) = e match {
+    Repeat(label, _, _) -> (Table.set(names.labels, label, next), next + 1)
+    _                   -> (names.labels, next)
+  }
+  (locals, next) = List.fold(Core.locals_made(e), from: (names.locals, next), f: |(t, next), id| {
+    (Table.set(t, id, next), next + 1)
+  })
+  (Names(locals, labels), next)
+}
+
+fn with_new(names: Names, e: Core) -> Core {
+  new = |id| name_of(names.locals, id)
+  e match {
+    Local(id)             -> Local(new(id))
+    Let(id, value, after) -> Let(new(id), value, after)
+    Select(id, cases)     -> Select(new(id), new_cases(names, cases))
+    Again(label, args)    -> Again(name_of(names.labels, label), args)
+    Repeat(label, inits, body) -> {
+      Repeat(name_of(names.labels, label), List.map(inits, |(id, x)| (new(id), x)), body)
+    }
+    Closure(own, params, body, can_fail) -> Closure(new(own), List.map(params, new), body, can_fail)
+    Rescue(body, caught, cases)          -> Rescue(body, new(caught), new_cases(names, cases))
+    RescueDefect(body, caught, after)    -> RescueDefect(body, new(caught), after)
+    _                                    -> e
+  }
+}
+
+fn new_cases(names: Names, cases: List[Case]) -> List[Case] {
+  List.map(cases, |c| Case(pattern: new_pattern(names, c.pattern), ..c))
+}
+
+fn new_pattern(names: Names, p: Pat) -> Pat {
+  p match {
+    Core.Bound(id)         -> Core.Bound(name_of(names.locals, id))
+    Core.Tagged(shape, ps) -> Core.Tagged(shape, List.map(ps, |q| new_pattern(names, q)))
+    _                      -> p
+  }
+}

@@ -1,0 +1,190 @@
+# The slopes of the tape against forward mode derivatives: one block of a transformer written a
+# second time for every type of number, and run with `Dual` once for each parameter.
+
+import Autodiff.Dual
+import Autodiff.Dual.{Dual}
+import Common.Flat
+import Common.Rng
+import Math.Numeric.{Num, Real}
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Tape.{Constant, Normal, Program, Tape, Tensor}
+import TapeLayers
+import TapeLoss
+import TapeNets
+
+## The sizes of the block and its parameters: the input (`rows` by `cols`), gains and shifts of two
+## normalizations, the queries, keys and values, two layers, and the output layer.
+type Block(
+  rows: Int,
+  cols: Int,
+  classes: Int,
+  x: Tensor,
+  gain: Tensor,
+  shift: Tensor,
+  q: Tensor,
+  k: Tensor,
+  z: Tensor,
+  up: Tensor,
+  down: Tensor,
+  out: Tensor,
+)
+
+fn block(rows: Int, cols: Int, classes: Int) -> (Tape, Block) {
+  start = Normal(0.6)
+  (t, x) = Tape.parameter(Tape.empty(), rows, cols, start)
+  (t, gain) = Tape.parameter(t, 2, cols, Constant(1.1))
+  (t, shift) = Tape.parameter(t, 2, cols, Constant(0.1))
+  (t, q) = Tape.parameter(t, cols, cols, start)
+  (t, k) = Tape.parameter(t, cols, cols, start)
+  (t, z) = Tape.parameter(t, cols, cols, start)
+  (t, up) = Tape.parameter(t, cols, 2 * cols, start)
+  (t, down) = Tape.parameter(t, 2 * cols, cols, start)
+  (t, out) = Tape.parameter(t, cols, classes, start)
+  (t, Block(rows:, cols:, classes:, x:, gain:, shift:, q:, k:, z:, up:, down:, out:))
+}
+
+## The block on the tape. The first half of the hidden layer uses gelu, the other one relu times
+## tanh, so that all activations take part.
+fn on_tape(t: Tape, b: Block) -> Program {
+  (t, y) = TapeLayers.layer_norm(t, b.x, Tape.part(b.gain, 0, 1), Tape.part(b.shift, 0, 1))
+  (t, q) = Tape.matmul(t, y, b.q)
+  (t, k) = Tape.matmul(t, y, b.k)
+  (t, z) = Tape.matmul(t, y, b.z)
+  (t, y) = TapeNets.composed_attention(t, q, k, z, 1, True)
+  (t, x) = Tape.add(t, b.x, y)
+  (t, y) = TapeLayers.layer_norm(t, x, Tape.part(b.gain, 1, 2), Tape.part(b.shift, 1, 2))
+  (t, h) = Tape.matmul(t, y, b.up)
+  (t, left) = Tape.columns(t, h, 0, b.cols)
+  (t, left) = TapeLayers.gelu(t, left)
+  (t, right) = Tape.columns(t, h, b.cols, 2 * b.cols)
+  (t, bent) = TapeLayers.relu(t, right)
+  (t, right) = TapeLayers.tanh(t, right)
+  (t, right) = Tape.mul(t, bent, right)
+  (t, h) = Tape.beside(t, left, right)
+  (t, y) = Tape.matmul(t, h, b.down)
+  (t, x) = Tape.add(t, x, y)
+  (t, y) = Tape.matmul(t, x, b.out)
+  (t, loss) = TapeLoss.cross_entropy(t, y, 0)
+  Tape.program(t, loss)
+}
+
+fn total[T: Real](n: Int, f: fn(Int) -> T) -> T {
+  zero: T = Num.zero()
+  loop go(i: 0, sum: zero) {
+    if i == n { sum } else { go(i + 1, Num.add(sum, f(i))) }
+  }
+}
+
+fn times[T: Real](a: Array[T], p: Array[T], b: Tensor) -> Array[T] {
+  Flat.tabulate(Array.size(a) / b.rows * b.cols, |i| {
+    (row, col) = (i / b.cols, i % b.cols)
+    total(b.rows, |k| Num.mul(Flat.at(a, row * b.rows + k), Flat.at(p, b.at + k * b.cols + col)))
+  })
+}
+
+fn normal_rows[T: Real](x: Array[T], cols: Int, p: Array[T], gain: Int, shift: Int) -> Array[T] {
+  n: T = Real.from_int(cols)
+  rows = Flat.tabulate(Array.size(x) / cols, |i| {
+    mean = Real.div(total(cols, |j| Flat.at(x, i * cols + j)), n)
+    square = total(cols, |j| {
+      d = Num.sub(Flat.at(x, i * cols + j), mean)
+      Num.mul(d, d)
+    })
+    (mean, Real.sqrt(Num.add(Real.div(square, n), Real.from_float(1.0e-5))))
+  })
+  Flat.tabulate(Array.size(x), |i| {
+    (mean, deviation) = Flat.at(rows, i / cols)
+    z = Real.div(Num.sub(Flat.at(x, i), mean), deviation)
+    Num.add(Num.mul(z, Flat.at(p, gain + i % cols)), Flat.at(p, shift + i % cols))
+  })
+}
+
+fn tanh_of[T: Real](x: T) -> T {
+  e = Real.exp(Num.add(x, x))
+  one: T = Num.one()
+  Real.div(Num.sub(e, one), Num.add(e, one))
+}
+
+fn gelu_of[T: Real](x: T) -> T {
+  cube = Num.mul(Real.from_float(0.044715), Num.mul(x, Num.mul(x, x)))
+  bent = tanh_of(Num.mul(Real.from_float(0.7978845608028654), Num.add(x, cube)))
+  Num.mul(Num.mul(Real.from_float(0.5), x), Num.add(Num.one(), bent))
+}
+
+## The loss of the block for the parameters `p`, straight from the definitions.
+fn loss_of[T: Real](p: Array[T], b: Block, labels: Array[Int]) -> T {
+  (n, d) = (b.rows, b.cols)
+  x = Flat.tabulate(n * d, |i| Flat.at(p, b.x.at + i))
+  y = normal_rows(x, d, p, b.gain.at, b.shift.at)
+  (q, k, z) = (times(y, p, b.q), times(y, p, b.k), times(y, p, b.z))
+  root: T = Real.sqrt(Real.from_int(d))
+  weight = |i: Int, j: Int| {
+    Real.exp(Real.div(total(d, |c| Num.mul(Flat.at(q, i * d + c), Flat.at(k, j * d + c))), root))
+  }
+  x = Flat.tabulate(n * d, |e| {
+    (i, c) = (e / d, e % d)
+    found = total(i + 1, |j| Num.mul(weight(i, j), Flat.at(z, j * d + c)))
+    Num.add(Flat.at(x, e), Real.div(found, total(i + 1, |j| weight(i, j))))
+  })
+  h = times(normal_rows(x, d, p, b.gain.at + d, b.shift.at + d), p, b.up)
+  h = Array.map(Flat.tabulate(Array.size(h), |i| (i, Flat.at(h, i))), |(i, a)| {
+    if i % (2 * d) < d {
+      gelu_of(a)
+    } else {
+      zero: T = Num.zero()
+      if Real.less_than(zero, a) { Num.mul(a, tanh_of(a)) } else { zero }
+    }
+  })
+  y = times(h, p, b.down)
+  x = Flat.tabulate(n * d, |i| Num.add(Flat.at(x, i), Flat.at(y, i)))
+  y = times(x, p, b.out)
+  sum = total(n, |i| {
+    all = total(b.classes, |j| Real.exp(Flat.at(y, i * b.classes + j)))
+    Num.sub(Real.log(all), Flat.at(y, i * b.classes + Flat.at(labels, i)))
+  })
+  Real.div(sum, Real.from_int(n))
+}
+
+## The loss of a block with `rows` by `cols` numbers by both ways, the largest difference of a slope
+## relative to the largest slope, and the sum of the absolute slopes.
+pub fn against_dual(rows: Int, cols: Int, seed: Int) -> (Float, Float, Float, Float) {
+  classes = 3
+  (t, b) = block(rows, cols, classes)
+  p = on_tape(t, b)
+  labels = Flat.tabulate(rows, |i| Rng.below(Rng.seed(seed + i), classes))
+  v = Tape.forward(p, Tape.initial(p, seed), labels)
+  g = Tape.slopes(p, v, labels)
+  start = Array.slice(v, 0, p.learned)
+  (worst, top, sum) = loop go(i: 0, worst: 0.0, top: 0.0, sum: 0.0) {
+    if i == p.learned {
+      (worst, top, sum)
+    } else {
+      right = Dual.derivative(
+        |x| {
+          loss_of(
+            Flat.tabulate(p.learned, |j| if j == i { x } else { Dual.constant(Flat.at(start, j)) }),
+            b,
+            labels,
+          )
+        },
+        Flat.at(start, i),
+      )
+      size = Float.abs(right)
+      worst = Float.max(worst, Float.abs(right - Flat.at(g, i)))
+      go(i + 1, worst, Float.max(top, size), sum + size)
+    }
+  }
+  (Flat.at(v, p.loss.at), loss_of(start, b, labels), worst / top, sum)
+}
+
+pub fn bench_dual(cols: Int) -> List[String] {
+  (loss, again, worst, sum) = against_dual(3, cols, 1)
+  [
+    "right: #{Float.abs(loss - again) < 1.0e-12 && worst < 1.0e-12}",
+    "loss: #{loss}",
+    "largest difference: #{worst}",
+    "slopes: #{sum}",
+  ]
+}

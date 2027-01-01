@@ -1,0 +1,889 @@
+# Where the values of a function are while `X64Codegen` makes its code, and how they get to other
+# places.
+#
+# A local is in a register, in its slot of the frame, or in both. It never changes, so it is saved in
+# its slot at most once: before a call that comes while it is still needed, or when all registers are
+# in use. In a slot it has a form that the collector can look at: a Float is a word there, and a
+# number of 64 bits is two words with 32 bits each.
+#
+# A register is written with the kind of the value in it: 16 times the kind (`X64Low`) plus its number.
+
+import Amd64.{
+  AtBox,
+  AtClosure,
+  AtFloat,
+  AtRoutine,
+  AtText,
+  Edge,
+  Enter,
+  InFrame,
+  Ins,
+  Jmp,
+  LEA,
+  LOAD,
+  LOADSD,
+  LOADUPS,
+  MOVAPS,
+  MOVQ_IN,
+  MOVQ_OUT,
+  Mark,
+  STORE,
+  STORESD,
+  STOREUPS,
+  SetFrame,
+  XORPS,
+  load64,
+  load_int,
+  mov_imm64,
+  mov_rr,
+  mov_simm32,
+  near,
+  pshufd,
+  rr,
+}
+import Table.{Table}
+import X64Low
+import X64Low.{Code, Func, Low, PLACE, REAL, Real, SIGNED, Text, WORD, Wide, Word}
+import X64Runtime.{MASK, SPARE}
+
+pub type Held(code: Int, id: Int)
+
+pub type Places(
+  ## The locals in registers, the one that got there last first.
+  held: List[Held],
+  ## A bit for every register in use, also for values that have no local. The SSE registers are from
+  ## bit 16 on. `raw` has those with a number of 64 bits, which the collector must not see.
+  busy: Int,
+  raw: Int,
+  ## The locals that are in their slots, and those that were saved since the function started.
+  saved: Table[Int, Bool],
+  saves: List[Int],
+  count: Int,
+  ## So many bytes of the heap can be used without another look at the limit.
+  room: Int,
+  has_frame: Bool,
+  ## No path of the program comes here.
+  is_dead: Bool,
+)
+
+## What belongs to the whole function.
+pub type Rest(
+  fills: Table[Int, List[Ins]],
+  ## Code for the end of the routine, each part from its last instruction to the first.
+  late: List[List[Ins]],
+  slots: Table[Int, Bool],
+  labels: Int,
+  records: Int,
+  ## Whether an error ends the function where it has a frame (1), and where it has none (2).
+  fails: Int,
+)
+
+## The code so far, the last instruction first.
+pub type St(out: List[Ins], at: Places, rest: Rest)
+
+pub enum Val {
+  ## In a register that is only for this value.
+  In(Int)
+  ## In the register of a local that is still needed.
+  At(Int)
+  ## In the slot of a local, which has this kind.
+  Home(Int, Int)
+  ## A number, a text or a function.
+  Is(Low)
+  Nothing
+}
+
+# ---- Registers ----
+
+const GENERAL = 0x7FCF
+const SSE = 0x3FFF0000
+
+## A register for a value that is used right away, or for one that stays for a while: that leaves the
+## registers free that some instructions need.
+pub const SHORT = -1
+pub const LONG = -2
+
+pub fn code_of(kind: Int, register: Int) -> Int {
+  kind * 16 + register
+}
+
+pub fn kind_in(code: Int) -> Int {
+  Int.shift_right_unsigned(code, 4)
+}
+
+pub fn register(code: Int) -> Int {
+  Int.bit_and(code, 15)
+}
+
+pub fn bit_of(code: Int) -> Int {
+  if kind_in(code) == REAL {
+    Int.shift_left(0x10000, register(code))
+  } else {
+    Int.shift_left(1, register(code))
+  }
+}
+
+pub fn mask_of(v: Val) -> Int {
+  v match {
+    In(code) -> bit_of(code)
+    At(code) -> bit_of(code)
+    _        -> 0
+  }
+}
+
+fn without(mask: Int, bits: Int) -> Int {
+  Int.bit_and(mask, Int.bit_not(bits))
+}
+
+fn lowest(mask: Int) -> Int {
+  loop go(n: 0, mask: mask) {
+    if Int.bit_and(mask, 1) != 0 { n } else { go(n + 1, Int.shift_right_unsigned(mask, 1)) }
+  }
+}
+
+## No code is made where the program does not come.
+pub fn put(st: St, i: Ins) -> St {
+  if st.at.is_dead { st } else { St(out: [i, ..st.out], ..st) }
+}
+
+pub fn puts(st: St, more: List[Ins]) -> St {
+  if st.at.is_dead {
+    st
+  } else {
+    St(out: List.fold(more, from: st.out, f: |out, i| [i, ..out]), ..st)
+  }
+}
+
+pub fn with_places(st: St, at: Places) -> St {
+  St(at:, ..st)
+}
+
+pub fn new_label(st: St) -> (Int, St) {
+  n = st.rest.labels
+  (n, St(rest: Rest(labels: n + 1, ..st.rest), ..st))
+}
+
+## Puts code at the end of the routine.
+pub fn put_late(st: St, code: List[Ins]) -> St {
+  if st.at.is_dead {
+    st
+  } else {
+    St(rest: Rest(late: [List.reverse(code), ..st.rest.late], ..st.rest), ..st)
+  }
+}
+
+## Puts the code of `way`, a path of its own, at the end of the routine.
+pub fn with_late(st: St, way: St) -> St {
+  if st.at.is_dead {
+    st
+  } else {
+    St(rest: Rest(late: [way.out, ..way.rest.late], ..way.rest), ..st)
+  }
+}
+
+pub fn find(at: Places, id: Int) -> Int {
+  loop go(held: at.held) {
+    held match {
+      []          -> -1
+      [h, ..rest] -> if h.id == id { h.code } else { go(rest) }
+    }
+  }
+}
+
+pub fn is_saved(at: Places, id: Int) -> Bool {
+  Table.at(at.saved, id) |> Option.or(False)
+}
+
+## The register, which has a value already, is the one of the local `id`.
+pub fn hold(st: St, id: Int, code: Int) -> St {
+  with_places(st, Places(held: [Held(code, id), ..st.at.held], ..st.at))
+}
+
+## The local is no longer in its register, which stays in use.
+pub fn detach(st: St, id: Int) -> St {
+  with_places(st, Places(held: List.filter(st.at.held, |h| h.id != id), ..st.at))
+}
+
+pub fn release(st: St, code: Int) -> St {
+  with_places(st, Places(busy: without(st.at.busy, bit_of(code)), ..st.at))
+}
+
+## The value is not needed any more.
+pub fn done_with(st: St, v: Val) -> St {
+  v match {
+    In(code) -> release(st, code)
+    _        -> st
+  }
+}
+
+## A general register that has no value, or -1.
+pub fn unused(at: Places) -> Int {
+  free = without(GENERAL, at.busy)
+  if free == 0 { -1 } else { lowest(free) }
+}
+
+## A register for a value of this kind, none of those in `avoid`. If all are in use, a local has to go
+## to its slot.
+pub fn take(st: St, kind: Int, wish: Int, avoid: Int) -> (Int, St) {
+  is_real = kind == REAL
+  free = without(if is_real { SSE } else { GENERAL }, Int.bit_or(st.at.busy, avoid))
+  if free == 0 {
+    take(evicted(st, is_real, avoid), kind, wish, avoid)
+  } else {
+    free = if is_real { Int.shift_right_unsigned(free, 16) } else { free }
+    n = if wish >= 0 && Int.bit_and(free, Int.shift_left(1, wish)) != 0 {
+      wish
+    } else if wish == LONG && !is_real && without(free, 7) != 0 {
+      lowest(without(free, 7))
+    } else {
+      lowest(free)
+    }
+    code = code_of(kind, n)
+    (code, occupied(st, code))
+  }
+}
+
+## The register has a value from now on. Where the program does not come, all registers stay free:
+## nobody gives them back there.
+pub fn occupied(st: St, code: Int) -> St {
+  if st.at.is_dead {
+    st
+  } else {
+    bit = bit_of(code)
+    raw = if kind_in(code) >= SIGNED { Int.bit_or(st.at.raw, bit) } else { without(st.at.raw, bit) }
+    with_places(st, Places(busy: Int.bit_or(st.at.busy, bit), raw:, ..st.at))
+  }
+}
+
+## The bits of the general registers that hold words.
+pub fn words_in(at: Places) -> Int {
+  without(Int.bit_and(at.busy, GENERAL), at.raw)
+}
+
+fn evicted(st: St, is_real: Bool, avoid: Int) -> St {
+  start: Option[Held] = None
+  (saved, any) = List.fold(st.at.held, from: (start, start), f: |(saved, any), h| {
+    if (kind_in(h.code) == REAL) == is_real && Int.bit_and(avoid, bit_of(h.code)) == 0 {
+      (if is_saved(st.at, h.id) { Some(h) } else { saved }, Some(h))
+    } else {
+      (saved, any)
+    }
+  })
+  chosen = if Option.is_some(saved) { saved } else { any }
+  chosen match {
+    Some(h) -> release(detach(save(st, h), h.id), h.code)
+    None    -> panic("an expression needs more registers than there are")
+  }
+}
+
+# ---- Slots ----
+
+pub fn with_frame(st: St) -> St {
+  if st.at.has_frame { st } else { with_places(put(st, Enter), Places(has_frame: True, ..st.at)) }
+}
+
+pub fn slot_of(id: Int) -> Int {
+  X64Low.place(id) * 2
+}
+
+fn with_slot(rest: Rest, id: Int, kind: Int) -> Rest {
+  slot = slot_of(id)
+  slots = Table.set(rest.slots, slot, True)
+  Rest(slots: if kind >= SIGNED { Table.set(slots, slot + 1, True) } else { slots }, ..rest)
+}
+
+## The local goes to its slot too, if it is not there yet.
+pub fn save(st: St, h: Held) -> St {
+  if is_saved(st.at, h.id) { st } else { now_saved(store(st, h.code, h.id), h.id) }
+}
+
+## The local `id` gets another value, which is not in its slot.
+pub fn unsaved(st: St, id: Int) -> St {
+  if is_saved(st.at, id) {
+    with_places(st, Places(saved: Table.set(st.at.saved, id, False), ..st.at))
+  } else {
+    st
+  }
+}
+
+pub fn now_saved(st: St, id: Int) -> St {
+  at = st.at
+  with_places(
+    st,
+    Places(
+      saved: Table.set(at.saved, id, True),
+      saves: [id, ..at.saves],
+      count: at.count + 1,
+      ..at,
+    ),
+  )
+}
+
+## Puts the value of a register in the slot of the local `id`.
+pub fn store(st: St, code: Int, id: Int) -> St {
+  st = with_frame(st)
+  st = St(rest: with_slot(st.rest, id, kind_in(code)), ..st)
+  r = register(code)
+  kind = kind_in(code)
+  if kind == WORD {
+    put(st, InFrame(STORE, r, slot_of(id)))
+  } else if kind == REAL {
+    puts(st, [rr(MOVAPS, SPARE, r), rr(XORPS, SPARE, MASK), InFrame(STORESD, SPARE, slot_of(id))])
+  } else {
+    puts(
+      st,
+      [rr(MOVQ_IN, SPARE, r), pshufd(SPARE, SPARE, 0xD8), InFrame(STOREUPS, SPARE, slot_of(id))],
+    )
+  }
+}
+
+## Puts a value of this kind in the slot of the local `id`.
+pub fn store_value(st: St, v: Val, id: Int, kind: Int, avoid: Int) -> St {
+  slot = slot_of(id)
+  v match {
+    In(code) -> store(st, code, id)
+    At(code) -> store(st, code, id)
+    Home(other, _) -> {
+      st = with_frame(st)
+      st = St(rest: with_slot(st.rest, id, kind), ..st)
+      (from, to) = if kind >= SIGNED { (LOADUPS, STOREUPS) } else { (LOADSD, STORESD) }
+      puts(st, [InFrame(from, SPARE, slot_of(other)), InFrame(to, SPARE, slot)])
+    }
+    Is(value) -> {
+      st = with_frame(st)
+      st = St(rest: with_slot(st.rest, id, kind), ..st)
+      value match {
+        Word(n)      -> put(st, SetFrame(slot, n, 0))
+        Real(hi, lo) -> put(st, SetFrame(slot, lo, Int.bit_xor(hi, -65536)))
+        Wide(_, hi, lo) where kind >= SIGNED -> {
+          puts(st, [SetFrame(slot, lo, 0), SetFrame(slot + 1, hi, 0)])
+        }
+        _ -> {
+          (code, st) = take(st, WORD, SHORT, avoid)
+          release(put(puts(st, constant(code, value)), InFrame(STORE, register(code), slot)), code)
+        }
+      }
+    }
+    Nothing  -> st
+  }
+}
+
+## Gets a register its value from the slot of the local `id`.
+pub fn load(code: Int, id: Int) -> List[Ins] {
+  r = register(code)
+  kind = kind_in(code)
+  if kind == WORD {
+    [InFrame(LOAD, r, slot_of(id))]
+  } else if kind == REAL {
+    [InFrame(LOADSD, r, slot_of(id)), rr(XORPS, r, MASK)]
+  } else {
+    [InFrame(LOADUPS, SPARE, slot_of(id)), pshufd(SPARE, SPARE, 0xD8), rr(MOVQ_OUT, SPARE, r)]
+  }
+}
+
+## The upper bits of the word of a Float with these upper bits.
+pub fn flipped(hi: Int) -> Int {
+  Int.bit_xor(hi, -65536)
+}
+
+## Puts a value that is known in a register, in the kind of the register.
+pub fn constant(code: Int, value: Low) -> List[Ins] {
+  r = register(code)
+  value match {
+    Word(n)    -> [load_int(r, n)]
+    Real(hi, lo) -> {
+      if kind_in(code) != REAL {
+        [mov_imm64(r, lo, flipped(hi))]
+      } else if hi == 0 && lo == 0 {
+        [rr(XORPS, r, r)]
+      } else {
+        [near(LOADSD, r, AtFloat(hi, lo))]
+      }
+    }
+    Wide(kind, hi, lo) -> {
+      if kind_in(code) < SIGNED {
+        [near(LEA, r, AtBox(if kind == SIGNED { -3 } else { -4 }, hi, lo))]
+      } else if hi == 0 {
+        [load_int(r, lo)]
+      } else if hi == -1 && lo < 0 {
+        [mov_simm32(r, lo)]
+      } else {
+        [mov_imm64(r, lo, hi)]
+      }
+    }
+    Text(s)    -> [near(LEA, r, AtText(s))]
+    Func(name) -> [near(LEA, r, AtClosure(name))]
+    Code(name) -> [near(LEA, r, AtRoutine(name))]
+    _          -> panic("this value is not known")
+  }
+}
+
+# ---- Moves ----
+
+## A register that waits in the spare SSE register, plus its kind.
+const PARKED = 64
+
+## From a register to another one, which can be for another kind.
+pub fn move(to: Int, from: Int) -> List[Ins] {
+  a = register(to)
+  b = register(from)
+  kind = kind_in(to)
+  if from >= PARKED {
+    if kind == REAL { [rr(MOVAPS, a, SPARE)] } else { [rr(MOVQ_OUT, SPARE, a)] }
+  } else {
+    source = kind_in(from)
+    if kind == REAL {
+      if source == REAL { [rr(MOVAPS, a, b)] } else { [rr(MOVQ_IN, a, b), rr(XORPS, a, MASK)] }
+    } else if source == REAL {
+      [rr(MOVAPS, SPARE, b), rr(XORPS, SPARE, MASK), rr(MOVQ_OUT, SPARE, a)]
+    } else if source == WORD && kind != WORD {
+      [load64(a, b, 8)]
+    } else {
+      [mov_rr(a, b)]
+    }
+  }
+}
+
+## Puts all values in their registers, as if at the same time.
+pub fn arrange(st: St, moves: List[(Int, Val)]) -> St {
+  (between, others) = List.fold(moves, from: ([], []), f: |(between, others), (to, v)| {
+    from = v match {
+      In(code) -> code
+      At(code) -> code
+      _        -> -1
+    }
+    if from < 0 {
+      (between, [(to, v), ..others])
+    } else if from == to {
+      (between, others)
+    } else {
+      ([(to, from), ..between], others)
+    }
+  })
+  st = between_registers(st, List.reverse(between))
+  List.fold(others, from: st, f: |st, (to, v)| {
+    v match {
+      Home(id, _) -> puts(st, load(to, id))
+      Is(value)   -> puts(st, constant(to, value))
+      _           -> st
+    }
+  })
+}
+
+fn between_registers(st: St, moves: List[(Int, Int)]) -> St {
+  loop go(st: st, moves: moves) {
+    moves match {
+      [] -> st
+      [(first, _), ..] -> {
+        ready = List.find(moves, |(to, _)| {
+          bit = bit_of(to)
+          !List.any(moves, |(other, from)| other != to && from < PARKED && bit_of(from) == bit)
+        })
+        ready match {
+          Some((to, from)) -> {
+            go(puts(st, move(to, from)), List.filter(moves, |(other, _)| other != to))
+          }
+          None -> {
+            # Every register that is left waits for another one. The value of one of them steps aside.
+            bit = bit_of(first)
+            aside = if kind_in(first) == REAL {
+              rr(MOVAPS, SPARE, register(first))
+            } else {
+              rr(MOVQ_IN, SPARE, register(first))
+            }
+            go(
+              put(st, aside),
+              List.map(moves, |(to, from)| {
+                (
+                  to,
+                  if from < PARKED && bit_of(from) == bit { PARKED + kind_in(from) } else { from },
+                )
+              }),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+## Moves the locals out of these registers, or to their slots, except for those that can stay.
+pub fn clear(st: St, mask: Int, can_stay: fn(Int) -> Bool) -> St {
+  List.fold(st.at.held, from: st, f: |st, h| {
+    if Int.bit_and(bit_of(h.code), mask) == 0 || can_stay(h.id) {
+      st
+    } else if without(GENERAL, Int.bit_or(st.at.busy, mask)) == 0 {
+      release(detach(save(st, h), h.id), h.code)
+    } else {
+      (code, st) = take(st, kind_in(h.code), LONG, mask)
+      hold(release(detach(puts(st, move(code, h.code)), h.id), h.code), h.id, code)
+    }
+  })
+}
+
+## Every local that is needed later goes to its slot, and no register has a value after this.
+pub fn save_all(st: St) -> St {
+  List.fold(st.at.held, from: st, f: save)
+}
+
+## The places after a call.
+pub fn after_call(at: Places) -> Places {
+  Places(held: [], busy: 0, room: 0, ..at)
+}
+
+pub fn dead(st: St) -> St {
+  with_places(st, Places(held: [], busy: 0, room: 0, is_dead: True, ..st.at))
+}
+
+# ---- Paths that come together ----
+
+## The end of a path that goes on at `label`, with a value for the code there. `is_branch` is whether
+## it gets there with a conditional jump.
+pub type Exit(label: Int, at: Places, value: Val, is_branch: Bool)
+
+## Ends the path here.
+pub fn leave(st: St, value: Val) -> (Exit, St) {
+  (label, st) = new_label(st)
+  (Exit(label, st.at, value, False), dead(put(st, Edge(label))))
+}
+
+## A local at the end of several paths: in how many of them it is in a register, and in how many in
+## the same one.
+type Meeting(id: Int, code: Int, held: Int, same: Int)
+
+## Only the locals that are needed stay in registers.
+pub fn trimmed(st: St, is_needed: fn(Int) -> Bool) -> St {
+  if st.at.is_dead {
+    st
+  } else {
+    (held, gone) = List.partition(st.at.held, |h| is_needed(h.id))
+    if List.is_empty(gone) {
+      st
+    } else {
+      busy = List.fold(gone, from: st.at.busy, f: |busy, h| without(busy, bit_of(h.code)))
+      with_places(st, Places(held:, busy:, ..st.at))
+    }
+  }
+}
+
+## Goes on where all of `exits` end. `base` is from before they went different ways. A local that is
+## not in a register at all of them gets one if it `stays`. The value of the exits gets a register for
+## `kind`, if that is not below 0.
+pub fn join(
+  st: St,
+  base: Places,
+  exits: List[Exit],
+  is_needed: fn(Int) -> Bool,
+  stays: fn(Int) -> Bool,
+  kind: Int,
+  wish: Int,
+) -> (Val, St) {
+  List.filter(exits, |e| !e.at.is_dead) match {
+    [] -> (Is(Word(0)), dead(with_places(st, base)))
+    [e] -> {
+      st = put(with_places(st, e.at), Mark(e.label))
+      # The value can be the last use of the local that has it.
+      e.value match {
+        At(code) where List.any(st.at.held, |h| {
+          h.code == code && !is_needed(h.id)
+        }) -> {
+          held = List.filter(st.at.held, |h| h.code != code)
+          (In(code), trimmed(with_places(st, Places(held:, ..st.at)), is_needed))
+        }
+        v -> (v, trimmed(st, is_needed))
+      }
+    }
+    exits -> {
+      count = List.length(exits)
+      met = List.fold(exits, from: [], f: |met, e| {
+        List.fold(e.at.held, from: met, f: |met, h| {
+          if is_needed(h.id) { with_meeting(met, h) } else { met }
+        })
+      })
+      (stay, change) = List.partition(met, |m| m.same == count)
+      # The value needs a register too.
+      (stay, change) = if kind >= 0 && is_full(stay, kind) {
+        (same, others) = List.partition(stay, |m| (kind_in(m.code) == REAL) == (kind == REAL))
+        (List.append(others, List.drop(same, 1)), List.append(change, List.take(same, 1)))
+      } else {
+        (stay, change)
+      }
+      # One that has no place at an exit is not needed.
+      change = List.filter(change, |m| {
+        m.held == count || List.all(exits, |e| is_saved(e.at, m.id) || find(e.at, m.id) >= 0)
+      })
+      busy = List.fold(stay, from: 0, f: |busy, m| Int.bit_or(busy, bit_of(m.code)))
+      (value_code, busy) = if kind < 0 {
+        (-1, busy)
+      } else {
+        value_register(exits, busy, kind, wish)
+      }
+      start = List.map(stay, |m| Held(m.code, m.id))
+      (held, busy, to_slots) = List.fold(change, from: (start, busy, []), f: |acc, m| {
+        (held, busy, to_slots) = acc
+        code = if m.held == count || stays(m.id) { any_register(busy, m.code) } else { -1 }
+        if code < 0 {
+          (held, busy, [m.id, ..to_slots])
+        } else {
+          ([Held(code, m.id), ..held], Int.bit_or(busy, bit_of(code)), to_slots)
+        }
+      })
+      (saved, saves, added) = List.fold(
+        List.append(to_slots, common_saves(exits, base, is_needed)),
+        from: (base.saved, base.saves, 0),
+        f: |(saved, saves, added), id| (Table.set(saved, id, True), [id, ..saves], added + 1),
+      )
+      target = Places(
+        held:,
+        busy:,
+        raw: raw_in(held, value_code),
+        saved:,
+        saves:,
+        count: base.count + added,
+        room: List.fold(exits, from: 0x7FFFFFFF, f: |room, e| Int.min(room, e.at.room)),
+        has_frame: !List.is_empty(to_slots) || List.any(exits, |e| e.at.has_frame),
+        is_dead: False,
+      )
+      st = bring_all(st, exits, target, to_slots, value_code)
+      (if value_code < 0 { Nothing } else { In(value_code) }, with_places(st, target))
+    }
+  }
+}
+
+## True if these locals need all registers of the kind.
+fn is_full(stay: List[Meeting], kind: Int) -> Bool {
+  busy = List.fold(stay, from: 0, f: |busy, m| Int.bit_or(busy, bit_of(m.code)))
+  without(if kind == REAL { SSE } else { GENERAL }, busy) == 0
+}
+
+fn raw_in(held: List[Held], value_code: Int) -> Int {
+  codes = [value_code, ..List.map(held, |h| h.code)]
+  List.fold(codes, from: 0, f: |raw, code| {
+    if code >= 0 && kind_in(code) >= SIGNED { Int.bit_or(raw, bit_of(code)) } else { raw }
+  })
+}
+
+fn with_meeting(met: List[Meeting], h: Held) -> List[Meeting] {
+  if List.any(met, |m| m.id == h.id) {
+    List.map(met, |m| {
+      if m.id == h.id {
+        same = if m.code == h.code { m.same + 1 } else { m.same }
+        Meeting(m.id, m.code, m.held + 1, same)
+      } else {
+        m
+      }
+    })
+  } else {
+    [Meeting(h.id, h.code, 1, 1), ..met]
+  }
+}
+
+## The register of the value on the first path where it has one, if that is possible.
+fn value_register(exits: List[Exit], busy: Int, kind: Int, wish: Int) -> (Int, Int) {
+  own = List.filter_map(
+    exits,
+    |e| e.value match {
+      In(code) where Int.bit_and(busy, bit_of(code)) == 0 -> Some(code)
+      _                                                   -> None
+    },
+  )
+  wished = if wish < 0 { [] } else { [code_of(kind, wish)] }
+  code = List.append(own, wished) match {
+    [code, ..] -> any_register(busy, code_of(kind, register(code)))
+    []         -> any_register(busy, code_of(kind, 0))
+  }
+  if code < 0 { panic("no register is left for the value of a branch") }
+  (code, Int.bit_or(busy, bit_of(code)))
+}
+
+## The register `code`, or another one for its kind if it is in use, or -1.
+fn any_register(busy: Int, code: Int) -> Int {
+  if Int.bit_and(busy, bit_of(code)) == 0 {
+    code
+  } else if kind_in(code) == REAL {
+    free = without(SSE, busy)
+    if free == 0 { -1 } else { code_of(REAL, lowest(free) - 16) }
+  } else {
+    free = without(GENERAL, busy)
+    if free == 0 { -1 } else { code_of(kind_in(code), lowest(free)) }
+  }
+}
+
+## The locals that all paths have saved on their way from `base`.
+fn common_saves(exits: List[Exit], base: Places, is_needed: fn(Int) -> Bool) -> List[Int] {
+  exits match {
+    [first, ..others] -> {
+      new = List.take(first.at.saves, first.at.count - base.count)
+      List.filter(new, |id| is_needed(id) && List.all(others, |e| is_saved(e.at, id)))
+    }
+    [] -> []
+  }
+}
+
+## Makes the code that brings every path from its places to those of `target`.
+fn bring_all(
+  st: St,
+  exits: List[Exit],
+  target: Places,
+  to_slots: List[Int],
+  value_code: Int,
+) -> St {
+  (here, st) = new_label(st)
+  # The marks are for paths that come here, also if the code before them does not.
+  st = with_places(st, target)
+  st = List.fold(exits, from: st, f: |st, e| {
+    way = St([], e.at, st.rest)
+    way = if target.has_frame { with_frame(way) } else { way }
+    way = List.fold(to_slots, from: way, f: |way, id| {
+      if is_saved(e.at, id) { way } else { save(way, Held(find(e.at, id), id)) }
+    })
+    moves = List.map(target.held, |h| {
+      code = find(e.at, h.id)
+      (h.code, if code < 0 { Home(h.id, kind_in(h.code)) } else { At(code) })
+    })
+    way = arrange(way, if value_code < 0 { moves } else { [(value_code, e.value), ..moves] })
+    rest = way.rest
+    if !e.is_branch {
+      St(
+        [Mark(e.label), ..st.out],
+        st.at,
+        Rest(fills: Table.set(rest.fills, e.label, way.out), ..rest),
+      )
+    } else if List.is_empty(way.out) {
+      St([Mark(e.label), ..st.out], st.at, rest)
+    } else {
+      late = [Jmp(here), ..List.append(way.out, [Mark(e.label)])]
+      St(st.out, st.at, Rest(late: [late, ..rest.late], ..rest))
+    }
+  })
+  put(st, Mark(here))
+}
+
+# ---- Tests ----
+
+fn empty_state() -> St {
+  at = Places([], 0, 0, Table.empty(), [], 0, 0, False, False)
+  St([], at, Rest(Table.empty(), [], Table.empty(), 0, 0, 0))
+}
+
+## What is in the registers after the moves in `code`, where every register starts with its own code.
+## Only moves between these registers and the spare one are known here.
+fn after_moves(code: List[Ins], codes: List[Int]) -> List[Int] {
+  spots = [PARKED, ..codes]
+  steps = List.flat_map(spots, |to| {
+    List.map(spots, |from| {
+      i = if to == PARKED {
+        if kind_in(from) == REAL {
+          rr(MOVAPS, SPARE, register(from))
+        } else {
+          rr(MOVQ_IN, SPARE, register(from))
+        }
+      } else if from == PARKED {
+        if kind_in(to) == REAL {
+          rr(MOVAPS, register(to), SPARE)
+        } else {
+          rr(MOVQ_OUT, SPARE, register(to))
+        }
+      } else if kind_in(to) == REAL {
+        rr(MOVAPS, register(to), register(from))
+      } else {
+        mov_rr(register(to), register(from))
+      }
+      (i, to, from)
+    })
+  })
+  start = List.fold(spots, from: Table.empty(), f: |t, c| Table.set(t, c, c))
+  last = List.fold(List.reverse(code), from: start, f: |t, i| {
+    List.find(steps, |(j, _, _)| i == j) match {
+      Some((_, to, from)) -> Table.set(t, to, Table.at(t, from) |> Option.or(-1))
+      None                -> panic("this is no move")
+    }
+  })
+  List.filter_map(codes, |c| Table.at(last, c))
+}
+
+@test
+fn values_get_to_their_registers_as_if_at_the_same_time() {
+  each = |kind| {
+    codes = List.map([1, 2, 3, 9], |n| code_of(kind, n))
+    List.each(codes, |a| {
+      List.each(codes, |b| {
+        List.each(codes, |c| {
+          List.each(codes, |d| {
+            from = [a, b, c, d]
+            st = arrange(empty_state(), List.zip(codes, List.map(from, At)))
+            assert after_moves(st.out, codes) == from
+          })
+        })
+      })
+    })
+  }
+  each(WORD)
+  each(REAL)
+  each(SIGNED)
+}
+
+fn with_held(held: List[Held]) -> St {
+  List.fold(held, from: empty_state(), f: |st, h| hold(occupied(st, h.code), h.id, h.code))
+}
+
+@test
+fn a_register_is_free_again_when_its_local_is_in_the_frame() {
+  all = List.map(List.range(0, 13), |i| {
+    Held(
+      List.get([0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14], i) |> Option.or(0),
+      PLACE * i + i + 1,
+    )
+  })
+  st = with_held(all)
+  assert unused(st.at) == -1
+  (code, st) = take(st, WORD, SHORT, bit_of(0))
+  # The one that came first is saved, but rax must stay.
+  assert code == 1
+  assert find(st.at, PLACE + 2) == -1 && is_saved(st.at, PLACE + 2) && st.at.has_frame
+  assert find(st.at, 1) == 0 && !is_saved(st.at, 1)
+}
+
+@test
+fn paths_come_together_with_every_local_at_one_place() {
+  near_id = PLACE + 1
+  far_id = PLACE * 2 + 2
+  gone_id = PLACE * 3 + 3
+  (one, st) = leave(with_held([Held(3, near_id), Held(6, far_id), Held(7, gone_id)]), In(1))
+  held = with_places(St([], st.at, st.rest), with_held([Held(6, near_id), Held(3, far_id)]).at)
+  (two, st) = leave(held, In(2))
+  is_needed = |id| id != gone_id
+  (v, st) = join(st, empty_state().at, [one, two], is_needed, |id| id == near_id, WORD, SHORT)
+  assert v match {
+    In(1) -> True
+    _     -> False
+  }
+  # Both are in registers at both ends, so both stay in some.
+  codes = List.map([near_id, far_id], |id| find(st.at, id))
+  assert List.all(codes, |c| c >= 0) && List.length(st.at.held) == 2
+  # The second path has them the other way round.
+  fill = Table.at(st.rest.fills, two.label) |> Option.or([])
+  first = List.length(Table.at(st.rest.fills, one.label) |> Option.or([]))
+  assert List.length(fill) > first
+}
+
+@test
+fn the_value_of_a_branch_gets_a_register_of_its_own_kind() {
+  # All registers of that kind have locals, between some of the other kind.
+  check = |kind: Int, registers: List[Int], value: Low, other: Int| {
+    locals = List.map(registers, |r| Held(code_of(kind, r), PLACE * (r + 1) + r))
+    first = Held(code_of(other, 0), PLACE * 20)
+    last = Held(code_of(other, 1), PLACE * 21)
+    all = with_held(List.append([first, ..locals], [last]))
+    (one, st) = leave(all, Is(value))
+    (two, st) = leave(with_places(St([], st.at, st.rest), all.at), Is(value))
+    (v, st) = join(st, empty_state().at, [one, two], |_| True, |_| False, kind, SHORT)
+    is_free = v match {
+      In(code) -> kind_in(code) == kind && !List.any(st.at.held, |h| h.code == code)
+      _        -> False
+    }
+    assert is_free && List.length(st.at.held) == List.length(registers) + 1
+  }
+  check(REAL, List.range(0, 14), Real(0, 0), WORD)
+  check(WORD, [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14], Word(0), REAL)
+}

@@ -1,0 +1,188 @@
+# Tube-based path integral control (Williams, Goldfain, Drews, Saigol, Rehg and Theodorou, 2018, "Robust
+# sampling based model predictive control with sparse objective information").
+#
+# Sampling plans for a nominal system without disturbances. A linear feedback holds the real one near
+# it, so the obstacles of the plan are as much larger as the real one may be away. When the real state offers
+# a plan that is as cheap, the nominal state jumps to it.
+# The system is a mass in the plane (a drone seen from above) in the field of `Field`, in gusts of wind.
+
+import Common.Flat
+import Common.Rng
+import Field
+import Lqr
+import Lqr.{System}
+import Linalg.Matrix
+import Mat
+import Math
+import Mppi
+import Mppi.{Round, Settings}
+import Noise
+import Std.Array
+import Std.Array.{Array}
+
+const DT = 0.1
+
+const PUSH = 4.0
+
+const STEPS = 150
+
+## One step of the mass: `x, y` and their speeds. `wind` adds to the acceleration.
+pub fn step(state: Array[Float], input: Array[Float], wind: Array[Float]) -> Array[Float] {
+  force = |i: Int| Mat.clamp(Flat.at(input, i), -PUSH, PUSH) + Flat.at(wind, i)
+  speed = |i: Int| Flat.at(state, 2 + i) + DT * force(i)
+  place = |i: Int| Flat.at(state, i) + DT * speed(i)
+  Array.from_list([place(0), place(1), speed(0), speed(1)])
+}
+
+## Moves all samples together. The cost is that of `Field` and the square of the speed.
+fn roll(
+  world: Field.World,
+  state: Array[Float],
+  horizon: Int,
+  inputs: Array[Float],
+  costs: Array[Float],
+) -> Array[Float] {
+  n = Array.size(costs)
+  all = |i: Int| Array.repeat(Flat.at(state, i), n)
+  loop over(t: 0, x: all(0), y: all(1), vx: all(2), vy: all(3), costs: costs) {
+    if t == horizon {
+      Field.far(x, y, 10.0, costs)
+    } else {
+      (x, vx, costs) = pushed(inputs, 2 * t * n, x, vx, costs)
+      (y, vy, costs) = pushed(inputs, (2 * t + 1) * n, y, vy, costs)
+      over(t + 1, x, y, vx, vy, Field.hit(world, x, y, Field.far(x, y, 1.0, costs)))
+    }
+  }
+}
+
+## Moves one coordinate of all samples.
+fn pushed(
+  inputs: Array[Float],
+  from: Int,
+  x: Array[Float],
+  v: Array[Float],
+  costs: Array[Float],
+) -> (Array[Float], Array[Float], Array[Float]) {
+  loop go(k: 0, x: x, v: v, costs: costs) {
+    if k == Array.size(x) {
+      (x, v, costs)
+    } else {
+      force = Float.max(-PUSH, Float.min(PUSH, Flat.at(inputs, from + k)))
+      speed = Flat.at(v, k) + DT * force
+      go(
+        k + 1,
+        Array.set(x, k, Flat.at(x, k) + DT * speed),
+        Array.set(v, k, speed),
+        Array.set(costs, k, Flat.at(costs, k) + 0.1 * speed * speed),
+      )
+    }
+  }
+}
+
+## The feedback `u = plan - K (real - nominal)` that costs least over time.
+pub fn feedback() -> Array[Float] {
+  a = Matrix.from_rows(
+    [[1.0, 0.0, DT, 0.0], [0.0, 1.0, 0.0, DT], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+  )
+  b = Matrix.from_rows([[DT * DT, 0.0], [0.0, DT * DT], [DT, 0.0], [0.0, DT]])
+  q = Matrix.tabulate(4, 4, |i, j| if i != j { 0.0 } else if i < 2 { 20.0 } else { 1.0 })
+  s = System(a, b, q, Matrix.identity(2).scale(0.1))
+  (p, _) = Lqr.dare(s)
+  Lqr.gain(s, p).to_array()
+}
+
+## The states of the real mass, one after another, and the largest distance to the nominal one. `gain` is the
+## feedback, and 0 leaves the disturbances to the next plan.
+pub fn fly(samples: Int, gain: Array[Float], gust: Float) -> (Array[Float], Float, Int) {
+  set = Settings(
+    samples:,
+    horizon: 30,
+    temperature: 0.5,
+    control_cost: 0.02,
+    deviation: Array.from_list([1.5, 1.5]),
+    exploration: 0.05,
+    smoothing: 0,
+  )
+  world = Field.grown(Field.world(), 0.2)
+  roller = |state: Array[Float], horizon: Int, inputs: Array[Float], costs: Array[Float]| {
+    roll(world, state, horizon, inputs, costs)
+  }
+  zero = Array.repeat(0.0, 4)
+  size = 60 * samples
+  loop go(
+    t: 0,
+    real: zero,
+    nominal: zero,
+    plan: Array.repeat(0.0, 60),
+    buffer: Array.repeat(0.0, size),
+    second: Array.repeat(0.0, size),
+    seed: Rng.seed(3),
+    states: Array.repeat(0.0, 3 * (STEPS + 1)),
+    apart: 0.0,
+    jumps: 0,
+  ) {
+    if t == STEPS {
+      (states, apart, jumps)
+    } else {
+      # The same plan improved from both states, with other noise.
+      own = Mppi.improve(set, roller, real, plan, second, seed)
+      Round(plan: other, samples: second, seed:, best: real_cost, ..) = own
+      Round(plan:, samples: buffer, seed:, best: nominal_cost, ..) = Mppi.improve(
+        set,
+        roller,
+        nominal,
+        plan,
+        buffer,
+        seed,
+      )
+      jump = real_cost <= nominal_cost
+      (nominal, plan) = if jump { (real, other) } else { (nominal, plan) }
+      input = Array.slice(plan, 0, 2)
+      gap = Mat.add(real, -1.0, nominal)
+      # The plan stays inside of its limits, so that the feedback has room.
+      held = input.map(|u| Mat.clamp(u, -PUSH, PUSH))
+      back = Mat.add(held, -1.0, Mat.mul(gain, gap, 2, 4, 1))
+      (noise, seed) = Noise.normals(2, seed)
+      wind = noise.map(|w| gust * Mat.clamp(w, -2.0, 2.0))
+      real = step(real, back, wind)
+      nominal = step(nominal, input, Array.repeat(0.0, 2))
+      states = Array.set(
+        Array.set(states, 3 * t + 3, Flat.at(real, 0)),
+        3 * t + 4,
+        Flat.at(real, 1),
+      )
+      (dx, dy) = (Flat.at(real, 0) - Flat.at(nominal, 0), Flat.at(real, 1) - Flat.at(nominal, 1))
+      apart = Float.max(apart, Math.sqrt(dx * dx + dy * dy))
+      go(
+        t + 1,
+        real,
+        nominal,
+        Mppi.shift(plan, 2),
+        buffer,
+        second,
+        seed,
+        states,
+        apart,
+        if jump { jumps + 1 } else { jumps },
+      )
+    }
+  }
+}
+
+## Flies through the field in gusts of up to 3 m/s^2. It is right if the real mass hits nothing and stays near
+## the goal for the last 5 seconds.
+pub fn tube_mppi(size: Int) -> List[String] {
+  (states, apart, jumps) = fly(size, feedback(), 1.5)
+  free = Field.clearance(Field.world(), states)
+  last = List.range(STEPS - 50, STEPS + 1).fold(
+    0.0,
+    |d, t| Float.max(d, Field.remaining(states, t)),
+  )
+  [
+    "right: #{free > 0.0 && last < 0.7}",
+    "clearance: #{free}",
+    "distance: #{last}",
+    "width of the tube: #{apart}",
+    "jumps: #{jumps}",
+  ]
+}

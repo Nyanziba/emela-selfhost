@@ -1,0 +1,1362 @@
+# The body of a function as JavaScript.
+#
+# An expression of `Core` becomes one of JavaScript where that is possible. Else statements before it
+# put its value in a variable. The variable of the local 7 is `v7`. If the local is changed by a loop
+# and a closure keeps it, `p7` holds the value for the next round, and every round has a `v7` of its
+# own.
+#
+# Operands are evaluated from left to right on both sides. So only what waits for the statements of
+# a later operand has to go in a variable.
+
+import Core.{
+  Again,
+  Apply,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Con,
+  Core,
+  FloatVal,
+  FnValue,
+  Global,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Num64,
+  NumU32,
+  Part,
+  Prim,
+  Raise,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  ShowOf,
+  Str,
+  Ty,
+}
+import Ieee754
+import JsCalls
+import JsCalls.{ANY_VALUE, Calls}
+import JsCode
+import JsCode.{
+  ACTS,
+  CALL,
+  CHOICE,
+  Code,
+  Done,
+  EQUAL,
+  Give,
+  Js,
+  LESS,
+  NAME,
+  Nothing,
+  OBJECT,
+  STILL,
+  SUM,
+  Text,
+  ToBool,
+}
+import JsMatch
+import JsMatch.{Arm, Free, Key}
+import JsOutput
+import JsOutput.{Assign, Declare, Dest, Drop, Output, Result, Return}
+import JsPrims
+import JsRuntime
+import JsUses
+import JsUses.{Uses}
+import Table.{Table}
+
+## The numbers of the functions and consts of the program, and what is known of its calls.
+pub type Names(functions: Table[String, Int], consts: Table[String, Int], calls: Calls)
+
+## Where the values of a parameter or of a loop variable go: `v7` or `p7`.
+pub type Variable(id: Int, target: String)
+
+## The function whose body is made.
+pub type Function(
+  ## A const and a closure have no name. In its body a closure is the local `own`.
+  name: String,
+  own: Int,
+  params: List[Variable],
+  ## Whether a call of itself at the end of the body goes back to its start.
+  restarts: Bool,
+  ## Whether the last call may be left to `$run`.
+  leaves_calls: Bool,
+  ## The name that its calls of itself use, if it counts in `d` how much of the stack is in use.
+  counts: Option[String],
+)
+
+pub type Here(
+  names: Names,
+  types: Table[Int, Ty],
+  function: Function,
+  uses: Uses,
+  loops: Table[Int, List[Variable]],
+  ## What stands for a local that has no variable.
+  stand_ins: Table[Int, Js],
+  ## The locals that have a variable from the start of the function on.
+  declared: Table[Int, Bool],
+)
+
+pub fn variable(id: Int) -> String {
+  "v#{id}"
+}
+
+pub fn function_name(names: Names, name: String) -> String {
+  name match {
+    "Prelude.panic"             -> "$panic"
+    "Prelude.panic_const_cycle" -> "$panic_cycle"
+    _                           -> "f#{Table.get(names.functions, name) |> Option.or(0)}"
+  }
+}
+
+fn local(here: Here, id: Int) -> Js {
+  Table.at(here.stand_ins, id) |> Option.or(JsCode.name(variable(id)))
+}
+
+fn stand_in(here: Here, id: Int, x: Js) -> Here {
+  Here(stand_ins: Table.set(here.stand_ins, id, x), ..here)
+}
+
+fn acting(x: Js) -> Js {
+  JsCode.with_trace(x, ACTS)
+}
+
+# ---- Expressions ----
+
+## Deeper expressions are cut in pieces, because V8 reads and compiles them with its own stack.
+const DEEPEST = 40
+
+## The expressions for `args`, which are evaluated from left to right.
+fn gen_args(here: Here, st: Output, args: List[Core]) -> (List[Js], Output) {
+  (pieces, end) = List.fold(args, from: ([], st), f: |(acc, st), a| {
+    (x, st) = gen_expr(here, Output(code: Nothing, ..st), a)
+    ([(st.code, x), ..acc], st)
+  })
+  # From the last one to the first: what comes before statements may have to be kept.
+  (xs, after, next) = List.fold(
+    pieces,
+    from: ([], Nothing, end.next),
+    f: |(xs, after, next), (own, x)| {
+      if !JsCode.is_nothing(after) && x.trace != STILL || x.depth >= DEEPEST {
+        name = "t#{next}"
+        code = JsCode.all([own, JsOutput.declaration(name, x), after])
+        ([JsCode.name(name), ..xs], code, next + 1)
+      } else {
+        ([x, ..xs], JsCode.then(own, after), next)
+      }
+    },
+  )
+  (xs, Output(code: JsCode.then(st.code, after), next:, ..end))
+}
+
+fn gen_pair(here: Here, st: Output, a: Core, b: Core) -> (Js, Js, Output) {
+  gen_args(here, st, [a, b]) match {
+    ([x, y], st) -> (x, y, st)
+    (_, st)      -> (JsCode.literal("0"), JsCode.literal("0"), st)
+  }
+}
+
+fn gen_expr(here: Here, st: Output, e: Core) -> (Js, Output) {
+  e match {
+    Num(n)    -> (JsCode.literal("#{n}"), st)
+    NumU32(n) -> (JsCode.literal(Ieee754.u32_to_dec(n)), st)
+    Num64(hi, lo, is_unsigned) -> (JsOutput.int64_literal(hi, lo, is_unsigned), st)
+    FloatVal(hi, lo) -> (JsOutput.float_literal(hi, lo), st)
+    Str(s)    -> JsOutput.text(st, s)
+    Local(id) -> (local(here, id), st)
+    FnValue(name:, ..) -> (JsCode.name(function_name(here.names, name)), st)
+    Global(name, _) -> {
+      n = Table.get(here.names.consts, name) |> Option.or(0)
+      outside(here, st, [], |_| JsCode.call("c#{n}", []))
+    }
+    Make(shape, []) -> (JsCode.literal("#{shape.tag}"), st)
+    Make(shape, args) -> {
+      (xs, st) = gen_args(here, st, args)
+      # A constructor of no type is an array.
+      fields = if List.is_empty(shape.all) {
+        [("f", JsCode.elements(xs))]
+      } else {
+        List.map(List.enumerate(xs), |(i, x)| (JsRuntime.field_name(i), x))
+      }
+      (JsCode.object([("t", JsCode.literal("#{shape.tag}")), ..fields]), st)
+    }
+    Part(record, i) -> {
+      (x, st) = gen_expr(here, st, record)
+      (JsCode.member(x, JsRuntime.field_name(i)), st)
+    }
+    Compare(op:, ty:, left:, right:) -> {
+      (x, y, st) = gen_pair(here, st, left, right)
+      (compared(here, op, ty, x, y), st)
+    }
+    Prim(name, args) -> {
+      (xs, st) = gen_args(here, st, args)
+      (JsPrims.apply(name, xs, last_number(args)), st)
+    }
+    Join(parts) -> {
+      (xs, st) = gen_args(here, st, parts)
+      (joined(xs), st)
+    }
+    ShowOf(_, _, value) -> gen_expr(here, st, value)
+    CallFn(name:, args:, ..) -> gen_call(here, st, name, args)
+    Apply(f, args, _) -> gen_apply(here, st, [f, ..args])
+    Closure(own:, params:, body:, ..) -> gen_closure(here, st, own, params, body)
+    Let(id, bound, body) -> {
+      (here, st) = gen_let(here, st, id, bound)
+      gen_expr(here, st, body)
+    }
+    Seq(first, after) -> gen_expr(here, gen_stmt(here, st, Drop, first), after)
+    _         -> if parts_fit(e) { gen_choice(here, st, e) } else { gen_in_variable(here, st, e) }
+  }
+}
+
+fn gen_in_variable(here: Here, st: Output, e: Core) -> (Js, Output) {
+  (n, st) = JsOutput.fresh(st)
+  (JsCode.name("t#{n}"), gen_stmt(here, st, Declare("t#{n}"), e))
+}
+
+fn last_number(args: List[Core]) -> Option[Int] {
+  List.last(args) match {
+    Some(Num(n))    -> Some(n)
+    Some(NumU32(n)) -> Some(n)
+    _               -> None
+  }
+}
+
+fn joined(xs: List[Js]) -> Js {
+  xs match {
+    [] -> JsCode.literal("\"\"")
+    [first, ..rest] -> {
+      List.fold(rest, from: first, f: |a, b| JsCode.infix(a, "+", b, SUM, Done))
+    }
+  }
+}
+
+# ---- Conditions ----
+
+## Whether the operators of JavaScript compare the values of the type.
+fn is_simple(types: Table[Int, Ty], ty: Ty) -> Bool {
+  (
+    Core.is_word_ty(types, ty)
+      || (Core.head_of(types, ty) match {
+        Con("String.String", _)   -> True
+        Con("Std.Bytes.Bytes", _) -> True
+        Con("Int64.Int64", _)     -> True
+        Con("UInt64.UInt64", _)   -> True
+        Con("UInt.UInt", _)       -> True
+        _                         -> False
+      })
+  )
+}
+
+fn compared(here: Here, op: String, ty: Ty, x: Js, y: Js) -> Js {
+  (x, y) = if is_simple(here.types, ty) {
+    (x, y)
+  } else {
+    (JsPrims.compared(x, y), JsCode.literal("0"))
+  }
+  op match {
+    "==" -> JsCode.infix(x, "===", y, EQUAL, ToBool)
+    "!=" -> JsCode.infix(x, "!==", y, EQUAL, ToBool)
+    _    -> JsCode.infix(x, op, y, LESS, ToBool)
+  }
+}
+
+fn opposite(op: String) -> Option[String] {
+  op match {
+    "==" -> Some("!=")
+    "!=" -> Some("==")
+    "<"  -> Some(">=")
+    ">=" -> Some("<")
+    ">"  -> Some("<=")
+    "<=" -> Some(">")
+    _    -> None
+  }
+}
+
+## What is true where `e` is not. There is no such thing for an order of `Float`s, because of NaN.
+fn negation(e: Core) -> Option[Core] {
+  e match {
+    Prim("not", [x])       -> Some(x)
+    Compare(op:, ty:, left:, right:) -> {
+      opposite(op) |> Option.map(|other| Compare(other, ty, left, right))
+    }
+    Prim("Float.==", args) -> Some(Prim("Float.!=", args))
+    Prim("Float.!=", args) -> Some(Prim("Float.==", args))
+    Prim("UInt.<", args)   -> Some(Prim("UInt.>=", args))
+    Prim("UInt.>=", args)  -> Some(Prim("UInt.<", args))
+    Prim("UInt.>", args)   -> Some(Prim("UInt.<=", args))
+    Prim("UInt.<=", args)  -> Some(Prim("UInt.>", args))
+    _                      -> None
+  }
+}
+
+## A condition that is true if `e` is `wanted`.
+pub fn gen_test(here: Here, st: Output, e: Core, wanted: Bool) -> (Js, Output) {
+  if wanted {
+    gen_condition(here, st, e)
+  } else {
+    negation(e) match {
+      Some(other) -> gen_condition(here, st, other)
+      None -> {
+        (x, st) = gen_condition(here, st, e)
+        (JsCode.not(x), st)
+      }
+    }
+  }
+}
+
+fn gen_condition(here: Here, st: Output, e: Core) -> (Js, Output) {
+  e match {
+    Prim("not", [x])                               -> gen_test(here, st, x, False)
+    Branch(c, yes, no) where fits(yes) && fits(no) -> gen_connected(here, st, c, yes, no)
+    _                                              -> gen_expr(here, st, e)
+  }
+}
+
+fn gen_connected(here: Here, st: Output, c: Core, yes: Core, no: Core) -> (Js, Output) {
+  condition = |e: Core| |st: Output| gen_condition(here, st, e)
+  (yes, no) match {
+    (_, Num(0)) -> {
+      (x, st) = gen_condition(here, st, c)
+      gen_sides(st, x, condition(yes), number("0"), |x, y, _| JsCode.both(x, y))
+    }
+    (Num(1), _) -> {
+      (x, st) = gen_condition(here, st, c)
+      gen_sides(st, x, number("1"), condition(no), |x, _, z| JsCode.either(x, z))
+    }
+    (Num(0), _) -> {
+      (x, st) = gen_test(here, st, c, False)
+      gen_sides(st, x, condition(no), number("0"), |x, y, _| JsCode.both(x, y))
+    }
+    (_, Num(1)) -> {
+      (x, st) = gen_test(here, st, c, False)
+      gen_sides(st, x, number("1"), condition(yes), |x, _, z| JsCode.either(x, z))
+    }
+    _ -> {
+      (x, st) = gen_condition(here, st, c)
+      gen_sides(st, x, condition(yes), condition(no), JsCode.choice_of_truth)
+    }
+  }
+}
+
+fn number(digits: String) -> fn(Output) -> (Js, Output) {
+  |st| (JsCode.literal(digits), st)
+}
+
+## What `connect` makes of the condition `x` and its two sides. If one of them needs statements, they
+## must not run before `x` is known, so the result goes in a variable.
+fn gen_sides(
+  st: Output,
+  x: Js,
+  yes: fn(Output) -> (Js, Output),
+  no: fn(Output) -> (Js, Output),
+  connect: fn(Js, Js, Js) -> Js,
+) -> (Js, Output) {
+  (y, first) = yes(Output(code: Nothing, ..st))
+  (z, second) = no(Output(code: Nothing, ..first))
+  st = Output(code: st.code, ..second)
+  if JsCode.is_nothing(first.code) && JsCode.is_nothing(second.code) {
+    (connect(x, y, z), st)
+  } else {
+    (n, st) = JsOutput.fresh(st)
+    name = "t#{n}"
+    given = |code: Code, value: Js| |st: Output| {
+      JsOutput.finish(JsOutput.add(st, code), Assign(name), value)
+    }
+    st = JsOutput.line(st, [Text("let #{name}")])
+    st = JsOutput.choose(st, constant(x), given(first.code, y), given(second.code, z))
+    (JsCode.name(name), st)
+  }
+}
+
+# ---- Choices as expressions ----
+
+## The most parts that a side of `? :` has.
+const ROOM = 24
+
+## Whether `e` is short, and mostly an expression without statements before it.
+fn fits(e: Core) -> Bool {
+  room_after(e, ROOM) >= 0
+}
+
+fn room_after(e: Core, room: Int) -> Int {
+  if room <= 0 {
+    -1
+  } else {
+    e match {
+      Let(..)          -> -1
+      Seq(..)          -> -1
+      Closure(..)      -> -1
+      Repeat(..)       -> -1
+      Again(..)        -> -1
+      Raise(..)        -> -1
+      Rescue(..)       -> -1
+      RescueDefect(..) -> -1
+      Select(_, cases) where !are_simple(cases) -> -1
+      _                -> Core.fold_parts(e, from: room - 1, f: |room, part| room_after(part, room))
+    }
+  }
+}
+
+fn are_simple(cases: List[Case]) -> Bool {
+  List.length(cases) < MANY_KEYS && List.all(cases, |c| Option.is_none(c.guard))
+}
+
+## The same for a choice, whose condition is the first thing that is evaluated.
+fn parts_fit(e: Core) -> Bool {
+  e match {
+    Branch(_, yes, no) -> fits(yes) && fits(no)
+    _                  -> fits(e)
+  }
+}
+
+fn gen_choice(here: Here, st: Output, e: Core) -> (Js, Output) {
+  e match {
+    Branch(c, Num(1), Num(0)) -> gen_condition(here, st, c)
+    Branch(c, Num(0), Num(1)) -> gen_test(here, st, c, False)
+    Branch(c, yes, no) -> {
+      (x, st) = gen_condition(here, st, c)
+      side = |e: Core| |st: Output| gen_expr(here, st, e)
+      gen_sides(st, x, side(yes), side(no), JsCode.choice)
+    }
+    Select(id, cases) -> {
+      x = local(here, id)
+      ways = List.map(JsMatch.arms(x, cases), |arm| Way(arm, |_, st| st))
+      gen_choice_of(here, st, x, List.map(needed(ways, True), |way| way.arm))
+    }
+    _                         -> gen_in_variable(here, st, e)
+  }
+}
+
+fn gen_choice_of(here: Here, st: Output, x: Js, arms: List[Arm]) -> (Js, Output) {
+  arms match {
+    [] -> (JsCode.literal("0"), st)
+    [arm, ..rest] -> {
+      inner = List.fold(arm.binds, from: here, f: |here, (id, place)| stand_in(here, id, place))
+      this = |st: Output| gen_expr(inner, st, arm.body)
+      test_of(x, arm) match {
+        None -> this(st)
+        Some(test) -> gen_sides(
+          st,
+          test,
+          this,
+          |st| gen_choice_of(here, st, x, rest),
+          JsCode.choice,
+        )
+      }
+    }
+  }
+}
+
+# ---- Calls ----
+
+## A call of anything but the function itself. If the function counts what it uses of the stack, it
+## tells the number right before the call, after everything that the arguments do.
+fn outside(here: Here, st: Output, args: List[Js], call: fn(List[Js]) -> Js) -> (Js, Output) {
+  if Option.is_none(here.function.counts) {
+    (acting(call(args)), st)
+  } else {
+    (args, st) = settled(st, args)
+    x = acting(call(args))
+    code = JsCode.all([Text("($used=d,"), JsCode.operand(x, CHOICE), Text(")")])
+    (Js(code:, level: NAME, ..x), Output(told: True, ..st))
+  }
+}
+
+## Puts the arguments that do something in variables, and those that have to be read before.
+fn settled(st: Output, args: List[Js]) -> (List[Js], Output) {
+  if List.any(args, |x| x.trace == ACTS) {
+    each_or_kept(st, args, |x| x.trace == STILL)
+  } else {
+    (args, st)
+  }
+}
+
+fn each_or_kept(st: Output, xs: List[Js], stays: fn(Js) -> Bool) -> (List[Js], Output) {
+  (rev, st) = List.fold(xs, from: ([], st), f: |(acc, st), x| {
+    (x, st) = if stays(x) { (x, st) } else { JsOutput.kept(st, x) }
+    ([x, ..acc], st)
+  })
+  (List.reverse(rev), st)
+}
+
+fn run(x: Js, comes_back: Bool) -> Js {
+  if comes_back { JsCode.call("$run", [x]) } else { x }
+}
+
+fn gen_call(here: Here, st: Output, name: String, args: List[Core]) -> (Js, Output) {
+  (xs, st) = gen_args(here, st, args)
+  comes_back = JsCalls.is_circular(here.names.calls, name)
+  call = |xs: List[Js]| run(JsCode.call(function_name(here.names, name), xs), comes_back)
+  here.function.counts match {
+    Some(itself) where name == here.function.name -> {
+      xs = List.append(xs, [JsCode.name("d")])
+      (acting(run(JsCode.call(itself, xs), comes_back)), st)
+    }
+    _ -> if JsCalls.is_alone(here.names.calls, name) {
+      (acting(call(xs)), st)
+    } else {
+      outside(here, st, xs, call)
+    }
+  }
+}
+
+fn gen_apply(here: Here, st: Output, all: List[Core]) -> (Js, Output) {
+  (xs, st) = gen_args(here, st, all)
+  outside(here, st, xs, |xs| {
+    xs match {
+      [f, ..args] -> run(JsCode.call_value(f, args), here.names.calls.values_come_back)
+      []          -> JsCode.literal("0")
+    }
+  })
+}
+
+# ---- Calls at the end of a function ----
+
+fn goes_back(here: Here, e: Core) -> Bool {
+  here.function.restarts
+    && (e match {
+      CallFn(name:, ..)      -> name == here.function.name
+      Apply(Local(id), _, _) -> id == here.function.own
+      _                      -> False
+    })
+}
+
+## Whether the call `e` can be one in a circle, which must not stay on the stack forever.
+fn is_left(here: Here, e: Core) -> Bool {
+  here.function.leaves_calls
+    && (e match {
+      CallFn(name:, ..) -> JsCalls.is_circular(here.names.calls, name)
+      Apply(..)         -> JsCalls.is_circular(here.names.calls, ANY_VALUE)
+      _                 -> False
+    })
+}
+
+## Whether every call at the end of `e` stays where it is.
+fn ends_plainly(here: Here, e: Core) -> Bool {
+  e match {
+    Branch(_, yes, no) -> ends_plainly(here, yes) && ends_plainly(here, no)
+    Select(_, cases)   -> List.all(cases, |c| ends_plainly(here, c.body))
+    _                  -> !goes_back(here, e) && !is_left(here, e)
+  }
+}
+
+fn is_end(dest: Dest) -> Bool {
+  dest == Return || dest == Result
+}
+
+fn gen_last_call(here: Here, st: Output, dest: Dest, e: Core) -> Output {
+  e match {
+    CallFn(args:, ..) where goes_back(here, e) -> gen_restart(here, st, args)
+    Apply(_, args, _) where goes_back(here, e) -> gen_restart(here, st, args)
+    CallFn(name:, args:, ..) where is_left(here, e) -> {
+      (xs, st) = gen_args(here, st, args)
+      leave_call(here, st, dest, JsCode.name(function_name(here.names, name)), xs)
+    }
+    Apply(f, args, _) where is_left(here, e) -> gen_args(here, st, [f, ..args]) match {
+      ([f, ..xs], st) -> leave_call(here, st, dest, f, xs)
+      (_, st)         -> st
+    }
+    _                                          -> gen_value(here, st, dest, e)
+  }
+}
+
+fn gen_restart(here: Here, st: Output, args: List[Core]) -> Output {
+  st = reassign(here, st, here.function.params, args)
+  JsOutput.closed(JsOutput.line(st, [Text("continue S")]))
+}
+
+## A tail call in a circle. Its arguments are written twice, so they have to be short. In a machine
+## it can only be left if no other call waits there.
+fn leave_call(here: Here, st: Output, dest: Dest, f: Js, args: List[Js]) -> Output {
+  (all, st) = each_or_kept(st, [f, ..args], |x| x.trace == STILL && x.depth <= 2)
+  st = if Option.is_some(here.function.counts) {
+    JsOutput.line(Output(told: True, ..st), [Text("$used=d")])
+  } else {
+    st
+  }
+  all match {
+    [f, ..args] -> {
+      list = JsCode.separated(List.map(args, |x| JsCode.operand(x, CHOICE)), ",")
+      later = JsCode.all([Text("$later("), f.code, Text(",["), list, Text("])")])
+      now = JsCode.call_value(f, args)
+      if dest == Return {
+        code = JsCode.all([Text("++$depth>500?"), later, Text(":"), now.code])
+        JsOutput.finish(st, dest, Js(code:, level: CHOICE, ..now))
+      } else {
+        st = JsOutput.line(st, [Text("if(stack.length===0)return "), later])
+        JsOutput.finish(st, dest, run(now, True))
+      }
+    }
+    [] -> st
+  }
+}
+
+# ---- Functions ----
+
+## Whether the last thing that `e` does can be one for which `is_it` holds.
+pub fn can_end_with(e: Core, is_it: fn(Core) -> Bool) -> Bool {
+  in_cases = |cases: List[Case]| List.any(cases, |c| can_end_with(c.body, is_it))
+  e match {
+    Let(_, _, body)              -> can_end_with(body, is_it)
+    Seq(_, after)                -> can_end_with(after, is_it)
+    Branch(_, yes, no)           -> can_end_with(yes, is_it) || can_end_with(no, is_it)
+    Select(_, cases)             -> in_cases(cases)
+    Repeat(body:, ..)            -> can_end_with(body, is_it)
+    Rescue(cases:, ..)           -> in_cases(cases)
+    RescueDefect(on_defect:, ..) -> can_end_with(on_defect, is_it)
+    _                            -> is_it(e)
+  }
+}
+
+fn gen_closure(here: Here, st: Output, own: Int, params: List[Int], body: Core) -> (Js, Output) {
+  uses = JsUses.of(params, body)
+  restarts = can_end_with(body, |e| {
+    e match {
+      Apply(Local(id), _, _) -> id == own
+      _                      -> False
+    }
+  })
+  variables = parameters(uses, params, restarts)
+  leaves_calls = JsCalls.is_circular(here.names.calls, ANY_VALUE)
+  function = Function("", own, variables, restarts, leaves_calls, None)
+  inner = Here(function:, uses:, loops: Table.empty(), declared: Table.empty(), ..here)
+  (code, _, st) = JsOutput.apart(st, |st| gen_body(inner, st, body))
+  list = names_of(variables)
+  whole = if Core.mentions(body, own) {
+    JsCode.all([Text("function #{variable(own)}("), list, Text("){\n"), code, Text("}")])
+  } else {
+    list = variables match {
+      [_] -> list
+      _   -> JsCode.all([Text("("), list, Text(")")])
+    }
+    code match {
+      Give(x) -> {
+        result = if x.level == OBJECT { JsCode.raw(x, NAME) } else { x.code }
+        JsCode.all([list, Text("=>"), result])
+      }
+      _ -> JsCode.all([list, Text("=>{\n"), code, Text("}")])
+    }
+  }
+  (with_values_of(Js(whole, CHOICE, STILL, 2, Done), changed_later(here, own, body)), st)
+}
+
+## The locals of a machine that a closure uses. The next call changes their variables.
+fn changed_later(here: Here, own: Int, body: Core) -> List[Int] {
+  if Table.is_empty(here.declared) {
+    []
+  } else {
+    Table.keys(
+      Core.fold_all(body, from: Table.empty(), f: |found, e| {
+        e match {
+          Local(id) where id != own && Option.is_some(Table.at(here.declared, id)) -> {
+            Table.set(found, id, True)
+          }
+          Select(id, _) where Option.is_some(Table.at(here.declared, id)) -> Table.set(
+            found,
+            id,
+            True,
+          )
+          _ -> found
+        }
+      }),
+    )
+  }
+}
+
+## The closure with variables of its own for `ids`.
+fn with_values_of(closure: Js, ids: List[Int]) -> Js {
+  if List.is_empty(ids) {
+    closure
+  } else {
+    names = names_of(List.map(ids, |id| Variable(id, variable(id))))
+    parts = [Text("(("), names, Text(")=>"), closure.code, Text(")("), names, Text(")")]
+    Js(code: JsCode.all(parts), level: CALL, ..closure)
+  }
+}
+
+## Where the parameters of a function go.
+pub fn parameters(uses: Uses, params: List[Int], restarts: Bool) -> List[Variable] {
+  List.map(params, |id| if restarts { changing(uses, id) } else { Variable(id, variable(id)) })
+}
+
+fn changing(uses: Uses, id: Int) -> Variable {
+  Variable(id, if JsUses.get(uses, id).kept { "p#{id}" } else { variable(id) })
+}
+
+pub fn names_of(variables: List[Variable]) -> Code {
+  JsCode.separated(List.map(variables, |v| Text(v.target)), ",")
+}
+
+## The whole body of a function, which is a loop if it goes back to its start.
+pub fn gen_body(here: Here, st: Output, body: Core) -> Output {
+  if here.function.restarts {
+    (code, _, st) = JsOutput.apart(st, |st| {
+      gen_stmt(here, copies(st, here.function.params), Return, body)
+    })
+    JsOutput.closed(JsOutput.add(st, JsCode.all([Text("S:for(;;){\n"), code, Text("}\n")])))
+  } else {
+    gen_stmt(here, st, Return, body)
+  }
+}
+
+## The variables of this round.
+fn copies(st: Output, variables: List[Variable]) -> Output {
+  List.fold(variables, from: st, f: |st, v| {
+    name = variable(v.id)
+    if v.target == name { st } else { JsOutput.line(st, [Text("let #{name}=#{v.target}")]) }
+  })
+}
+
+# ---- Giving variables their next values ----
+
+type Next(target: String, value: Js, reads: List[String])
+
+## Gives the variables the values of `args`, all of which are computed from the values before.
+pub fn reassign(here: Here, st: Output, variables: List[Variable], args: List[Core]) -> Output {
+  (xs, st) = gen_args(here, st, args)
+  targets = List.map(variables, |v| v.target)
+  changes = List.filter_map(List.zip(targets, xs), |(target, x)| {
+    x = JsCode.value(x)
+    x.code match {
+      Text(name) where name == target -> None
+      _                               -> Some(Next(target, x, JsCode.names_in(x.code, targets)))
+    }
+  })
+  change_all(st, changes)
+}
+
+fn change_all(st: Output, changes: List[Next]) -> Output {
+  changes match {
+    [] -> st
+    [first, ..rest] -> next_free(changes, []) match {
+      Some((c, others)) -> {
+        change_all(JsOutput.line(st, [Text("#{c.target}="), c.value.code]), others)
+      }
+      None -> {
+        # The value waits in a variable of its own until no other one needs the old value.
+        (x, st) = JsOutput.kept(st, first.value)
+        change_all(st, List.append(rest, [Next(first.target, x, [])]))
+      }
+    }
+  }
+}
+
+## The first change that takes no value away from another one, and that may come before those in
+## front of it.
+fn next_free(changes: List[Next], before: List[Next]) -> Option[(Next, List[Next])] {
+  changes match {
+    [] -> None
+    [c, ..rest] -> {
+      others = List.append(List.reverse(before), rest)
+      is_read = List.any(others, |o| List.any(o.reads, |name| name == c.target))
+      may_go_first = c.value.trace == STILL || List.all(before, |o| o.value.trace == STILL)
+      if !is_read && may_go_first { Some((c, others)) } else { next_free(rest, [c, ..before]) }
+    }
+  }
+}
+
+# ---- Statements ----
+
+pub fn gen_stmt(here: Here, st: Output, dest: Dest, e: Core) -> Output {
+  e match {
+    Let(id, bound, body) -> {
+      (here, st) = gen_let(here, st, id, bound)
+      if st.open { gen_stmt(here, st, dest, body) } else { st }
+    }
+    Seq(first, after) -> {
+      st = gen_stmt(here, st, Drop, first)
+      if st.open { gen_stmt(here, st, dest, after) } else { st }
+    }
+    Branch(c, yes, no) -> if is_better_as_value(here, dest, e) {
+      gen_value(here, st, dest, e)
+    } else {
+      (st, dest) = JsOutput.declared(st, dest)
+      JsOutput.choose(
+        st,
+        |st, wanted| gen_test(here, st, c, wanted),
+        |st| gen_stmt(here, st, dest, yes),
+        |st| gen_stmt(here, st, dest, no),
+      )
+    }
+    Select(id, cases) -> if is_better_as_value(here, dest, e) {
+      gen_value(here, st, dest, e)
+    } else {
+      (st, dest) = JsOutput.declared(st, dest)
+      x = local(here, id)
+      gen_match(here, st, x, ways_of(JsMatch.arms(x, cases), dest))
+    }
+    Repeat(label:, inits:, body:) -> gen_loop(here, st, dest, label, inits, body)
+    Again(label:, args:) -> {
+      variables = Table.at(here.loops, label) |> Option.or([])
+      st = reassign(here, st, variables, args)
+      JsOutput.closed(JsOutput.line(st, [Text("continue L#{label}")]))
+    }
+    Raise(thrown) -> {
+      (x, st) = gen_expr(here, st, thrown)
+      code = JsCode.call("new $Fail", [x]).code
+      JsOutput.closed(JsOutput.line(st, [Text("throw "), code]))
+    }
+    Rescue(body:, caught:, cases:) -> {
+      gen_try(here, st, dest, body, "$error", caught, |here, st, dest, thrown| {
+        x = JsCode.name(variable(caught))
+        otherwise = JsCode.all([Text("throw "), thrown.code, Text(";\n")])
+        ways = needed(ways_of(JsMatch.error_arms(x, cases), dest), False)
+        gen_row(here, st, x, ways, otherwise)
+      })
+    }
+    RescueDefect(body:, caught:, on_defect:) -> {
+      gen_try(here, st, dest, body, "$defect", caught, |here, st, dest, _| {
+        gen_stmt(here, st, dest, on_defect)
+      })
+    }
+    CallFn(..) where is_end(dest) -> gen_last_call(here, st, dest, e)
+    Apply(..) where is_end(dest)  -> gen_last_call(here, st, dest, e)
+    _                             -> gen_value(here, st, dest, e)
+  }
+}
+
+fn gen_value(here: Here, st: Output, dest: Dest, e: Core) -> Output {
+  (x, st) = gen_expr(here, st, e)
+  JsOutput.finish(st, dest, x)
+}
+
+fn is_better_as_value(here: Here, dest: Dest, e: Core) -> Bool {
+  dest != Drop && parts_fit(e) && (!is_end(dest) || ends_plainly(here, e))
+}
+
+## The deepest expression that is written where the only use of its value is.
+const DEEP = 12
+
+## Gives the local `id` a variable with the value of `bound`, or something that stands for it.
+pub fn gen_let(here: Here, st: Output, id: Int, bound: Core) -> (Here, Output) {
+  u = JsUses.get(here.uses, id)
+  if Option.is_some(Table.at(here.declared, id)) {
+    (here, gen_stmt(here, st, Assign(variable(id)), bound))
+  } else if u.count == 0 {
+    (here, gen_stmt(here, st, Drop, bound))
+  } else if u.kept || !fits(bound) {
+    (here, gen_stmt(here, st, Declare(variable(id)), bound))
+  } else {
+    (x, st) = gen_expr(here, st, bound)
+    is_used_here = u.count == 1 && !u.in_loop && x.depth <= DEEP
+    if x.trace == STILL && (x.depth <= 1 || is_used_here) {
+      (stand_in(here, id, x), st)
+    } else {
+      (here, JsOutput.finish(st, Declare(variable(id)), x))
+    }
+  }
+}
+
+fn gen_loop(
+  here: Here,
+  st: Output,
+  dest: Dest,
+  label: Int,
+  inits: List[(Int, Core)],
+  body: Core,
+) -> Output {
+  (st, dest) = JsOutput.declared(st, dest)
+  (xs, st) = gen_args(here, st, List.map(inits, |(_, x)| x))
+  variables = List.map(inits, |(id, _)| changing(here.uses, id))
+  st = List.fold(List.zip(variables, xs), from: st, f: |st, (v, x)| {
+    JsOutput.finish(st, Declare(v.target), x)
+  })
+  inner = Here(loops: Table.set(here.loops, label, variables), ..here)
+  (code, open, st) = JsOutput.apart(st, |st| gen_stmt(inner, copies(st, variables), dest, body))
+  end = if open { Text("break L#{label};\n") } else { Nothing }
+  st = JsOutput.add(st, JsCode.all([Text("L#{label}:for(;;){\n"), code, end, Text("}\n")]))
+  Output(open: st.open && open, ..st)
+}
+
+## `rescue` is the function of the runtime that gives the value of what was thrown.
+fn gen_try(
+  here: Here,
+  st: Output,
+  dest: Dest,
+  body: Core,
+  rescue: String,
+  caught: Int,
+  handle: fn(Here, Output, Dest, Js) -> Output,
+) -> Output {
+  (st, dest) = JsOutput.declared(st, dest)
+  (used, st) = JsOutput.kept(st, JsCode.name("$used"))
+  (n, st) = JsOutput.fresh(st)
+  thrown = JsCode.name("t#{n}")
+  # No call in the body is the last thing that the function does.
+  function = Function(restarts: False, leaves_calls: False, ..here.function)
+  (tried, tried_open, st) = JsOutput.apart(
+    st,
+    |st| gen_stmt(Here(function:, ..here), st, dest, body),
+  )
+  (handled, handled_open, st) = JsOutput.apart(st, |st| {
+    st = JsOutput.finish(st, Declare(variable(caught)), JsCode.call(rescue, [thrown, used]))
+    handle(here, st, dest, thrown)
+  })
+  st = JsOutput.add(
+    st,
+    JsCode.all([Text("try{\n"), tried, Text("}catch(t#{n}){\n"), handled, Text("}\n")]),
+  )
+  Output(open: st.open && (tried_open || handled_open), ..st)
+}
+
+# ---- Matches ----
+
+## A way out of a match.
+pub type Way(arm: Arm, run: fn(Here, Output) -> Output)
+
+fn ways_of(arms: List[Arm], dest: Dest) -> List[Way] {
+  List.map(arms, |arm| Way(arm, |here, st| gen_stmt(here, st, dest, arm.body)))
+}
+
+fn is_free(way: Way) -> Bool {
+  way.arm.key match {
+    Free -> True
+    _    -> False
+  }
+}
+
+## Whether the way is taken without a question.
+fn is_sure(way: Way) -> Bool {
+  is_free(way) && List.is_empty(way.arm.tests) && Option.is_none(way.arm.guard)
+}
+
+## The ways up to one that is sure. If they cover every value, the last one without a guard is.
+fn needed(ways: List[Way], cover_all: Bool) -> List[Way] {
+  loop go(rest: ways, rev: []) {
+    rest match {
+      [] -> List.reverse(if cover_all { with_sure_end(rev) } else { rev })
+      [way, ..rest] -> if is_sure(way) {
+        List.reverse([way, ..rev])
+      } else {
+        go(rest, [way, ..rev])
+      }
+    }
+  }
+}
+
+fn with_sure_end(rev: List[Way]) -> List[Way] {
+  rev match {
+    [] -> []
+    [way, ..before] -> way.arm.guard match {
+      Some(_) -> with_sure_end(before)
+      None    -> [Way(arm: Arm(key: Free, tests: [], ..way.arm), ..way), ..before]
+    }
+  }
+}
+
+fn test_of(x: Js, arm: Arm) -> Option[Js] {
+  tests = JsMatch.test(x, arm.key, False) match {
+    Some(first) -> [first, ..arm.tests]
+    None        -> arm.tests
+  }
+  tests match {
+    []              -> None
+    [first, ..rest] -> Some(List.fold(rest, from: first, f: JsCode.both))
+  }
+}
+
+## The locals of a pattern. One that is used once is read where that is.
+fn gen_binds(here: Here, st: Output, binds: List[(Int, Js)]) -> (Here, Output) {
+  List.fold(binds, from: (here, st), f: |(here, st), (id, place)| {
+    u = JsUses.get(here.uses, id)
+    if u.count == 0 {
+      (here, st)
+    } else if Option.is_some(Table.at(here.declared, id)) {
+      (here, JsOutput.finish(st, Assign(variable(id)), place))
+    } else if !u.kept && (place.depth <= 1 || u.count == 1 && !u.in_loop) {
+      (stand_in(here, id, place), st)
+    } else {
+      (here, JsOutput.finish(st, Declare(variable(id)), place))
+    }
+  })
+}
+
+fn take(here: Here, st: Output, way: Way) -> Output {
+  (here, st) = gen_binds(here, st, way.arm.binds)
+  run_way = way.run
+  run_way(here, st)
+}
+
+fn constant(test: Js) -> fn(Output, Bool) -> (Js, Output) {
+  |st, wanted| (if wanted { test } else { JsCode.not(test) }, st)
+}
+
+## The fewest cases of a `switch`.
+const MANY_KEYS = 4
+
+## The most ways that are `else if`s of each other.
+const LONGEST_CHAIN = 40
+
+## The statement for a match on `x` whose ways cover every value.
+pub fn gen_match(here: Here, st: Output, x: Js, ways: List[Way]) -> Output {
+  (keyed, others) = up_to_free(ways)
+  groups = by_key(keyed)
+  if List.length(groups) >= MANY_KEYS && List.all(others, is_free) {
+    gen_switch(here, st, x, groups, needed(others, True))
+  } else {
+    gen_ways(here, st, x, needed(ways, True))
+  }
+}
+
+## The ways before the first that needs no key, and those from there on.
+fn up_to_free(ways: List[Way]) -> (List[Way], List[Way]) {
+  loop go(rest: ways, rev: []) {
+    rest match {
+      [way, ..more] where !is_free(way) -> go(more, [way, ..rev])
+      _                                 -> (List.reverse(rev), rest)
+    }
+  }
+}
+
+fn gen_ways(here: Here, st: Output, x: Js, ways: List[Way]) -> Output {
+  if List.length(ways) > LONGEST_CHAIN || List.any(ways, |way| Option.is_some(way.arm.guard)) {
+    gen_row(here, st, x, ways, Nothing)
+  } else {
+    gen_chain(here, st, x, ways)
+  }
+}
+
+fn gen_chain(here: Here, st: Output, x: Js, ways: List[Way]) -> Output {
+  ways match {
+    [] -> st
+    [way, ..rest] -> test_of(x, way.arm) match {
+      None -> take(here, st, way)
+      Some(test) -> JsOutput.choose(
+        st,
+        constant(test),
+        |st| take(here, st, way),
+        |st| gen_chain(here, st, x, rest),
+      )
+    }
+  }
+}
+
+## One `if` after the other, each of which leaves the block `S1` when it is done. `otherwise` is what
+## happens when no way was taken.
+fn gen_row(here: Here, st: Output, x: Js, ways: List[Way], otherwise: Code) -> Output {
+  otherwise = if List.any(ways, is_sure) { Nothing } else { otherwise }
+  (n, st) = JsOutput.fresh(st)
+  in_block(st, n, |st| {
+    st = gen_steps(here, st, x, ways, n, JsCode.is_nothing(otherwise))
+    if JsCode.is_nothing(otherwise) { st } else { JsOutput.closed(JsOutput.add(st, otherwise)) }
+  })
+}
+
+fn in_block(st: Output, n: Int, inside: fn(Output) -> Output) -> Output {
+  (code, open, st) = JsOutput.apart(st, inside)
+  if Option.is_some(Table.at(st.left, n)) {
+    JsOutput.add(st, JsCode.all([Text("S#{n}:{\n"), code, Text("}\n")]))
+  } else {
+    st = JsOutput.add(st, code)
+    Output(open: st.open && open, ..st)
+  }
+}
+
+fn leave(st: Output, n: Int) -> Output {
+  if st.open {
+    st = Output(left: Table.set(st.left, n, True), ..st)
+    JsOutput.closed(JsOutput.line(st, [Text("break S#{n}")]))
+  } else {
+    st
+  }
+}
+
+## `at_end` is whether a sure way is the last thing in the block.
+fn gen_steps(here: Here, st: Output, x: Js, ways: List[Way], n: Int, at_end: Bool) -> Output {
+  List.fold(ways, from: st, f: |st, way| {
+    done = |st: Output| if at_end && is_sure(way) { st } else { leave(st, n) }
+    inside = |st: Output| way.arm.guard match {
+      None -> done(take(here, st, way))
+      Some(g) -> {
+        (here, st) = gen_binds(here, st, way.arm.binds)
+        run_way = way.run
+        JsOutput.choose(
+          st,
+          |st, wanted| gen_test(here, st, g, wanted),
+          |st| done(run_way(here, st)),
+          |st| st,
+        )
+      }
+    }
+    test_of(x, way.arm) match {
+      None       -> inside(st)
+      Some(test) -> JsOutput.choose(st, constant(test), inside, |st| st)
+    }
+  })
+}
+
+type Group(key: Key, ways: List[Way])
+
+## The ways with the same key, in their order. Their key needs no test after that.
+fn by_key(ways: List[Way]) -> List[Group] {
+  (labels, groups) = List.fold(ways, from: ([], Table.empty()), f: |(labels, groups), way| {
+    label = JsMatch.label(way.arm.key)
+    inner = Way(arm: Arm(key: Free, ..way.arm), ..way)
+    Table.get(groups, label) match {
+      None    -> ([label, ..labels], Table.insert(groups, label, Group(way.arm.key, [inner])))
+      Some(g) -> (labels, Table.insert(groups, label, Group(ways: [inner, ..g.ways], ..g)))
+    }
+  })
+  List.filter_map(List.reverse(labels), |label| {
+    Table.get(groups, label) |> Option.map(|g| Group(ways: List.reverse(g.ways), ..g))
+  })
+}
+
+## A `switch`, with `others` for the values that it does not take.
+fn gen_switch(here: Here, st: Output, x: Js, groups: List[Group], others: List[Way]) -> Output {
+  cover_all = List.is_empty(others)
+  groups = List.map(groups, |g| Group(ways: needed(g.ways, cover_all), ..g))
+  head = List.head(groups) match {
+    Some(g) -> JsCode.operand(JsMatch.selector(x, g.key), 0)
+    None    -> Nothing
+  }
+  if List.all(groups, |g| List.any(g.ways, is_sure)) {
+    cases = List.map(groups, |g| OneCase(JsMatch.label(g.key), |st| gen_ways(here, st, x, g.ways)))
+    gen_cases(
+      st,
+      head,
+      cases,
+      if cover_all {
+        None
+      } else {
+        Some(|st| gen_ways(here, st, x, others))
+      },
+    )
+  } else {
+    (n, st) = JsOutput.fresh(st)
+    in_block(st, n, |st| {
+      cases = List.map(groups, |g| {
+        OneCase(JsMatch.label(g.key), |st| gen_steps(here, st, x, g.ways, n, False))
+      })
+      # A case that ends without a way leaves the `switch` only.
+      after = Output(open: True, ..gen_cases(st, head, cases, Some(|st| st)))
+      gen_steps(here, after, x, others, n, True)
+    })
+  }
+}
+
+type OneCase(label: String, run: fn(Output) -> Output)
+
+## `other` makes the code for all other values. If there are none, the last case needs no test.
+fn gen_cases(
+  st: Output,
+  head: Code,
+  cases: List[OneCase],
+  other: Option[fn(Output) -> Output],
+) -> Output {
+  (codes, open, st) = List.fold(cases, from: ([], False, st), f: |(codes, open, st), c| {
+    (code, this_open, st) = JsOutput.apart(st, c.run)
+    ([(Text("case #{c.label}:"), in_case(code, this_open)), ..codes], open || this_open, st)
+  })
+  (codes, open, st) = other match {
+    None -> codes match {
+      [(_, last), ..before] -> ([(Text("default:"), last), ..before], open, st)
+      []                    -> ([], open, st)
+    }
+    Some(run) -> {
+      (code, this_open, st) = JsOutput.apart(st, run)
+      if JsCode.is_nothing(code) {
+        (codes, True, st)
+      } else {
+        ([(Text("default:"), in_case(code, this_open)), ..codes], open || this_open, st)
+      }
+    }
+  }
+  inside = List.fold(
+    codes,
+    from: Nothing,
+    f: |after, (label, code)| JsCode.all([label, code, after]),
+  )
+  st = JsOutput.add(st, JsCode.all([Text("switch("), head, Text("){\n"), inside, Text("}\n")]))
+  Output(open: st.open && open, ..st)
+}
+
+fn in_case(code: Code, open: Bool) -> Code {
+  code match {
+    Give(_) -> code
+    _ -> JsCode.all([Text("{\n"), code, if open { Text("break;\n") } else { Nothing }, Text("}\n")])
+  }
+}
+
+# ---- Tests ----
+
+fn plain(params: List[Int], body: Core) -> Here {
+  names = Names(Table.empty(), Table.empty(), Calls([], [], Table.empty(), Table.empty(), False))
+  uses = JsUses.of(params, body)
+  restarts = can_end_with(body, |e| {
+    e match {
+      CallFn(name: "f", ..) -> True
+      _                     -> False
+    }
+  })
+  function = Function("f", -1, parameters(uses, params, restarts), restarts, False, None)
+  Here(names, Table.empty(), function, uses, Table.empty(), Table.empty(), Table.empty())
+}
+
+## The statements for the body of a function with the parameters `v1`, `v2` ..
+fn shown(count: Int, body: Core) -> String {
+  JsCode.to_text(gen_body(plain(List.range(1, count + 1), body), JsOutput.empty(), body).code)
+}
+
+fn call(name: String, args: List[Core]) -> Core {
+  CallFn(name, [], args, False)
+}
+
+fn sum(a: Core, b: Core) -> Core {
+  Prim("+", [a, b])
+}
+
+fn less(a: Core, b: Core) -> Core {
+  Compare("<", Con("Int.Int", []), a, b)
+}
+
+@test
+fn a_value_that_is_used_once_needs_no_variable() {
+  body = Let(3, sum(Local(1), Local(2)), Prim("*", [Local(3), Num(7)]))
+  assert shown(2, body) == "return Math.imul(v1+v2,7);\n"
+  twice = Let(3, sum(Local(1), Local(2)), Prim("*", [Local(3), Local(3)]))
+  assert shown(2, twice) == "let v3=v1+v2|0;\nreturn Math.imul(v3,v3);\n"
+}
+
+@test
+fn operands_that_do_something_keep_their_order() {
+  first = call("g", [])
+  second = Seq(call("h", []), Num(1))
+  assert shown(0, sum(first, second)) == "let t0=f0();\nf0();\nreturn t0+1|0;\n"
+  assert shown(0, sum(first, call("h", []))) == "return f0()+f0()|0;\n"
+}
+
+@test
+fn a_side_of_a_choice_does_nothing_before_it_is_chosen() {
+  body = Branch(Local(1), call("g", [call("h", [])]), Num(3))
+  here = plain([1], body)
+  counting = Here(function: Function(counts: Some("r8"), ..here.function), ..here)
+  assert JsCode.to_text(gen_body(counting, JsOutput.empty(), body).code)
+    == String.concat(
+      [
+        "let t1;\nif(v1){\nlet t0=($used=d,f0());\nt1=($used=d,f0(t0));\n}\nelse {\nt1=3;\n}\n",
+        "return t1;\n",
+      ],
+    )
+}
+
+@test
+fn what_a_defect_ends_is_not_continued() {
+  body = sum(call("g", []), Raise(Local(1)))
+  assert shown(1, body) == "let t1=f0();\nthrow new $Fail(v1);\n"
+}
+
+@test
+fn a_call_of_itself_at_the_end_is_a_jump() {
+  swapped = call("f", [Local(2), Local(1)])
+  assert shown(2, Branch(less(Local(1), Num(0)), Local(2), swapped))
+    == "S:for(;;){\nif(v1<0)return v2;\nlet t0=v2;\nv2=v1;\nv1=t0;\ncontinue S;\n}\n"
+  counted = call("f", [Prim("-", [Local(1), Num(1)]), sum(Local(2), Local(1))])
+  assert shown(2, Branch(less(Local(1), Num(0)), Local(2), counted))
+    == "S:for(;;){\nif(v1<0)return v2;\nv2=v2+v1|0;\nv1=v1-1|0;\ncontinue S;\n}\n"
+}
+
+@test
+fn values_that_need_each_other_change_at_the_same_time() {
+  turned = call("f", [Local(3), Local(1), Local(4), sum(Local(2), Local(3))])
+  assert shown(4, turned)
+    == String.concat(
+      [
+        "S:for(;;){\nlet t0=v3;\nlet t1=v1;\nv1=t0;\nlet t2=v4;\nv4=v2+v3|0;\nv2=t1;\nv3=t2;\n",
+        "continue S;\n}\n",
+      ],
+    )
+}
+
+@test
+fn a_closure_keeps_the_variable_of_its_round() {
+  body = call("f", [Closure(3, [4], sum(Local(1), Local(4)), False)])
+  assert shown(1, body) == "S:for(;;){\nlet v1=p1;\np1=v4=>v1+v4|0;\ncontinue S;\n}\n"
+}
+
+@test
+fn a_machine_leaves_a_tail_call_only_if_no_other_one_waits() {
+  body = Branch(Local(1), call("g", [Num(3)]), Num(4))
+  here = plain([1], body)
+  calls = Calls([], [], Table.insert(Table.empty(), "g", True), Table.empty(), False)
+  names = Names(functions: Table.empty(), consts: Table.empty(), calls:)
+  function = Function(leaves_calls: True, counts: Some("r8"), ..here.function)
+  st = gen_stmt(Here(function:, names:, ..here), JsOutput.empty(), Result, body)
+  assert JsCode.to_text(st.code)
+    == String.concat(
+      [
+        "if(v1){\n$used=d;\nif(stack.length===0)return $later(f0,[3]);\nresult=$run(f0(3));\n}\n",
+        "else {\nresult=4;\n}\n",
+      ],
+    )
+}
+
+@test
+fn a_closure_in_a_machine_has_variables_of_its_own() {
+  body = Closure(3, [4], sum(Local(1), Local(4)), False)
+  here = Here(declared: Table.set(Table.empty(), 1, True), ..plain([1], body))
+  (x, _) = gen_expr(here, JsOutput.empty(), body)
+  assert JsCode.to_text(x.code) == "((v1)=>v4=>v1+v4|0)(v1)"
+}
+
+fn list_shape(tag: Int) -> Core.Shape {
+  Core.Shape(tag, tag * 2, [(0, 0), (1, 2)])
+}
+
+@test
+fn a_constructor_of_no_type_is_an_array() {
+  assert shown(2, Make(Core.Shape(0, 2, []), [Local(2), Local(1)])) == "return {t:0,f:[v2,v1]};\n"
+  assert shown(2, Make(Core.Shape(0, 2, [(0, 2)]), [Local(2), Local(1)]))
+    == "return {t:0,a:v2,b:v1};\n"
+}
+
+@test
+fn a_match_reads_the_parts_where_they_are_used() {
+  cases = [
+    Case(Core.Tagged(list_shape(0), []), None, Num(0)),
+    Case(Core.Tagged(list_shape(1), [Core.Bound(2), Core.Any]), None, Local(2)),
+  ]
+  assert shown(1, Select(1, cases)) == "return v1===0?0:v1.a;\n"
+}
+
+fn number_case(n: Int, guard: Option[Core], body: Core) -> Case {
+  Case(Core.IntIs(n), guard, body)
+}
+
+@test
+fn a_match_with_many_keys_is_a_switch() {
+  g = |n: Int| call("g", [Num(n)])
+  cases = List.append(
+    List.map([1, 2, 3, 4], |n| number_case(n, None, g(n))),
+    [Case(Core.Any, None, Num(9))],
+  )
+  assert shown(1, Select(1, cases))
+    == String.concat(
+      [
+        "switch(v1){\ncase 1:return f0(1);\ncase 2:return f0(2);\ncase 3:return f0(3);\n",
+        "case 4:return f0(4);\ndefault:return 9;\n}\n",
+      ],
+    )
+}
+
+@test
+fn a_guard_that_fails_goes_on_with_the_next_case() {
+  cases = [number_case(1, Some(less(Local(2), Num(0))), Num(5)), Case(Core.Any, None, Num(6))]
+  assert shown(2, Select(1, cases)) == "if(v1===1){\nif(v2<0)return 5;\n}\nreturn 6;\n"
+  stored = Let(3, Select(1, cases), sum(Local(3), Local(3)))
+  assert shown(2, stored)
+    == String.concat(
+      [
+        "let v3;\nS0:{\nif(v1===1){\nif(v2<0){\nv3=5;\nbreak S0;\n}\n}\nv3=6;\n}\n",
+        "return v3+v3|0;\n",
+      ],
+    )
+}

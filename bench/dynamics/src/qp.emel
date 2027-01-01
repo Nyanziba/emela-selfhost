@@ -1,0 +1,284 @@
+# Quadratic programs: the `x` with the least x^T P x / 2 + q^T x where low <= A x <= high.
+#
+# - `solve` is the method of OSQP (Stellato et al., "OSQP: an operator splitting solver for quadratic
+#   programs", 2020): the alternating direction method of multipliers with relaxation, a step size
+#   for each row, which is a thousand times larger for equalities, and which changes when one of the
+#   two residuals is much larger than the other. The problem is not scaled first, so the caller has to
+#   choose units in which its numbers are of similar size. It does not find out that a problem has no
+#   answer: it stops after the last round.
+# - `polish` makes such an answer exact. It takes the rows that hold as equalities, solves for these
+#   by the method of multipliers, looks again which rows these are, and goes on until they stay the
+#   same (primal-dual active sets, Hintermueller et al. 2002).
+# - `violation` says how far any answer is from the conditions of an optimum.
+
+import Common.Flat
+import Dense
+import Linalg.Cholesky.{Cholesky}
+import Math
+import Spatial
+import Std.Array
+import Std.Array.{Array}
+
+## A bound that is no bound.
+pub const FREE = 1.0e30
+
+## A sparse matrix, row after row. The numbers of row `i` are from `start[i]` to `start[i + 1]`.
+pub type Rows(count: Int, start: Array[Int], column: Array[Int], value: Array[Float])
+
+## `hessian` is P, with `n` by `n` numbers, symmetric and not negative. `linear` is q, `rows` is A.
+pub type Program(
+  n: Int,
+  hessian: Array[Float],
+  linear: Array[Float],
+  rows: Rows,
+  low: Array[Float],
+  high: Array[Float],
+)
+
+## `y` has the multipliers of the rows: positive where the row is held from above.
+pub type Answer(x: Array[Float], y: Array[Float], rounds: Int, solved: Bool)
+
+## The rows of these lists of a column and a number.
+pub fn rows(parts: List[List[(Int, Float)]]) -> Rows {
+  (_, starts) = parts.fold((0, [0]), |(sum, found), row| {
+    sum = sum + row.length()
+    (sum, [sum, ..found])
+  })
+  all = List.flatten(parts)
+  Rows(
+    count: parts.length(),
+    start: Array.from_list(starts.reverse()),
+    column: Array.from_list(all.map(|(j, _)| j)),
+    value: Array.from_list(all.map(|(_, x)| x)),
+  )
+}
+
+pub fn times(a: Rows, x: Array[Float]) -> Array[Float] {
+  loop go(i: 0, k: 0, sum: 0.0, out: Array.repeat(0.0, a.count)) {
+    if i == a.count {
+      out
+    } else if k == Flat.at(a.start, i + 1) {
+      go(i + 1, k, 0.0, Array.set(out, i, sum))
+    } else {
+      go(i, k + 1, sum + Flat.at(a.value, k) * Flat.at(x, Flat.at(a.column, k)), out)
+    }
+  }
+}
+
+## `out + a^T y`.
+pub fn plus_transposed(out: Array[Float], a: Rows, y: Array[Float]) -> Array[Float] {
+  loop go(i: 0, k: 0, out: out) {
+    if i == a.count {
+      out
+    } else if k == Flat.at(a.start, i + 1) {
+      go(i + 1, k, out)
+    } else {
+      j = Flat.at(a.column, k)
+      go(i, k + 1, Array.set(out, j, Flat.at(out, j) + Flat.at(a.value, k) * Flat.at(y, i)))
+    }
+  }
+}
+
+# `P + small I + A^T diag(weight) A`.
+fn normal(p: Program, small: Float, weight: Array[Float]) -> Cholesky[Float] {
+  a = p.rows
+  n = p.n
+  sum = loop go(i: 0, k: 0, l: 0, h: Dense.plus_diagonal(p.hessian, n, small)) {
+    if i == a.count {
+      h
+    } else if k == Flat.at(a.start, i + 1) || Flat.at(weight, i) == 0.0 {
+      next = Flat.at(a.start, i + 1)
+      go(i + 1, next, next, h)
+    } else if l == Flat.at(a.start, i + 1) {
+      go(i, k + 1, Flat.at(a.start, i), h)
+    } else {
+      place = Flat.at(a.column, k) * n + Flat.at(a.column, l)
+      x = Flat.at(weight, i) * Flat.at(a.value, k) * Flat.at(a.value, l)
+      go(i, k, l + 1, Array.set(h, place, Flat.at(h, place) + x))
+    }
+  }
+  Dense.factored(sum, n)
+}
+
+fn clip(x: Float, low: Float, high: Float) -> Float {
+  Float.max(low, Float.min(high, x))
+}
+
+const RELAX = 1.6
+const SMALL = 1.0e-6
+const CHECK = 10
+
+fn weights(p: Program, rho: Float) -> Array[Float] {
+  Flat.tabulate(p.rows.count, |i| {
+    if Flat.at(p.low, i) == Flat.at(p.high, i) { 1000.0 * rho } else { rho }
+  })
+}
+
+## The gradient `P x + q + A^T y`.
+pub fn gradient(p: Program, x: Array[Float], y: Array[Float]) -> Array[Float] {
+  plus_transposed(Spatial.plus(Dense.times(p.hessian, p.n, p.n, x), 1.0, p.linear), p.rows, y)
+}
+
+# One round: the new `x`, `z` and `y`.
+fn round(
+  p: Program,
+  c: Cholesky[Float],
+  rho: Array[Float],
+  now: (Array[Float], Array[Float], Array[Float]),
+) -> (Array[Float], Array[Float], Array[Float]) {
+  (x, z, y) = now
+  m = p.rows.count
+  pull = loop go(i: 0, out: Array.repeat(0.0, m)) {
+    if i == m {
+      out
+    } else {
+      go(i + 1, Array.set(out, i, Flat.at(rho, i) * Flat.at(z, i) - Flat.at(y, i)))
+    }
+  }
+  right = loop go(j: 0, out: Array.repeat(0.0, p.n)) {
+    if j == p.n {
+      out
+    } else {
+      go(j + 1, Array.set(out, j, SMALL * Flat.at(x, j) - Flat.at(p.linear, j)))
+    }
+  }
+  near = Dense.solved(c, plus_transposed(right, p.rows, pull))
+  across = times(p.rows, near)
+  x = loop go(j: 0, x: x) {
+    if j == p.n {
+      x
+    } else {
+      go(j + 1, Array.set(x, j, RELAX * Flat.at(near, j) + (1.0 - RELAX) * Flat.at(x, j)))
+    }
+  }
+  loop go(i: 0, z: z, y: y) {
+    if i == m {
+      (x, z, y)
+    } else {
+      r = Flat.at(rho, i)
+      mixed = RELAX * Flat.at(across, i) + (1.0 - RELAX) * Flat.at(z, i) + Flat.at(y, i) / r
+      next = clip(mixed, Flat.at(p.low, i), Flat.at(p.high, i))
+      go(i + 1, Array.set(z, i, next), Array.set(y, i, r * (mixed - next)))
+    }
+  }
+}
+
+## The answer from `x` and `y` on, until both residuals are less than `tolerance` (absolute, and
+## relative to the numbers that they are made of), or after `most` rounds.
+pub fn solve(p: Program, x: Array[Float], y: Array[Float], tolerance: Float, most: Int) -> Answer {
+  first = weights(p, 0.1)
+  loop go(
+    i: 1,
+    rho: 0.1,
+    weight: first,
+    c: normal(p, SMALL, first),
+    now: (x, times(p.rows, x), y),
+  ) {
+    now = round(p, c, weight, now)
+    if i % CHECK > 0 && i < most {
+      go(i + 1, rho, weight, c, now)
+    } else {
+      (x, z, y) = now
+      ax = times(p.rows, x)
+      size = Float.max(Spatial.largest(ax), Spatial.largest(z))
+      primal = Spatial.distance(ax, z)
+      px = Dense.times(p.hessian, p.n, p.n, x)
+      aty = plus_transposed(Array.repeat(0.0, p.n), p.rows, y)
+      dual = Spatial.largest(Spatial.plus(Spatial.plus(px, 1.0, p.linear), 1.0, aty))
+      pull = Float.max(
+        Spatial.largest(px),
+        Float.max(Spatial.largest(aty), Spatial.largest(p.linear)),
+      )
+      done = primal <= tolerance * (1.0 + size) && dual <= tolerance * (1.0 + pull)
+      if done || i >= most {
+        Answer(x:, y:, rounds: i, solved: done)
+      } else {
+        ratio = Math.sqrt(
+          (primal / (size + 1.0e-12) + 1.0e-14) / (dual / (pull + 1.0e-12) + 1.0e-14),
+        )
+        if ratio > 5.0 || ratio < 0.2 {
+          rho = clip(rho * ratio, 1.0e-6, 1.0e6)
+          weight = weights(p, rho)
+          go(i + 1, rho, weight, normal(p, SMALL, weight), now)
+        } else {
+          go(i + 1, rho, weight, c, now)
+        }
+      }
+    }
+  }
+}
+
+## The largest violation of the conditions of an optimum: the gradient is 0, the rows are inside of
+## their bounds, and a row has a multiplier only at the bound that it is held by.
+pub fn violation(p: Program, x: Array[Float], y: Array[Float]) -> Float {
+  ax = times(p.rows, x)
+  loop go(i: 0, worst: Spatial.largest(gradient(p, x, y))) {
+    if i == p.rows.count {
+      worst
+    } else {
+      (r, f) = (Flat.at(ax, i), Flat.at(y, i))
+      (under, over) = (r - Flat.at(p.low, i), Flat.at(p.high, i) - r)
+      outside = Float.max(0.0, Float.max(-under, -over))
+      loose = Float.max(Float.min(f, over), Float.min(-f, under))
+      go(i + 1, Float.max(worst, Float.max(outside, loose)))
+    }
+  }
+}
+
+# Where each row is held: -1 at the low bound, 1 at the high one, 0 nowhere.
+fn held(p: Program, x: Array[Float], y: Array[Float]) -> Array[Int] {
+  ax = times(p.rows, x)
+  Flat.tabulate(p.rows.count, |i| {
+    (r, f, low, high) = (Flat.at(ax, i), Flat.at(y, i), Flat.at(p.low, i), Flat.at(p.high, i))
+    if low == high || f + r - high > 0.0 {
+      1
+    } else if f + r - low < 0.0 {
+      -1
+    } else {
+      0
+    }
+  })
+}
+
+# The multipliers after a step of the method of multipliers: only for the rows that are held.
+fn pushed(
+  p: Program,
+  side: Array[Int],
+  hard: Float,
+  x: Array[Float],
+  y: Array[Float],
+) -> Array[Float] {
+  ax = times(p.rows, x)
+  Flat.tabulate(p.rows.count, |i| {
+    s = Flat.at(side, i)
+    if s == 0 {
+      0.0
+    } else {
+      bound = if s > 0 { Flat.at(p.high, i) } else { Flat.at(p.low, i) }
+      Flat.at(y, i) + hard * (Flat.at(ax, i) - bound)
+    }
+  })
+}
+
+## A better answer from an answer that is near, or the same one if it cannot be made better.
+pub fn polish(p: Program, a: Answer) -> Answer {
+  hard = 1.0e6
+  loop go(i: 0, side: held(p, a.x, a.y), x: a.x, y: a.y) {
+    c = normal(p, 1.0e-10, side.map(|s| if s == 0 { 0.0 } else { hard }))
+    (x, y) = loop refine(k: 0, x: x, y: y) {
+      if k == 6 {
+        (x, y)
+      } else {
+        dx = Dense.solved(c, gradient(p, x, pushed(p, side, hard, x, y)))
+        x = Spatial.plus(x, -1.0, dx)
+        refine(k + 1, x, pushed(p, side, hard, x, y))
+      }
+    }
+    next = held(p, x, y)
+    if next == side || i == 20 {
+      if violation(p, x, y) < violation(p, a.x, a.y) { Answer(x:, y:, ..a) } else { a }
+    } else {
+      go(i + 1, next, x, y)
+    }
+  }
+}

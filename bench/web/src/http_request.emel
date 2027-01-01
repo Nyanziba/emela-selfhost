@@ -1,0 +1,202 @@
+import Std.Bytes.{Bytes}
+import Std.Map.{Map}
+import Util
+import Util.{byte_at, slice_text}
+
+type Request(path: String, sid: String, coding: String, body: String)
+error Invalid(at: Int)
+
+fn line(b: Bytes, start: Int) -> (String, Int) fails Invalid {
+  loop go(i: start) {
+    c = byte_at(b, i)
+    if c == 13 && byte_at(b, i + 1) == 10 {
+      (slice_text(b, start, i), i + 2)
+    } else if c < 32 && c != 9 {
+      fail Invalid(i)
+    } else {
+      go(i + 1)
+    }
+  }
+}
+
+fn headers(b: Bytes, start: Int) -> (Map[String, String], Int) fails Invalid {
+  loop go(i: start, m: Map.empty()) {
+    (s, next) = line(b, i)
+    if s == "" {
+      (m, next)
+    } else {
+      parts = String.split(s, ":")
+      k = String.to_ascii_lowercase(Option.or(List.head(parts), ""))
+      v = String.trim(List.join(List.tail(parts), ":"))
+      if (
+        k == ""
+          || String.contains(k, " ")
+          || String.contains(k, "\t")
+          || List.is_empty(List.tail(parts))
+          || Map.contains(m, k)
+      ) {
+        fail Invalid(i)
+      } else {
+        go(next, Map.insert(m, k, v))
+      }
+    }
+  }
+}
+
+fn chunk_size(s: String) -> Int {
+  if s == "" {
+    -1
+  } else {
+    List.fold(String.code_points(s), 0, |n, c| {
+      d = Util.hex_value(c)
+      if n < 0 || n > 134217727 || d < 0 { -1 } else { n * 16 + d }
+    })
+  }
+}
+
+fn chunks(b: Bytes, start: Int) -> (String, Int) fails Invalid {
+  loop go(i: start, parts: []) {
+    (s, pos) = line(b, i)
+    n = chunk_size(s)
+    end = pos + n
+    if n < 0 || n > Bytes.size(b) - pos || byte_at(b, end) != 13 || byte_at(b, end + 1) != 10 {
+      fail Invalid(i)
+    } else if n == 0 {
+      Bytes.decode_utf8(Bytes.concat(List.reverse(parts))) match {
+        Some(body) -> (body, end + 2)
+        None       -> fail Invalid(i)
+      }
+    } else {
+      go(end + 2, [Bytes.slice(b, pos, end), ..parts])
+    }
+  }
+}
+
+fn quality(s: String) -> Int {
+  String.split(String.trim(s), ".") match {
+    ["1"] -> 1000
+    ["0"] -> 0
+    [whole, frac] where String.byte_size(frac) <= 3 -> {
+      n = Util.decimal(slice_text(Bytes.encode_utf8("#{frac}000"), 0, 3))
+      if whole == "1" && n == 0 { 1000 } else if whole == "0" { Int.max(0, n) } else { 0 }
+    }
+    _     -> 0
+  }
+}
+
+# Equal non-zero quality prefers Brotli, then gzip.
+pub fn negotiate(s: String) -> String {
+  (best, _) = List.fold(
+    String.split(String.to_ascii_lowercase(s), ","),
+    ("identity", 0),
+    |acc, part| {
+      (_, score) = acc
+      params = String.split(part, ";") |> List.map(String.trim)
+      name = List.head(params) |> Option.or("")
+      q = params match {
+        [_] -> 1000
+        [_, p] -> String.split(p, "=") match {
+          ["q", value] -> quality(value)
+          _            -> 0
+        }
+        _   -> 0
+      }
+      rank = if name == "br" { 2 } else if name == "gzip" { 1 } else { 0 }
+      if rank > 0 && q > 0 && q * 3 + rank > score { (name, q * 3 + rank) } else { acc }
+    },
+  )
+  best
+}
+
+fn session(s: String) -> String {
+  List.fold(String.split(s, ";"), "", |old, field| {
+    String.split(String.trim(field), "=") match {
+      ["sid", value] -> value
+      _              -> old
+    }
+  })
+}
+
+fn request(b: Bytes, start: Int) -> (Request, Int) fails Invalid {
+  (first, after) = line(b, start)
+  path = String.split(first, " ") match {
+    [method, target, "HTTP/1.1"] where (method == "GET" || method == "POST")
+      && String.starts_with(target, "/") -> target
+    _ -> fail Invalid(start)
+  }
+  (m, pos) = headers(b, after)
+  if Option.or(Map.get(m, "host"), "") == "" { fail Invalid(pos) }
+  (body, next) = (Map.get(m, "transfer-encoding"), Map.get(m, "content-length")) match {
+    (Some(t), None) where String.to_ascii_lowercase(t) == "chunked" -> chunks(b, pos)
+    (None, Some(s)) -> {
+      n = Util.decimal(s)
+      if n < 0 || n > Bytes.size(b) - pos { fail Invalid(pos) }
+      Bytes.decode_utf8(Bytes.slice(b, pos, pos + n)) match {
+        Some(text) -> (text, pos + n)
+        None       -> fail Invalid(pos)
+      }
+    }
+    (None, None)                                                    -> ("", pos)
+    _                                                               -> fail Invalid(pos)
+  }
+  sid = session(Option.or(Map.get(m, "cookie"), ""))
+  coding = negotiate(Option.or(Map.get(m, "accept-encoding"), ""))
+  (Request(path, sid, coding, body), next)
+}
+
+fn pipeline(s: String) -> List[Request] fails Invalid {
+  b = Bytes.encode_utf8(s)
+  loop go(i: 0, acc: []) {
+    if i == Bytes.size(b) {
+      List.reverse(acc)
+    } else {
+      (r, next) = request(b, i)
+      go(next, [r, ..acc])
+    }
+  }
+}
+
+pub fn valid(s: String) -> Bool {
+  !List.is_empty(pipeline(s)) escape { Invalid(..) -> False }
+}
+
+fn json(i: Int) -> String { "{\"order\": #{i}}" }
+
+fn wire(i: Int) -> String {
+  head = "POST /orders/#{i} HTTP/1.1\r\nhOsT: shop\r\nCookie: cart=1; sid=s#{i}\r\n"
+  if i % 2 == 0 {
+    body = json(i)
+    "#{head}Accept-Encoding: gzip;q=0.8, br;q=0.80\r\nContent-Length: #{String.byte_size(body)}\r\n\r\n#{body}"
+  } else {
+    tail = "#{i}}"
+    hex = Bytes.to_hex(Option.or(Bytes.from_list([String.byte_size(tail)]), Bytes.empty()))
+    "#{head}Accept-Encoding: gzip, br;q=0.5\r\ntRaNsFeR-EnCoDiNg: chunked\r\n\r\nA\r\n{\"order\": \r\n#{hex}\r\n#{tail}\r\n0\r\n\r\n"
+  }
+}
+
+pub fn run(size: Int) -> List[String] {
+  known = !valid("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n")
+    && negotiate("gzip, br;q=1.000") == "br"
+    && chunk_size("Af") == 175
+  loop go(i: 0, h: Util.fnv_init(), ok: known) {
+    if i >= size {
+      ["right: #{ok}", "hash: #{h}"]
+    } else {
+      end = Int.min(i + 4, size)
+      raw = String.concat(List.map(List.range(i, end), wire))
+      rs = pipeline(raw) escape { Invalid(..) -> [] }
+      (hash, good) = List.fold(List.enumerate(rs), (h, ok), |acc, pair| {
+        (old, pass) = acc
+        (j, r) = pair
+        n = i + j
+        want = if n % 2 == 0 { "br" } else { "gzip" }
+        check = r.sid == "s#{n}"
+          && r.path == "/orders/#{n}"
+          && r.body == json(n)
+          && r.coding == want
+        (Util.fnv_text(old, "#{r.path}#{r.sid}#{r.coding}#{r.body}"), pass && check)
+      })
+      go(end, hash, good && List.length(rs) == end - i)
+    }
+  }
+}

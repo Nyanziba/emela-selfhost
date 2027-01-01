@@ -1,0 +1,482 @@
+# Makes a graph of `Compile.Flow` smaller: value numbers inside of a block (Cocke and Schwartz,
+# 1970), which fold constants, drop copies and find common subexpressions; blocks that follow each
+# other alone become one; and what nobody reads goes away.
+
+import Common.Flat
+import Compile.Flow
+import Compile.Flow.{
+  Branch,
+  Compute,
+  Copy,
+  Exit,
+  Fixed,
+  Graph,
+  Instruction,
+  Invoke,
+  Jump,
+  Leave,
+  Load,
+  Node,
+  Operand,
+  Phi,
+  Put,
+  Register,
+  Write,
+}
+import Compile.Syntax.{
+  Add,
+  AtMost,
+  Below,
+  BitAnd,
+  BitOr,
+  BitXor,
+  Divide,
+  Multiply,
+  Operation,
+  Other,
+  Remainder,
+  Same,
+  ShiftLeft,
+  ShiftRight,
+  Subtract,
+}
+import Compile.Walk
+import Std.Array
+import Std.Array.{Array}
+import Std.Map
+import Std.Map.{Map}
+
+fn commutes(o: Operation) -> Bool {
+  o match {
+    Add      -> True
+    Multiply -> True
+    BitAnd   -> True
+    BitOr    -> True
+    BitXor   -> True
+    Same     -> True
+    Other    -> True
+    _        -> False
+  }
+}
+
+## The two sides in an order that is the same for `x + y` and `y + x`, with a constant at the right.
+pub fn ordered(o: Operation, x: Operand, y: Operand) -> (Operand, Operand) {
+  if commutes(o) {
+    (x, y) match {
+      (Fixed(_), Register(_))                -> (y, x)
+      (Register(a), Register(b)) where b < a -> (y, x)
+      _                                      -> (x, y)
+    }
+  } else {
+    (x, y)
+  }
+}
+
+## A constant or one of the sides, if the value is known to be that. A division by zero stays.
+pub fn simplify(o: Operation, x: Operand, y: Operand) -> Option[Operand] {
+  (x, y) match {
+    (Fixed(a), Fixed(b)) -> Walk.apply(o, a, b).map(Fixed)
+    (_, Fixed(0)) -> o match {
+      Add        -> Some(x)
+      Subtract   -> Some(x)
+      BitOr      -> Some(x)
+      BitXor     -> Some(x)
+      ShiftLeft  -> Some(x)
+      ShiftRight -> Some(x)
+      Multiply   -> Some(Fixed(0))
+      BitAnd     -> Some(Fixed(0))
+      _          -> None
+    }
+    (_, Fixed(1)) -> o match {
+      Multiply  -> Some(x)
+      Divide    -> Some(x)
+      Remainder -> Some(Fixed(0))
+      _         -> None
+    }
+    _ -> if x == y {
+      o match {
+        Subtract -> Some(Fixed(0))
+        BitXor   -> Some(Fixed(0))
+        Other    -> Some(Fixed(0))
+        Below    -> Some(Fixed(0))
+        Same     -> Some(Fixed(1))
+        AtMost   -> Some(Fixed(1))
+        BitAnd   -> Some(x)
+        BitOr    -> Some(x)
+        _        -> None
+      }
+    } else {
+      None
+    }
+  }
+}
+
+## The value numbers at a place in a block. `numbers` has the one of a register or a constant, `homes`
+## an operand that had this value first, and `made` and `loaded` the value of an expression and of an
+## element of an array.
+type Values(
+  numbers: Map[Operand, Int],
+  homes: Map[Int, Operand],
+  made: Map[(Operation, Operand, Operand), Int],
+  loaded: Map[(Int, Operand), Int],
+  next: Int,
+)
+
+fn number(v: Values, x: Operand) -> (Int, Values) {
+  Map.get(v.numbers, x) match {
+    Some(n) -> (n, v)
+    None -> {
+      n = v.next
+      (
+        n,
+        Values(
+          numbers: Map.insert(v.numbers, x, n),
+          homes: Map.insert(v.homes, n, x),
+          next: n + 1,
+          ..v,
+        ),
+      )
+    }
+  }
+}
+
+## The operand that had the value of `x` first, if it still has it.
+fn oldest(v: Values, x: Operand) -> (Operand, Values) {
+  (n, v) = number(v, x)
+  home = Map.get(v.homes, n) |> Option.or(x)
+  (if Map.get(v.numbers, home) == Some(n) { home } else { x }, v)
+}
+
+## The register `r` gets the value `n`.
+fn give(v: Values, r: Int, n: Int) -> Values {
+  home = Map.get(v.homes, n) |> Option.or(Register(r))
+  # A value whose home has another value now moves here.
+  homes = if Map.get(v.numbers, home) == Some(n) {
+    v.homes
+  } else {
+    Map.insert(v.homes, n, Register(r))
+  }
+  Values(numbers: Map.insert(v.numbers, Register(r), n), homes:, ..v)
+}
+
+fn give_new(v: Values, r: Int) -> Values {
+  n = v.next
+  Values(
+    numbers: Map.insert(v.numbers, Register(r), n),
+    homes: Map.insert(v.homes, n, Register(r)),
+    next: n + 1,
+    ..v,
+  )
+}
+
+## An operand that has the value `n` now, if there is one.
+fn holder(v: Values, n: Int) -> Option[Operand] {
+  Map.get(v.homes, n) |> Option.and_then(|home| {
+    if Map.get(v.numbers, home) == Some(n) { Some(home) } else { None }
+  })
+}
+
+fn copy(v: Values, r: Int, x: Operand) -> (Instruction, Values) {
+  (n, v) = number(v, x)
+  (Copy(r, x), give(v, r, n))
+}
+
+fn renumbered(v: Values, i: Instruction) -> (Instruction, Values) {
+  i match {
+    Copy(r, x) -> {
+      (x, v) = oldest(v, x)
+      copy(v, r, x)
+    }
+    Compute(r, o, x, y) -> {
+      (x, v) = oldest(v, x)
+      (y, v) = oldest(v, y)
+      (x, y) = ordered(o, x, y)
+      simplify(o, x, y) match {
+        Some(z) -> copy(v, r, z)
+        None -> {
+          (m, v) = number(v, x)
+          (n, v) = number(v, y)
+          # The key has the numbers of the values, because `x` can change.
+          key = (o, Fixed(m), Fixed(n))
+          Map.get(v.made, key) |> Option.and_then(|made| holder(v, made)) match {
+            Some(z) -> copy(v, r, z)
+            None -> {
+              v = give_new(v, r)
+              (Compute(r, o, x, y), Values(made: Map.insert(v.made, key, v.next - 1), ..v))
+            }
+          }
+        }
+      }
+    }
+    Load(r, a, x) -> {
+      (x, v) = oldest(v, x)
+      (n, v) = number(v, x)
+      key = (a, Fixed(n))
+      Map.get(v.loaded, key) |> Option.and_then(|made| holder(v, made)) match {
+        Some(z) -> copy(v, r, z)
+        None -> {
+          v = give_new(v, r)
+          (Load(r, a, x), Values(loaded: Map.insert(v.loaded, key, v.next - 1), ..v))
+        }
+      }
+    }
+    Put(a, x, y) -> {
+      (x, v) = oldest(v, x)
+      (y, v) = oldest(v, y)
+      (m, v) = number(v, x)
+      (n, v) = number(v, y)
+      # The other elements of the array can be the same one.
+      loaded = Map.filter(v.loaded, |(b, _), _| b != a) |> Map.insert((a, Fixed(m)), n)
+      (Put(a, x, y), Values(loaded:, ..v))
+    }
+    Invoke(r, f, xs) -> {
+      (reversed, v) = xs.fold(from: ([], v), f: |(acc, v), x| {
+        (x, v) = oldest(v, x)
+        ([x, ..acc], v)
+      })
+      v = give_new(v, r)
+      (Invoke(r, f, List.reverse(reversed)), Values(loaded: Map.empty(), ..v))
+    }
+    Write(x) -> {
+      (x, v) = oldest(v, x)
+      (Write(x), v)
+    }
+    Phi(r, _) -> (i, give_new(v, r))
+  }
+}
+
+fn number_block(n: Node) -> Node {
+  none = Values(Map.empty(), Map.empty(), Map.empty(), Map.empty(), 0)
+  (reversed, v) = n.instructions.fold(from: ([], none), f: |(acc, v), i| {
+    (i, v) = renumbered(v, i)
+    ([i, ..acc], v)
+  })
+  now = |x| {
+    (x, _) = oldest(v, x)
+    x
+  }
+  exit = n.exit match {
+    Branch(x, a, b) -> now(x) match {
+      Fixed(n) -> Jump(if n != 0 { a } else { b })
+      x        -> if a == b { Jump(a) } else { Branch(x, a, b) }
+    }
+    Leave(x) -> Leave(now(x))
+    exit     -> exit
+  }
+  Node(List.reverse(reversed), exit)
+}
+
+## The blocks that can come before each block.
+pub fn predecessors(g: Graph) -> Array[List[Int]] {
+  n = Array.size(g.nodes)
+  loop go(i: n - 1, acc: Array.repeat([], n)) {
+    if i < 0 {
+      acc
+    } else {
+      acc = Flow.targets(Flat.at(g.nodes, i).exit).fold(from: acc, f: |acc, t| {
+        Array.set(acc, t, [i, ..Flat.at(acc, t)])
+      })
+      go(i - 1, acc)
+    }
+  }
+}
+
+## Puts a block behind the only one that comes before it, if that goes nowhere else.
+fn merged(g: Graph) -> Graph {
+  before = predecessors(g)
+  nodes = Map.from_list(List.enumerate(Array.to_list(g.nodes)))
+  nodes = List.reverse(List.range(0, Array.size(g.nodes))).fold(from: nodes, f: |nodes, i| {
+    # From the last one to the first: the block after this one has the ones behind it already.
+    Map.get(nodes, i) match {
+      Some(Node(instructions:, exit: Jump(t))) where t > i && Flat.at(before, t) == [i] -> {
+        Map.get(nodes, t) match {
+          Some(next) -> {
+            node = Node(List.append(instructions, next.instructions.map(only_way)), next.exit)
+            Map.insert(nodes, i, node) |> Map.remove(t)
+          }
+          None -> nodes
+        }
+      }
+      _ -> nodes
+    }
+  })
+  # A phi names the block that came before, which can be in another one now.
+  Flow.clean(g.name, g.parameters, renamed_ways(g, nodes), g.registers)
+}
+
+## With one block before it, a phi is a copy.
+fn only_way(i: Instruction) -> Instruction {
+  i match {
+    Phi(r, [(_, x)]) -> Copy(r, x)
+    _                -> i
+  }
+}
+
+fn renamed_ways(g: Graph, nodes: Map[Int, Node]) -> Map[Int, Node] {
+  before = predecessors(g)
+  home = |i| loop go(i: i) {
+    if Map.contains(nodes, i) {
+      i
+    } else {
+      Flat.at(before, i) match {
+        [p, ..] -> go(p)
+        []      -> i
+      }
+    }
+  }
+  Map.map_values(nodes, |n| {
+    Node(
+      n.instructions.map(
+        |i| i match {
+          Phi(r, ways) -> Phi(r, ways.map(|(p, x)| (home(p), x)))
+          _            -> i
+        },
+      ),
+      n.exit,
+    )
+  })
+}
+
+## The operands that an instruction reads. A phi reads at the end of the blocks before.
+pub fn reads(i: Instruction) -> List[Operand] {
+  i match {
+    Copy(_, x)          -> [x]
+    Compute(_, _, x, y) -> [x, y]
+    Load(_, _, x)       -> [x]
+    Put(_, x, y)        -> [x, y]
+    Invoke(_, _, xs)    -> xs
+    Write(x)            -> [x]
+    Phi(_, _)           -> []
+  }
+}
+
+pub fn exit_reads(exit: Exit) -> List[Operand] {
+  exit match {
+    Jump(_)         -> []
+    Branch(x, _, _) -> [x]
+    Leave(x)        -> [x]
+  }
+}
+
+pub fn writes(i: Instruction) -> Option[Int] {
+  i match {
+    Copy(r, _)          -> Some(r)
+    Compute(r, _, _, _) -> Some(r)
+    Load(r, _, _)       -> Some(r)
+    Invoke(r, _, _)     -> Some(r)
+    Phi(r, _)           -> Some(r)
+    _                   -> None
+  }
+}
+
+fn with_reads(live: Map[Int, ()], xs: List[Operand]) -> Map[Int, ()] {
+  xs.fold(
+    from: live,
+    f: |live, x| x match {
+      Register(r) -> Map.insert(live, r, ())
+      Fixed(_)    -> live
+    },
+  )
+}
+
+fn before_instruction(live: Map[Int, ()], i: Instruction) -> Map[Int, ()] {
+  live = writes(i) match {
+    Some(r) -> Map.remove(live, r)
+    None    -> live
+  }
+  with_reads(live, reads(i))
+}
+
+## The registers whose value is read later: at the start and at the end of each block.
+pub type Liveness(at_start: Array[Map[Int, ()]], at_end: Array[Map[Int, ()]])
+
+pub fn liveness(g: Graph) -> Liveness {
+  n = Array.size(g.nodes)
+  none = Array.repeat(Map.empty(), n)
+  loop go(i: n - 1, start: none, end: none, changed: False) {
+    if i < 0 {
+      if changed { go(n - 1, start, end, False) } else { Liveness(start, end) }
+    } else {
+      node = Flat.at(g.nodes, i)
+      after = Flow.targets(node.exit).fold(from: Map.empty(), f: |live, t| {
+        Flat.at(g.nodes, t).instructions.fold(
+          from: Map.union(live, Flat.at(start, t)),
+          f: |live, x| x match {
+            Phi(_, ways) -> with_reads(live, ways.filter(|(p, _)| p == i).map(|(_, x)| x))
+            _            -> live
+          },
+        )
+      })
+      before = List.reverse(node.instructions).fold(
+        from: with_reads(after, exit_reads(node.exit)),
+        f: before_instruction,
+      )
+      # The sets only grow, so their sizes tell whether they changed.
+      more_before = Map.size(before) > Map.size(Flat.at(start, i))
+      more_after = Map.size(after) > Map.size(Flat.at(end, i))
+      changed = changed || more_before || more_after
+      go(i - 1, Array.set(start, i, before), Array.set(end, i, after), changed)
+    }
+  }
+}
+
+## Whether nothing is lost without the instruction if nobody reads its result.
+fn is_quiet(i: Instruction) -> Bool {
+  i match {
+    Copy(_, _) -> True
+    Compute(_, o, _, y) -> {
+      if o == Divide || o == Remainder {
+        y match {
+          Fixed(n)    -> n != 0
+          Register(_) -> False
+        }
+      } else {
+        True
+      }
+    }
+    Phi(_, _)  -> True
+    _          -> False
+  }
+}
+
+pub fn without_dead(g: Graph) -> Graph {
+  live = liveness(g)
+  nodes = Flat.tabulate(Array.size(g.nodes), |i| {
+    node = Flat.at(g.nodes, i)
+    start = with_reads(Flat.at(live.at_end, i), exit_reads(node.exit))
+    (kept, _) = List.reverse(node.instructions).fold(from: ([], start), f: |(kept, live), x| {
+      used = writes(x) match {
+        Some(r) -> Map.contains(live, r)
+        None    -> True
+      }
+      same = x match {
+        Copy(r, Register(s)) -> r == s
+        _                    -> False
+      }
+      if same || (!used && is_quiet(x)) {
+        (kept, live)
+      } else {
+        ([x, ..kept], before_instruction(live, x))
+      }
+    })
+    Node(kept, node.exit)
+  })
+  Graph(g.name, g.parameters, nodes, g.registers)
+}
+
+fn renumber_all(g: Graph) -> Graph {
+  nodes = Map.from_list(List.enumerate(Array.to_list(Array.map(g.nodes, number_block))))
+  Flow.clean(g.name, g.parameters, nodes, g.registers)
+}
+
+pub fn instruction_count(g: Graph) -> Int {
+  Array.fold(g.nodes, from: 0, f: |n, node| n + 1 + List.length(node.instructions))
+}
+
+## All of it, until nothing gets smaller any more.
+pub fn optimize(g: Graph) -> Graph {
+  loop go(g: g) {
+    next = without_dead(merged(renumber_all(g)))
+    if instruction_count(next) < instruction_count(g) { go(next) } else { next }
+  }
+}

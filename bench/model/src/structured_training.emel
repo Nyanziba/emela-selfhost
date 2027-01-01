@@ -1,0 +1,167 @@
+# Training a perceptron with the pieces of `Training` used together: dropout on the hidden layer,
+# AdamW, clipping by the global norm, the cosine schedule, slopes gathered over four micro-batches,
+# and 5-fold evaluation on noisy points (Kohavi, 1995). A left-out fold is scored with the dropout
+# mask filled with 1.0.
+
+import Common.Flat
+import Common.Rng
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Tape.{Normal, Program, Tape, Tensor}
+import TapeLayers
+import TapeNets
+import Training
+import Training.{Learner, Rule}
+
+## Shuffles the numbers 0 to n-1 (Fisher and Yates, 1938) with `seed`, and gives the fold of each
+## number: the number at place i of the shuffled list goes to fold i % k.
+pub fn folds(n: Int, k: Int, seed: Int) -> Array[Int] {
+  shuffled = loop go(i: n - 1, s: Rng.seed(seed), a: Flat.tabulate(n, |j| j)) {
+    if i <= 0 {
+      (s, a)
+    } else {
+      s = Rng.step(s)
+      j = Rng.below(s, i + 1)
+      go(i - 1, s, Flat.swap(a, i, j))
+    }
+  }
+  (_, order) = shuffled
+  loop go(pos: 0, fold: Array.repeat(0, n)) {
+    if pos == n {
+      fold
+    } else {
+      item = Flat.at(order, pos)
+      go(pos + 1, Array.set(fold, item, pos % k))
+    }
+  }
+}
+
+## The points of the regression: `x` evenly from -1 to 1 and `y = sin(3 x)` plus noise of
+## deviation 0.2.
+pub type Data(x: Array[Float], y: Array[Float])
+
+pub fn points(n: Int, seed: Int) -> Data {
+  x = Flat.tabulate(n, |i| -1.0 + 2.0 * Float.from_int(i) / Float.from_int(n - 1))
+  y = loop go(i: 0, s: Rng.seed(seed), y: Array.repeat(0.0, n)) {
+    if i == n {
+      (s, y)
+    } else {
+      s = Rng.step(s)
+      noise = Rng.normal(s)
+      s = Rng.step(Rng.step(s))
+      xi = Flat.at(x, i)
+      go(i + 1, s, Array.set(y, i, Math.sin(3.0 * xi) + 0.2 * noise))
+    }
+  }
+  (_, ys) = y
+  Data(x:, y: ys)
+}
+
+## A perceptron 1 -> hidden -> 1 with tanh, a dropout mask on the hidden layer and the mean square
+## against `y` as the loss.
+pub type Net(program: Program, hidden: Int, rows: Int, x: Tensor, y: Tensor, mask: Tensor)
+
+pub fn perceptron(rows: Int, hidden: Int) -> Net {
+  (t, first) = TapeNets.dense(Tape.empty(), 1, hidden, 1.0)
+  (t, second) = TapeNets.dense(t, hidden, 1, 0.1)
+  (t, x) = Tape.room(t, rows, 1)
+  (t, y) = Tape.room(t, rows, 1)
+  (t, mask) = Tape.room(t, rows, hidden)
+  (t, h) = TapeNets.through(t, first, x)
+  (t, h) = TapeLayers.tanh(t, h)
+  (t, h) = Tape.mul(t, h, mask)
+  (t, out) = TapeNets.through(t, second, h)
+  (t, loss) = Tape.mean_square(t, out, y)
+  Net(program: Tape.program(t, loss), hidden:, rows:, x:, y:, mask:)
+}
+
+## Puts the points `ids[from..from+rows]` into the rows of `v`.
+fn load(v: Array[Float], n: Net, data: Data, ids: Array[Int], from: Int) -> Array[Float] {
+  loop go(i: 0, v: v) {
+    if i == n.rows {
+      v
+    } else {
+      p = Flat.at(ids, from + i)
+      v = Array.set(v, n.x.at + i, Flat.at(data.x, p))
+      go(i + 1, Array.set(v, n.y.at + i, Flat.at(data.y, p)))
+    }
+  }
+}
+
+## The sizes of the run: points in all, folds, hidden units.
+pub type Setup(points: Int, folds: Int, hidden: Int)
+
+## Trains one net on `train_ids` for `steps` updates, each gathering the slopes of all micro-batches
+## of `n.rows` points before changing the parameters.
+pub fn train_fold(
+  n: Net,
+  data: Data,
+  train_ids: Array[Int],
+  steps: Int,
+  settings: Rule,
+) -> Learner {
+  Rule(rate: high, decay:, limit:, ..) = settings
+  batches = Array.size(train_ids) / n.rows
+  p = n.program
+  drop = 0.1
+  loop go(st: 0, l: Training.learner(p, 1), s: Rng.seed(5)) {
+    if st == steps {
+      l
+    } else {
+      (l, s) = loop gather_all(b: 0, l: l, s: s) {
+        if b == batches {
+          (l, s)
+        } else {
+          Learner(values:, slopes:, first:, second:, updates:) = l
+          values = load(values, n, data, train_ids, b * n.rows)
+          (s, values) = Training.dropout(values, n.mask, drop, s)
+          l = Learner(values, slopes, first, second, updates)
+          gather_all(b + 1, Training.gather(p, l, Array.empty()), s)
+        }
+      }
+      warm = if steps < 20 { 1 } else { 10 }
+      rate = Training.cosine_rate(st, warm, steps, high, 0.02 * high)
+      rule = Rule(rate:, decay:, limit:)
+      go(st + 1, Training.update(p, l, rule, batches), s)
+    }
+  }
+}
+
+## The mean square on the left-out points, with the mask all ones.
+pub fn evaluate(n: Net, data: Data, test_ids: Array[Int], l: Learner) -> Float {
+  p = n.program
+  v = load(l.values, n, data, test_ids, 0)
+  v = Tape.fill(v, n.mask, 1.0)
+  Flat.at(Tape.forward(p, v, Array.empty()), p.loss.at)
+}
+
+pub fn bench_training(steps: Int) -> List[String] {
+  small = steps < 20
+  setup = if small { Setup(8, 2, 4) } else { Setup(60, 5, 16) }
+  data = points(setup.points, Rng.seed(11))
+  fold_of = folds(setup.points, setup.folds, Rng.seed(7))
+  n = perceptron(setup.points / setup.folds, setup.hidden)
+  p = n.program
+  # The slopes are checked at the start, before training makes them small.
+  first_ids = Array.from_list(List.range(0, setup.points).filter(|i| Flat.at(fold_of, i) != 0))
+  start = Tape.fill(load(Tape.initial(p, 1), n, data, first_ids, 0), n.mask, 1.0)
+  slope = Training.slope_error_along(p, start, Array.empty(), 3)
+  errors = List.range(0, setup.folds).map(|f| {
+    train_ids = Array.from_list(List.range(0, setup.points).filter(|i| Flat.at(fold_of, i) != f))
+    test_ids = Array.from_list(List.range(0, setup.points).filter(|i| Flat.at(fold_of, i) == f))
+    high = if small { 0.03 } else { 0.05 }
+    rule = Rule(rate: high, decay: 0.01, limit: 1.0)
+    l = train_fold(n, data, train_ids, steps, rule)
+    evaluate(n, data, test_ids, l)
+  })
+  sum = List.fold(errors, from: 0.0, f: |a, b| a + b)
+  mean = sum / Float.from_int(setup.folds)
+  [
+    "right: #{slope < 1.0e-8 && (small || mean < 0.08)}",
+    "left-out error: #{mean}",
+    "fold sum: #{sum}",
+    "parameters: #{p.learned}",
+  ]
+}

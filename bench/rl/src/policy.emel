@@ -1,0 +1,570 @@
+# Policy gradients on cart-pole: REINFORCE with a linear baseline, advantage actor-critic with
+# generalized advantage estimation (Schulman et al., 2015), PPO with clipping (Schulman et al.,
+# 2017), and the GAE kernel on its own.
+
+import Common.Flat
+import Common.Rng
+import Math
+import Net
+import Net.{Shape}
+import Std.Array.{Array}
+import World
+import World.{CartPole}
+
+const MAX_CART_STEPS = 200
+const CART_DIM = 4
+
+## Generalized advantage estimation for a row of transitions. `values` has one more entry than
+## `rewards`: the value of the state after the last transition, or 0 when the row ends.
+pub fn gae(
+  rewards: Array[Float],
+  values: Array[Float],
+  dones: Array[Bool],
+  gamma: Float,
+  lambda: Float,
+) -> Array[Float] {
+  t_last = Array.size(rewards)
+  loop go(t: t_last - 1, upcoming: 0.0, out: Array.repeat(0.0, t_last)) {
+    if t < 0 {
+      out
+    } else {
+      live = if Flat.at(dones, t) { 0.0 } else { 1.0 }
+      delta = Flat.at(rewards, t) + gamma * Flat.at(values, t + 1) * live - Flat.at(values, t)
+      adv = delta + gamma * lambda * live * upcoming
+      go(t - 1, adv, Array.set(out, t, adv))
+    }
+  }
+}
+
+fn cart_features(state: CartPole) -> Array[Float] {
+  Array.from_list([state.x / 2.4, state.x_dot / 3.0, state.theta / 0.21, state.theta_dot / 3.0])
+}
+
+fn feature_slice(obs: Array[Float], t: Int) -> Array[Float] {
+  Array.slice(obs, t * CART_DIM, t * CART_DIM + CART_DIM)
+}
+
+fn put_features(obs: Array[Float], t: Int, feat: Array[Float]) -> Array[Float] {
+  loop go(j: 0, arr: obs) {
+    if j == CART_DIM { arr } else { go(j + 1, Array.set(arr, t * CART_DIM + j, Flat.at(feat, j))) }
+  }
+}
+
+fn sample_action(probs: Array[Float], rng: Int) -> (Int, Int) {
+  next = Rng.step(rng)
+  u = Rng.unit(next)
+  n = Array.size(probs)
+  loop go(i: 0, acc: 0.0) {
+    if i == n - 1 {
+      (i, next)
+    } else if u < acc + Flat.at(probs, i) {
+      (i, next)
+    } else {
+      go(i + 1, acc + Flat.at(probs, i))
+    }
+  }
+}
+
+# Samples an episode with the policy and returns flat observations, actions, rewards and length.
+fn collect_episode(
+  actor: Array[Float],
+  hidden: Int,
+  rng: Int,
+) -> (Array[Float], Array[Int], Array[Float], Int, Int) {
+  shape = Net.shape(CART_DIM, hidden, hidden, 2)
+  (state0, r0) = World.cartpole_reset(rng)
+  obs0 = Array.repeat(0.0, MAX_CART_STEPS * CART_DIM)
+  acts0 = Array.repeat(0, MAX_CART_STEPS)
+  rews0 = Array.repeat(0.0, MAX_CART_STEPS)
+  loop go(state: state0, r: r0, t: 0, obs: obs0, acts: acts0, rews: rews0) {
+    if t >= MAX_CART_STEPS {
+      (obs, acts, rews, t, r)
+    } else {
+      feat = cart_features(state)
+      probs = Net.softmax(Net.forward(actor, shape, feat))
+      (a, r1) = sample_action(probs, r)
+      (s2, reward, done) = World.cartpole_step(state, a)
+      obs1 = put_features(obs, t, feat)
+      acts1 = Array.set(acts, t, a)
+      rews1 = Array.set(rews, t, reward)
+      if done {
+        (obs1, acts1, rews1, t + 1, r1)
+      } else {
+        go(s2, r1, t + 1, obs1, acts1, rews1)
+      }
+    }
+  }
+}
+
+fn add_grad(acc: Array[Float], g: Array[Float]) -> Array[Float] {
+  n = Array.size(acc)
+  loop go(i: 0, arr: acc) {
+    if i == n { arr } else { go(i + 1, Array.set(arr, i, Flat.at(arr, i) + Flat.at(g, i))) }
+  }
+}
+
+fn scale_grad(g: Array[Float], k: Float) -> Array[Float] {
+  n = Array.size(g)
+  loop go(i: 0, arr: Array.repeat(0.0, n)) {
+    if i == n { arr } else { go(i + 1, Array.set(arr, i, Flat.at(g, i) * k)) }
+  }
+}
+
+fn add_feature(acc: Array[Float], obs: Array[Float], t: Int, scale: Float) -> Array[Float] {
+  base = t * CART_DIM
+  loop go(j: 0, arr: acc) {
+    if j == CART_DIM {
+      arr
+    } else {
+      go(j + 1, Array.set(arr, j, Flat.at(arr, j) + scale * Flat.at(obs, base + j)))
+    }
+  }
+}
+
+# The derivative of weight * log pi(a | s) with respect to the logits.
+fn logp_dout(probs: Array[Float], action: Int, weight: Float) -> Array[Float] {
+  n = Array.size(probs)
+  loop go(i: 0, arr: Array.repeat(0.0, n)) {
+    if i == n {
+      arr
+    } else {
+      hit = if i == action { 1.0 } else { 0.0 }
+      go(i + 1, Array.set(arr, i, weight * (hit - Flat.at(probs, i))))
+    }
+  }
+}
+
+fn discounted_returns(rews: Array[Float], len: Int, gamma: Float) -> Array[Float] {
+  loop go(t: len - 1, g: 0.0, out: Array.repeat(0.0, len)) {
+    if t < 0 {
+      out
+    } else {
+      g2 = Flat.at(rews, t) + gamma * g
+      go(t - 1, g2, Array.set(out, t, g2))
+    }
+  }
+}
+
+fn dot_feature(w: Array[Float], obs: Array[Float], t: Int) -> Float {
+  base = t * CART_DIM
+  loop go(j: 0, acc: 0.0) {
+    if j == CART_DIM { acc } else { go(j + 1, acc + Flat.at(w, j) * Flat.at(obs, base + j)) }
+  }
+}
+
+## The average greedy return of an actor on cart-pole.
+pub fn evaluate_actor(actor: Array[Float], hidden: Int, episodes: Int, seed: Int) -> Float {
+  shape = Net.shape(CART_DIM, hidden, hidden, 2)
+  total = loop ep(k: 0, rng: seed, sum: 0.0) {
+    if k == episodes {
+      sum
+    } else {
+      (state, r1) = World.cartpole_reset(rng)
+      (g, r2) = loop go(s: state, r: r1, steps: 0, ret: 0.0) {
+        if steps >= MAX_CART_STEPS {
+          (ret, r)
+        } else {
+          logits = Net.forward(actor, shape, cart_features(s))
+          a = Net.argmax(logits)
+          (s2, reward, done) = World.cartpole_step(s, a)
+          if done {
+            (ret + reward, r)
+          } else {
+            go(s2, r, steps + 1, ret + reward)
+          }
+        }
+      }
+      ep(k + 1, r2, sum + g)
+    }
+  }
+  total / Float.from_int(episodes)
+}
+
+## Benchmark: the GAE kernel on a long row.
+pub fn bench_gae(size: Int) -> List[String] {
+  n = size
+  rewards = Flat.tabulate(n, |i| Float.from_int((i % 19) - 9) * 0.1)
+  values = Flat.tabulate(n + 1, |i| Float.from_int((i % 23) - 11) * 0.05)
+  dones = Flat.tabulate(n, |i| i % 50 == 49)
+  adv = gae(rewards, values, dones, 0.99, 0.95)
+  # The definition at index 0, up to its first done or the end.
+  direct = loop go(k: 0, acc: 0.0, disc: 1.0) {
+    live = if Flat.at(dones, k) { 0.0 } else { 1.0 }
+    delta = Flat.at(rewards, k) + 0.99 * Flat.at(values, k + 1) * live - Flat.at(values, k)
+    acc2 = acc + disc * delta
+    if Flat.at(dones, k) || k == n - 1 {
+      acc2
+    } else {
+      go(k + 1, acc2, disc * 0.99 * 0.95)
+    }
+  }
+  total = loop go(i: 0, acc: 0.0) {
+    if i == n { acc } else { go(i + 1, acc + Flat.at(adv, i)) }
+  }
+  [
+    "right: #{Float.abs(Flat.at(adv, 0) - direct) < 1.0e-9}",
+    "sum: #{total}",
+    "first: #{Flat.at(adv, 0)}",
+  ]
+}
+
+## Benchmark: REINFORCE with a linear baseline on cart-pole.
+pub fn bench_reinforce(size: Int) -> List[String] {
+  hidden = 8
+  w = reinforce(size, hidden, 0.01, 7)
+  ret = evaluate_actor(w, hidden, 5, 99)
+  ["right: #{ret > 100.0}", "return: #{ret}", "sum: #{Net.sum(w)}", "episodes: #{size}"]
+}
+
+## Benchmark: actor-critic with GAE on cart-pole.
+pub fn bench_actor_critic(size: Int) -> List[String] {
+  hidden = 8
+  w = actor_critic(size, hidden, 0.01, 0.99, 0.95, 7)
+  ret = evaluate_actor(w, hidden, 5, 99)
+  ["right: #{ret > 100.0}", "return: #{ret}", "sum: #{Net.sum(w)}", "episodes: #{size}"]
+}
+
+## Benchmark: PPO on cart-pole.
+pub fn bench_ppo(size: Int) -> List[String] {
+  hidden = 2
+  w = ppo(size, hidden, 0.01, 0.2, 7)
+  ret = evaluate_actor(w, hidden, 5, 99)
+  ["right: #{ret > 60.0}", "return: #{ret}", "sum: #{Net.sum(w)}", "episodes: #{size}"]
+}
+
+# ---- REINFORCE with a baseline ----
+
+pub fn reinforce(episodes: Int, hidden: Int, lr: Float, seed: Int) -> Array[Float] {
+  shape = Net.shape(CART_DIM, hidden, hidden, 2)
+  n_actor = Net.params(shape)
+  actor0 = Net.init(shape, seed)
+  loop ep(
+    k: 0,
+    rng: seed + 1,
+    actor: actor0,
+    ma: Array.repeat(0.0, n_actor),
+    va: Array.repeat(0.0, n_actor),
+    baseline: Array.repeat(0.0, CART_DIM),
+    step: 0,
+  ) {
+    if k == episodes {
+      actor
+    } else {
+      (obs, acts, rews, len, rng1) = collect_episode(actor, hidden, rng)
+      gamma = 0.99
+      returns = discounted_returns(rews, len, gamma)
+      (grad_actor, grad_base) = loop over(
+        t: 0,
+        ga: Array.repeat(0.0, n_actor),
+        gb: Array.repeat(0.0, CART_DIM),
+      ) {
+        if t == len {
+          (ga, gb)
+        } else {
+          feat = feature_slice(obs, t)
+          v = dot_feature(baseline, obs, t)
+          adv = Flat.at(returns, t) - v
+          probs = Net.softmax(Net.forward(actor, shape, feat))
+          a = Flat.at(acts, t)
+          g = Net.gradient(actor, shape, feat, logp_dout(probs, a, -adv))
+          over(t + 1, add_grad(ga, g), add_feature(gb, obs, t, adv))
+        }
+      }
+      inv = 1.0 / Float.from_int(Int.max(1, len))
+      t_next = step + 1
+      (actor2, ma2, va2) = Net.adam(actor, scale_grad(grad_actor, inv), ma, va, t_next, lr)
+      base2 = add_grad_scaled(baseline, grad_base, 0.01 * inv)
+      ep(k + 1, rng1, actor2, ma2, va2, base2, t_next)
+    }
+  }
+}
+
+fn add_grad_scaled(acc: Array[Float], g: Array[Float], k: Float) -> Array[Float] {
+  n = Array.size(acc)
+  loop go(i: 0, arr: acc) {
+    if i == n { arr } else { go(i + 1, Array.set(arr, i, Flat.at(arr, i) + k * Flat.at(g, i))) }
+  }
+}
+
+# ---- Trainer for actor and critic ----
+
+pub type Trainer(
+  actor: Array[Float],
+  critic: Array[Float],
+  ma: Array[Float],
+  va: Array[Float],
+  mc: Array[Float],
+  vc: Array[Float],
+  step: Int,
+)
+
+fn new_trainer(hidden: Int, seed: Int) -> Trainer {
+  sa = Net.shape(CART_DIM, hidden, hidden, 2)
+  sc = Net.shape(CART_DIM, hidden, hidden, 1)
+  actor = Net.init(sa, seed)
+  critic = Net.init(sc, seed + 1)
+  Trainer(
+    actor:,
+    critic:,
+    ma: Array.repeat(0.0, Net.params(sa)),
+    va: Array.repeat(0.0, Net.params(sa)),
+    mc: Array.repeat(0.0, Net.params(sc)),
+    vc: Array.repeat(0.0, Net.params(sc)),
+    step: 0,
+  )
+}
+
+fn apply_grads(
+  tr: Trainer,
+  lr: Float,
+  actor_grad: Array[Float],
+  critic_grad: Array[Float],
+) -> Trainer {
+  t = tr.step + 1
+  (actor, ma, va) = Net.adam(tr.actor, actor_grad, tr.ma, tr.va, t, lr)
+  (critic, mc, vc) = Net.adam(tr.critic, critic_grad, tr.mc, tr.vc, t, lr)
+  Trainer(actor:, critic:, ma:, va:, mc:, vc:, step: t)
+}
+
+fn critic_values(
+  critic: Array[Float],
+  shape_c: Shape,
+  obs: Array[Float],
+  len: Int,
+) -> Array[Float] {
+  loop go(t: 0, vals: Array.repeat(0.0, len + 1)) {
+    if t == len {
+      vals
+    } else {
+      v = Flat.at(Net.forward(critic, shape_c, feature_slice(obs, t)), 0)
+      go(t + 1, Array.set(vals, t, v))
+    }
+  }
+}
+
+## Advantage actor-critic with generalized advantage estimation on cart-pole.
+pub fn actor_critic(
+  episodes: Int,
+  hidden: Int,
+  lr: Float,
+  gamma: Float,
+  lambda: Float,
+  seed: Int,
+) -> Array[Float] {
+  shape_a = Net.shape(CART_DIM, hidden, hidden, 2)
+  shape_c = Net.shape(CART_DIM, hidden, hidden, 1)
+  n_actor = Net.params(shape_a)
+  n_critic = Net.params(shape_c)
+  tr0 = new_trainer(hidden, seed)
+  loop ep(k: 0, rng: seed + 1, tr: tr0) {
+    if k == episodes {
+      tr.actor
+    } else {
+      (obs, acts, rews, len, rng1) = collect_episode(tr.actor, hidden, rng)
+      values = critic_values(tr.critic, shape_c, obs, len)
+      rews_slice = Array.slice(rews, 0, len)
+      dones = Flat.tabulate(len, |t| t == len - 1)
+      adv = gae(rews_slice, values, dones, gamma, lambda)
+      (ga, gc) = loop over(
+        t: 0,
+        gar: Array.repeat(0.0, n_actor),
+        gcr: Array.repeat(0.0, n_critic),
+      ) {
+        if t == len {
+          (gar, gcr)
+        } else {
+          feat = feature_slice(obs, t)
+          a = Flat.at(acts, t)
+          probs = Net.softmax(Net.forward(tr.actor, shape_a, feat))
+          actor_g = Net.gradient(tr.actor, shape_a, feat, logp_dout(probs, a, -Flat.at(adv, t)))
+          gar2 = add_grad(gar, actor_g)
+          target = Flat.at(adv, t) + Flat.at(values, t)
+          v = Flat.at(values, t)
+          critic_g = Net.gradient(tr.critic, shape_c, feat, Array.from_list([v - target]))
+          gcr2 = add_grad(gcr, critic_g)
+          over(t + 1, gar2, gcr2)
+        }
+      }
+      inv = 1.0 / Float.from_int(Int.max(1, len))
+      tr2 = apply_grads(tr, lr, scale_grad(ga, inv), scale_grad(gc, inv))
+      ep(k + 1, rng1, tr2)
+    }
+  }
+}
+
+# ---- PPO ----
+
+fn logp_from_probs(probs: Array[Float], action: Int) -> Float {
+  Math.log(Float.max(Flat.at(probs, action), 1.0e-12))
+}
+
+fn ppo_collect(
+  tr: Trainer,
+  hidden: Int,
+  batch: Int,
+  gamma: Float,
+  lambda: Float,
+  rng: Int,
+) -> (Array[Float], Array[Int], Array[Float], Array[Float], Array[Float], Int, Int) {
+  shape_a = Net.shape(CART_DIM, hidden, hidden, 2)
+  shape_c = Net.shape(CART_DIM, hidden, hidden, 1)
+  obs0 = Array.repeat(0.0, 0)
+  acts0 = Array.repeat(0, 0)
+  oldp0 = Array.repeat(0.0, 0)
+  adv0 = Array.repeat(0.0, 0)
+  ret0 = Array.repeat(0.0, 0)
+  (obs_f, acts_f, oldp_f, adv_f, ret_f, n_f, rng_f) = loop ep(
+    k: 0,
+    r: rng,
+    obs: obs0,
+    acts: acts0,
+    oldp: oldp0,
+    adv: adv0,
+    ret: ret0,
+  ) {
+    if k == batch {
+      (obs, acts, oldp, adv, ret, Array.size(acts), r)
+    } else {
+      (eo, ea, er, len, r1) = collect_episode(tr.actor, hidden, r)
+      values = critic_values(tr.critic, shape_c, eo, len)
+      rews_slice = Array.slice(er, 0, len)
+      dones = Flat.tabulate(len, |t| t == len - 1)
+      ep_adv = gae(rews_slice, values, dones, gamma, lambda)
+      (ep_oldp, ep_ret) = loop over(t: 0, op: Array.repeat(0.0, len), rt: Array.repeat(0.0, len)) {
+        if t == len {
+          (op, rt)
+        } else {
+          feat = feature_slice(eo, t)
+          probs = Net.softmax(Net.forward(tr.actor, shape_a, feat))
+          oldp_t = logp_from_probs(probs, Flat.at(ea, t))
+          over(
+            t + 1,
+            Array.set(op, t, oldp_t),
+            Array.set(rt, t, Flat.at(ep_adv, t) + Flat.at(values, t)),
+          )
+        }
+      }
+      ep(
+        k + 1,
+        r1,
+        Array.append(obs, Array.slice(eo, 0, len * CART_DIM)),
+        Array.append(acts, Array.slice(ea, 0, len)),
+        Array.append(oldp, ep_oldp),
+        Array.append(adv, ep_adv),
+        Array.append(ret, ep_ret),
+      )
+    }
+  }
+  (obs_f, acts_f, oldp_f, adv_f, ret_f, n_f, rng_f)
+}
+
+fn shuffle(n: Int, rng: Int) -> (Array[Int], Int) {
+  init = Flat.tabulate(n, |i| i)
+  loop go(i: n - 1, r: rng, arr: init) {
+    if i <= 0 {
+      (arr, r)
+    } else {
+      r1 = Rng.step(r)
+      j = Rng.below(r1, i + 1)
+      go(i - 1, r1, Flat.swap(arr, i, j))
+    }
+  }
+}
+
+fn ppo_epoch(
+  tr: Trainer,
+  hidden: Int,
+  obs: Array[Float],
+  acts: Array[Int],
+  oldp: Array[Float],
+  adv: Array[Float],
+  ret: Array[Float],
+  order: Array[Int],
+  lr: Float,
+  clip: Float,
+  minibatch: Int,
+) -> Trainer {
+  n = Array.size(acts)
+  shape_a = Net.shape(CART_DIM, hidden, hidden, 2)
+  shape_c = Net.shape(CART_DIM, hidden, hidden, 1)
+  mba = Net.params(shape_a)
+  mbc = Net.params(shape_c)
+  loop mb(k: 0, cur: tr) {
+    if k >= n {
+      cur
+    } else {
+      count = Float.from_int(Int.min(minibatch, n - k))
+      (ga, gc) = loop over(j: 0, gar: Array.repeat(0.0, mba), gcr: Array.repeat(0.0, mbc)) {
+        if j == minibatch || k + j >= n {
+          (gar, gcr)
+        } else {
+          idx = Flat.at(order, k + j)
+          feat = feature_slice(obs, idx)
+          a = Flat.at(acts, idx)
+          probs = Net.softmax(Net.forward(cur.actor, shape_a, feat))
+          logp = logp_from_probs(probs, a)
+          ratio = Math.exp(logp - Flat.at(oldp, idx))
+          advantage = Flat.at(adv, idx)
+          unclipped = ratio * advantage
+          clipped_ratio = Float.max(1.0 - clip, Float.min(1.0 + clip, ratio))
+          clipped = clipped_ratio * advantage
+          weight = if unclipped <= clipped { -advantage * ratio } else { 0.0 }
+          actor_g = Net.gradient(cur.actor, shape_a, feat, logp_dout(probs, a, weight))
+          gar2 = add_grad(gar, actor_g)
+          v = Flat.at(Net.forward(cur.critic, shape_c, feat), 0)
+          critic_g = Net.gradient(
+            cur.critic,
+            shape_c,
+            feat,
+            Array.from_list([v - Flat.at(ret, idx)]),
+          )
+          gcr2 = add_grad(gcr, critic_g)
+          over(j + 1, gar2, gcr2)
+        }
+      }
+      inv = 1.0 / count
+      mb(k + 1, apply_grads(cur, lr, scale_grad(ga, inv), scale_grad(gc, inv)))
+    }
+  }
+}
+
+## Proximal policy optimization with clipping, several epochs and mini-batches, on cart-pole.
+pub fn ppo(episodes: Int, hidden: Int, lr: Float, clip: Float, seed: Int) -> Array[Float] {
+  batch_episodes = 2
+  epochs = 3
+  minibatch = 16
+  gamma = 0.99
+  lambda = 0.95
+  tr0 = new_trainer(hidden, seed)
+  loop outer(remaining: episodes, rng: seed + 1, tr: tr0) {
+    if remaining <= 0 {
+      tr.actor
+    } else {
+      take = Int.min(batch_episodes, remaining)
+      (obs, acts, oldp, adv, ret, n, rng1) = ppo_collect(tr, hidden, take, gamma, lambda, rng)
+      mean_a = loop ma(i: 0, acc: 0.0) {
+        if i == n { acc / Float.from_int(Int.max(1, n)) } else { ma(i + 1, acc + Flat.at(adv, i)) }
+      }
+      var_a = loop va(i: 0, acc: 0.0) {
+        if i == n {
+          acc / Float.from_int(Int.max(1, n))
+        } else {
+          d = Flat.at(adv, i) - mean_a
+          va(i + 1, acc + d * d)
+        }
+      }
+      std = Math.sqrt(var_a + 1.0e-8)
+      adv_n = Flat.tabulate(n, |i| (Flat.at(adv, i) - mean_a) / std)
+      (tr2, rng2) = loop ep_pass(e: 0, r: rng1, cur: tr) {
+        if e == epochs {
+          (cur, r)
+        } else {
+          (order, r_next) = shuffle(n, r)
+          tr_next = ppo_epoch(cur, hidden, obs, acts, oldp, adv_n, ret, order, lr, clip, minibatch)
+          ep_pass(e + 1, r_next, tr_next)
+        }
+      }
+      outer(remaining - take, rng2, tr2)
+    }
+  }
+}

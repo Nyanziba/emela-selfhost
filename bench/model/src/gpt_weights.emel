@@ -1,0 +1,329 @@
+# The weights of a layer for inference, as numbers or in blocks of small integers, and their product
+# with a few rows of input.
+#
+# The blocks are those of ggml: 32 weights share one scale. `Q8_0` has them from -127 to 127, and
+# `Q4_0` from -8 to 7, where -8 stands for the one that is the farthest from 0. As in ggml, the
+# input is brought to 8 bits as well, and a block of the product is a sum of whole numbers. Here the
+# scales are `Float`, and 4 or 8 weights lie in one `Int`. A row is filled up with zeros to a whole
+# number of blocks.
+
+import Common.Flat
+import Common.Rng
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tape.{Tensor}
+
+## Every row has the weights of one output, and every column those of one input.
+pub enum Weights {
+  Full(rows: Int, cols: Int, numbers: Array[Float])
+  Int8(rows: Int, cols: Int, scales: Array[Float], words: Array[Int])
+  Int4(rows: Int, cols: Int, scales: Array[Float], words: Array[Int])
+}
+
+const BLOCK: Int = 32
+
+fn blocks_of(cols: Int) -> Int {
+  (cols + BLOCK - 1) / BLOCK
+}
+
+## The tensor `w` of the tape, which has the inputs in its rows.
+pub fn of_inputs(v: Array[Float], w: Tensor) -> Weights {
+  Full(
+    rows: w.cols,
+    cols: w.rows,
+    numbers: Flat.tabulate(w.rows * w.cols, |e| {
+      Flat.at(v, w.at + e % w.rows * w.cols + e / w.rows)
+    }),
+  )
+}
+
+## The tensor `w` of the tape, which has the outputs in its rows.
+pub fn of_outputs(v: Array[Float], w: Tensor) -> Weights {
+  Full(rows: w.rows, cols: w.cols, numbers: Array.slice(v, w.at, w.at + w.rows * w.cols))
+}
+
+pub fn rows(w: Weights) -> Int {
+  w match {
+    Full(rows:, ..) -> rows
+    Int8(rows:, ..) -> rows
+    Int4(rows:, ..) -> rows
+  }
+}
+
+## The bytes of the weights, with 32 bits for each full number and each scale.
+pub fn bytes(w: Weights) -> Int {
+  w match {
+    Full(rows:, cols:, ..)    -> 4 * rows * cols
+    Int8(scales:, words:, ..) -> 4 * (Array.size(scales) + Array.size(words))
+    Int4(scales:, words:, ..) -> 4 * (Array.size(scales) + Array.size(words))
+  }
+}
+
+## The number of `xs` in row `i` at column `j`, or 0 after the last column.
+fn padded(xs: Array[Float], i: Int, cols: Int, j: Int) -> Float {
+  if j < cols { Flat.at(xs, i * cols + j) } else { 0.0 }
+}
+
+## The number of the block that is the farthest from 0, the first of equal ones.
+fn farthest(xs: Array[Float], i: Int, cols: Int, block: Int) -> Float {
+  loop go(j: 0, best: 0.0) {
+    if j == BLOCK {
+      best
+    } else {
+      x = padded(xs, i, cols, block * BLOCK + j)
+      go(j + 1, if Float.abs(x) > Float.abs(best) { x } else { best })
+    }
+  }
+}
+
+## `xs` divided by a scale and rounded, from -127 to 127. A block of zeros has the scale 0.
+fn in_8_bits(x: Float, scale: Float) -> Int {
+  if scale == 0.0 { 0 } else { Float.round(x / scale) }
+}
+
+pub fn to_int8(w: Weights) -> Weights {
+  w match {
+    Full(rows:, cols:, numbers:) -> {
+      n = blocks_of(cols)
+      scales = Flat.tabulate(rows * n, |b| {
+        Float.abs(farthest(numbers, b / n, cols, b % n)) / 127.0
+      })
+      words = Flat.tabulate(rows * n * 8, |e| {
+        (b, first) = (e / 8, e / 8 % n * BLOCK + e % 8 * 4)
+        List.range(0, 4).fold(0, |word, j| {
+          q = in_8_bits(padded(numbers, b / n, cols, first + j), Flat.at(scales, b))
+          Int.bit_or(word, Int.shift_left(Int.bit_and(q, 255), 8 * j))
+        })
+      })
+      Int8(rows:, cols:, scales:, words:)
+    }
+    _ -> panic("only full weights can be brought to 8 bits")
+  }
+}
+
+pub fn to_int4(w: Weights) -> Weights {
+  w match {
+    Full(rows:, cols:, numbers:) -> {
+      n = blocks_of(cols)
+      scales = Flat.tabulate(rows * n, |b| farthest(numbers, b / n, cols, b % n) / -8.0)
+      words = Flat.tabulate(rows * n * 4, |e| {
+        (b, first) = (e / 4, e / 4 % n * BLOCK + e % 4 * 8)
+        scale = Flat.at(scales, b)
+        List.range(0, 8).fold(0, |word, j| {
+          x = padded(numbers, b / n, cols, first + j)
+          q = if scale == 0.0 { 8 } else { Int.min(15, Float.truncate(x / scale + 8.5)) }
+          Int.bit_or(word, Int.shift_left(q, 4 * j))
+        })
+      })
+      Int4(rows:, cols:, scales:, words:)
+    }
+    _ -> panic("only full weights can be brought to 4 bits")
+  }
+}
+
+## The byte `j` of a word, from -128 to 127.
+fn byte(word: Int, j: Int) -> Int {
+  Int.shift_right(Int.shift_left(word, 24 - 8 * j), 24)
+}
+
+## The four bits `j` of a word, from -8 to 7.
+fn nibble(word: Int, j: Int) -> Int {
+  Int.bit_and(Int.shift_right_unsigned(word, 4 * j), 15) - 8
+}
+
+## The weight in row `i` and column `j` as a number.
+pub fn at(w: Weights, i: Int, j: Int) -> Float {
+  w match {
+    Full(cols:, numbers:, ..) -> Flat.at(numbers, i * cols + j)
+    Int8(cols:, scales:, words:, ..) -> {
+      b = i * blocks_of(cols) + j / BLOCK
+      word = Flat.at(words, b * 8 + j % BLOCK / 4)
+      Flat.at(scales, b) * Float.from_int(byte(word, j % 4))
+    }
+    Int4(cols:, scales:, words:, ..) -> {
+      b = i * blocks_of(cols) + j / BLOCK
+      word = Flat.at(words, b * 4 + j % BLOCK / 8)
+      Flat.at(scales, b) * Float.from_int(nibble(word, j % 8))
+    }
+  }
+}
+
+## The outputs for `n` rows of inputs.
+pub fn times(w: Weights, x: Array[Float], n: Int) -> Array[Float] {
+  w match {
+    Full(rows:, cols:, numbers:) -> times_full(rows, cols, numbers, x, n)
+    Int8(rows:, cols:, scales:, words:) -> {
+      (small, parts) = input_in_8_bits(x, n, cols)
+      times_blocks(rows, blocks_of(cols), n, scales, parts, |at, from| dot8(words, small, at, from))
+    }
+    Int4(rows:, cols:, scales:, words:) -> {
+      (small, parts) = input_in_8_bits(x, n, cols)
+      times_blocks(rows, blocks_of(cols), n, scales, parts, |at, from| dot4(words, small, at, from))
+    }
+  }
+}
+
+fn times_full(rows: Int, cols: Int, w: Array[Float], x: Array[Float], n: Int) -> Array[Float] {
+  loop go(i: 0, j: 0, out: Array.repeat(0.0, n * rows)) {
+    if i == n {
+      out
+    } else if j == rows {
+      go(i + 1, 0, out)
+    } else if j + 4 <= rows {
+      (a, b, c, d) = loop dot(k: 0, q: j * cols, a: 0.0, b: 0.0, c: 0.0, d: 0.0) {
+        if k == cols {
+          (a, b, c, d)
+        } else {
+          s = Flat.at(x, i * cols + k)
+          a = a + s * Flat.at(w, q)
+          b = b + s * Flat.at(w, q + cols)
+          c = c + s * Flat.at(w, q + 2 * cols)
+          dot(k + 1, q + 1, a, b, c, d + s * Flat.at(w, q + 3 * cols))
+        }
+      }
+      out = Array.set(out, i * rows + j, a)
+      out = Array.set(out, i * rows + j + 1, b)
+      out = Array.set(out, i * rows + j + 2, c)
+      go(i, j + 4, Array.set(out, i * rows + j + 3, d))
+    } else {
+      sum = loop dot(k: 0, sum: 0.0) {
+        if k == cols {
+          sum
+        } else {
+          dot(k + 1, sum + Flat.at(x, i * cols + k) * Flat.at(w, j * cols + k))
+        }
+      }
+      go(i, j + 1, Array.set(out, i * rows + j, sum))
+    }
+  }
+}
+
+## The inputs in 8 bits, one `Int` for each, and the scale of every block.
+fn input_in_8_bits(x: Array[Float], n: Int, cols: Int) -> (Array[Int], Array[Float]) {
+  size = blocks_of(cols)
+  empty = (Array.repeat(0, n * size * BLOCK), Array.repeat(0.0, n * size))
+  (small, scales) = empty
+  loop go(b: 0, small: small, scales: scales) {
+    if b == n * size {
+      (small, scales)
+    } else {
+      scale = Float.abs(farthest(x, b / size, cols, b % size)) / 127.0
+      small = loop put(j: 0, small: small) {
+        if j == BLOCK {
+          small
+        } else {
+          q = in_8_bits(padded(x, b / size, cols, b % size * BLOCK + j), scale)
+          put(j + 1, Array.set(small, b * BLOCK + j, q))
+        }
+      }
+      go(b + 1, small, Array.set(scales, b, scale))
+    }
+  }
+}
+
+## `dot(b, c)` is the product of block `b` of the weights and block `c` of the inputs in whole
+## numbers.
+fn times_blocks(
+  rows: Int,
+  size: Int,
+  n: Int,
+  scales: Array[Float],
+  parts: Array[Float],
+  dot: fn(Int, Int) -> Int fails {} uses {},
+) -> Array[Float] {
+  loop go(i: 0, j: 0, out: Array.repeat(0.0, n * rows)) {
+    if i == n {
+      out
+    } else if j == rows {
+      go(i + 1, 0, out)
+    } else {
+      sum = loop each(b: 0, sum: 0.0) {
+        if b == size {
+          sum
+        } else {
+          (p, q) = (j * size + b, i * size + b)
+          each(b + 1, sum + Flat.at(scales, p) * Flat.at(parts, q) * Float.from_int(dot(p, q)))
+        }
+      }
+      go(i, j + 1, Array.set(out, i * rows + j, sum))
+    }
+  }
+}
+
+fn dot8(words: Array[Int], x: Array[Int], block: Int, from: Int) -> Int {
+  loop go(k: 0, p: from * BLOCK, sum: 0) {
+    if k == 8 {
+      sum
+    } else {
+      w = Flat.at(words, block * 8 + k)
+      sum = sum + byte(w, 0) * Flat.at(x, p) + byte(w, 1) * Flat.at(x, p + 1)
+      sum = sum + byte(w, 2) * Flat.at(x, p + 2) + byte(w, 3) * Flat.at(x, p + 3)
+      go(k + 1, p + 4, sum)
+    }
+  }
+}
+
+fn dot4(words: Array[Int], x: Array[Int], block: Int, from: Int) -> Int {
+  loop go(k: 0, p: from * BLOCK, sum: 0) {
+    if k == 4 {
+      sum
+    } else {
+      w = Flat.at(words, block * 4 + k)
+      sum = sum + nibble(w, 0) * Flat.at(x, p) + nibble(w, 1) * Flat.at(x, p + 1)
+      sum = sum + nibble(w, 2) * Flat.at(x, p + 2) + nibble(w, 3) * Flat.at(x, p + 3)
+      sum = sum + nibble(w, 4) * Flat.at(x, p + 4) + nibble(w, 5) * Flat.at(x, p + 5)
+      sum = sum + nibble(w, 6) * Flat.at(x, p + 6) + nibble(w, 7) * Flat.at(x, p + 7)
+      go(k + 1, p + 8, sum)
+    }
+  }
+}
+
+fn normal_numbers(n: Int, seed: Int) -> Array[Float] {
+  loop go(i: 0, s: Rng.seed(seed), xs: Array.repeat(0.0, n)) {
+    if i == n {
+      xs
+    } else {
+      s = Rng.step(s)
+      go(i + 1, Rng.step(s), Array.set(xs, i, Rng.normal(s)))
+    }
+  }
+}
+
+fn length(xs: Array[Float]) -> Float {
+  Math.sqrt(Array.fold(xs, from: 0.0, f: |sum, x| sum + x * x))
+}
+
+## The size of the difference of `a` and `b` relative to `b`.
+pub fn distance(a: Array[Float], b: Array[Float]) -> Float {
+  length(Flat.tabulate(Array.size(a), |i| Flat.at(a, i) - Flat.at(b, i))) / length(b)
+}
+
+## Multiplies a square matrix of normal numbers by 32 rows, `n` numbers in each, and states the
+## error of the weights and of the product.
+fn bench(n: Int, smaller: fn(Weights) -> Weights, limit: Float) -> List[String] {
+  w = Full(rows: n, cols: n, numbers: normal_numbers(n * n, 1))
+  small = smaller(w)
+  count = if n < 64 { 2 } else { 32 }
+  x = normal_numbers(count * n, 2)
+  y = loop again(i: 1, y: times(small, x, count)) {
+    if i >= n / 16 { y } else { again(i + 1, times(small, x, count)) }
+  }
+  back = Flat.tabulate(n * n, |e| at(small, e / n, e % n))
+  numbers = Flat.tabulate(n * n, |e| at(w, e / n, e % n))
+  (of_weights, of_product) = (distance(back, numbers), distance(y, times(w, x, count)))
+  [
+    "right: #{of_weights < limit && of_product < 1.5 * limit}",
+    "error of the weights: #{of_weights}",
+    "error of the product: #{of_product}",
+    "bytes: #{bytes(small)} for #{bytes(w)}",
+  ]
+}
+
+pub fn bench_int8(n: Int) -> List[String] {
+  bench(n, to_int8, 0.01)
+}
+
+pub fn bench_int4(n: Int) -> List[String] {
+  bench(n, to_int4, 0.12)
+}

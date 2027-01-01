@@ -1,0 +1,223 @@
+# Bundle adjustment over the last few poses of a stereo camera that moves. What leaves the window
+# stays as a prior on the poses that are left, by the Schur complement (Sibley 2010; the choice of
+# the points is that of OKVIS, Leutenegger 2015):
+#
+# - A point that the newest pose does not see any more goes together with the oldest pose, with all
+#   that was seen of it.
+# - A point that is still seen stays, and only what the oldest pose saw of it is lost. This keeps the
+#   prior from tying points to poses.
+#
+# The prior is linear around the poses at the time it was made, and the observations are linear around
+# the present ones. This gives the filter a little information that is not there, as no first
+# estimates are kept (Huang 2009).
+
+import Bundle
+import Bundle.{Prior, Problem, Tracks}
+import Common.Flat
+import Lie.Se3
+import Lie.Se3.{Se3}
+import Linalg.Vec3.{Vec3}
+import Loss.{Squares}
+import Mat
+import Std.Array
+import Std.Array.{Array}
+
+## `poses` has all poses so far, and `points` a place for every point. Of the point `i`, only what
+## was seen from the pose `from[i]` on still counts. It is -1 if the point was never seen.
+type State(poses: Array[Se3[Float]], points: Array[Float], from: Array[Int], prior: Option[Prior])
+
+## The poses from which the stereo camera of `whole` saw the points of its tracks, one after the
+## other, each with a window of `size` poses. Only the first pose of `whole` is used. With `keep`
+## False, there is no prior, and the oldest pose of the window stays as it is.
+pub fn follow(whole: Problem, size: Int, keep: Bool) -> Array[Se3[Float]] {
+  count = Array.size(whole.poses)
+  points = Array.size(whole.points) / 3
+  first = Flat.at(whole.poses, 0)
+  sure = Prior(at: Array.from_list([first]), h: Mat.diagonal(6, 1.0e10), g: Array.repeat(0.0, 6))
+  start = State(
+    poses: Array.repeat(first, count),
+    points: Array.repeat(0.0, 3 * points),
+    from: Array.repeat(-1, points),
+    prior: if keep { Some(sure) } else { None },
+  )
+  end = loop go(now: 0, state: start) {
+    if now == count {
+      state
+    } else {
+      state = with_pose(whole, state, now)
+      oldest = Int.max(0, now - size + 1)
+      state = adjusted(whole, state, oldest, now)
+      go(now + 1, if now - oldest + 1 < size { state } else { without(whole, state, oldest, now) })
+    }
+  }
+  end.poses
+}
+
+## Guesses the new pose from the last step, and the place of the points that it sees for the first
+## time from the two cameras.
+fn with_pose(whole: Problem, state: State, now: Int) -> State {
+  pose = if now == 0 {
+    Flat.at(state.poses, 0)
+  } else if now == 1 {
+    # Nothing is known of the motion yet, so the points of the first pose have to tell it.
+    Flat.at(state.poses, 0)
+  } else {
+    (a, b) = (Flat.at(state.poses, now - 2), Flat.at(state.poses, now - 1))
+    b.compose(a.between(b))
+  }
+  tracks = whole.tracks
+  (points, from) = loop go(i: 0, points: state.points, from: state.from) {
+    if i == Array.size(from) {
+      (points, from)
+    } else {
+      o = observation(tracks, i, now)
+      if o < 0 || (Flat.at(from, i) >= 0 && Flat.at(from, i) < now) {
+        go(i + 1, points, from)
+      } else {
+        seen = Mat.vec3(tracks.seen, 3 * o)
+        depth = whole.baseline / Float.max(seen.x - seen.z, 1.0e-4)
+        p = pose.act(Vec3(x: seen.x * depth, y: seen.y * depth, z: depth))
+        go(i + 1, Mat.set_vec3(points, 3 * i, p), Array.set(from, i, now))
+      }
+    }
+  }
+  State(poses: Array.set(state.poses, now, pose), points:, from:, ..state)
+}
+
+## Where the pose `pose` saw the point `i` among all observations, or -1.
+fn observation(tracks: Tracks, i: Int, pose: Int) -> Int {
+  last = Flat.at(tracks.starts, i + 1)
+  loop go(o: Flat.at(tracks.starts, i)) {
+    if o == last || Flat.at(tracks.cameras, o) > pose {
+      -1
+    } else if Flat.at(tracks.cameras, o) == pose {
+      o
+    } else {
+      go(o + 1)
+    }
+  }
+}
+
+## The problem of the poses from `oldest` to `now` and the points where `test` is True, as far as
+## these were seen at least twice, and the numbers of these points.
+fn part(
+  whole: Problem,
+  state: State,
+  oldest: Int,
+  now: Int,
+  test: fn(Int) -> Bool fails {} uses {},
+) -> (Problem, Array[Int]) {
+  tracks = whole.tracks
+  chosen = List.range(0, Array.size(state.from)).filter_map(|i| {
+    from = Int.max(oldest, Flat.at(state.from, i))
+    if Flat.at(state.from, i) < 0 || !test(i) {
+      None
+    } else {
+      seen = List.range(Flat.at(tracks.starts, i), Flat.at(tracks.starts, i + 1)).filter(|o| {
+        Flat.at(tracks.cameras, o) >= from && Flat.at(tracks.cameras, o) <= now
+      })
+      if seen.length() < 2 { None } else { Some((i, seen)) }
+    }
+  })
+  points = Array.from_list(chosen.map(|(i, _)| i))
+  all = Array.from_list(chosen.flat_map(|(_, seen)| seen))
+  starts = chosen.fold([0], |sums, (_, seen)| [sums.head().or(0) + seen.length(), ..sums])
+  problem = Problem(
+    poses: Array.slice(state.poses, oldest, now + 1),
+    points: Flat.tabulate(3 * Array.size(points), |k| {
+      Flat.at(state.points, 3 * Flat.at(points, k / 3) + k % 3)
+    }),
+    tracks: Tracks(
+      starts: Array.from_list(starts.reverse()),
+      cameras: Array.map(all, |o| Flat.at(tracks.cameras, o) - oldest),
+      seen: Flat.tabulate(
+        3 * Array.size(all),
+        |k| Flat.at(tracks.seen, 3 * Flat.at(all, k / 3) + k % 3),
+      ),
+    ),
+    fixed: if state.prior.is_some() { 0 } else { 1 },
+    prior: state.prior,
+    ..whole,
+  )
+  (problem, points)
+}
+
+fn adjusted(whole: Problem, state: State, oldest: Int, now: Int) -> State {
+  if now == 0 {
+    state
+  } else {
+    (problem, points) = part(whole, state, oldest, now, |_| True)
+    found = Bundle.optimize(
+      problem,
+      Squares,
+      if now < 3 { 20 } else { 6 },
+      Bundle.schur_step,
+    ).problem
+    poses = loop go(k: 0, poses: state.poses) {
+      if k > now - oldest {
+        poses
+      } else {
+        go(k + 1, Array.set(poses, oldest + k, Flat.at(found.poses, k)))
+      }
+    }
+    places = loop go(k: 0, all: state.points) {
+      if k == Array.size(points) {
+        all
+      } else {
+        go(k + 1, Mat.set_vec3(all, 3 * Flat.at(points, k), Mat.vec3(found.points, 3 * k)))
+      }
+    }
+    State(poses:, points: places, ..state)
+  }
+}
+
+## The state without the oldest pose of the window.
+fn without(whole: Problem, state: State, oldest: Int, now: Int) -> State {
+  leaves = |i: Int| {
+    Flat.at(state.from, i) == oldest && observation(whole.tracks, i, now) < 0
+  }
+  prior = if state.prior.is_none() {
+    None
+  } else {
+    (problem, _) = part(whole, state, oldest, now, leaves)
+    Some(marginal(problem))
+  }
+  from = Flat.tabulate(Array.size(state.from), |i| {
+    if leaves(i) {
+      -1
+    } else {
+      Int.max(Flat.at(state.from, i), if Flat.at(state.from, i) < 0 { -1 } else { oldest + 1 })
+    }
+  })
+  State(from:, prior:, ..state)
+}
+
+## What the problem says of all poses but the first, once the points and the first pose are left
+## out: the best that can be done is the same, to first order.
+pub fn marginal(problem: Problem) -> Prior {
+  n = 6 * Array.size(problem.poses)
+  s = Bundle.reduced(problem, Bundle.linearize(problem, Squares), 0.0)
+  # Only the lower half is there.
+  at = |i: Int, j: Int| if i >= j { Flat.at(s, i * n + j) } else { Flat.at(s, j * n + i) }
+  first = Flat.tabulate(36, |k| at(k / 6, k % 6))
+  rest = n - 6
+  # The solutions for the columns that tie the others to the first pose, and for its right side.
+  factor = Mat.cholesky(first, 6) |> Option.or(Mat.diagonal(6, 1.0))
+  solved = Array.concat(
+    List.range(0, rest).map(|j| {
+      Mat.solve_factored(factor, 6, Flat.tabulate(6, |i| at(6 + j, i)))
+    }),
+  )
+  own = Mat.solve_factored(factor, 6, Flat.tabulate(6, |i| Flat.at(s, n * n + i)))
+  h = Flat.tabulate(rest * rest, |k| {
+    (i, j) = (k / rest, k % rest)
+    at(6 + i, 6 + j) - Mat.dot(solved, 6 * i, Flat.tabulate(6, |c| at(6 + j, c)), 0, 6)
+  })
+  Prior(
+    at: Array.slice(problem.poses, 1, Array.size(problem.poses)),
+    h: Mat.symmetric(h, rest),
+    g: Flat.tabulate(rest, |i| {
+      Flat.at(s, n * n + 6 + i) - Mat.dot(own, 0, Flat.tabulate(6, |c| at(6 + i, c)), 0, 6)
+    }),
+  )
+}

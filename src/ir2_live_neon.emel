@@ -1,0 +1,396 @@
+# A guarded specialization of an ascending distance update in owned Core.
+# Only the successful, bounds-checked iteration goes to the SIMD verifier.
+import ArmPrims
+import Core
+import Core.{Again, Any, Bound, Branch, Case, Compare, Core, CoreFn, FloatVal, Let, Local, Make, Num,
+  Prim, Program, Repeat, Select, Shape, Tagged}
+import Ir2Arena
+import Ir2Effects
+import Ir2Facts
+import Ir2Facts.{BufferRange, Need, Request}
+import Ir2Flatten
+import Ir2Flatten.{BindId, BlockId, Edge, Graph, Keys, LoweredOpId, RegionId, Version}
+import Ir2Layout
+import Ir2Machine
+import Ir2Materialize
+import Ir2RcFrame
+import Ir2Simd
+import Ir2Types
+import OptPolicy.{Policy}
+import Scope.{INT, tuple_shape}
+import Table.{Table}
+import Target.{MacOsArm64, LinuxArm64, Target}
+
+error Mismatch
+
+const OP = "$ir.neon_dist2_min_argmax"
+
+type Scan(label: Int, j: Int, dist: Int, best: Int, best2: Int, n: Core, start: Int,
+  seed: Core, initial: Core, done: Core, step: Core)
+type Read(id: Int, array: Int, query: Option[Core], rest: Core)
+type Point(xyz: Int, x: Core, y: Core, z: Core)
+type Kernel(scan: Scan, point: Point, old: Int, d2: Int, now: Int, update: Int, store: Core, next: Core)
+
+fn integer(e: Core) -> Bool {
+  e match {
+    Local(_) -> True
+    Num(_) -> True
+    _ -> False
+  }
+}
+
+fn real(e: Core) -> Bool {
+  e match {
+    Local(_) -> True
+    FloatVal(..) -> True
+    _ -> False
+  }
+}
+
+fn scan(e: Core) -> Scan fails Mismatch {
+  e match {
+    Repeat(k, [(j, Num(0)), (d, Local(start)), (b, seed), (v, initial)],
+        Branch(Compare(op, ty, Local(i), n), yes, no)) -> {
+      if i != j || ty != INT || (op != ">=" && op != "<") { fail Mismatch }
+      if !integer(n) || !integer(seed) || !real(initial) { fail Mismatch }
+      (done, step) = if op == ">=" { (yes, no) } else { (no, yes) }
+      if Core.mentions(done, j) || Core.contains_again(k, done) { fail Mismatch }
+      Scan(k, j, d, b, v, n, start, seed, initial, done, step)
+    }
+    _ -> fail Mismatch
+  }
+}
+
+fn binding(e: Core) -> (Int, Core, Core) fails Mismatch {
+  e match {
+    Let(id, value, rest) -> (id, value, rest)
+    _ -> fail Mismatch
+  }
+}
+
+fn index_at(e: Core, index: Core) -> (Core, Core) {
+  e match {
+    Let(id, value, rest) where value == index -> (Local(id), rest)
+    _ -> (index, e)
+  }
+}
+
+fn size(id: Int) -> Core {
+  Prim("Std.Array.size", [Local(id)])
+}
+
+fn both(a: Core, b: Core) -> Core {
+  Branch(a, b, Num(0))
+}
+
+# The discarded arm is unreachable only for a check of this very access.
+fn read(e: Core, index: Core) -> Read fails Mismatch {
+  (test, body) = e match {
+    Branch(c, yes, _) -> (Some(c), yes)
+    _ -> (None, e)
+  }
+  (id, rhs, rest) = binding(body)
+  (load, query) = rhs match {
+    Prim("Float.-", [item, q]) where real(q) -> (item, Some(q))
+    _ -> (rhs, None)
+  }
+  load match {
+    Prim("Std.Array.item_at", [Local(a), i]) where i == index -> {
+      upper = Compare("<", INT, i, size(a))
+      bounds = both(Compare(">=", INT, i, Num(0)), upper)
+      if test != None && test != Some(bounds) && test != Some(upper) { fail Mismatch }
+      Read(id, a, query, rest)
+    }
+    _ -> fail Mismatch
+  }
+}
+
+fn distance(x: Int, y: Int, z: Int) -> Core {
+  square = |i| Prim("Float.*", [Local(i), Local(i)])
+  Prim("Float.+", [Prim("Float.+", [square(x), square(y)]), square(z)])
+}
+
+fn point(s: Scan) -> (Point, Int, Int, Core) fails Mismatch {
+  old = read(s.step, Local(s.j))
+  if old.array != s.dist || old.query != None { fail Mismatch }
+  (base, rest) = index_at(old.rest, Prim("*", [Local(s.j), Num(3)]))
+  x = read(rest, base)
+  (iy, rest) = index_at(x.rest, Prim("+", [base, Num(1)]))
+  y = read(rest, iy)
+  (iz, rest) = index_at(y.rest, Prim("+", [base, Num(2)]))
+  z = read(rest, iz)
+  if x.array != y.array || y.array != z.array { fail Mismatch }
+  (d2, sum, rest) = binding(z.rest)
+  if sum != distance(x.id, y.id, z.id) { fail Mismatch }
+  (x.query, y.query, z.query) match {
+    (Some(qx), Some(qy), Some(qz)) -> (Point(x.array, qx, qy, qz), old.id, d2, rest)
+    _ -> fail Mismatch
+  }
+}
+
+# Inlined Float.compare orders NaNs last. Match the guard and both results
+# of the nested selects, including the left bias on equal operands.
+fn inlined_min(a: Core, b: Core, nan_a: Int, nan_b: Int) -> Core {
+  yes = Tagged(Shape(1, 0, [(0, 0), (1, 0)]), [])
+  test_b = |t, f| Select(nan_b, [Case(yes, None, t), Case(Any, None, f)])
+  ordered = Branch(Prim("Float.<", [a, b]), a, Branch(Prim("Float.>", [a, b]), b, a))
+  Select(nan_a, [
+    Case(yes, Some(test_b(Num(1), Num(0))), Select(nan_b, [Case(yes, None, a)])),
+    Case(yes, None, b),
+    Case(Any, None, test_b(a, ordered)),
+  ])
+}
+
+fn minimum(e: Core, a: Core, b: Core) -> (Int, Core) fails Mismatch {
+  (i, first, rest) = binding(e)
+  prim = Prim("$ir.float_min", [a, b])
+  if first == prim { (i, rest) } else {
+    (j, second, rest) = binding(rest)
+    (now, rhs, rest) = binding(rest)
+    nan = |x| Prim("Float.!=", [x, x])
+    (na, nb) = if first == nan(b) && second == nan(a) { (j, i) }
+      else if first == nan(a) && second == nan(b) { (i, j) }
+      else { fail Mismatch }
+    if rhs != prim && rhs != inlined_min(a, b, na, nb) { fail Mismatch }
+    (now, rest)
+  }
+}
+
+fn arguments(k: Kernel) -> List[Core] {
+  s = k.scan
+  p = k.point
+  [Local(p.xyz), Local(s.start), s.n, p.x, p.y, p.z, s.seed, s.initial]
+}
+
+fn invariant(k: Kernel) -> Bool {
+  s = k.scan
+  ids = List.filter_map(arguments(k), |e| e match {
+    Local(i) -> Some(i)
+    _ -> None
+  })
+  outside = |id| !List.any(ids, |i| i == id)
+  params = [s.j, s.dist, s.best, s.best2]
+  Ir2RcFrame.distinct(params) && List.all(params, outside)
+    && Core.all_in(s.step, |node| List.all(Core.locals_made(node), outside))
+}
+
+fn recognize(e: Core) -> Kernel fails Mismatch {
+  s = scan(e)
+  (p, old, d2, rest) = point(s)
+  (now, rest) = minimum(rest, Local(old), Local(d2))
+  (update, store, next) = binding(rest)
+  Kernel(s, p, old, d2, now, update, store, next)
+}
+
+fn writes_distance(k: Kernel) -> Bool {
+  a = Local(k.scan.dist)
+  d = Local(k.d2)
+  write = Prim("$ir.array_set", [a, Local(k.scan.j), d])
+  k.store == Branch(Prim("Float.<", [d, Local(k.old)]), write, a)
+}
+
+fn advances(k: Kernel) -> Bool {
+  s = k.scan
+  step = Prim("+", [Local(s.j), Num(1)])
+  again = |i, d| Again(s.label, [step, Local(k.update), Local(i), Local(d)])
+  k.next == Branch(Prim("Float.>", [Local(k.now), Local(s.best2)]),
+    again(s.j, k.now), again(s.best, s.best2))
+}
+
+# The upper bound must dominate the multiplication (Int is signed 32-bit).
+const BLOCK = 4
+const MAX_POINTS = Ir2Arena.LIMIT / 3
+
+fn guard(k: Kernel) -> Core {
+  s = k.scan
+  xyz = Compare("<=", INT, Prim("*", [Num(3), s.n]), size(k.point.xyz))
+  dist = Compare("<=", INT, s.n, size(s.start))
+  both(Compare(">=", INT, s.n, Num(BLOCK)),
+    both(Compare("<=", INT, s.n, Num(MAX_POINTS)), both(xyz, dist)))
+}
+
+# Recover which length checks actually dominate the emitted call. In particular,
+# a test of 3*n before the upper bound on n cannot establish either range.
+fn length_checks(test: Core, count: Core) -> (Core, Core) fails Mismatch {
+  test match {
+    Branch(Compare(">=", t, n, Num(lo)),
+        Branch(Compare("<=", u, m, Num(hi)), Branch(xyz, dist, Num(0)), Num(0)), Num(0)) -> {
+      if t != INT || u != INT || n != count || m != count { fail Mismatch }
+      if lo < BLOCK || hi < lo || hi > MAX_POINTS { fail Mismatch }
+      (xyz, dist)
+    }
+    _ -> fail Mismatch
+  }
+}
+
+# The dynamic guard covers each full block and its final prefix. Materialize
+# one block at the payload offset, so no byte-size arithmetic depends on n.
+fn buffer(k: Kernel, src: Bool, checked: Core) -> BufferRange fails Mismatch {
+  s = k.scan
+  array = if src { k.point.xyz } else { s.start }
+  span = if src { Prim("*", [Num(3), s.n]) } else { s.n }
+  established = checked == Compare("<=", INT, span, size(array))
+  owner = if src { k.point.xyz + 1 } else { s.dist + 1 }
+  count = if src { BLOCK * 3 } else { BLOCK }
+  mode = if src { Ir2Facts.Read } else { Ir2Facts.ReadWrite }
+  slot = Ir2Layout.scalar("Float", Ir2Arena.FloatSlot)
+  layout = Ir2Facts.Layout(owner, owner, (1 + count) * slot.size, slot.size, slot.align,
+    Ir2Layout.repr_code(slot.repr_id), mode)
+  at = Ir2Effects.Site(5, [1, 2, 3, 4], s.label + 1, Some(0))
+  id = if src { 3 } else { 4 }
+  token = Ir2Effects.issue(Ir2Effects.GuardNormal, established, id, owner, Ir2Effects.InBounds(1), at)
+  pending = Ir2Facts.PendingBufferRange(owner, count, 1, id)
+  storage = Ir2Materialize.Storage(slot, pending, layout, token, at)
+  Ir2Facts.materialize(pending, layout, token, at) match {
+    Some(range) where Ir2Materialize.ready(storage, range) -> range
+    _ -> fail Mismatch
+  }
+}
+
+# The structural match accounts for every evaluated node up to the store.
+# `DisjointBuffers` below tracks the distinct static local owners; actual
+# runtime non-aliasing and copy-on-write safety are enforced by the prologue
+# in `src/runtime.emel:neon_owned` (copies marked `dist2` and routes `xyz == dist2`
+# to the scalar loop).
+fn request(k: Kernel, checked: Core) -> Request fails Mismatch {
+  (xyz, dist) = length_checks(checked, k.scan.n)
+  a = buffer(k, True, xyz)
+  b = buffer(k, False, dist)
+  body = if writes_distance(k) && advances(k) {
+    Ir2Effects.EffectSummary(reads: [a.alloc, b.alloc], writes: [b.alloc], ..Ir2Effects.quiet())
+  } else {
+    Ir2Effects.external_default()
+  }
+  inputs = Ir2Facts.Inputs(body, 8, 0, 0, True, False, [], False, Ir2Effects.Unknown, a, b)
+  Request(Ir2Facts.DenseLoopKernel(Ir2Facts.Dist2MinArgmax), Ir2Facts.DirectAsm,
+    Ir2Facts.FlatArray, Ir2Facts.Existing, True, Ir2Facts.CustomOrdered, inputs)
+}
+
+fn proved(k: Kernel, q: Request, need: Need) -> Bool {
+  i = q.inputs
+  need.kind match {
+    Ir2Facts.KernelOrigin -> k.scan.label >= 0 && invariant(k)
+    Ir2Facts.PureNoInterruptRegion -> Ir2Effects.pure_no_interrupt(i.body)
+    Ir2Facts.AffineTripCount -> advances(k) && integer(k.scan.n)
+    Ir2Facts.InBoundsAccess -> i.src.count == 3 * BLOCK && i.dst.count == BLOCK
+    Ir2Facts.CheckedBufferRange -> Ir2Facts.range_ok(if need.role == 0 { i.src } else { i.dst })
+    Ir2Facts.DisjointBuffers -> Ir2RcFrame.distinct(i.body.reads) && i.src.alloc != i.dst.alloc
+    Ir2Facts.UniqueInPlaceOutput -> i.body.writes == [i.dst.alloc] && i.dst.mode == Ir2Facts.ReadWrite
+    Ir2Facts.NoLoopCarriedMemoryDep -> writes_distance(k) && advances(k) && i.body.reads == [i.src.alloc, i.dst.alloc]
+    Ir2Facts.ReductionShape(Ir2Facts.CustomOrdered) -> advances(k) && i.exact
+    _ -> False
+  }
+}
+
+fn keys(owner: Int, region: Int) -> Keys {
+  Keys(BindId(owner), RegionId(region), BlockId(owner), LoweredOpId(owner))
+}
+
+# The read and the unique update have separate lifetimes in one normal region.
+fn graph(src: Keys, dst: Keys, ps: List[Ir2Simd.Replay]) -> Graph {
+  edge = |k: Keys, entry, pad| {
+    Edge(k.op.n, k, entry, Ir2RcFrame.Normal, pad, [], k.op.n, "", 1, k.bind.n, !entry)
+  }
+  edges = [edge(src, True, dst.block), edge(dst, False, BlockId(Int.max(src.block.n, dst.block.n) + 1))]
+  versions = [Version(src, 0), Version(dst, 0)]
+  fs = List.map(List.enumerate(ps), |(i, p)| Ir2Flatten.Fact(i + 1, dst, versions, [], p.result == Ir2Effects.Proved))
+  table = Ir2Flatten.indexed(edges, fs, [], versions)
+  Graph(None, 0, edges, table, Some(Ir2Flatten.rebuild(0, Ir2Flatten.cfg(edges, None))))
+}
+
+fn machine(g: Graph, code: Ir2Simd.CoreSimd, spec: Ir2Simd.TargetSpec, args: List[Core]) -> Bool {
+  accesses = List.map(g.table.dep_ver, |v| {
+    mode = if v.dep == code.site.at { Ir2Flatten.Unique } else { Ir2Flatten.Borrow }
+    Ir2Machine.Access(v, Ir2Flatten.Lifetime(v.dep.bind.n, mode, 0, BLOCK, True), 0)
+  })
+  maps = List.map(g.edges, |e| Ir2Flatten.Mapping(e.ids, e.ids, False))
+  word = Ir2Arena.TypeId(ArmPrims.WORD)
+  sig = Ir2Types.Signature(List.map(args, |_| word), [word])
+  op = ArmPrims.find(OP)
+  abi = Ir2Types.Signature(List.map(op.takes, Ir2Arena.TypeId), [Ir2Arena.TypeId(op.gives)])
+  resource = Ir2Machine.Resource(g, Some(code), accesses, sig)
+  funcs = Ir2Types.FuncTable([abi], Ir2Types.MachineFrozen)
+  tx = Ir2Machine.Transaction(spec, maps, [], [], True, False, funcs, 0)
+  Ir2Machine.run(resource, tx) match {
+    Ir2Machine.Published(m) -> m.code == Some(code) && List.length(m.epochs) == 2
+    Ir2Machine.Rollback(_) -> False
+  }
+}
+
+fn admit(k: Kernel, checked: Core, spec: Ir2Simd.TargetSpec) -> () fails Mismatch {
+  q = request(k, checked)
+  ps = List.map(Ir2Facts.required_facts(q), |need| {
+    verdict = if proved(k, q, need) { Ir2Effects.Proved } else { Ir2Effects.Refuted }
+    Ir2Simd.Replay(q, need, verdict)
+  })
+  region = k.scan.label + 1
+  src = keys(q.inputs.src.alloc, region)
+  dst = keys(q.inputs.dst.alloc, region)
+  g = graph(src, dst, ps)
+  ids = List.map(g.table.facts, |f| f.id)
+  site = Ir2Simd.LoopSite(dst, Ir2Simd.SourceLoop, Ir2Simd.FloatElem, q, ps, ids, 1, False, 0, BLOCK)
+  Ir2Simd.lower(spec, g, site) match {
+    Some(c) where c.lanes == 2 && c.stop == BLOCK && machine(g, c, spec, arguments(k)) -> ()
+    _ -> fail Mismatch
+  }
+}
+
+# Inlining may have pushed the consumer of the triple into the loop exit.
+# Keep that continuation once, with fresh bindings, after the two versions join.
+fn resume(s: Scan, result: Core, id: Int) -> Core {
+  rename = |i| {
+    if i == s.dist { id + 1 } else if i == s.best { id + 2 } else if i == s.best2 { id + 3 } else { i }
+  }
+  (body, _) = Core.rewrite(s.done, (), |e, st| (e, st), |e, st| {
+    e match {
+      Local(i) -> (Local(rename(i)), st)
+      Select(i, cases) -> (Select(rename(i), cases), st)
+      _ -> (e, st)
+    }
+  })
+  pat = Tagged(tuple_shape(3), [Bound(id + 1), Bound(id + 2), Bound(id + 3)])
+  Let(id, result, Select(id, [Case(pat, None, body)]))
+}
+
+fn specialize(e: Core, id: Int, spec: Ir2Simd.TargetSpec) -> (Core, Int) fails Mismatch {
+  k = recognize(e)
+  s = k.scan
+  test = guard(k)
+  () = admit(k, test, spec)
+  fast = Prim(OP, arguments(k))
+  triple = Make(tuple_shape(3), [Local(s.dist), Local(s.best), Local(s.best2)])
+  if s.done == triple {
+    (Branch(test, fast, e), id)
+  } else {
+    inits = [(s.j, Num(0)), (s.dist, Local(s.start)), (s.best, s.seed), (s.best2, s.initial)]
+    slow = Repeat(s.label, inits, Branch(Compare(">=", INT, Local(s.j), s.n), triple, s.step))
+    (resume(s, Branch(test, fast, slow), id), id + 4)
+  }
+}
+
+fn candidate(e: Core) -> Bool {
+  e match {
+    Repeat(_, [(_, Num(0)), (_, Local(_)), _, _], Branch(..)) -> True
+    _ -> False
+  }
+}
+
+fn lower_set(fs: Table[String, CoreFn], spec: Ir2Simd.TargetSpec) -> Table[String, CoreFn] {
+  List.fold(Table.values(fs), from: fs, f: |out, f| {
+    if Core.all_in(f.body, |e| !candidate(e)) { out } else {
+      id = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+      (body, _) = Core.rewrite(f.body, id, |e, n| (e, n), |e, n| {
+        if candidate(e) { specialize(e, n, spec) escape { Mismatch -> (e, n) } } else { (e, n) }
+      })
+      Table.insert(out, f.name, CoreFn(body:, ..f))
+    }
+  })
+}
+
+pub fn lower(program: Program, policy: Policy, target: Target) -> Program {
+  arm = target == MacOsArm64 || target == LinuxArm64
+  if !arm || !policy.optimize || !policy.emit_facts { program } else {
+    spec = Ir2Simd.TargetSpec(Ir2Simd.Neon, arm, policy.emit_facts)
+    Program(lower_set(program.functions, spec), lower_set(program.consts, spec))
+  }
+}

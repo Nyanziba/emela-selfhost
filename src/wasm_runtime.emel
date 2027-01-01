@@ -1,0 +1,1035 @@
+# The routines that every WebAssembly module has: the memory, the comparison of values, texts and
+# arrays, and the calls to the system. They are written in the language of `WasmText`.
+#
+# A value is a word of 64 bits:
+#
+#   an Int, a Bool, `()`, a constructor without fields    the upper half is 0
+#   an object                                             the upper half is 1, the lower its address
+#   a Float         its bits with the upper 16 inverted. They are never 0, since there is one NaN
+#
+# An object starts at a multiple of 8 with an i32 for its tag and one for its size:
+#
+#   a constructor   its tag, and the number of its fields, which follow as words
+#   an array        0, and the number of its elements
+#   a function      0xFFFE, and the number of its fields: its place in the table, and what it uses
+#   a String        -1, and its size in bytes, which follow. Also `Bytes`
+#   an Int64        -3, and 8. A UInt64 has the tag -4
+#
+# Only the lower 16 bits of a tag that is not negative are the tag. Bit 16 is the mark of `$share`.
+#
+# ## The memory
+#
+# Small objects are taken from the start of a free run (`NEXT` to `END`). `refill` gets the next run
+# if it is too short: a hole that a collection found, else a piece of new memory. This never
+# collects, so that the code for a constructor has nothing to do with the collector. When as much
+# was taken as was alive after the last collection, `refill` sets `DUE`. The code of the program
+# looks at `DUE` in polls (`WasmFacts`), and so do the routines here that make objects of any size
+# (`take`). There the words that are still needed are on the stack of words (`WasmFrame`).
+#
+# The collector finds all objects that can be reached from these words, from the consts and from the
+# error or defect on its way (`WHAT`). It sets one bit for each of their words in a map that lies
+# behind the heap for this time, followed by the list of objects whose fields are still to be looked
+# at. Then the map alone tells where the holes are: they go to three lists by their size, each in the
+# order of the addresses. Holes of less than 24 bytes are left out. If the end of the heap is free,
+# the heap gets shorter. No object moves.
+#
+# There is always enough memory behind the heap for the map. The list of objects to look at has 4
+# bytes for each at most, and grows as needed.
+#
+# The parts of the stack of words lie in the heap too, but for the first. They stay in place as long
+# as they are in use, with a few more.
+
+import WasmCode
+import WasmCode.{
+  DATA_START,
+  FIRST_STACK,
+  FN_ARRAY_COPY,
+  FN_ARRAY_ZERO,
+  FN_ARRAY_SLICE,
+  FN_ARRAY_APPEND,
+  FN_CONCAT_PARTS,
+  FN_COLLECT,
+  FN_COMPARE,
+  FN_CONST_FAILED,
+  FN_DIV_ZERO,
+  FN_JOIN,
+  FN_MORE,
+  FN_OF_CHUNKS,
+  FN_REFILL,
+  FN_START,
+  FN_WRITE,
+  G_DEPTH,
+  G_DUE,
+  G_END,
+  G_FAILED,
+  G_NEXT,
+  G_TOP,
+  G_WHAT,
+  I32,
+  I64,
+}
+import WasmText.{Routine}
+
+## True to collect in every poll and every `take` while less than 32 KiB are alive, and very often
+## above that, and to overwrite what is free. This finds words that were not shown to the collector.
+## It is far too slow for anything but tests.
+const STRESS = False
+
+## So much is taken before the first collection, and at least between two of them.
+const LEAST_BUDGET = 0x2000000
+
+## The bytes of the stack of the machine for functions that call themselves. Each one that is entered
+## from outside may take half of what is left (`WasmCodegen`).
+pub const DEPTH = 0x50000
+
+const GLOBALS = [
+  "NEXT",
+  "END",
+  "FAILED",
+  "WHAT",
+  "TOP",
+  "DUE",
+  "DEPTH",
+  "HEAP",
+  "LIMIT",
+  "USED",
+  "BUDGET",
+  "ARGC",
+  "ARGV",
+  "MARKS",
+  "MARKS_END",
+]
+
+## The type and the first value of each global. The heap starts at `heap`.
+pub fn globals(heap: Int) -> List[(Int, Int)] {
+  List.map(GLOBALS, |name| {
+    name match {
+      "WHAT"   -> (I64, 0)
+      "TOP"    -> (I32, FIRST_STACK + 8)
+      "DUE"    -> (I32, if STRESS { 1 } else { 0 })
+      "DEPTH"  -> (I32, DEPTH)
+      "HEAP"   -> (I32, heap)
+      "LIMIT"  -> (I32, heap)
+      "BUDGET" -> (I32, LEAST_BUDGET)
+      _        -> (I32, 0)
+    }
+  })
+}
+
+## What the routines need to know of the program: the number of its consts, the words of the texts
+## of `TEXTS`, the code that calls its main function, and what is done after it.
+pub type Program(consts: Int, texts: List[Int], main: List[Int], finish: List[Int])
+
+pub const TEXTS = [
+  "",
+  "defect: ",
+  "\n",
+  "defect: out of memory\n",
+  "division by zero",
+  "const ",
+  " refers to itself while being evaluated",
+]
+
+pub fn count() -> Int {
+  List.length(ROUTINES)
+}
+
+pub fn routines(p: Program) -> List[Routine] {
+  named = List.map(List.enumerate(ROUTINES), |(i, (name, _, _))| (FN_START + i, name))
+  system = [(0, "fd_write"), (1, "args_sizes_get"), (2, "args_get"), (3, "proc_exit")]
+  texts = List.map(List.enumerate(p.texts), |(i, at)| ("TEXT#{i}", WasmCode.i64_const(1, at)))
+  others = [
+    ("CONSTS", WasmCode.i32_const(DATA_START)),
+    ("CONSTS_END", WasmCode.i32_const(DATA_START + p.consts * 16)),
+    ("LEAST_BUDGET", WasmCode.i32_const(LEAST_BUDGET)),
+    ("STRESS", WasmCode.i32_const(if STRESS { 1 } else { 0 })),
+    ("INVERTED", WasmCode.i64_const(-65536, 0)),
+    ("MAIN", p.main),
+    ("FINISH", p.finish),
+    ..texts,
+  ]
+  names = WasmText.names(List.append(system, named), GLOBALS, others)
+  List.map(ROUTINES, |(_, head, text)| WasmText.routine(names, head, text))
+}
+
+const ROUTINES = [
+  ("start", "-> | heap:i32", START),
+  ("collect", "-> | t:i32 p:i32 n:i32", COLLECT),
+  ("alloc", "size:i32 -> i32 | p:i32 q:i32", ALLOC),
+  ("refill", "size:i32 -> i32 | p:i32 n:i32", REFILL),
+  ("box", "bits:i64 tag:i32 -> i64 | p:i32", BOX),
+  ("open", "last:i32 -> i32 | p:i32", OPEN),
+  ("more", "-> i32 | p:i32 q:i32", MORE),
+  (
+    "compare",
+    "a:i64 b:i64 -> i32 | p:i32 q:i32 s:i32 t:i32 n:i32 m:i32 i:i32 x:f64 y:f64 v:i64 w:i64",
+    COMPARE,
+  ),
+  ("same_text", "a:i64 b:i64 -> i32 | p:i32 q:i32 n:i32", SAME_TEXT),
+  ("concat", "list:i64 -> i64 | c:i32 p:i32 at:i32 total:i64", CONCAT),
+  ("join", "a:i64 b:i64 c:i64 d:i64 -> i64 | p:i32", JOIN),
+  ("slice", "b:i64 from:i32 to:i32 -> i64 | p:i32 n:i32", SLICE),
+  ("of_bytes", "list:i64 -> i64 | c:i32 p:i32 at:i32 n:i32", OF_BYTES),
+  ("of_words_rev", "list:i64 -> i64 | c:i32 p:i32 at:i32 n:i32", OF_WORDS_REV),
+  ("of_chunks", "lists:i64 -> i64 | c:i32 d:i32 p:i32 at:i32 n:i32", OF_CHUNKS),
+  ("array", "list:i64 -> i64 | c:i32 p:i32 at:i32 n:i32", ARRAY),
+  ("array_fill", "value:i64 n:i32 -> i64 | p:i32 at:i32 end_at:i32", ARRAY_FILL),
+  ("array_copy", "a:i64 -> i64 | p:i32 n:i32", ARRAY_COPY),
+  ("write", "fd:i32 text:i64 -> | p:i32 n:i32 at:i32", WRITE),
+  ("arg_count", "-> i32", ARG_COUNT),
+  ("arg_at", "i:i32 -> i64", ARG_AT),
+  ("program_path", "-> i64", PROGRAM_PATH),
+  ("div_zero", "->", DIV_ZERO),
+  ("share", "v:i64 -> i64 | p:i32", SHARE),
+  ("const_open", "cell:i32 name:i64 -> i32", CONST_OPEN),
+  ("const_failed", "cell:i32 prefix:i64 -> | v:i64", CONST_FAILED),
+  ("array_zero", "n:i32 -> i64 | p:i32", ARRAY_ZERO),
+  ("array_slice", "a:i64 lo:i32 hi:i32 -> i64 | p:i32 n:i32", ARRAY_SLICE),
+  ("concat_parts", "list:i64 -> i64 | c:i32 p:i32 at:i32 total:i64", CONCAT_PARTS),
+  ("array_append", "a:i64 b:i64 -> i64 | p:i32 na:i32 nb:i32 n:i32", ARRAY_APPEND),
+  # Only for the routines themselves.
+  ("ensure", "to:i32 -> i32 | need:i32 have:i32 step:i32", ENSURE),
+  ("taken", "size:i32 ->", TAKEN),
+  ("find", "size:i32 mask:i32 -> i32 | p:i32", FIND),
+  (
+    "carve",
+    "list:i32 size:i32 mask:i32 -> i32 | p:i32 from:i32 to:i32 run_end:i32 next:i32",
+    CARVE,
+  ),
+  ("take", "size:i32 a:i64 b:i64 c:i64 d:i64 -> i32 | p:i32", TAKE),
+  ("collect_with", "a:i64 b:i64 c:i64 d:i64 ->", COLLECT_WITH),
+  ("new_text", "size:i64 a:i64 b:i64 c:i64 d:i64 -> i32 | p:i32", NEW_TEXT),
+  ("copy_bytes", "to:i32 p:i32 n:i32 -> i32 | end_at:i32", COPY_BYTES),
+  ("text_at", "p:i32 -> i64 | n:i32 q:i32", TEXT_AT),
+  ("mark", "from:i32 to:i32 -> | sp:i32 v:i64 p:i32 n:i32 at:i32 bit:i64 bits:i64 tag:i32", MARK),
+  ("set_bits", "at:i32 bit:i64 n:i32 ->", SET_BITS),
+  ("mark_part", "p:i32 -> | i:i32", MARK_PART),
+  ("next_bit", "i:i32 to:i32 flip:i64 -> i32 | w:i64", NEXT_BIT),
+  (
+    "sweep",
+    "-> | at:i32 from:i32 to:i32 live:i32 size:i32 small:i32 middle:i32 big:i32 p:i32 limit:i32",
+    SWEEP,
+  ),
+  ("grow_marks", "-> | step:i32", GROW_MARKS),
+  ("out_of_memory", "->", OUT_OF_MEMORY),
+]
+
+# ---- The start ----
+
+## The arguments of the program come before the heap.
+const START = """
+  HEAP heap=
+  0 4 args_sizes_get() not if
+    0 i32@0 ARGC=
+    HEAP ARGV=
+    HEAP ARGC 2 << + 0 i32@4 + 7 + -8 & heap=
+  end
+  heap ensure() not if out_of_memory() end
+  heap HEAP=
+  heap LIMIT=
+  ARGC if ARGV ARGV ARGC 2 << + args_get() drop end
+  MAIN
+  FAILED 2 >= if
+    2 TEXT1 write()
+    2 WHAT write()
+    2 TEXT2 write()
+    101 proc_exit()
+  end
+  FINISH
+"""
+
+# ---- To take memory ----
+
+const ALLOC = """
+  NEXT p:= size + q:= END >u if size refill() return end
+  q NEXT=
+  p
+"""
+
+## The first run that is long enough: a small hole, a middle one, a piece of a big one, or of new
+## memory. The memory for what is made until the next poll is asked for early.
+const REFILL = """
+  block:found
+    loop:holes
+      16 i32@0 p:= if
+        16 p i32@0 i32!0
+        p i32@4 n:= size >=u br_if:found
+        br:holes
+      end
+    end
+    24 i32@0 p:= if
+      p i32@4 n:= size >=u if
+        24 p i32@0 i32!0
+        br:found
+      end
+    end
+    0x10000 n=
+    32 n 7 carve() p:= br_if:found
+    LIMIT 0x100000 + ensure() not if 1 DUE= end
+    n 7 find() p:= br_if:found
+    out_of_memory()
+  end
+  p size + NEXT=
+  p n + END=
+  n taken()
+  p
+"""
+
+const TAKEN = """
+  USED size + USED=
+  USED BUDGET >=u if 1 DUE= end
+"""
+
+## Memory that starts at a multiple of `mask` + 1, or 0 if there is none.
+const FIND = """
+  size 0x10000 <u if
+    24 size mask carve() p:= if p return end
+  end
+  32 size mask carve() p:= if p return end
+  LIMIT mask + mask -1 ^ & p=
+  p size + p <u if 0 return end
+  p size + ensure() not if 0 return end
+  p size + LIMIT=
+  p
+"""
+
+## The same from the first run of the list that has the room. What is left over goes to a list too.
+const CARVE = """
+  loop:runs
+    list i32@0 p:= not if 0 return end
+    p mask + mask -1 ^ & from=
+    from size + to=
+    p p i32@4 + run_end=
+    to run_end >u to from <u | if
+      p list=
+      br:runs
+    end
+  end
+  p i32@0 next=
+  run_end to - 0x1000 >=u if
+    to next i32!0
+    to run_end to - i32!4
+    to next=
+  else
+    run_end to - 24 >=u if
+      to 16 i32@0 i32!0
+      to run_end to - i32!4
+      16 to i32!0
+    end
+  end
+  from p - 0x1000 >=u if
+    p next i32!0
+    p from p - i32!4
+    p next=
+  end
+  list next i32!0
+  from
+"""
+
+## Memory of any size. `a` to `d` are still needed afterwards.
+const TAKE = """
+  DUE if a b c d collect_with() end
+  size 2048 <=u if size alloc() return end
+  size 7 find() p:= not if
+    a b c d collect_with()
+    size 7 find() p:= not if out_of_memory() end
+  end
+  size taken()
+  p
+"""
+
+const COLLECT_WITH = """
+  TOP a i64!0
+  TOP b i64!8
+  TOP c i64!16
+  TOP d i64!24
+  TOP 32 + TOP=
+  collect()
+  TOP 32 - TOP=
+"""
+
+## Makes sure that the heap can go up to `to`, with the map and the list of a collection behind it.
+## Gives 0 if there is not so much memory.
+const ENSURE = """
+  to 0xF8000000 >u if 0 return end
+  to to 6 >>u + 0x1FFFF + 16 >>u need:= pages have:= <=u if 1 return end
+  need have - need=
+  have 3 >>u step=
+  step 1024 >u if 1024 step= end
+  step 16 <u if 16 step= end
+  step need <u if need step= end
+  step grow -1 != if 1 return end
+  need grow -1 !=
+"""
+
+const OUT_OF_MEMORY = """
+  2 TEXT3 write()
+  101 proc_exit()
+  trap
+"""
+
+const BOX = """
+  NEXT p:= 16 + END >u if 16 refill() p= else p 16 + NEXT= end
+  p tag i32!0
+  p 8 i32!4
+  p bits i64!8
+  p word
+"""
+
+# ---- The stack of words ----
+
+## The base of a frame that has to begin before `last` in its part.
+const OPEN = """
+  TOP p:= 0xFFFF & last >=u if more() p= end
+  p
+"""
+
+## The first free word of the part after the one of the top.
+const MORE = """
+  TOP 0xFFFF0000 & p=
+  p i32@4 q:= not if
+    0x10000 0xFFFF find() q:= not if out_of_memory() end
+    0x10000 taken()
+    p q i32!4
+    q 0 i32!4
+  end
+  q TOP i32!0
+  q 8 +
+"""
+
+# ---- To collect ----
+
+const COLLECT = """
+  LIMIT LIMIT HEAP - 6 >>u 23 + -8 & + MARKS=
+  pages 16 << 8 - MARKS_END=
+  LIMIT 0 MARKS LIMIT - fill
+  0 NEXT=
+  0 END=
+  40 WHAT i64!0
+  40 48 mark()
+  CONSTS CONSTS_END mark()
+  TOP t=
+  loop:parts
+    t 0xFFFF0000 & p=
+    p mark_part()
+    p 8 + t mark()
+    p i32@0 t:= br_if:parts
+  end
+  TOP 0xFFFF0000 & p=
+  loop:spare
+    p i32@4 t:= if
+      n 8 == if
+        p 0 i32!4
+      else
+        n 1 + n=
+        t mark_part()
+        t p=
+        br:spare
+      end
+    end
+  end
+  sweep()
+"""
+
+## Marks what the words between two addresses lead to. It looks at the last word of an object
+## first, so the list stays short for the usual ones, where the last field is the long way: of what
+## is in the list, the first field comes next.
+const MARK = """
+  MARKS sp=
+  loop:objects
+    loop:words
+      from to <u if
+        to 8 - to:= i64@0 v:= 32L >>uL 1L ==L if
+          v wrap p:= HEAP >=u if
+            p HEAP - 3 >>u n:= 3 >>u LIMIT + at=
+            n 7 & wide bit=
+            at i64@0 bits:= bit >>uL 1L &L notL if
+              p i32@0 tag:= 0 < if:i32 p i32@4 7 + 3 >>u else p i32@4 end 1 + n=
+              n 56 <=u if
+                at 1L n wide <<L 1L -L bit <<L bits |L i64!0
+              else
+                at bit n set_bits()
+              end
+              tag 0 >= p i32@4 0 != & if
+                sp MARKS_END == if grow_marks() end
+                sp p i32!0
+                sp 4 + sp=
+              end
+            end
+          end
+        end
+        br:words
+      end
+    end
+    sp MARKS != if
+      sp 4 - sp:= i32@0 p:= 8 + from=
+      from p i32@4 3 << + to=
+      br:objects
+    end
+  end
+"""
+
+## Sets `n` bits from the bit `bit` of the byte at `at`.
+const SET_BITS = """
+  loop:next
+    at 1L n 56 n 56 <u select wide <<L 1L -L bit <<L at i64@0 |L i64!0
+    n 56 >u if
+      at 7 + at=
+      n 56 - n=
+      br:next
+    end
+  end
+"""
+
+const MARK_PART = """
+  p HEAP >=u if
+    p HEAP - 3 >>u i=
+    i 3 >>u LIMIT + i 7 & wide 0x2000 set_bits()
+  end
+"""
+
+const GROW_MARKS = """
+  pages 3 >>u step=
+  step 16 <u if 16 step= end
+  step grow -1 == if
+    1 grow -1 == if out_of_memory() end
+  end
+  pages 16 << 8 - MARKS_END=
+"""
+
+## The first bit from `i` that is not the one of `flip`, or `to`.
+const NEXT_BIT = """
+  loop:next
+    i to >=u if to return end
+    LIMIT i 6 >>u 3 << + i64@0 flip ^L i 63 & wide >>uL w:= notL if
+      i 63 | 1 + i=
+      br:next
+    end
+  end
+  i w ctzL wrap + i=
+  i to i to <u select
+"""
+
+## Makes the lists of the holes from the map.
+const SWEEP = """
+  LIMIT limit=
+  LIMIT HEAP - 3 >>u to=
+  16 small=
+  24 middle=
+  32 big=
+  loop:runs
+    at to 0L next_bit() from=
+    from at != if
+      HEAP at 3 << + p=
+      from at - 3 << size=
+      STRESS if p 0xFF size fill end
+      from to == if
+        p limit=
+      else
+        p size i32!4
+        size 0x10000 >=u if
+          big p i32!0
+          p big=
+        else
+          size 0x1000 >=u if
+            middle p i32!0
+            p middle=
+          else
+            size 24 >=u if
+              small p i32!0
+              p small=
+            end
+          end
+        end
+      end
+    end
+    from to != if
+      from to -1L next_bit() at=
+      live at from - + live=
+      br:runs
+    end
+  end
+  small 0 i32!0
+  middle 0 i32!0
+  big 0 i32!0
+  limit LIMIT=
+  live 3 << BUDGET=
+  BUDGET LEAST_BUDGET <u if LEAST_BUDGET BUDGET= end
+  0 USED=
+  STRESS live 4096 <u & DUE=
+  STRESS if live 1 >>u BUDGET= end
+"""
+
+# ---- To compare ----
+
+## -1, 0 or 1. Fields are compared in their order. The last one takes no stack, so that long lists
+## can be compared.
+const COMPARE = """
+  loop:again
+    a b ==L if 0 return end
+    a 48L >>uL notL not if
+      a INVERTED ^L bits_to_f64 x=
+      b INVERTED ^L bits_to_f64 y=
+      x y <F if -1 return end
+      x y >F if 1 return end
+      x y ==F if 0 return end
+      ; One of them is NaN, which is the greatest.
+      1 -1 x x !=F select return
+    end
+    a wrap p=
+    b wrap q=
+    a 32L >>uL wrap if:i32 p s16@0 else p end s=
+    b 32L >>uL wrap if:i32 q s16@0 else q end t=
+    s t != if -1 1 s t < select return end
+    p i32@4 n=
+    q i32@4 m=
+    s -3 == if
+      p i64@8 v=
+      q i64@8 w=
+      v w >L v w <L - return
+    end
+    s -4 == if
+      p i64@8 v=
+      q i64@8 w=
+      v w >uL v w <uL - return
+    end
+    s -1 == if
+      n m n m <u select i=
+      block:differs
+        loop:words
+          i 8 >=u if
+            p i64@8 q i64@8 !=L br_if:differs
+            p 8 + p=
+            q 8 + q=
+            i 8 - i=
+            br:words
+          end
+        end
+      end
+      loop:bytes
+        i if
+          p u8@8 s=
+          q u8@8 t=
+          s t != if -1 1 s t < select return end
+          p 1 + p=
+          q 1 + q=
+          i 1 - i=
+          br:bytes
+        end
+      end
+      n m >u n m <u - return
+    end
+    n m n m <u select i=
+    loop:fields
+      i if
+        p i64@8 a=
+        q i64@8 b=
+        p 8 + p=
+        q 8 + q=
+        i 1 - i:= not n m == & br_if:again
+        a b !=L if a b compare() s:= if s return end end
+        br:fields
+      end
+    end
+  end
+  n m >u n m <u -
+"""
+
+const SAME_TEXT = """
+  a b ==L if 1 return end
+  a wrap p=
+  b wrap q=
+  p i32@4 n:= q i32@4 != if 0 return end
+  loop:words
+    n 8 >=u if
+      p i64@8 q i64@8 !=L if 0 return end
+      p 8 + p=
+      q 8 + q=
+      n 8 - n=
+      br:words
+    end
+  end
+  n not if 1 return end
+  p i64@8 q i64@8 ^L 8 n - 3 << wide <<L notL
+"""
+
+# ---- Texts and arrays ----
+
+const NEW_TEXT = """
+  size 0x7FFFFFF0L >uL if out_of_memory() end
+  size wrap 15 + -8 & a b c d take() p:= -1 i32!0
+  p size wrap i32!4
+  p
+"""
+
+## Gives the address behind the copy.
+const COPY_BYTES = """
+  to n + end_at=
+  n 64 >u if
+    to p n copy
+    end_at return
+  end
+  n 8 >=u if
+    loop:words
+      to p i64@0 i64!0
+      to 8 + to=
+      p 8 + p=
+      to 8 + end_at <u br_if:words
+    end
+    end_at 8 - p end_at + to - 8 - i64@0 i64!0
+    end_at return
+  end
+  loop:bytes
+    to end_at <u if
+      to p u8@0 u8!0
+      to 1 + to=
+      p 1 + p=
+      br:bytes
+    end
+  end
+  end_at
+"""
+
+const CONCAT = """
+  list wrap c=
+  loop:count
+    c if
+      total c i32@8 i32@4 wide +L total=
+      c i32@16 c=
+      br:count
+    end
+  end
+  total list 0L 0L 0L new_text() p:= 8 + at=
+  list wrap c=
+  loop:copy
+    c if
+      at c i32@8 8 + c i32@8 i32@4 copy_bytes() at=
+      c i32@16 c=
+      br:copy
+    end
+  end
+  p word
+"""
+
+## The verified total fits before narrowing. Keep the tagged list across take.
+const CONCAT_PARTS = """
+  list wrap c=
+  loop:count
+    c if
+      total c i32@8 i32@4 wide +L total=
+      c i32@16 c=
+      br:count
+    end
+  end
+  total wrap 15 + -8 & list 0L 0L 0L take() p:= -1 i32!0
+  p total wrap i32!4
+  p 8 + at=
+  list wrap c=
+  loop:copy
+    c if
+      at c i32@8 8 + c i32@8 i32@4 copy_bytes() at=
+      c i32@16 c=
+      br:copy
+    end
+  end
+  p word
+"""
+
+const JOIN = """
+  a wrap i32@4 wide b wrap i32@4 wide +L c wrap i32@4 wide +L d wrap i32@4 wide +L
+  a b c d new_text() p=
+  p 8 + a wrap 8 + a wrap i32@4 copy_bytes()
+  b wrap 8 + b wrap i32@4 copy_bytes()
+  c wrap 8 + c wrap i32@4 copy_bytes()
+  d wrap 8 + d wrap i32@4 copy_bytes() drop
+  p word
+"""
+
+const SLICE = """
+  to from - n:= wide b 0L 0L 0L new_text() p=
+  p 8 + b wrap from + 8 + n copy_bytes() drop
+  p word
+"""
+
+const OF_BYTES = """
+  list wrap c=
+  loop:count
+    c if
+      n 1 + n=
+      c i32@16 c=
+      br:count
+    end
+  end
+  n wide list 0L 0L 0L new_text() p:= 8 + at=
+  list wrap c=
+  loop:bytes
+    c if
+      at c i32@8 u8!0
+      at 1 + at=
+      c i32@16 c=
+      br:bytes
+    end
+  end
+  p word
+"""
+
+const OF_WORDS_REV = """
+  list wrap c=
+  loop:count
+    c if
+      n 4 + n=
+      c i32@16 c=
+      br:count
+    end
+  end
+  n wide list 0L 0L 0L new_text() p:= 8 + n + at=
+  list wrap c=
+  loop:words
+    c if
+      at 4 - at:= c i32@8 i32!0
+      c i32@16 c=
+      br:words
+    end
+  end
+  p word
+"""
+
+const OF_CHUNKS = """
+  lists wrap c=
+  loop:count
+    c if
+      c i32@8 d=
+      loop:bytes
+        d if
+          n 1 + n=
+          d i32@16 d=
+          br:bytes
+        end
+      end
+      c i32@16 c=
+      br:count
+    end
+  end
+  n wide lists 0L 0L 0L new_text() p:= 8 + at=
+  lists wrap c=
+  loop:chunks
+    c if
+      c i32@8 d=
+      loop:bytes
+        d if
+          at d i32@8 u8!0
+          at 1 + at=
+          d i32@16 d=
+          br:bytes
+        end
+      end
+      c i32@16 c=
+      br:chunks
+    end
+  end
+  p word
+"""
+
+const ARRAY = """
+  list wrap c=
+  loop:count
+    c if
+      n 1 + n=
+      c i32@16 c=
+      br:count
+    end
+  end
+  n 3 << 8 + list 0L 0L 0L take() p:= 0 i32!0
+  p n i32!4
+  p at=
+  list wrap c=
+  loop:items
+    c if
+      at c i64@8 i64!8
+      at 8 + at=
+      c i32@16 c=
+      br:items
+    end
+  end
+  p word
+"""
+
+const ARRAY_FILL = """
+  n 0 < if 0 n= end
+  n 0x1FFFFFFF >=u if out_of_memory() end
+  n 3 << 8 + value 0L 0L 0L take() p:= 0 i32!0
+  p n i32!4
+  value notL if
+    p 8 + 0 n 3 << fill
+  else
+    p at=
+    p n 3 << + end_at=
+    loop:items
+      at end_at != if
+        at value i64!8
+        at 8 + at=
+        br:items
+      end
+    end
+  end
+  p word
+"""
+
+## Verified Int repeats have a positive count and room for the header and n whole words.
+const ARRAY_ZERO = """
+  n 3 << 8 + 0L 0L 0L 0L take() p:= 0 i32!0
+  p n i32!4
+  p 8 + 0 n 3 << fill
+  p word
+"""
+
+const ARRAY_SLICE = """
+  hi lo - n:= 3 << 8 + a 0L 0L 0L take() p:= 0 i32!0
+  p n i32!4
+  p 8 + a wrap 8 + lo 3 << + n 3 << copy
+  p word
+"""
+
+const ARRAY_COPY = """
+  a wrap i32@4 n:= 3 << 8 + a 0L 0L 0L take() p:= 0 i32!0
+  p n i32!4
+  p 8 + a wrap 8 + n 3 << copy
+  p word
+"""
+
+const ARRAY_APPEND = """
+  a wrap i32@4 na=
+  b wrap i32@4 nb=
+  na nb + n=
+  na 0x1FFFFFFF >=u nb 0x1FFFFFFF >=u | n 0x1FFFFFFF >=u | if out_of_memory() end
+  n 3 << 8 + a b 0L 0L take() p:= 0 i32!0
+  p n i32!4
+  na if p 8 + a wrap 8 + na 3 << copy end
+  nb if p 8 + na 3 << + b wrap 8 + nb 3 << copy end
+  p word
+"""
+
+## Sets a bit that the program sees with `$ir.share_if` and `$ir.array_set`: others can see this
+## object. Any other value stays as it is.
+const SHARE = """
+  v 32L >>uL 1L ==L if
+    v wrap p:= i32@0 0 >= if p 1 u8!2 end
+  end
+  v
+"""
+
+# ---- The system ----
+
+## The address and the size of what is still to be written are at 0, and what was written at 8.
+const WRITE = """
+  text wrap p:= i32@4 n=
+  loop:next
+    at n < if
+      0 p 8 + at + i32!0
+      0 n at - i32!4
+      fd 0 1 8 fd_write() not if
+        0 i32@8 0 > if
+          at 0 i32@8 + at=
+          br:next
+        end
+      end
+    end
+  end
+"""
+
+const ARG_COUNT = """
+  ARGC 1 > if:i32 ARGC 1 - else 0 end
+"""
+
+const ARG_AT = """
+  i 1 + ARGC <u if:i64 ARGV i 1 + 2 << + i32@0 text_at() else TEXT0 end
+"""
+
+const PROGRAM_PATH = """
+  ARGC 0 > if:i64 ARGV i32@0 text_at() else TEXT0 end
+"""
+
+## The String of the bytes from `p` to the first 0.
+const TEXT_AT = """
+  loop:count
+    p n + u8@0 if
+      n 1 + n=
+      br:count
+    end
+  end
+  n wide 0L 0L 0L 0L new_text() q=
+  q 8 + p n copy_bytes() drop
+  q word
+"""
+
+# ---- Defects ----
+
+const DIV_ZERO = """
+  TEXT4 WHAT=
+  2 FAILED=
+"""
+
+## The cell of a const has its value, and then its state: 0 not begun, 1 begun, 2 done, 3 a defect,
+## whose message is the value. Gives 0 if the const is to be evaluated by the caller.
+const CONST_OPEN = """
+  cell i32@8 not if
+    cell 1 i32!8
+    0 return
+  end
+  cell i32@8 1 == if
+    TEXT5 name TEXT6 TEXT0 join() WHAT=
+    3 FAILED=
+  end
+  cell i32@8 3 == if
+    cell i64@0 WHAT=
+    2 FAILED=
+  end
+  1
+"""
+
+## Keeps the defect that ended the evaluation, with the name of the const before it. Whether a const
+## needs itself depends on where the evaluation began, so that is not kept.
+const CONST_FAILED = """
+  FAILED 3 == if
+    cell 0 i32!8
+    return
+  end
+  prefix WHAT TEXT0 TEXT0 join() v:= WHAT=
+  cell v i64!0
+  cell 3 i32!8
+"""
+
+# ---- Tests ----
+
+@test
+fn the_numbers_of_the_routines_are_those_that_the_code_calls() {
+  number = |name| {
+    List.find_index(ROUTINES, |(n, _, _)| n == name) |> Option.map(|i| i + FN_START)
+  }
+  assert number("collect") == Some(FN_COLLECT)
+  assert number("refill") == Some(FN_REFILL)
+  assert number("more") == Some(FN_MORE)
+  assert number("compare") == Some(FN_COMPARE)
+  assert number("join") == Some(FN_JOIN)
+  assert number("of_chunks") == Some(FN_OF_CHUNKS)
+  assert number("array_copy") == Some(FN_ARRAY_COPY)
+  assert number("array_zero") == Some(FN_ARRAY_ZERO)
+  assert number("array_slice") == Some(FN_ARRAY_SLICE)
+  assert number("concat_parts") == Some(FN_CONCAT_PARTS)
+  assert number("array_append") == Some(FN_ARRAY_APPEND)
+  assert number("write") == Some(FN_WRITE)
+  assert number("div_zero") == Some(FN_DIV_ZERO)
+  assert number("const_failed") == Some(FN_CONST_FAILED)
+}
+
+@test
+fn the_numbers_of_the_globals_are_those_that_the_code_uses() {
+  number = |name| List.find_index(GLOBALS, |n| n == name)
+  assert number("NEXT") == Some(G_NEXT)
+  assert number("END") == Some(G_END)
+  assert number("FAILED") == Some(G_FAILED)
+  assert number("WHAT") == Some(G_WHAT)
+  assert number("TOP") == Some(G_TOP)
+  assert number("DUE") == Some(G_DUE)
+  assert number("DEPTH") == Some(G_DEPTH)
+}

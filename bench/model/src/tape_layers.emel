@@ -1,0 +1,462 @@
+# The operations of networks on the tape: activations, softmax, normalization and attention.
+
+import Common.Flat
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Tape.{Op, Tape, Tensor}
+
+pub fn relu(t: Tape, x: Tensor) -> (Tape, Tensor) {
+  Tape.each(t, x, |a| Float.max(0.0, a), |a, _| if a > 0.0 { 1.0 } else { 0.0 })
+}
+
+pub fn tanh(t: Tape, x: Tensor) -> (Tape, Tensor) {
+  Tape.each(t, x, Math.tanh, |_, y| 1.0 - y * y)
+}
+
+pub fn exp(t: Tape, x: Tensor) -> (Tape, Tensor) {
+  Tape.each(t, x, Math.exp, |_, y| y)
+}
+
+pub fn logistic(a: Float) -> Float {
+  if a >= 0.0 {
+    1.0 / (1.0 + Math.exp(-a))
+  } else {
+    e = Math.exp(a)
+    e / (1.0 + e)
+  }
+}
+
+pub fn sigmoid(t: Tape, x: Tensor) -> (Tape, Tensor) {
+  Tape.each(t, x, logistic, |_, y| y * (1.0 - y))
+}
+
+## `x` times the logistic function of `x` (Hendrycks and Gimpel, 2016; also called swish).
+pub fn silu(t: Tape, x: Tensor) -> (Tape, Tensor) {
+  Tape.each(t, x, |a| a * logistic(a), |a, _| {
+    s = logistic(a)
+    s + a * s * (1.0 - s)
+  })
+}
+
+const GELU_SCALE: Float = 0.7978845608028654
+const GELU_CUBE: Float = 0.044715
+
+## The tanh form of the Gaussian error linear unit (Hendrycks and Gimpel, 2016).
+pub fn gelu_of(a: Float) -> Float {
+  0.5 * a * (1.0 + Math.tanh(GELU_SCALE * (a + GELU_CUBE * a * a * a)))
+}
+
+pub fn gelu(t: Tape, x: Tensor) -> (Tape, Tensor) {
+  Tape.each(t, x, gelu_of, |a, _| {
+    h = Math.tanh(GELU_SCALE * (a + GELU_CUBE * a * a * a))
+    0.5 * (1.0 + h) + 0.5 * a * (1.0 - h * h) * GELU_SCALE * (1.0 + 3.0 * GELU_CUBE * a * a)
+  })
+}
+
+## The softmax of `n` numbers at `x`, written to `y`. The largest one is taken off first, so that no
+## `exp` gets too large.
+pub fn softmax_at(v: Array[Float], x: Int, y: Int, n: Int) -> Array[Float] {
+  top = loop go(j: 1, top: Flat.at(v, x)) {
+    if j >= n { top } else { go(j + 1, Float.max(top, Flat.at(v, x + j))) }
+  }
+  (v, sum) = loop go(j: 0, v: v, sum: 0.0) {
+    if j == n {
+      (v, sum)
+    } else {
+      e = Math.exp(Flat.at(v, x + j) - top)
+      go(j + 1, Array.set(v, y + j, e), sum + e)
+    }
+  }
+  loop go(j: 0, v: v) {
+    if j == n { v } else { go(j + 1, Array.set(v, y + j, Flat.at(v, y + j) / sum)) }
+  }
+}
+
+## Adds to the slopes at `x` what those at `y` give, where `y` is the softmax of `x`.
+fn softmax_back(g: Array[Float], v: Array[Float], x: Int, y: Int, n: Int) -> Array[Float] {
+  mean = loop go(j: 0, mean: 0.0) {
+    if j == n { mean } else { go(j + 1, mean + Flat.at(v, y + j) * Flat.at(g, y + j)) }
+  }
+  loop go(j: 0, g: g) {
+    if j == n {
+      g
+    } else {
+      d = Flat.at(v, y + j) * (Flat.at(g, y + j) - mean)
+      go(j + 1, Array.set(g, x + j, Flat.at(g, x + j) + d))
+    }
+  }
+}
+
+## The softmax of each row. With `causal`, row `i` sees only the columns up to `i`, and the others
+## are 0.
+pub fn softmax(t: Tape, x: Tensor, causal: Bool) -> (Tape, Tensor) {
+  (t, out) = Tape.room(t, x.rows, x.cols)
+  seen = |i: Int| if causal { Int.min(i + 1, x.cols) } else { x.cols }
+  op = Op(
+    forward: |v, _| {
+      loop go(i: 0, v: v) {
+        if i == x.rows {
+          v
+        } else {
+          go(i + 1, softmax_at(v, x.at + i * x.cols, out.at + i * x.cols, seen(i)))
+        }
+      }
+    },
+    backward: |v, _, g| {
+      loop go(i: 0, g: g) {
+        if i == x.rows {
+          g
+        } else {
+          go(i + 1, softmax_back(g, v, x.at + i * x.cols, out.at + i * x.cols, seen(i)))
+        }
+      }
+    },
+  )
+  (Tape.record(t, op), out)
+}
+
+## How far a variance of 0 is from a division by 0.
+pub const EPSILON: Float = 1.0e-5
+
+## Each row with mean 0 and deviation 1 (Ba, Kiros and Hinton, 2016), without gain and shift.
+pub fn standard_rows(t: Tape, x: Tensor) -> (Tape, Tensor) {
+  (t, out) = Tape.room(t, x.rows, x.cols)
+  (t, note) = Tape.room(t, x.rows, 1)
+  n = Float.from_int(x.cols)
+  op = Op(
+    forward: |v, _| {
+      loop go(i: 0, v: v) {
+        if i == x.rows {
+          v
+        } else {
+          at = x.at + i * x.cols
+          mean = sum_of(v, at, x.cols) / n
+          scale = 1.0 / Math.sqrt(squares_of(v, at, x.cols, mean) / n + EPSILON)
+          v = Array.set(v, note.at + i, scale)
+          go(
+            i + 1,
+            loop each(j: 0, v: v) {
+              if j == x.cols {
+                v
+              } else {
+                each(
+                  j + 1,
+                  Array.set(v, out.at + i * x.cols + j, (Flat.at(v, at + j) - mean) * scale),
+                )
+              }
+            },
+          )
+        }
+      }
+    },
+    backward: |v, _, g| {
+      loop go(i: 0, g: g) {
+        if i == x.rows {
+          g
+        } else {
+          y = out.at + i * x.cols
+          scale = Flat.at(v, note.at + i)
+          (mean, along) = loop each(j: 0, sum: 0.0, along: 0.0) {
+            if j == x.cols {
+              (sum / n, along / n)
+            } else {
+              d = Flat.at(g, y + j)
+              each(j + 1, sum + d, along + d * Flat.at(v, y + j))
+            }
+          }
+          go(
+            i + 1,
+            loop each(j: 0, g: g) {
+              if j == x.cols {
+                g
+              } else {
+                d = scale * (Flat.at(g, y + j) - mean - along * Flat.at(v, y + j))
+                p = x.at + i * x.cols + j
+                each(j + 1, Array.set(g, p, Flat.at(g, p) + d))
+              }
+            },
+          )
+        }
+      }
+    },
+  )
+  (Tape.record(t, op), out)
+}
+
+fn sum_of(v: Array[Float], at: Int, n: Int) -> Float {
+  loop go(j: 0, sum: 0.0) {
+    if j == n { sum } else { go(j + 1, sum + Flat.at(v, at + j)) }
+  }
+}
+
+## The sum of the squares of the numbers less `mean`.
+fn squares_of(v: Array[Float], at: Int, n: Int, mean: Float) -> Float {
+  loop go(j: 0, sum: 0.0) {
+    if j == n {
+      sum
+    } else {
+      a = Flat.at(v, at + j) - mean
+      go(j + 1, sum + a * a)
+    }
+  }
+}
+
+## Layer normalization with a `gain` and a `shift`, one row each.
+pub fn layer_norm(t: Tape, x: Tensor, gain: Tensor, shift: Tensor) -> (Tape, Tensor) {
+  (t, z) = standard_rows(t, x)
+  (t, y) = Tape.mul(t, z, gain)
+  Tape.add(t, y, shift)
+}
+
+## Each row divided by the root of the mean of its squares (Zhang and Sennrich, 2019).
+pub fn rms_rows(t: Tape, x: Tensor) -> (Tape, Tensor) {
+  divided_rows(t, x, 1.0 / Float.from_int(x.cols), EPSILON)
+}
+
+## Each row divided by its length.
+pub fn unit_rows(t: Tape, x: Tensor) -> (Tape, Tensor) {
+  divided_rows(t, x, 1.0, 1.0e-12)
+}
+
+## Each row divided by the root of `part` times the sum of its squares and `epsilon`.
+fn divided_rows(t: Tape, x: Tensor, part: Float, epsilon: Float) -> (Tape, Tensor) {
+  (t, out) = Tape.room(t, x.rows, x.cols)
+  (t, note) = Tape.room(t, x.rows, 1)
+  op = Op(
+    forward: |v, _| {
+      loop go(i: 0, v: v) {
+        if i == x.rows {
+          v
+        } else {
+          at = x.at + i * x.cols
+          scale = 1.0 / Math.sqrt(part * squares_of(v, at, x.cols, 0.0) + epsilon)
+          v = Array.set(v, note.at + i, scale)
+          go(
+            i + 1,
+            loop each(j: 0, v: v) {
+              if j == x.cols {
+                v
+              } else {
+                each(j + 1, Array.set(v, out.at + i * x.cols + j, Flat.at(v, at + j) * scale))
+              }
+            },
+          )
+        }
+      }
+    },
+    backward: |v, _, g| {
+      loop go(i: 0, g: g) {
+        if i == x.rows {
+          g
+        } else {
+          y = out.at + i * x.cols
+          scale = Flat.at(v, note.at + i)
+          along = loop each(j: 0, along: 0.0) {
+            if j == x.cols {
+              along * part
+            } else {
+              each(j + 1, along + Flat.at(g, y + j) * Flat.at(v, y + j))
+            }
+          }
+          go(
+            i + 1,
+            loop each(j: 0, g: g) {
+              if j == x.cols {
+                g
+              } else {
+                d = scale * (Flat.at(g, y + j) - along * Flat.at(v, y + j))
+                p = x.at + i * x.cols + j
+                each(j + 1, Array.set(g, p, Flat.at(g, p) + d))
+              }
+            },
+          )
+        }
+      }
+    },
+  )
+  (Tape.record(t, op), out)
+}
+
+## Scaled dot-product attention with several heads (Vaswani et al., 2017). The rows are sequences of
+## `length` one after the other, that do not see each other, and the columns are split between the
+## heads. With `causal`, a row sees only the rows before it and itself.
+pub fn attention(
+  t: Tape,
+  q: Tensor,
+  k: Tensor,
+  x: Tensor,
+  heads: Int,
+  length: Int,
+  causal: Bool,
+) -> (Tape, Tensor) {
+  if q.cols % heads != 0 || q.rows % length != 0 { panic("attention of #{q}") }
+  (t, out) = Tape.room(t, q.rows, q.cols)
+  # One row for each head and each row of `q`: the scores, and their softmax.
+  (t, score) = Tape.room(t, q.rows * heads, length)
+  (t, weight) = Tape.room(t, q.rows * heads, length)
+  part = q.cols / heads
+  scale = 1.0 / Math.sqrt(Float.from_int(part))
+  first = |i: Int| i - i % length
+  seen = |i: Int| if causal { i % length + 1 } else { length }
+  op = Op(
+    forward: |v, _| {
+      loop go(i: 0, h: 0, v: v) {
+        if i == q.rows {
+          v
+        } else if h == heads {
+          go(i + 1, 0, v)
+        } else {
+          (row, n) = ((i * heads + h) * length, seen(i))
+          keys = k.at + first(i) * k.cols + h * part
+          v = score_row(
+            v,
+            q.at + i * q.cols + h * part,
+            keys,
+            k.cols,
+            score.at + row,
+            n,
+            part,
+            scale,
+          )
+          v = softmax_at(v, score.at + row, weight.at + row, n)
+          found = x.at + first(i) * x.cols + h * part
+          go(
+            i,
+            h + 1,
+            mix_rows(v, weight.at + row, found, x.cols, out.at + i * q.cols + h * part, n, part),
+          )
+        }
+      }
+    },
+    backward: |v, _, g| {
+      loop go(i: 0, h: 0, g: g) {
+        if i == q.rows {
+          g
+        } else if h == heads {
+          go(i + 1, 0, g)
+        } else {
+          (row, n) = ((i * heads + h) * length, seen(i))
+          y = out.at + i * q.cols + h * part
+          found = x.at + first(i) * x.cols + h * part
+          g = mix_back(g, v, weight.at + row, found, x.cols, y, n, part)
+          g = softmax_back(g, v, score.at + row, weight.at + row, n)
+          keys = k.at + first(i) * k.cols + h * part
+          go(
+            i,
+            h + 1,
+            score_back(
+              g,
+              v,
+              q.at + i * q.cols + h * part,
+              keys,
+              k.cols,
+              score.at + row,
+              (n, part),
+              scale,
+            ),
+          )
+        }
+      }
+    },
+  )
+  (Tape.record(t, op), out)
+}
+
+## `out[j] = scale * (row q) . (row j of k)`, where the rows of `k` are `step` apart.
+fn score_row(
+  v: Array[Float],
+  q: Int,
+  k: Int,
+  step: Int,
+  out: Int,
+  n: Int,
+  part: Int,
+  scale: Float,
+) -> Array[Float] {
+  loop go(j: 0, v: v) {
+    if j == n {
+      v
+    } else {
+      row = k + j * step
+      sum = loop dot(c: 0, sum: 0.0) {
+        if c == part { sum } else { dot(c + 1, sum + Flat.at(v, q + c) * Flat.at(v, row + c)) }
+      }
+      go(j + 1, Array.set(v, out + j, scale * sum))
+    }
+  }
+}
+
+fn score_back(
+  g: Array[Float],
+  v: Array[Float],
+  q: Int,
+  k: Int,
+  step: Int,
+  out: Int,
+  sizes: (Int, Int),
+  scale: Float,
+) -> Array[Float] {
+  (n, part) = sizes
+  loop go(j: 0, c: 0, d: scale * Flat.at(g, out), g: g) {
+    if c == part {
+      if j + 1 == n { g } else { go(j + 1, 0, scale * Flat.at(g, out + j + 1), g) }
+    } else {
+      p = k + j * step + c
+      g = Array.set(g, p, Flat.at(g, p) + d * Flat.at(v, q + c))
+      go(j, c + 1, d, Array.set(g, q + c, Flat.at(g, q + c) + d * Flat.at(v, p)))
+    }
+  }
+}
+
+## `out = sum over j of w[j] * (row j of x)`.
+fn mix_rows(
+  v: Array[Float],
+  w: Int,
+  x: Int,
+  step: Int,
+  out: Int,
+  n: Int,
+  part: Int,
+) -> Array[Float] {
+  loop go(c: 0, v: v) {
+    if c == part {
+      v
+    } else {
+      sum = loop dot(j: 0, p: x + c, sum: 0.0) {
+        if j == n { sum } else { dot(j + 1, p + step, sum + Flat.at(v, w + j) * Flat.at(v, p)) }
+      }
+      go(c + 1, Array.set(v, out + c, sum))
+    }
+  }
+}
+
+fn mix_back(
+  g: Array[Float],
+  v: Array[Float],
+  w: Int,
+  x: Int,
+  step: Int,
+  out: Int,
+  n: Int,
+  part: Int,
+) -> Array[Float] {
+  loop go(j: 0, g: g) {
+    if j == n {
+      g
+    } else {
+      (row, a) = (x + j * step, Flat.at(v, w + j))
+      (sum, g) = loop dot(c: 0, sum: 0.0, g: g) {
+        if c == part {
+          (sum, g)
+        } else {
+          d = Flat.at(g, out + c)
+          sum = sum + d * Flat.at(v, row + c)
+          dot(c + 1, sum, Array.set(g, row + c, Flat.at(g, row + c) + d * a))
+        }
+      }
+      go(j + 1, Array.set(g, w + j, Flat.at(g, w + j) + sum))
+    }
+  }
+}

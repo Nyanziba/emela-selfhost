@@ -4,7 +4,15 @@
 # without fields is its tag, so neither is ever the address of an object: a process of either system
 # has nothing below 4 GiB (`Macho` and `Elf`). An object starts with a header word: the tag in the low half and the number
 # of fields in the high half. The tag of a string is -1, and its number of fields is its size in
-# bytes; its bytes are padded to a whole number of words.
+# bytes; its bytes are padded to a whole number of words. An Int64 (tag -3) and a UInt64 (-4) are
+# objects with 8 bytes.
+#
+# A Float is its bits with the upper 16 turned over. Every NaN is 0x7FF8000000000000, so those of a
+# Float word are never all 0. Those of an address are: a process has 47 or 48 bits of it. So no
+# Float is ever taken for an object.
+#
+# The tag of an array, of a constructor and of a function value has 16 bits. Bit 16 above it is the
+# mark of `IrShare`: others can see this object too.
 #
 # Since the words tell what they are, the comparison of values and the collector need no types.
 #
@@ -12,7 +20,10 @@
 # x25  end of the stack             x27  argc, argv, and then the values of the consts
 # x28  the next free word           x23  the mapped size of the heap
 #
-# All other registers belong to the running function, and a call keeps none of them.
+# d31 is always 0xFFFF_0000_0000_0000, which turns the bits of a Float to its word and back.
+#
+# All other registers belong to the running function, and a call keeps none of them. Only
+# `collect_keep` and `same_text` do, but for x16, x17 and what they say.
 #
 # A word of the stack is a value, or something that is no address in the heap: never the address of
 # the inside of an object. A frame does not clear its slots, so this holds for what is left there.
@@ -54,14 +65,22 @@ pub fn routines(
     ("collect", COLLECT),
     ("move", MOVE),
     ("allocate", ALLOCATE),
-    ("box64", BOX64),
     ("compare", COMPARE),
+    ("same_text", SAME_TEXT),
     ("concat", CONCAT),
     ("slice", SLICE),
     ("bytes", BYTES),
     ("words_le_rev", WORDS_LE_REV),
     ("byte_chunks", BYTE_CHUNKS),
     ("array", ARRAY),
+    ("array_zero", ARRAY_ZERO),
+    ("array_slice", ARRAY_SLICE),
+    ("array_append", ARRAY_APPEND),
+    ("array_same", ARRAY_SAME),
+    ("array_scan", ARRAY_SCAN),
+    ("concat_parts", CONCAT_PARTS),
+    ("array_fill", ARRAY_FILL),
+    ("array_copy", ARRAY_COPY),
     ("from_cstr", FROM_CSTR),
     ("argument", ARGUMENT),
     ("program_path", PROGRAM_PATH),
@@ -75,7 +94,6 @@ pub fn routines(
     ("fs_mkdir", FS_MKDIR),
     ("fs_unlink", FS_UNLINK),
     ("divided by zero", DIVIDED),
-    ("shift", SHIFT),
   ]
   List.flatten([
     [Routine("start", List.append(start_pre, start_after))],
@@ -84,11 +102,41 @@ pub fn routines(
       |(name, text)| Routine(name, read_routine(text, const_count)),
     ),
     [
+      Routine("collect_keep", collect_keep_code()),
+      Routine("dense_sum32", dense_reduce(Aarch.add_w, 0)),
+      Routine("dense_and32", dense_reduce(Aarch.and_w, -1)),
+      Routine("dense_or32", dense_reduce(Aarch.orr_w, 0)),
+      Routine("dense_xor32", dense_reduce(Aarch.eor_w, 0)),
+      Routine("dense_copy_words", dense_map(|_| [])),
+      Routine("dense_inc32", dense_map(|r| [Aarch.add_wi(r, r, 1)])),
+      Routine("dense_not_bool", dense_map(|r| [Aarch.eor_w(r, r, 5)])),
+      Routine("neon_dist2_min_argmax", neon_dist2_min_argmax()),
       Routine("current_const", current_const_code()),
       Routine("throw_defect", throw_defect_code()),
       Routine("prepend_const_name", prepend_const_name_code()),
       Routine("cycle_defect", cycle_defect_code()),
     ],
+  ])
+}
+
+## The page above x27 where `collect_keep` saves registers. The collector does not look there.
+const KEPT_PAGE = 12
+
+## `collect` in the middle of a function: it keeps all registers but x16, x17 and x30. Bit k of x16 is
+## 1 if the register k of x0 to x15 and x19 to x22 has a value, whose object can move.
+fn collect_keep_code() -> List[Ins] {
+  registers = List.enumerate(List.append(List.range(0, 16), List.range(19, 23)))
+  general = |f: fn(Int, Int, Int) -> Ins| List.map(registers, |(k, r)| f(r, 17, k))
+  real = |f: fn(Int, Int, Int) -> Ins| List.map(List.range(0, 31), |r| f(r, 17, r + 20))
+  List.flatten([
+    [Aarch.add_pages(17, 27, KEPT_PAGE)],
+    general(Aarch.str),
+    real(Aarch.str_d),
+    read_routine(COLLECT_KEEP, KEPT_PAGE),
+    general(Aarch.ldr),
+    real(Aarch.ldr_d),
+    Aarch.leave(),
+    [Aarch.ret()],
   ])
 }
 
@@ -589,15 +637,14 @@ const START = """
     mov x27 x0
     str x19 x27 0
     str x20 x27 1
-    ; The heap, with 64 KiB above the limit.
-    movz x23 1025 1
+    ; The heap, with 128 KiB above the limit: objects can go 64 KiB beyond it.
+    movz x23 1026 1
     mov x1 x23
     call map
     mov x24 x0
     mov x28 x0
-    add x26 x24 x23
-    movz x1 1 1
-    sub x26 x26 x1
+    movz x1 1024 1
+    add x26 x24 x1
   """
 
 const AFTER_MAIN = """
@@ -643,27 +690,22 @@ const COLLECT = """
     lsli x1 x1 16
     mov x19 x1
     call map
-    ; x20 start of the new heap, x21 its next free word, x22 the word to look at
+    ; x20 start of the new heap, x21 its next free word. The words from x22 up to x6 are looked at:
+    ; those of the stack, the consts, and then the fields of each object in the new heap, in order,
+    ; until it stops growing.
     mov x20 x0
     mov x21 x0
+    movz x5 0x8000 3
+    sub x7 x28 x24
     addi x22 sp 0
-  stack:
-    cmp x22 x25
-    if hs consts
+    mov x6 x25
     call move
-    goto stack
-  consts:
     addi x22 x27 24
     int x6 consts
-    lsli x6 x6 4
-    add x6 x22 x6
-  const:
-    cmp x22 x6
-    if hs heap
+    addwords x6 x22 x6
+    int x0 consts
+    addwords x6 x6 x0
     call move
-    goto const
-    ; The fields of the objects in the new heap, in order, until it stops growing.
-  heap:
     mov x22 x20
   object:
     cmp x22 x21
@@ -672,18 +714,13 @@ const COLLECT = """
     lsri x6 x1 32
     cmpwi x1 0
     if lt string
-    lsli x6 x6 3
-    add x6 x22 x6
-  field:
-    cmp x22 x6
-    if hs object
+    addwords x6 x22 x6
     call move
-    goto field
+    goto object
   string:
     addi x6 x6 7
     lsri x6 x6 3
-    lsli x6 x6 3
-    add x22 x22 x6
+    addwords x22 x22 x6
     goto object
     ; The old heap goes back to the system.
   copied:
@@ -719,41 +756,48 @@ const COLLECT = """
     leave
   """
 
-## Moves the object that the word at x22 refers to, and steps x22 to the next word. Keeps x6. A
-## moved object has its new address in its header, with the top bit set.
+## Moves the objects that the words from x22 up to x6 refer to, and steps x22 to x6. A moved object has
+## its new address in its header, with the top bit set. x5 is that bit, and x7 the size of the old
+## heap.
+##
+## Four words are copied at a time, so up to three more than the object has. What comes after it is
+## free there.
 const MOVE = """
-    ldr x0 x22 0
-    cmp x0 x24
-    if lo end
-    cmp x0 x28
+  word:
+    cmp x22 x6
     if hs end
+    ldrpost x0 x22 8
+    sub x1 x0 x24
+    cmp x1 x7
+    if hs word
     ldr x1 x0 0
-    movz x5 0x8000 3
     cmpi x1 0
     if lt moved
-    ; The size in words, in x3.
     lsri x3 x1 32
     cmpwi x1 0
     if ge fields
     addi x3 x3 7
     lsri x3 x3 3
+    ; The end of the new object.
   fields:
+    addwords x3 x21 x3
+    addi x3 x3 8
+    strnear x21 x22 -8
     eor x2 x21 x5
-    str x2 x0 0
-    str x21 x22 0
-    strpost x1 x21 8
-    addi x0 x0 8
+    mov x4 x0
   copy:
-    ifzero x3 end
-    ldrpost x1 x0 8
-    strpost x1 x21 8
-    subi x3 x3 1
-    goto copy
+    ldpqpost v0 x4 32
+    stpqpost v0 x21 32
+    cmp x21 x3
+    if lo copy
+    str x2 x0 0
+    mov x21 x3
+    goto word
   moved:
     eor x1 x1 x5
-    str x1 x22 0
+    strnear x1 x22 -8
+    goto word
   end:
-    addi x22 x22 8
     ret
   """
 
@@ -776,45 +820,45 @@ const ALLOCATE = """
     leave
   """
 
-## Boxes raw 64-bit payload x0 with negative 32-bit tag x1 (-2 Float, -3 Int64, -4 UInt64).
-const BOX64 = """
-    cmp x28 x26
-    if ls ready
-    enter 4
-    movw x2 x0
-    lsri x3 x0 32
-    movw x1 x1
-    str x2 sp 0
-    str x3 sp 1
-    str x1 sp 2
-    str zr sp 3
-    movz x0 16 0
+## The middle of `collect_keep`. The registers are at x17: those with a value go through slots, and the
+## slots of the others are 0. `consts` is the number of the page.
+const COLLECT_KEEP = """
+    enter 22
+    str x16 sp 20
+    str zr sp 21
+    mov x1 x17
+    addi x2 sp 0
+    addi x4 sp 160
+  save:
+    ldrpost x5 x1 8
+    lsli x6 x16 63
+    ifnotzero x6 saved
+    movz x5 0 0
+  saved:
+    strpost x5 x2 8
+    lsri x16 x16 1
+    cmp x2 x4
+    if lo save
+    movz x0 0 0
     call collect
-    ldr x2 sp 0
-    ldr x3 sp 1
-    ldr x1 sp 2
-    lsli x3 x3 32
-    orr x0 x2 x3
-    movw x1 x1
-    movk x1 8 2
-    str x1 x28 0
-    str x0 x28 1
-    mov x0 x28
-    addi x28 x28 16
-    leave
-  ready:
-    movw x1 x1
-    movk x1 8 2
-    str x1 x28 0
-    str x0 x28 1
-    mov x0 x28
-    addi x28 x28 16
-    ret
+    addpages x17 x27 consts
+    ldr x3 sp 20
+    mov x1 x17
+    addi x2 sp 0
+  back:
+    ldrpost x5 x2 8
+    lsli x6 x3 63
+    ifzero x6 next
+    str x5 x1 0
+  next:
+    addi x1 x1 8
+    lsri x3 x3 1
+    ifnotzero x3 back
   """
 
 ## The order of the values x0 and x1: -1, 0 or 1 in 32 bits. Constructors are in the order of their
-## tags, then their fields from the first on, then the number of fields (of an Array). The fields
-## from the number in slot 2 on are left. The last pair of two objects of the same size is compared
+## tags, then their fields from the first on, then the number of fields (of an Array). A NaN is equal
+## to a NaN and greater than all other Floats. The fields from the number in slot 2 on are left. The last pair of two objects of the same size is compared
 ## in this frame, so that a long list does not use the stack.
 const COMPARE = """
     enter 4
@@ -825,10 +869,13 @@ const COMPARE = """
     lsri x3 x1 32
     ifzero x2 left
     ifzero x3 right
+    lsri x4 x0 48
+    ifnotzero x4 floats
     ldrw x4 x0 0
-    ldrw x5 x1 0
     cmpwi x4 0
     if lt raw
+    ldrh x4 x0 0
+    ldrh x5 x1 0
     cmpw x4 x5
     if ne order
     str x0 sp 0
@@ -860,10 +907,10 @@ const COMPARE = """
     ; At least one is not an object: Ints, or tags.
   left:
     ifzero x3 words
-    ldrw x1 x1 0
+    ldrh x1 x1 0
     goto words
   right:
-    ldrw x0 x0 0
+    ldrh x0 x0 0
   words:
     cmpw x0 x1
   order:
@@ -882,9 +929,6 @@ const COMPARE = """
     int x8 -1
     cmpw x4 x8
     if eq strings
-    int x8 -2
-    cmpw x4 x8
-    if eq floats
     int x8 -3
     cmpw x4 x8
     if eq i64s
@@ -900,8 +944,8 @@ const COMPARE = """
     cmp x2 x3
     goto order
   floats:
-    ldr x2 x0 1
-    ldr x3 x1 1
+    eorfloat x2 x0
+    eorfloat x3 x1
     fmovdx x0 x2
     fmovdx x1 x3
     fcmpd x0 x1
@@ -938,10 +982,45 @@ const COMPARE = """
     goto order
   """
 
+## Whether the texts x16 and x17, which have the same size, have the same bytes: the condition `eq`.
+## Keeps all registers but these two, x30, d29 and d30.
+const SAME_TEXT = """
+    fmovdx x29 x0
+    fmovhighx x29 x1
+    fmovdx x30 x2
+    ldrw x0 x16 1
+    addi x16 x16 8
+    addi x17 x17 8
+  word:
+    cmpi x0 8
+    if ls last
+    ldrpost x1 x16 8
+    ldrpost x2 x17 8
+    subi x0 x0 8
+    cmp x1 x2
+    if eq word
+    goto end
+    ; Of the last word, the bytes after the text can be anything. They are the upper ones.
+  last:
+    cmpi x0 0
+    if eq end
+    ldr x1 x16 0
+    ldr x2 x17 0
+    eor x1 x1 x2
+    lsli x0 x0 3
+    sub x0 zr x0
+    lslv x1 x1 x0
+    cmpi x1 0
+  end:
+    fmovxd x0 x29
+    fmovxhigh x1 x29
+    fmovxd x2 x30
+    ret
+  """
+
 ## The strings of the list x0, joined.
 ##
-## The parts of a string are copied a word at a time: up to 7 bytes more are written, which are
-## overwritten by the next part, or are free.
+## Copy only complete words, then the remaining bytes of each part.
 const CONCAT = """
     enter 2
     str x0 sp 0
@@ -972,19 +1051,27 @@ const CONCAT = """
     ldr x5 x5 2
     ldrw x3 x1 1
     addi x1 x1 8
-    add x4 x0 x3
-  copy:
-    cmp x0 x4
-    if hs copied
+  words:
+    cmpi x3 8
+    if lo bytes
     ldrpost x2 x1 8
     strpost x2 x0 8
-    goto copy
-  copied:
-    mov x0 x4
-    goto part
+    subi x3 x3 8
+    goto words
+  bytes:
+    ifzero x3 part
+    ldrbpost x2 x1 1
+    strbpost x2 x0 1
+    subi x3 x3 1
+    goto bytes
   end:
     ldr x0 sp 1
     leave
+  """
+
+## The proved list has the same representation and uses the same rooted frame.
+const CONCAT_PARTS = """
+    jump concat
   """
 
 ## The bytes of x0 from x1 up to but excluding x2. The caller has checked the range.
@@ -1158,6 +1245,258 @@ const ARRAY = """
     strpost x2 x1 8
     goto item
   end:
+    leave
+  """
+
+## x0 is the only heap root. Compute the interior address after allocation may move it.
+const ARRAY_SLICE = """
+    enter 4
+    sub x2 x2 x1
+    str x0 sp 0
+    str x1 sp 1
+    str x2 sp 2
+    str zr sp 3
+    lsli x0 x2 3
+    addi x0 x0 8
+    call allocate
+    ldr x1 sp 0
+    ldr x3 sp 1
+    ldr x2 sp 2
+    addwords x1 x1 x3
+    addi x1 x1 8
+    lsli x3 x2 32
+    mov x4 x0
+    strpost x3 x4 8
+    cmpi x2 4
+    if lo tail
+  block:
+    ldpqpost v0 x1 32
+    stpqpost v0 x4 32
+    subi x2 x2 4
+    cmpi x2 4
+    if hs block
+  tail:
+    ifzero x2 end
+  item:
+    ldrpost x3 x1 8
+    strpost x3 x4 8
+    subi x2 x2 1
+    ifnotzero x2 item
+  end:
+    leave
+  """
+
+## x0 and x1 are both heap roots. Reload each source after allocate may move them.
+const ARRAY_APPEND = """
+    enter 4
+    str x0 sp 0
+    str x1 sp 1
+    ldrw x2 x0 1
+    ldrw x3 x1 1
+    add x4 x2 x3
+    str x4 sp 2
+    str zr sp 3
+    lsli x0 x4 3
+    addi x0 x0 8
+    call allocate
+    ldr x2 sp 2
+    lsli x3 x2 32
+    mov x4 x0
+    strpost x3 x4 8
+    ldr x1 sp 0
+    ldrw x2 x1 1
+    addi x1 x1 8
+    cmpi x2 4
+    if lo tail_a
+  block_a:
+    ldpqpost v0 x1 32
+    stpqpost v0 x4 32
+    subi x2 x2 4
+    cmpi x2 4
+    if hs block_a
+  tail_a:
+    ifzero x2 copy_b
+  item_a:
+    ldrpost x3 x1 8
+    strpost x3 x4 8
+    subi x2 x2 1
+    ifnotzero x2 item_a
+  copy_b:
+    ldr x1 sp 1
+    ldrw x2 x1 1
+    addi x1 x1 8
+    cmpi x2 4
+    if lo tail_b
+  block_b:
+    ldpqpost v0 x1 32
+    stpqpost v0 x4 32
+    subi x2 x2 4
+    cmpi x2 4
+    if hs block_b
+  tail_b:
+    ifzero x2 end
+  item_b:
+    ldrpost x3 x1 8
+    strpost x3 x4 8
+    subi x2 x2 1
+    ifnotzero x2 item_b
+  end:
+    leave
+  """
+
+## Only the high 32 bits hold the length. The share flag can differ.
+const ARRAY_SAME = """
+    ldrw x2 x0 1
+    ldrw x3 x1 1
+    cmp x2 x3
+    if ne different
+    ifzero x2 same
+    cmp x0 x1
+    if eq same
+    addi x0 x0 8
+    addi x1 x1 8
+    cmpi x2 4
+    if lo tail
+  block:
+    ldrpost x3 x0 8
+    ldrpost x4 x1 8
+    eor x3 x3 x4
+    ldrpost x4 x0 8
+    ldrpost x5 x1 8
+    eor x4 x4 x5
+    orr x3 x3 x4
+    ldrpost x4 x0 8
+    ldrpost x5 x1 8
+    eor x4 x4 x5
+    orr x3 x3 x4
+    ldrpost x4 x0 8
+    ldrpost x5 x1 8
+    eor x4 x4 x5
+    orr x3 x3 x4
+    ifnotzero x3 different
+    subi x2 x2 4
+    cmpi x2 4
+    if hs block
+  tail:
+    ifzero x2 same
+  item:
+    ldrpost x3 x0 8
+    ldrpost x4 x1 8
+    cmp x3 x4
+    if ne different
+    subi x2 x2 1
+    ifnotzero x2 item
+  same:
+    int x0 1
+    ret
+  different:
+    int x0 0
+    ret
+  """
+
+## First equal word or the zero-extended Int -1. Skip the tag and share mark.
+const ARRAY_SCAN = """
+    ldrw x2 x0 1
+    ifzero x2 missing
+    addi x0 x0 8
+    int x3 0
+  item:
+    ldrpost x4 x0 8
+    cmp x4 x1
+    if eq found
+    addi x3 x3 1
+    cmp x3 x2
+    if ne item
+  missing:
+    int x0 -1
+    ret
+  found:
+    mov x0 x3
+    ret
+  """
+
+## A fresh array of x0 zero words. The IR proved a positive count and a bounded byte size.
+const ARRAY_ZERO = """
+    enter 2
+    str x0 sp 0
+    str zr sp 1
+    lsli x0 x0 3
+    addi x0 x0 8
+    call allocate
+    ldr x2 sp 0
+    lsli x3 x2 32
+    mov x1 x0
+    strpost x3 x1 8
+    cmpi x2 4
+    if lo tail
+    dupq v0 zr
+    dupq v1 zr
+  block:
+    stpqpost v0 x1 32
+    subi x2 x2 4
+    cmpi x2 4
+    if hs block
+  tail:
+    ifzero x2 end
+  item:
+    strpost zr x1 8
+    subi x2 x2 1
+    ifnotzero x2 item
+  end:
+    leave
+  """
+
+## An Array with x1 times x0 as its elements. It is empty if the number x1 is below one.
+const ARRAY_FILL = """
+    enter 2
+    cmpwi x1 0
+    if ge sized
+    movz x1 0 0
+  sized:
+    str x0 sp 0
+    str x1 sp 1
+    lsli x0 x1 3
+    addi x0 x0 8
+    call allocate
+    ldr x2 sp 0
+    ldr x3 sp 1
+    lsli x4 x3 32
+    mov x1 x0
+    strpost x4 x1 8
+    addwords x3 x1 x3
+    ; Four words at a time. What is written after the end is free there.
+    dupq v0 x2
+    dupq v1 x2
+  item:
+    cmp x1 x3
+    if hs end
+    stpqpost v0 x1 32
+    goto item
+  end:
+    leave
+  """
+
+## An Array with the elements of the Array x0. The copy has no mark.
+const ARRAY_COPY = """
+    enter 2
+    str x0 sp 0
+    str zr sp 1
+    ldrw x1 x0 1
+    lsli x0 x1 3
+    addi x0 x0 8
+    call allocate
+    ldr x1 sp 0
+    ldrw x3 x1 1
+    addwords x5 x0 x3
+    mov x4 x0
+    ; Four words at a time, the header first. What is written after the end is free there.
+  copy:
+    ldpqpost v0 x1 32
+    stpqpost v0 x4 32
+    cmp x4 x5
+    if ls copy
+    lsli x3 x3 32
+    str x3 x0 0
     leave
   """
 
@@ -1528,13 +1867,190 @@ const DIVIDED = """
     jump Prelude.panic
   """
 
-## Brings the shift amount x1, which is above 63 as an unsigned number, to 63. Keeps x0.
-const SHIFT = """
-    cmpwi x1 0
-    if ge large
-    mov x0 x1
-    jump Prelude.panic_neg_shift
-  large:
-    movz x1 63 0
-    ret
-  """
+# Leaf only. The caller keeps src live through the original fresh array_fill.
+# x0 walks the input, x1 is the accumulator or unmodified destination base.
+fn dense_reduce(op: fn(Int, Int, Int) -> Ins, unit: Int) -> List[Ins] {
+  List.flatten([
+    [Aarch.ldr_w(2, 0, 1), Aarch.IfZero(2, 4)],
+    Aarch.load_int(4, unit),
+    [
+      Aarch.mov_w(5, 4), Aarch.mov_w(6, 4), Aarch.mov_w(7, 4),
+      Aarch.Mark(1), Aarch.cmp_i(2, 4), Aarch.GotoIf(Aarch.LO, 2),
+      Aarch.ldr(8, 0, 1), Aarch.ldr(9, 0, 2), Aarch.ldr(10, 0, 3), Aarch.ldr(11, 0, 4),
+      op(4, 4, 8), op(5, 5, 9), op(6, 6, 10), op(7, 7, 11),
+      Aarch.add_i(0, 0, 32), Aarch.sub_i(2, 2, 4), Aarch.Goto(1),
+      Aarch.Mark(2), op(4, 4, 5), op(6, 6, 7), op(4, 4, 6), op(1, 1, 4),
+      Aarch.Mark(3), Aarch.IfZero(2, 4),
+      Aarch.ldr(8, 0, 1), op(1, 1, 8),
+      Aarch.add_i(0, 0, 8), Aarch.sub_i(2, 2, 1), Aarch.Goto(3),
+      Aarch.Mark(4), Aarch.mov_w(0, 1), Aarch.ret(),
+    ],
+  ])
+}
+
+fn dense_map(transform: fn(Int) -> List[Ins]) -> List[Ins] {
+  lane = |i| List.flatten([[Aarch.ldr(4, 0, i)], transform(4), [Aarch.str(4, 3, i)]])
+  List.flatten([
+    [
+      Aarch.ldr_w(2, 0, 1), Aarch.mov(3, 1), Aarch.movz(5, 1, 0),
+      Aarch.Mark(1), Aarch.cmp_i(2, 4), Aarch.GotoIf(Aarch.LO, 2),
+    ],
+    lane(1), lane(2), lane(3), lane(4),
+    [
+      Aarch.add_i(0, 0, 32), Aarch.add_i(3, 3, 32), Aarch.sub_i(2, 2, 4), Aarch.Goto(1),
+      Aarch.Mark(2), Aarch.IfZero(2, 3),
+    ],
+    lane(1),
+    [
+      Aarch.add_i(0, 0, 8), Aarch.add_i(3, 3, 8), Aarch.sub_i(2, 2, 1), Aarch.Goto(2),
+      Aarch.Mark(3), Aarch.mov(0, 1), Aarch.ret(),
+    ],
+  ])
+}
+
+# x0/x1 walk the xyz and distance words, x2 counts down. d16..18 hold the query,
+# v19 the two XOR masks. x6/d7 carry the scalar answer through reduction and tail.
+# v20/21 and v22/23 are independent (distance,index) pairs, v24/25 their indices.
+const NEON_COPY = 1
+const NEON_READY = 2
+const NEON_FOUR = 3
+const NEON_PAIR = 4
+const NEON_REDUCE = 5
+const NEON_SCALAR = 6
+const NEON_KEEP = 7
+const NEON_NOW = 8
+const NEON_BOX = 9
+const NEON_PACK = 10
+
+fn neon_dist2_min_argmax() -> List[Ins] {
+  List.flatten([
+    Aarch.enter_frame(144), neon_saved(True), neon_owned(), neon_setup(),
+    [Aarch.cmp_i(2, 4), Aarch.GotoIf(Aarch.LO, NEON_PAIR), Aarch.Mark(NEON_FOUR)],
+    neon_pair(20, 24, 0, 11), neon_pair(22, 25, 1, 12),
+    [
+      Aarch.add_2d(24, 24, 26), Aarch.add_2d(25, 25, 26),
+      Aarch.add_i(1, 1, 32), Aarch.sub_i(2, 2, 4),
+      Aarch.cmp_i(2, 4), Aarch.GotoIf(Aarch.HS, NEON_FOUR),
+      Aarch.Mark(NEON_PAIR), Aarch.umov_x_d0(11, 24),
+      Aarch.cmp_i(2, 2), Aarch.GotoIf(Aarch.LO, NEON_REDUCE),
+    ],
+    neon_pair(20, 24, 0, 13),
+    [
+      Aarch.add_i(11, 11, 2), Aarch.add_i(1, 1, 16), Aarch.sub_i(2, 2, 2),
+      Aarch.Mark(NEON_REDUCE),
+    ],
+    neon_lane(20, False, 14), neon_lane(20, True, 16),
+    neon_lane(22, False, 18), neon_lane(22, True, 20),
+    neon_scalar(), neon_tuple(), neon_saved(False), Aarch.leave_frame(144), [Aarch.ret()],
+  ])
+}
+
+# A collection inside allocate can use x19..22. Save their raw bits in halves
+# so the collector cannot mistake a temporary for a pointer. d8..15 are unused.
+fn neon_saved(save: Bool) -> List[Ins] {
+  List.flat_map(List.range(19, 23), |r| {
+    slot = 2 + (r - 19) * 2
+    if save {
+      [Aarch.mov_w(16, r), Aarch.lsr_i(17, r, 32), Aarch.stp(16, 17, 31, slot)]
+    } else {
+      [Aarch.ldp(r, 16, 31, slot), Aarch.with_shift(Aarch.word(0xAA00, 0), r, r, 16, 32)]
+    }
+  })
+}
+
+# Preserve the original alias test across array_copy. The collector can move
+# either array, so keep only roots on the stack and form cursors after the call.
+fn neon_owned() -> List[Ins] {
+  [
+    Aarch.str(1, 31, 10), Aarch.cmp_wi(2, 0), Aarch.GotoIf(Aarch.LE, NEON_PACK),
+    Aarch.cmp(0, 1), Aarch.cset(8, Aarch.EQ),
+    Aarch.ldr_h(16, 1, 1), Aarch.IfNotZero(16, NEON_COPY), Aarch.IfZero(8, NEON_READY),
+    Aarch.Mark(NEON_COPY),
+    Aarch.stp(0, 8, 31, 10), Aarch.stp(2, 3, 31, 12),
+    Aarch.stp(4, 5, 31, 14), Aarch.stp(6, 7, 31, 16),
+    Aarch.mov(0, 1), Aarch.CallTo("array_copy"), Aarch.mov(1, 0),
+    Aarch.ldp(0, 8, 31, 10), Aarch.ldp(2, 3, 31, 12),
+    Aarch.ldp(4, 5, 31, 14), Aarch.ldp(6, 7, 31, 16),
+    Aarch.str(1, 31, 10), Aarch.Mark(NEON_READY),
+  ]
+}
+
+fn neon_setup() -> List[Ins] {
+  [
+    Aarch.fmov_d_x(16, 3), Aarch.turn_d(16, 16),
+    Aarch.fmov_d_x(17, 4), Aarch.turn_d(17, 17),
+    Aarch.fmov_d_x(18, 5), Aarch.turn_d(18, 18),
+    Aarch.fmov_d_x(7, 7), Aarch.turn_d(7, 7),
+    Aarch.add_i(0, 0, 8), Aarch.add_i(1, 1, 8),
+    Aarch.movz(11, 0, 0), Aarch.IfNotZero(8, NEON_SCALAR),
+    Aarch.dup_2d_lane0(16, 16), Aarch.dup_2d_lane0(17, 17),
+    Aarch.dup_2d_lane0(18, 18), Aarch.dup_2d_lane0(19, 31),
+    Aarch.dup_2d_lane0(20, 7), Aarch.dup_q(21, 6),
+    Aarch.mov_v16b(22, 20), Aarch.mov_v16b(23, 21),
+    Aarch.fmov_d_x(24, 31), Aarch.movz(9, 1, 0), Aarch.ins_d_x(24, 1, 9),
+    Aarch.movz(9, 2, 0), Aarch.dup_q(26, 9),
+    Aarch.add_2d(25, 24, 26), Aarch.add_2d(26, 26, 26),
+  ]
+}
+
+# Float.min keeps old on equality (including opposite zeros). A NaN old
+# lets d2 compete, but never authorizes a store. Two NaNs cannot win.
+fn neon_pair(best: Int, j: Int, offset: Int, skip: Int) -> List[Ins] {
+  [
+    Aarch.ld3_2d_post48(0, 0), Aarch.ldr_q(3, 1, offset),
+    Aarch.eor_16b(0, 0, 19), Aarch.eor_16b(1, 1, 19), Aarch.eor_16b(2, 2, 19),
+    Aarch.eor_16b(3, 3, 19),
+    Aarch.fsub_2d(0, 0, 16), Aarch.fsub_2d(1, 1, 17), Aarch.fsub_2d(2, 2, 18),
+    Aarch.fcmeq_2d(5, 3, 3),
+    Aarch.fmul_2d(0, 0, 0), Aarch.fmul_2d(1, 1, 1), Aarch.fmul_2d(2, 2, 2),
+    Aarch.fadd_2d(0, 0, 1), Aarch.fadd_2d(0, 0, 2),
+    Aarch.fcmgt_2d(4, 3, 0), Aarch.orn_16b(5, 4, 5), Aarch.bsl_16b(5, 0, 3),
+    Aarch.fcmgt_2d(6, 5, best),
+    Aarch.bit_16b(best, 5, 6), Aarch.bit_16b(best + 1, j, 6),
+    Aarch.umov_x_d0(9, 4), Aarch.umov_x_d1(10, 4), Aarch.orr(9, 9, 10),
+    Aarch.IfZero(9, skip),
+    Aarch.bsl_16b(4, 0, 3), Aarch.eor_16b(4, 4, 19), Aarch.str_q(4, 1, offset),
+    Aarch.Mark(skip),
+  ]
+}
+
+# A lane sees increasing indices. Across lanes, even the last pair can
+# tie an earlier point in a different lane, so compare indices explicitly.
+fn neon_lane(best: Int, high: Bool, take: Int) -> List[Ins] {
+  lane = if high { Aarch.umov_x_d1 } else { Aarch.umov_x_d0 }
+  [
+    lane(9, best), lane(10, best + 1), Aarch.fmov_d_x(0, 9),
+    Aarch.fcmp_d(0, 7), Aarch.GotoIf(Aarch.GT, take), Aarch.GotoIf(Aarch.NE, take + 1),
+    Aarch.cmp_w(10, 6), Aarch.GotoIf(Aarch.GE, take + 1),
+    Aarch.Mark(take), Aarch.fmov_d_d(7, 0), Aarch.mov(6, 10), Aarch.Mark(take + 1),
+  ]
+}
+
+# One remaining point, or all points for an aliased input.
+fn neon_scalar() -> List[Ins] {
+  [
+    Aarch.IfZero(2, NEON_BOX), Aarch.Mark(NEON_SCALAR),
+    Aarch.ldr_d(0, 0, 0), Aarch.ldr_d(1, 0, 1), Aarch.ldr_d(2, 0, 2), Aarch.ldr_d(3, 1, 0),
+    Aarch.turn_d(0, 0), Aarch.turn_d(1, 1), Aarch.turn_d(2, 2), Aarch.turn_d(3, 3),
+    Aarch.fsub_d(0, 0, 16), Aarch.fsub_d(1, 1, 17), Aarch.fsub_d(2, 2, 18),
+    Aarch.fmul_d(0, 0, 0), Aarch.fmul_d(1, 1, 1), Aarch.fmul_d(2, 2, 2),
+    Aarch.fadd_d(0, 0, 1), Aarch.fadd_d(0, 0, 2),
+    Aarch.fcmp_d(0, 3), Aarch.GotoIf(Aarch.PL, NEON_KEEP),
+    Aarch.turn_d(4, 0), Aarch.str_d(4, 1, 0), Aarch.Goto(NEON_NOW),
+    Aarch.Mark(NEON_KEEP), Aarch.fcmp_d(3, 3), Aarch.fcsel(0, 3, 0, Aarch.EQ),
+    Aarch.Mark(NEON_NOW), Aarch.fcmp_d(0, 7),
+    Aarch.fcsel(7, 0, 7, Aarch.GT), Aarch.csel(6, 11, 6, Aarch.GT),
+    Aarch.add_i(11, 11, 1), Aarch.add_i(0, 0, 24), Aarch.add_i(1, 1, 8),
+    Aarch.sub_i(2, 2, 1), Aarch.IfNotZero(2, NEON_SCALAR),
+    Aarch.Mark(NEON_BOX), Aarch.turn_d(7, 7), Aarch.fmov_x_d(7, 7),
+  ]
+}
+
+fn neon_tuple() -> List[Ins] {
+  [
+    Aarch.Mark(NEON_PACK), Aarch.stp(6, 7, 31, 11),
+    Aarch.movz(0, 32, 0), Aarch.CallTo("allocate"),
+    Aarch.movz(2, 3, 2), Aarch.ldr(1, 31, 10), Aarch.ldp(6, 7, 31, 11),
+    Aarch.stp(2, 1, 0, 0), Aarch.stp(6, 7, 0, 2),
+  ]
+}

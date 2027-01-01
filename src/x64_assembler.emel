@@ -1,245 +1,402 @@
-# Two-pass assembler for x86_64: lays out routines and constant strings, and resolves relative
-# jumps, calls, and RIP-relative addresses.
+# From instructions to the bytes of the program for x86-64.
+#
+# `routine` finds the size of a routine from its last instruction to the first one. At a jump it knows
+# then how far away a label after it is, and so whether one byte is enough for the distance. Only
+# jumps back always take four bytes. `assemble` puts the routines and the constants one after the
+# other, and fills in the distances between them.
 
-import Assembler.{Image, bytes_of, little, round_up, zeros}
+import Assembler.{Image, round_up, zeros}
 import Std.Bytes.{Bytes}
 import Table.{Table}
 import Amd64.{
-  AddressOf,
-  AddressOfLabel,
+  ADD_I,
+  AtBox,
+  AtClosure,
+  AtFloat,
+  AtGlobal,
+  AtLabel,
+  AtRoutine,
+  AtSign,
+  AtText,
   CallTo,
-  Const64At,
+  Edge,
+  Enter,
+  Fork,
+  InFrame,
   Ins,
   Jcc,
   Jmp,
   JumpTo,
+  LEA,
   Leave,
   Mark,
+  Near,
+  Op,
+  RSP,
   Raw,
-  TextAt,
-  modrm,
-  rex,
+  SetFrame,
+  Spot,
+  ret,
+  ri,
+  rm,
+  store_i,
+  store_wide_i,
+  text_at,
 }
 
-## A named x86_64 routine.
-pub type X64Routine(name: String, code: List[Ins])
-
-## Where everything is, in bytes from the start of the code.
-type Layout(
-  routines: Table[String, Int],
-  labels: Table[Int, Int],
-  texts: Table[String, Int],
-  consts64: Table[String, Int],
-  code_size: Int,
+## A routine that is encoded except for what depends on the place of others.
+pub type X64Routine(
+  name: String,
+  ## In bytes.
+  size: Int,
+  code: List[Ins],
+  ## The number of bytes from every label to the end.
+  marks: Table[Int, Int],
+  ## The routines that this one calls, and the constants that it uses.
+  calls: List[String],
+  spots: List[Spot],
 )
 
-fn const64_key(tag: Int, lo: Int, hi: Int) -> String {
-  "#{tag}:#{lo}:#{hi}"
+## The size of the frame of a routine in bytes, and the place of every slot in it. The slot -1 is at
+## the start of the frame, -2 is the next one, and so on.
+pub type Frame(size: Int, places: Table[Int, Int])
+
+## The code is at 4 GiB and this many bytes (`Elf`), and the memory of the runtime at 5 GiB.
+const CODE_LOW = 0x1000
+const CODE_HIGH = 1
+const GLOBALS = 0x3FFFF000
+
+## The tag of a closure, and the header of one that is a constant. It has the mark of an object that
+## something else can have too: the memory of a constant cannot be written.
+pub const CLOSURE = 0xFFFE
+const CONSTANT_CLOSURE = 0x1FFFE
+
+# ---- Routines ----
+
+## A routine that is written by hand.
+pub fn written(name: String, code: List[Ins]) -> X64Routine {
+  routine(name, [List.reverse(code)], Table.empty(), Frame(0, Table.empty()))
 }
 
-fn label_key(routine: Int, label: Int) -> Int {
-  if routine >= 65536 || label >= 32768 { panic("the program is too large") }
-  Int.shift_left(label, 16) |> Int.bit_xor(routine)
-}
-
-pub fn assemble(routines: List[X64Routine]) -> Image {
-  (layout, strings) = lay_out(routines)
-  (chunks_rev, end_at) = loop go(rest: routines, i: 0, at: 0, acc: []) {
-    rest match {
-      [] -> (acc, at)
-      [r, ..more] -> {
-        (next_acc, next_at) = encode_routine_onto(layout, i, r, at, acc)
-        go(more, i + 1, next_at, next_acc)
+## The routine with the `chunks` in it, each from its last instruction to the first one, and the last
+## chunk first. `fills` has the code for the end of a path, by the label of its `Edge`, in the same order.
+pub fn routine(
+  name: String,
+  chunks: List[List[Ins]],
+  fills: Table[Int, List[Ins]],
+  frame: Frame,
+) -> X64Routine {
+  loop go(
+    work: [],
+    chunks: chunks,
+    code: [],
+    size: 0,
+    marks: Table.empty(),
+    calls: [],
+    spots: [],
+  ) {
+    work match {
+      [] -> chunks match {
+        []              -> X64Routine(name, size, code, marks, calls, spots)
+        [first, ..rest] -> go(first, rest, code, size, marks, calls, spots)
+      }
+      [i, ..before] -> i match {
+        Op(n, _, _) -> go(before, chunks, [i, ..code], size + n, marks, calls, spots)
+        InFrame(op, register, slot) -> {
+          go([rm(op, register, RSP, place(frame, slot)), ..before], chunks, code, size, marks, calls, spots)
+        }
+        SetFrame(slot, lo, hi) -> {
+          at = place(frame, slot)
+          parts = if hi == 0 && lo >= 0 {
+            [store_wide_i(RSP, at, lo)]
+          } else {
+            [store_i(RSP, at + 4, hi), store_i(RSP, at, lo)]
+          }
+          go(List.append(parts, before), chunks, code, size, marks, calls, spots)
+        }
+        Mark(label)     -> go(before, chunks, code, size, Table.set(marks, label, size), calls, spots)
+        Jcc(cc, label)  -> {
+          (i, n) = Table.at(marks, label) match {
+            Some(after) -> branch(cc, size - after)
+            None        -> (i, 6)
+          }
+          go(before, chunks, [i, ..code], size + n, marks, calls, spots)
+        }
+        Jmp(label) -> Table.at(marks, label) match {
+          Some(after) -> {
+            if after == size {
+              go(before, chunks, code, size, marks, calls, spots)
+            } else {
+              (i, n) = jump(size - after)
+              go(before, chunks, [i, ..code], size + n, marks, calls, spots)
+            }
+          }
+          None -> go(before, chunks, [i, ..code], size + 5, marks, calls, spots)
+        }
+        Edge(label) -> {
+          fill = Table.at(fills, label) |> Option.or([])
+          go([Jmp(label), ..List.append(fill, before)], chunks, code, size, marks, calls, spots)
+        }
+        Near(head, spot, n, _) -> {
+          size = size + size_of(head) + 4 + n
+          (calls, spots) = spot match {
+            AtRoutine(name) -> ([name, ..calls], spots)
+            AtLabel(_)      -> (calls, spots)
+            AtGlobal(_)     -> (calls, spots)
+            AtClosure(name) -> ([name, ..calls], [spot, ..spots])
+            _               -> (calls, [spot, ..spots])
+          }
+          go(before, chunks, [i, ..code], size, marks, calls, spots)
+        }
+        CallTo(name)    -> go(before, chunks, [i, ..code], size + 5, marks, [name, ..calls], spots)
+        JumpTo(name)    -> go(before, chunks, [i, ..code], size + 5, marks, [name, ..calls], spots)
+        Raw(bs) -> {
+          go(before, chunks, [i, ..code], size + List.length(bs), marks, calls, spots)
+        }
+        Enter -> go(resized(-frame.size, before), chunks, code, size, marks, calls, spots)
+        Leave -> go(resized(frame.size, before), chunks, code, size, marks, calls, spots)
+        Fork(labels) -> {
+          go(before, chunks, [i, ..code], size + 4 * List.length(labels), marks, calls, spots)
+        }
       }
     }
   }
-  pad = layout.code_size - end_at
-  all_rev = if pad > 0 {
-    pad_bytes = loop zp(k: pad, zacc: []) {
-      if k <= 0 { zacc } else { zp(k - 1, [0, ..zacc]) }
-    }
-    [pad_bytes, ..chunks_rev]
+}
+
+fn place(frame: Frame, slot: Int) -> Int {
+  if slot < 0 {
+    (-1 - slot) * 8
   } else {
-    chunks_rev
+    Table.at(frame.places, slot) match {
+      Some(disp) -> disp
+      None       -> panic("a slot has no place in the frame")
+    }
   }
-  Image(Bytes.of_byte_chunks(List.reverse(all_rev)), Bytes.concat(strings))
+}
+
+## The stack pointer changes. The flags stay as they are if the frame is made.
+fn resized(by: Int, before: List[Ins]) -> List[Ins] {
+  if by < 0 {
+    [rm(LEA, RSP, RSP, by), ..before]
+  } else if by > 0 {
+    [ri(ADD_I, True, RSP, by), ..before]
+  } else {
+    before
+  }
 }
 
 fn size_of(i: Ins) -> Int {
   i match {
-    Raw(bs)               -> List.length(bs)
-    Mark(_)               -> 0
-    Jmp(_)                -> 5
-    Jcc(_, _)             -> 6
-    CallTo(_)             -> 5
-    JumpTo(_)             -> 5
-    AddressOf(_, _)       -> 7
-    AddressOfLabel(_, _)  -> 7
-    TextAt(_, _)          -> 7
-    Const64At(_, _, _, _) -> 7
-    Leave                 -> panic("unlowered Leave instruction in X64Assembler")
+    Op(size, _, _) -> size
+    Raw(bs)        -> List.length(bs)
+    _              -> panic("this instruction has no bytes yet")
   }
 }
 
-fn lay_out(routines: List[X64Routine]) -> (Layout, List[Bytes]) {
-  (routines_tab, labels_tab, code_end, text_list_rev, _, c64_list_rev, _) = loop go_r(
-    rest: routines,
-    i: 0,
-    rt: Table.empty(),
-    lt: Table.empty(),
-    at: 0,
-    txs: [],
-    seen: Table.empty(),
-    c64s: [],
-    seen64: Table.empty(),
-  ) {
-    rest match {
-      [] -> (rt, lt, at, txs, seen, c64s, seen64)
-      [r, ..more] -> {
-        rt2 = Table.insert(rt, r.name, at)
-        (lt2, at2, txs2, seen2, c64s2, seen64_2) = loop go_i(
-          code: r.code,
-          lt: lt,
-          at: at,
-          txs: txs,
-          seen: seen,
-          c64s: c64s,
-          seen64: seen64,
-        ) {
-          code match {
-            [] -> (lt, at, txs, seen, c64s, seen64)
-            [ins, ..rest_code] -> ins match {
-              Mark(label) -> {
-                go_i(rest_code, Table.set(lt, label_key(i, label), at), at, txs, seen, c64s, seen64)
-              }
-              TextAt(_, s) -> {
-                if Table.contains(seen, s) {
-                  go_i(rest_code, lt, at + 7, txs, seen, c64s, seen64)
-                } else {
-                  go_i(rest_code, lt, at + 7, [s, ..txs], Table.insert(seen, s, True), c64s, seen64)
-                }
-              }
-              Const64At(_, tag, lo, hi) -> {
-                k = const64_key(tag, lo, hi)
-                if Table.contains(seen64, k) {
-                  go_i(rest_code, lt, at + 7, txs, seen, c64s, seen64)
-                } else {
-                  go_i(
-                    rest_code,
-                    lt,
-                    at + 7,
-                    txs,
-                    seen,
-                    [(k, tag, lo, hi), ..c64s],
-                    Table.insert(seen64, k, True),
-                  )
-                }
-              }
-              _ -> go_i(rest_code, lt, at + size_of(ins), txs, seen, c64s, seen64)
-            }
-          }
-        }
-        go_r(more, i + 1, rt2, lt2, at2, txs2, seen2, c64s2, seen64_2)
+## A jump over so many bytes, and its size.
+fn jump(distance: Int) -> (Ins, Int) {
+  if distance < 128 {
+    (Op(2, 0xEB + distance * 256, 0), 2)
+  } else {
+    (Op(5, 0xE9 + Int.shift_left(distance, 8), Int.shift_right_unsigned(distance, 24)), 5)
+  }
+}
+
+fn branch(cc: Int, distance: Int) -> (Ins, Int) {
+  if distance < 128 {
+    (Op(2, 0x70 + cc + distance * 256, 0), 2)
+  } else {
+    (Op(6, 0x800F + cc * 256 + Int.shift_left(distance, 16), Int.shift_right_unsigned(distance, 16)), 6)
+  }
+}
+
+# ---- The program ----
+
+## Where everything is, in bytes from the start of the code.
+type Layout(routines: Table[String, Int], constants: Table[String, Int], sign: Int)
+
+pub fn assemble(routines: List[X64Routine]) -> Image {
+  (starts, end) = List.fold(routines, from: (Table.empty(), 0), f: |(starts, at), r| {
+    (Table.insert(starts, r.name, at), at + r.size)
+  })
+  sign = round_up(end, 16)
+  (constants, objects) = lay_out(starts, List.flat_map(routines, |r| r.spots), sign)
+  code = encode(routines, Layout(starts, constants, sign), sign - end)
+  Image(code, Bytes.concat(objects))
+}
+
+## The places of the constants, and their bytes. The sign of a Float comes first, at a multiple of 16.
+## All others take a multiple of 8 bytes.
+fn lay_out(
+  starts: Table[String, Int],
+  spots: List[Spot],
+  start: Int,
+) -> (Table[String, Int], List[Bytes]) {
+  first = Bytes.of_u32_le([0, 0x7FFFFFFF + 1, 0, 0])
+  (places, objects, _) = List.fold(
+    spots,
+    from: (Table.empty(), [first], start + 16),
+    f: |(places, objects, at), spot| {
+      key = key_of(spot)
+      if key == "" || Table.contains(places, key) {
+        (places, objects, at)
+      } else {
+        object = object_of(starts, spot)
+        (Table.insert(places, key, at), [object, ..objects], at + Bytes.size(object))
       }
-    }
-  }
-  code_size = round_up(code_end, 8)
-  (texts, strings, end1) = List.fold(
-    List.reverse(text_list_rev),
-    from: (Table.empty(), [], code_size),
-    f: |acc, s| {
-      (texts, strings, end) = acc
-      object = text_object(s)
-      (Table.insert(texts, s, end), [object, ..strings], end + Bytes.size(object))
     },
   )
-  (consts64, objects, _) = List.fold(
-    List.reverse(c64_list_rev),
-    from: (Table.empty(), strings, end1),
-    f: |acc, (k, tag, lo, hi)| {
-      (c64t, objs, end) = acc
-      object = Bytes.of_u32_le_rev([hi, lo, 8, tag])
-      (Table.insert(c64t, k, end), [object, ..objs], end + 16)
-    },
-  )
-  (Layout(routines_tab, labels_tab, texts, consts64, code_size), List.reverse(objects))
+  (places, List.reverse(objects))
 }
 
-## The object of a string: tag -1, byte size, and bytes padded to 8 bytes.
+## The same for constants that are the same, and different for others.
+fn key_of(spot: Spot) -> String {
+  spot match {
+    AtText(s)          -> "\"#{s}"
+    AtBox(tag, hi, lo) -> "#{tag}:#{hi}:#{lo}"
+    AtFloat(hi, lo)    -> "#{hi}:#{lo}"
+    AtClosure(name)    -> "fn #{name}"
+    _                  -> ""
+  }
+}
+
+fn object_of(starts: Table[String, Int], spot: Spot) -> Bytes {
+  spot match {
+    AtText(s)          -> text_object(s)
+    AtBox(tag, hi, lo) -> Bytes.of_u32_le([tag, 8, lo, hi])
+    AtFloat(hi, lo)    -> Bytes.of_u32_le([lo, hi])
+    AtClosure(name) -> {
+      Bytes.of_u32_le([CONSTANT_CLOSURE, 1, CODE_LOW + start_of(starts, name), CODE_HIGH])
+    }
+    _ -> panic("this is not a constant")
+  }
+}
+
+fn start_of(starts: Table[String, Int], name: String) -> Int {
+  Table.get(starts, name) match {
+    Some(at) -> at
+    None     -> panic("there is no routine #{name}")
+  }
+}
+
+## The object of a text: the tag -1, the number of bytes, and the bytes up to a multiple of 8.
 fn text_object(s: String) -> Bytes {
   b = Bytes.encode_utf8(s)
   size = Bytes.size(b)
-  header = Bytes.of_u32_le_rev([size, -1])
+  header = Bytes.of_u32_le([-1, size])
   pad = round_up(size, 8) - size
   if pad == 0 { Bytes.concat([header, b]) } else { Bytes.concat([header, b, zeros(pad)]) }
 }
 
-fn encode_routine_onto(
-  layout: Layout,
-  index: Int,
-  r: X64Routine,
-  start: Int,
-  acc: List[List[Int]],
-) -> (List[List[Int]], Int) {
-  loop go(rest: r.code, at: start, acc: acc) {
-    rest match {
-      [] -> (acc, at)
-      [i, ..rest] -> {
-        sz = size_of(i)
-        bs = encode(layout, index, at, sz, i)
-        next_acc = if List.is_empty(bs) { acc } else { [bs, ..acc] }
-        go(rest, at + sz, next_acc)
+## Bytes on their way to words of 32 bits: the full ones, the last one first, and up to 3 bytes.
+type Stream(words: List[Int], part: Int, count: Int)
+
+## At most 4 bytes more, with 0 above them in `bytes`.
+fn add(s: Stream, size: Int, bytes: Int) -> Stream {
+  if s.count == 0 {
+    if size == 4 { Stream([bytes, ..s.words], 0, 0) } else { Stream(s.words, bytes, size) }
+  } else {
+    part = Int.bit_or(s.part, Int.shift_left(bytes, s.count * 8))
+    count = s.count + size
+    if count < 4 {
+      Stream(s.words, part, count)
+    } else {
+      Stream([part, ..s.words], Int.shift_right_unsigned(bytes, (4 - s.count) * 8), count - 4)
+    }
+  }
+}
+
+fn encode(routines: List[X64Routine], layout: Layout, pad: Int) -> Bytes {
+  (s, _) = List.fold(routines, from: (Stream([], 0, 0), 0), f: |(s, start), r| {
+    loop go(code: r.code, at: start, s: s) {
+      code match {
+        []           -> (s, at)
+        [i, ..after] -> i match {
+          Op(size, lo, hi) -> {
+            s = if size <= 4 { add(s, size, lo) } else { add(add(s, 4, lo), size - 4, hi) }
+            go(after, at + size, s)
+          }
+          CallTo(name) -> {
+            distance = start_of(layout.routines, name) - at - 5
+            go(after, at + 5, add(add(s, 1, 0xE8), 4, distance))
+          }
+          JumpTo(name) -> {
+            distance = start_of(layout.routines, name) - at - 5
+            go(after, at + 5, add(add(s, 1, 0xE9), 4, distance))
+          }
+          Near(Op(n, lo, hi), spot, size, tail) -> {
+            next = at + n + 4 + size
+            s = if n <= 4 { add(s, n, lo) } else { add(add(s, 4, lo), n - 4, hi) }
+            s = add(s, 4, spot_at(layout, r, start, spot) - next)
+            s = if size == 0 { s } else { add(s, size, tail) }
+            go(after, next, s)
+          }
+          Jmp(label) -> {
+            go(after, at + 5, add(add(s, 1, 0xE9), 4, label_at(r, start, label) - at - 5))
+          }
+          Jcc(cc, label) -> {
+            distance = label_at(r, start, label) - at - 6
+            go(after, at + 6, add(add(s, 2, 0x800F + cc * 256), 4, distance))
+          }
+          Raw(bs) -> {
+            go(after, at + List.length(bs), List.fold(bs, from: s, f: |s, b| add(s, 1, b)))
+          }
+          Fork(labels) -> {
+            s = List.fold(labels, from: s, f: |s, l| add(s, 4, label_at(r, start, l) - at))
+            go(after, at + 4 * List.length(labels), s)
+          }
+          _ -> panic("this instruction has no bytes")
+        }
       }
     }
+  })
+  padded = List.fold(List.range(0, pad), from: s, f: |s, _| add(s, 1, 0))
+  Bytes.of_u32_le_rev(padded.words)
+}
+
+fn label_at(r: X64Routine, start: Int, label: Int) -> Int {
+  Table.at(r.marks, label) match {
+    Some(after) -> start + r.size - after
+    None        -> panic("#{r.name} has no label #{label}")
   }
 }
 
-fn encode(layout: Layout, routine: Int, at: Int, sz: Int, i: Ins) -> List[Int] {
-  label = |n| Table.at(layout.labels, label_key(routine, n)) match {
-    Some(to) -> to
-    None     -> panic("there is no label #{n}")
+fn spot_at(layout: Layout, r: X64Routine, start: Int, spot: Spot) -> Int {
+  spot match {
+    AtRoutine(name) -> start_of(layout.routines, name)
+    AtLabel(label)  -> label_at(r, start, label)
+    AtGlobal(at)    -> GLOBALS + at
+    AtSign          -> layout.sign
+    _               -> Table.get(layout.constants, key_of(spot)) |> Option.or(0)
   }
-  target = |name| Table.get(layout.routines, name) match {
-    Some(to) -> to
-    None     -> panic("there is no routine #{name}")
-  }
-  next_rip = at + sz
-  i match {
-    Raw(bs)            -> bs
-    Mark(_)            -> []
-    Jmp(to)            -> [0xE9, ..little(label(to) - next_rip)]
-    Jcc(cc, to)        -> [0x0F, 0x80 + cc, ..little(label(to) - next_rip)]
-    CallTo(name)       -> [0xE8, ..little(target(name) - next_rip)]
-    JumpTo(name)       -> [0xE9, ..little(target(name) - next_rip)]
-    AddressOf(r, name) -> lea_rip(r, target(name) - next_rip)
-    AddressOfLabel(r, n) -> lea_rip(r, label(n) - next_rip)
-    TextAt(r, s) -> {
-      to = Table.get(layout.texts, s) |> Option.or(0)
-      lea_rip(r, to - next_rip)
-    }
-    Const64At(r, tag, lo, hi) -> {
-      to = Table.get(layout.consts64, const64_key(tag, lo, hi)) |> Option.or(0)
-      lea_rip(r, to - next_rip)
-    }
-    Leave              -> panic("unlowered Leave instruction in X64Assembler")
-  }
-}
-
-fn lea_rip(r: Int, rel: Int) -> List[Int] {
-  [rex(1, r, 0, 0), 0x8D, modrm(0, r, 5), ..little(rel)]
 }
 
 @test
-fn assembles_branch_and_text() {
-  r = X64Routine(
-    "start",
-    [TextAt(Amd64.RAX, "hi"), Jmp(0), Amd64.ret(), Mark(0), Amd64.ret()],
-  )
-  img = assemble([r])
-  # TextAt = 7 bytes (at 0..7), Jmp = 5 bytes (at 7..12 -> target 13, rel = 1), ret = 1, ret = 1
-  # total code = 14 -> padded to 16; text "hi" starts at 16, so rel for TextAt = 16 - 7 = 9.
-  assert Bytes.size(img.code) == 16
-  assert Bytes.slice(img.code, 0, 7) == Bytes.hex("488d0509000000")
-  assert Bytes.slice(img.code, 7, 14) == Bytes.hex("e901000000c3c3")
-  assert img.texts == Bytes.hex("ffffffff020000006869000000000000")
+fn a_jump_takes_two_bytes_if_the_label_is_near() {
+  nothing = Op(1, 0x90, 0)
+  far = List.map(List.range(0, 200), |_| nothing)
+  forward = written("start", [text_at(Amd64.RAX, "hi"), Jmp(0), ret(), Mark(0), ret()])
+  image = assemble([forward])
+  # lea rax, [rip + 25]; jmp to the last byte; ret; ret. The text is after the sign of a Float.
+  assert Bytes.slice(image.code, 0, 11) == Bytes.hex("488d0519000000eb01c3c3")
+  assert Bytes.size(image.code) == 16
+  assert Bytes.slice(image.texts, 16, 32) == Bytes.hex("ffffffff020000006869000000000000")
+  long = written("start", List.flatten([[Jcc(5, 0)], far, [Mark(0), ret()]]))
+  assert Bytes.slice(assemble([long]).code, 0, 6) == Bytes.hex("0f85c8000000")
+  back = written("start", [Mark(0), nothing, Jmp(0)])
+  assert Bytes.slice(assemble([back]).code, 0, 6) == Bytes.hex("90e9faffffff")
+}
+
+@test
+fn a_path_ends_with_its_fill_and_a_jump_that_is_left_out_if_it_goes_to_the_next_instruction() {
+  a = Op(1, 0x90, 0)
+  b = Op(1, 0x99, 0)
+  fills = Table.set(Table.empty(), 7, [a, b])
+  chunk = [ret(), Mark(7), Edge(7), Mark(8), Edge(8), ret()]
+  assert routine("f", [chunk], fills, Frame(0, Table.empty())).code == [ret(), b, a, ret()]
+  frame = Frame(24, Table.set(Table.empty(), 5, 16))
+  framed = routine("f", [[ret(), Leave, InFrame(Amd64.LOAD, 0, 5), Enter]], Table.empty(), frame)
+  # lea rsp, [rsp - 24]; mov rax, [rsp + 16]; add rsp, 24; ret
+  assert List.flat_map(framed.code, Amd64.bytes)
+    == [0x48, 0x8D, 0x64, 0x24, 0xE8, 0x48, 0x8B, 0x44, 0x24, 0x10, 0x48, 0x83, 0xC4, 0x18, 0xC3]
 }

@@ -1,0 +1,387 @@
+# Diffusion on points in the plane: training and sampling as in DDPM (Ho, Jain and Abbeel, 2020),
+# and the sampler with fewer steps and without noise of DDIM (Song, Meng and Ermon, 2021).
+#
+# The points come from a mixture of normal distributions on a circle. For these the best possible
+# answer of the network is known, so both the training and the samplers can be checked.
+
+import Common.Flat
+import Common.Rng
+import Math
+import Math.{PI}
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Tape.{Program, Tensor}
+import TapeLayers
+import TapeLoss
+import TapeNets
+import Training
+
+## A network that gives `dims` numbers for `dims` numbers, some that are given, and a time from 0
+## to 1. It learns by the mean square of the difference to a target.
+pub type Field(program: Program, input: Tensor, target: Tensor, out: Tensor, given: Int)
+
+## The waves of the time at the end of each row of the input.
+const WAVES: Int = 8
+
+pub fn field(batch: Int, dims: Int, given: Int, width: Int) -> Field {
+  sizes = [dims + given + WAVES, width, width, dims]
+  (t, layers) = TapeNets.perceptron(Tape.empty(), sizes, 0.1)
+  (t, input) = Tape.room(t, batch, dims + given + WAVES)
+  (t, target) = Tape.room(t, batch, dims)
+  (t, out) = TapeNets.through_all(t, layers, input, TapeLayers.silu)
+  (t, loss) = Tape.mean_square(t, out, target)
+  Field(program: Tape.program(t, loss), input:, target:, out:, given:)
+}
+
+## Writes the waves of `time` in row `i`.
+pub fn put_time(v: Array[Float], f: Field, i: Int, time: Float) -> Array[Float] {
+  at = f.input.at + (i + 1) * f.input.cols - WAVES
+  loop go(k: 0, angle: PI * time, v: v) {
+    if k == WAVES / 2 {
+      v
+    } else {
+      v = Array.set(v, at + 2 * k, Math.sin(angle))
+      go(k + 1, 2.0 * angle, Array.set(v, at + 2 * k + 1, Math.cos(angle)))
+    }
+  }
+}
+
+## The answer of the network for the rows of `x` and of `given` at one time.
+pub fn ask(
+  f: Field,
+  v: Array[Float],
+  x: Array[Float],
+  given: Array[Float],
+  time: Float,
+) -> Array[Float] {
+  (dims, cols) = (f.out.cols, f.input.cols)
+  v = loop go(i: 0, j: 0, v: v) {
+    if i == f.input.rows {
+      v
+    } else if j == dims + f.given {
+      go(i + 1, 0, put_time(v, f, i, time))
+    } else {
+      a = if j < dims { Flat.at(x, i * dims + j) } else { Flat.at(given, i * f.given + j - dims) }
+      go(i, j + 1, Array.set(v, f.input.at + i * cols + j, a))
+    }
+  }
+  Tape.read(Tape.forward(f.program, v, Array.empty()), f.out)
+}
+
+## Normal distributions of the deviation `spread` around `places` points of a circle, all of them
+## equally likely.
+pub type Mixture(places: Int, radius: Float, spread: Float)
+
+pub const RING: Mixture = Mixture(places: 8, radius: 1.4, spread: 0.2)
+
+pub fn centre(m: Mixture, k: Int) -> (Float, Float) {
+  angle = 2.0 * PI * Float.from_int(k) / Float.from_int(m.places)
+  (m.radius * Math.cos(angle), m.radius * Math.sin(angle))
+}
+
+## A point of the mixture, with the state of the random numbers after it.
+pub fn draw(m: Mixture, s: Int) -> (Int, Float, Float) {
+  s = Rng.step(s)
+  (cx, cy) = centre(m, Rng.below(s, m.places))
+  s = Rng.step(s)
+  x = cx + m.spread * Rng.normal(s)
+  s = Rng.step(Rng.step(s))
+  (Rng.step(s), x, cy + m.spread * Rng.normal(s))
+}
+
+## The mean of the centres that a point can come from, if the mixture is made smaller by `scale`
+## and blurred until every part has the variance `variance`.
+pub fn origin(m: Mixture, x: Float, y: Float, scale: Float, variance: Float) -> (Float, Float) {
+  apart = |k: Int| {
+    (cx, cy) = centre(m, k)
+    (dx, dy) = (x - scale * cx, y - scale * cy)
+    (dx * dx + dy * dy) / (2.0 * variance)
+  }
+  least = List.range(0, m.places).fold(1.0e300, |least, k| Float.min(least, apart(k)))
+  (sum, sx, sy) = loop go(k: 0, sum: 0.0, sx: 0.0, sy: 0.0) {
+    if k == m.places {
+      (sum, sx, sy)
+    } else {
+      w = Math.exp(least - apart(k))
+      (cx, cy) = centre(m, k)
+      go(k + 1, sum + w, sx + w * cx, sy + w * cy)
+    }
+  }
+  (sx / sum, sy / sum)
+}
+
+## The variance of the noise that step `t` adds, and the part of the variance of the data that is
+## left after it. Step 0 is the data.
+pub type Schedule(steps: Int, noise: Array[Float], left: Array[Float])
+
+## The line of Ho et al. from 0.0001 to 0.02 in 1000 steps. With fewer steps, each one stands for
+## several of theirs.
+pub fn schedule(steps: Int) -> Schedule {
+  n = Float.from_int(steps)
+  noise = Flat.tabulate(steps + 1, |t| {
+    if t == 0 {
+      0.0
+    } else {
+      1.0 - Math.exp(-1000.0 / n * (0.0001 + 0.0199 * Float.from_int(t - 1) / (n - 1.0)))
+    }
+  })
+  left = loop go(t: 1, left: Array.repeat(1.0, steps + 1)) {
+    if t > steps {
+      left
+    } else {
+      go(t + 1, Array.set(left, t, Flat.at(left, t - 1) * (1.0 - Flat.at(noise, t))))
+    }
+  }
+  Schedule(steps:, noise:, left:)
+}
+
+pub fn time_of(c: Schedule, t: Int) -> Float {
+  Float.from_int(t) / Float.from_int(c.steps)
+}
+
+## Noisy points and their noise as input and target: each row has a step of its own (algorithm 1).
+pub fn noisy_points(
+  v: Array[Float],
+  f: Field,
+  c: Schedule,
+  m: Mixture,
+  s: Int,
+) -> (Int, Array[Float]) {
+  loop go(i: 0, s: s, v: v) {
+    if i == f.input.rows {
+      (s, v)
+    } else {
+      (s, x, y) = draw(m, s)
+      s = Rng.step(s)
+      t = 1 + Rng.below(s, c.steps)
+      (keep, blur) = (Math.sqrt(Flat.at(c.left, t)), Math.sqrt(1.0 - Flat.at(c.left, t)))
+      s = Rng.step(s)
+      a = Rng.normal(s)
+      s = Rng.step(Rng.step(s))
+      b = Rng.normal(s)
+      (row, to) = (f.input.at + i * f.input.cols, f.target.at + 2 * i)
+      v = Array.set(v, row, keep * x + blur * a)
+      v = Array.set(v, row + 1, keep * y + blur * b)
+      v = Array.set(v, to, a)
+      go(i + 1, Rng.step(s), put_time(Array.set(v, to + 1, b), f, i, time_of(c, t)))
+    }
+  }
+}
+
+## The mean of the noise in the point `(x, y)` at step `t`: what a perfect network would answer.
+pub fn best_noise(m: Mixture, c: Schedule, x: Float, y: Float, t: Int) -> (Float, Float) {
+  left = Flat.at(c.left, t)
+  variance = left * m.spread * m.spread + 1.0 - left
+  scale = Math.sqrt(left)
+  (ox, oy) = origin(m, x, y, scale, variance)
+  part = Math.sqrt(1.0 - left) / variance
+  (part * (x - scale * ox), part * (y - scale * oy))
+}
+
+pub fn best_noises(m: Mixture, c: Schedule, x: Array[Float], t: Int) -> Array[Float] {
+  n = Array.size(x) / 2
+  loop go(i: 0, out: x) {
+    if i == n {
+      out
+    } else {
+      (a, b) = best_noise(m, c, Flat.at(x, 2 * i), Flat.at(x, 2 * i + 1), t)
+      go(i + 1, Array.set(Array.set(out, 2 * i, a), 2 * i + 1, b))
+    }
+  }
+}
+
+pub fn normal_numbers(n: Int, s: Int) -> (Int, Array[Float]) {
+  loop go(i: 0, s: s, x: Array.repeat(0.0, n)) {
+    if i == n {
+      (s, x)
+    } else {
+      s = Rng.step(s)
+      go(i + 1, Rng.step(s), Array.set(x, i, Rng.normal(s)))
+    }
+  }
+}
+
+## Makes samples out of noise in all steps (algorithm 2). `noise(x, t)` tells the noise in `x`.
+pub fn sample(
+  c: Schedule,
+  x: Array[Float],
+  s: Int,
+  noise: fn(Array[Float], Int) -> Array[Float],
+) -> Array[Float] {
+  n = Array.size(x)
+  loop go(t: c.steps, x: x, s: s) {
+    if t == 0 {
+      x
+    } else {
+      e = noise(x, t)
+      beta = Flat.at(c.noise, t)
+      grow = 1.0 / Math.sqrt(1.0 - beta)
+      off = beta / Math.sqrt(1.0 - Flat.at(c.left, t))
+      spread = if t == 1 { 0.0 } else { Math.sqrt(beta) }
+      (s, x) = loop each(i: 0, s: s, x: x) {
+        if i == n {
+          (s, x)
+        } else {
+          s = Rng.step(s)
+          y = grow * (Flat.at(x, i) - off * Flat.at(e, i)) + spread * Rng.normal(s)
+          each(i + 1, Rng.step(s), Array.set(x, i, y))
+        }
+      }
+      go(t - 1, x, s)
+    }
+  }
+}
+
+## Makes samples in `jumps` steps that are evenly spread over the schedule, without new noise (the
+## case of sigma 0 in equation 12 of Song et al.).
+pub fn sample_ddim(
+  c: Schedule,
+  x: Array[Float],
+  jumps: Int,
+  noise: fn(Array[Float], Int) -> Array[Float],
+) -> Array[Float] {
+  n = Array.size(x)
+  loop go(j: jumps, x: x) {
+    if j == 0 {
+      x
+    } else {
+      (t, next) = (c.steps * j / jumps, c.steps * (j - 1) / jumps)
+      e = noise(x, t)
+      (here, there) = (Flat.at(c.left, t), Flat.at(c.left, next))
+      scale = Math.sqrt(there / here)
+      add = Math.sqrt(1.0 - there) - scale * Math.sqrt(1.0 - here)
+      go(
+        j - 1,
+        loop each(i: 0, x: x) {
+          if i == n {
+            x
+          } else {
+            each(i + 1, Array.set(x, i, scale * Flat.at(x, i) + add * Flat.at(e, i)))
+          }
+        },
+      )
+    }
+  }
+}
+
+## What points look like next to a mixture: the part of them within three deviations of a centre,
+## how many there are at the centre with the fewest and with the most, and the deviation of the near
+## ones from their centres.
+pub type Look(near: Float, fewest: Int, most: Int, spread: Float)
+
+pub fn look(m: Mixture, x: Array[Float]) -> Look {
+  n = Array.size(x) / 2
+  (counts, sum) = loop go(i: 0, counts: Array.repeat(0, m.places), sum: 0.0) {
+    if i == n {
+      (counts, sum)
+    } else {
+      (best, d2) = List.range(0, m.places).fold((0, 1.0e300), |(best, least), k| {
+        (cx, cy) = centre(m, k)
+        (dx, dy) = (Flat.at(x, 2 * i) - cx, Flat.at(x, 2 * i + 1) - cy)
+        d2 = dx * dx + dy * dy
+        if d2 < least { (k, d2) } else { (best, least) }
+      })
+      if d2 < 9.0 * m.spread * m.spread {
+        go(i + 1, Array.set(counts, best, Flat.at(counts, best) + 1), sum + d2)
+      } else {
+        go(i + 1, counts, sum)
+      }
+    }
+  }
+  near = Array.fold(counts, from: 0, f: |a, b| a + b)
+  Look(
+    near: Float.from_int(near) / Float.from_int(n),
+    fewest: Array.fold(counts, from: n, f: Int.min),
+    most: Array.fold(counts, from: 0, f: Int.max),
+    spread: Math.sqrt(sum / Float.from_int(Int.max(1, 2 * near))),
+  )
+}
+
+## The root of the mean square of the difference between two rows of numbers.
+pub fn apart(a: Array[Float], b: Array[Float]) -> Float {
+  n = Array.size(a)
+  sum = loop go(i: 0, sum: 0.0) {
+    if i == n {
+      sum
+    } else {
+      d = Flat.at(a, i) - Flat.at(b, i)
+      go(i + 1, sum + d * d)
+    }
+  }
+  Math.sqrt(sum / Float.from_int(n))
+}
+
+## `rounds` batches of samples of a trained field in 20 steps.
+fn samples_of(f: Field, v: Array[Float], c: Schedule, rounds: Int) -> Array[Float] {
+  Array.concat(
+    List.range(0, rounds).map(|i| {
+      (_, x) = normal_numbers(2 * f.input.rows, Rng.seed(100 + i))
+      sample_ddim(c, x, Int.min(20, c.steps), |x, t| ask(f, v, x, Array.empty(), time_of(c, t)))
+    }),
+  )
+}
+
+## The distance of the answers of a field to the best ones on noisy points of the ring, relative to
+## the size of the best ones.
+pub fn distance_to_best(f: Field, v: Array[Float], c: Schedule, rounds: Int) -> Float {
+  n = f.input.rows
+  (miss, size) = List.range(0, rounds).fold((0.0, 0.0), |(miss, size), i| {
+    t = c.steps * (i + 1) / rounds
+    (keep, blur) = (Math.sqrt(Flat.at(c.left, t)), Math.sqrt(1.0 - Flat.at(c.left, t)))
+    (s, x) = normal_numbers(2 * n, Rng.seed(20 + i))
+    (_, x) = List.range(0, n).fold((s, x), |(s, x), k| {
+      (s, a, b) = draw(RING, s)
+      x = Array.set(x, 2 * k, keep * a + blur * Flat.at(x, 2 * k))
+      (s, Array.set(x, 2 * k + 1, keep * b + blur * Flat.at(x, 2 * k + 1)))
+    })
+    right = best_noises(RING, c, x, t)
+    d = apart(ask(f, v, x, Array.empty(), time_of(c, t)), right)
+    z = apart(right, Array.repeat(0.0, 2 * n))
+    (miss + d * d, size + z * z)
+  })
+  Math.sqrt(miss / size)
+}
+
+pub fn bench_ddpm_train(steps: Int) -> List[String] {
+  small = steps < 100
+  f = if small { field(2, 2, 0, 4) } else { field(32, 2, 0, 48) }
+  c = schedule(if small { 5 } else { 50 })
+  (_, start) = noisy_points(Tape.initial(f.program, 1), f, c, RING, Rng.seed(9))
+  slope = Training.slope_error_along(f.program, start, Array.empty(), 3)
+  l = Training.train(f.program, steps, 0.01, |v, s| noisy_points(v, f, c, RING, s))
+  share = distance_to_best(f, l.values, c, if small { 1 } else { 10 })
+  k = look(RING, samples_of(f, l.values, c, if small { 1 } else { 16 }))
+  [
+    "right: #{slope < 1.0e-8 && (small || (share < 0.2 && k.near > 0.75 && k.fewest * 3 > k.most))}",
+    "distance to the best answer: #{share}",
+    "near a centre: #{k.near}, from #{k.fewest} to #{k.most} at each",
+  ]
+}
+
+## Samples `points` points with the best possible answers instead of a network. Of a perfect
+## sampler, 0.989 of them would be near a centre, with the deviation 0.2.
+fn bench_sampler(
+  points: Int,
+  make: fn(Schedule, Array[Float], Int, fn(Array[Float], Int) -> Array[Float]) -> Array[Float],
+) -> List[String] {
+  c = schedule(50)
+  (s, x) = normal_numbers(2 * points, Rng.seed(100))
+  x = make(c, x, s, |x, t| best_noises(RING, c, x, t))
+  k = look(RING, x)
+  small = points < 100
+  [
+    "right: #{k.near > 0.9 && (small || (k.spread < 0.22 && k.fewest * 3 > k.most * 2))}",
+    "near a centre: #{k.near}, from #{k.fewest} to #{k.most} at each",
+    "deviation there: #{k.spread}",
+    "sum: #{Array.fold(x, from: 0.0, f: |a, b| a + b)}",
+  ]
+}
+
+pub fn bench_ddpm_sample(points: Int) -> List[String] {
+  bench_sampler(points, sample)
+}
+
+pub fn bench_ddim_sample(points: Int) -> List[String] {
+  bench_sampler(points, |c, x, _, noise| sample_ddim(c, x, 10, noise))
+}

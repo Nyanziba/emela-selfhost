@@ -1,0 +1,621 @@
+# Pure Emela core of the IR v2 Partial Mark-and-Sweep cycle collector.
+#
+# Provides:
+# 1. Static type-graph cycle classification (`can_form_cycle`, `classify`) so
+#    immutable DAGs and pure immutable recursive ADTs (e.g. `List`) keep the
+#    zero-overhead acyclic RC fast path.
+# 2. Flat, pointer-free snapshot trial-deletion + union-find WCC partitioning
+#    (`analyze_snapshot`) mirroring `runtime/emela_cycle_gc.h`.
+# 3. Safepoint ABA-proof validation and commit model (`validate_component`,
+#    `commit_plan`) plus canonical differential test cases.
+
+import Std.Array
+import Std.Array.{Array}
+import Ir2Facts
+
+pub enum Mutability {
+  Immutable
+  MutableCell
+  RecursiveClosure
+  OpaqueHost
+}
+  derive Eq
+
+pub type TypeDecl(id: Int, name: String, mutability: Mutability, fields: List[Int])
+  derive Eq
+
+pub type CycleClass(
+  id: Int,
+  is_recursive_scc: Bool,
+  can_form_cycle: Bool,
+  cyclic_fields: Int,
+  acyclic_rc_fields: Int,
+)
+  derive Eq
+
+pub type Snapshot(
+  node_count: Int,
+  node_id: Array[Int],
+  mut_epoch: Array[Int],
+  rc: Array[Int],
+  borrows: Array[Int],
+  edge_begin: Array[Int],
+  edge_count: Array[Int],
+  edges: Array[Int],
+)
+  derive Eq
+
+pub type CyclePlan(
+  white_count: Int,
+  comp_count: Int,
+  comp_nodes: Array[Int],
+  comp_offsets: Array[Int],
+)
+  derive Eq
+
+pub type LiveNode(node_id: Int, mut_epoch: Int, rc: Int, borrows: Int)
+  derive Eq
+
+pub type CommitResult(
+  freed_ids: List[Int],
+  rebuffered_ids: List[Int],
+  committed_comps: Int,
+  rejected_comps: Int,
+)
+  derive Eq
+
+type UfState(parent: Array[Int], rank: Array[Int])
+
+type PackState(
+  comp_id: Array[Int],
+  comp_count: Array[Int],
+  comps: Int,
+)
+
+# ---- 1. Static type-graph cycle classification ----
+
+fn decl_fields(ds: List[TypeDecl], id: Int) -> List[Int] {
+  List.get(ds, id) match {
+    Some(d) -> d.fields
+    None -> []
+  }
+}
+
+pub fn valid_decls(ds: List[TypeDecl]) -> Bool {
+  n = List.length(ds)
+  List.all(List.enumerate(ds), |(i, d)| {
+    d.id == i && List.all(d.fields, |f| f >= 0 && f < n)
+  })
+}
+
+pub fn reaches(ds: List[TypeDecl], from: Int, target: Int) -> Bool {
+  loop go(todo: decl_fields(ds, from), seen: []) {
+    todo match {
+      [] -> False
+      [v, ..rest] -> {
+        if v == target {
+          True
+        } else if Ir2Facts.contains(seen, v) {
+          go(rest, seen)
+        } else {
+          go(List.append(decl_fields(ds, v), rest), [v, ..seen])
+        }
+      }
+    }
+  }
+}
+
+pub fn scc_members(ds: List[TypeDecl], id: Int) -> List[Int] {
+  if !reaches(ds, id, id) {
+    []
+  } else {
+    n = List.length(ds)
+    List.filter(List.range(0, n), |v| v == id || (reaches(ds, id, v) && reaches(ds, v, id)))
+  }
+}
+
+pub fn has_mut_carrier(ds: List[TypeDecl], members: List[Int]) -> Bool {
+  List.any(members, |id| {
+    List.get(ds, id) match {
+      Some(d) -> d.mutability != Immutable
+      None -> False
+    }
+  })
+}
+
+# `OpaqueHost` back-edges to Emela types must be declared in `fields`;
+# acyclic layouts holding `OpaqueHost` or cyclic fields are rejected by `Ir2Layout.cycle_valid`.
+fn can_form_cycle_valid(ds: List[TypeDecl], id: Int) -> Bool {
+  List.get(ds, id) match {
+    Some(d) -> d.mutability == OpaqueHost || (reaches(ds, id, id) && has_mut_carrier(ds, scc_members(ds, id)))
+    None -> False
+  }
+}
+
+pub fn can_form_cycle(ds: List[TypeDecl], id: Int) -> Option[Bool] {
+  if !valid_decls(ds) || id < 0 || id >= List.length(ds) {
+    None
+  } else {
+    Some(can_form_cycle_valid(ds, id))
+  }
+}
+
+fn flag_at(flags: List[Bool], id: Int) -> Bool {
+  List.get(flags, id) match {
+    Some(b) -> b
+    None -> False
+  }
+}
+
+pub fn classify(ds: List[TypeDecl], id: Int, rc_flags: List[Bool]) -> Option[CycleClass] {
+  n = List.length(ds)
+  if !valid_decls(ds) || id < 0 || id >= n || List.length(rc_flags) != n {
+    None
+  } else {
+    fs = decl_fields(ds, id)
+    cyc = List.fold(fs, from: 0, f: |acc, f| if can_form_cycle_valid(ds, f) { acc + 1 } else { acc })
+    acyc = List.fold(fs, from: 0, f: |acc, f| {
+      if !can_form_cycle_valid(ds, f) && flag_at(rc_flags, f) { acc + 1 } else { acc }
+    })
+    Some(CycleClass(id, reaches(ds, id, id), can_form_cycle_valid(ds, id), cyc, acyc))
+  }
+}
+
+# ---- 2. Flat snapshot Partial Mark-and-Sweep + WCC analyzer ----
+
+fn at(a: Array[Int], i: Int) -> Int {
+  Array.get(a, i) match {
+    Some(v) -> v
+    None -> panic("ir2_cycle_gc index out of bounds")
+  }
+}
+
+fn distinct_positive_ids(ids: Array[Int]) -> Bool {
+  n = Array.size(ids)
+  sorted = Array.sort(ids)
+  loop go(i: 0) {
+    if i >= n {
+      True
+    } else if at(sorted, i) <= 0 {
+      False
+    } else if i > 0 && at(sorted, i) == at(sorted, i - 1) {
+      False
+    } else {
+      go(i + 1)
+    }
+  }
+}
+
+fn valid_edges_in_range(s: Snapshot, begin: Int, stop: Int) -> Bool {
+  loop go(e: begin) {
+    if e >= stop {
+      True
+    } else {
+      dst = at(s.edges, e)
+      if dst < 0 || dst >= s.node_count { False } else { go(e + 1) }
+    }
+  }
+}
+
+fn valid_row(s: Snapshot, i: Int, expected: Int, e_len: Int) -> Option[Int] {
+  begin = at(s.edge_begin, i)
+  count = at(s.edge_count, i)
+  counters_ok = at(s.mut_epoch, i) >= 0 && at(s.rc, i) > 0 && at(s.borrows, i) >= 0
+  range_ok = begin == expected && count >= 0 && count <= e_len - begin
+  if counters_ok && range_ok && valid_edges_in_range(s, begin, begin + count) {
+    Some(begin + count)
+  } else {
+    None
+  }
+}
+
+fn valid_csr_layout(s: Snapshot) -> Bool {
+  n = s.node_count
+  e_len = Array.size(s.edges)
+  loop go(i: 0, expected: 0) {
+    if i >= n {
+      expected == e_len
+    } else {
+      valid_row(s, i, expected, e_len) match {
+        Some(next_off) -> go(i + 1, next_off)
+        None -> False
+      }
+    }
+  }
+}
+
+fn valid_node_arrays(s: Snapshot) -> Bool {
+  n = s.node_count
+  Array.size(s.node_id) == n
+    && Array.size(s.mut_epoch) == n
+    && Array.size(s.rc) == n
+    && Array.size(s.borrows) == n
+    && Array.size(s.edge_begin) == n
+    && Array.size(s.edge_count) == n
+}
+
+fn subtract_internal_edges_checked(s: Snapshot) -> Option[Array[Int]] {
+  e_len = Array.size(s.edges)
+  loop go(e: 0, trial: s.rc) {
+    if e >= e_len {
+      Some(trial)
+    } else {
+      dst = at(s.edges, e)
+      cur = at(trial, dst)
+      if cur <= 0 { None } else { go(e + 1, Array.set(trial, dst, cur - 1)) }
+    }
+  }
+}
+
+fn checked_trial_rc(s: Snapshot) -> Option[Array[Int]] {
+  basic_ok = s.node_count >= 0 && valid_node_arrays(s) && distinct_positive_ids(s.node_id)
+  if !basic_ok || !valid_csr_layout(s) {
+    None
+  } else {
+    subtract_internal_edges_checked(s)
+  }
+}
+
+pub fn valid_snapshot(s: Snapshot) -> Bool {
+  Option.is_some(checked_trial_rc(s))
+}
+
+fn seed_black(s: Snapshot, trial: Array[Int]) -> (Array[Int], Array[Int], Int) {
+  n = s.node_count
+  loop go(i: 0, color: Array.repeat(0, n), queue: Array.repeat(0, n), q_len: 0) {
+    if i >= n {
+      (color, queue, q_len)
+    } else if at(trial, i) > 0 || at(s.borrows, i) > 0 {
+      go(i + 1, Array.set(color, i, 1), Array.set(queue, q_len, i), q_len + 1)
+    } else {
+      go(i + 1, color, queue, q_len)
+    }
+  }
+}
+
+fn expand_black(
+  s: Snapshot,
+  u: Int,
+  color: Array[Int],
+  queue: Array[Int],
+  q_len: Int,
+) -> (Array[Int], Array[Int], Int) {
+  begin = at(s.edge_begin, u)
+  stop = begin + at(s.edge_count, u)
+  loop go(e: begin, col: color, q: queue, len: q_len) {
+    if e >= stop {
+      (col, q, len)
+    } else {
+      v = at(s.edges, e)
+      if at(col, v) == 0 {
+        go(e + 1, Array.set(col, v, 1), Array.set(q, len, v), len + 1)
+      } else {
+        go(e + 1, col, q, len)
+      }
+    }
+  }
+}
+
+fn mark_live_black(s: Snapshot, trial: Array[Int]) -> Array[Int] {
+  (color0, queue0, q_len0) = seed_black(s, trial)
+  loop bfs(head: 0, col: color0, q: queue0, len: q_len0) {
+    if head >= len {
+      col
+    } else {
+      u = at(q, head)
+      (col1, q1, len1) = expand_black(s, u, col, q, len)
+      bfs(head + 1, col1, q1, len1)
+    }
+  }
+}
+
+fn count_white(color: Array[Int], n: Int) -> Int {
+  loop go(i: 0, acc: 0) {
+    if i >= n {
+      acc
+    } else {
+      go(i + 1, if at(color, i) == 0 { acc + 1 } else { acc })
+    }
+  }
+}
+
+fn init_parent(n: Int) -> Array[Int] {
+  loop go(i: 0, parent: Array.repeat(0, n)) {
+    if i >= n { parent } else { go(i + 1, Array.set(parent, i, i)) }
+  }
+}
+
+fn uf_root(parent: Array[Int], x: Int) -> Int {
+  loop go(r: x) {
+    p = at(parent, r)
+    if p == r { r } else { go(p) }
+  }
+}
+
+fn uf_find(parent: Array[Int], x: Int) -> (Array[Int], Int) {
+  r = uf_root(parent, x)
+  loop compress(cur: x, arr: parent) {
+    p = at(arr, cur)
+    if p == r {
+      (arr, r)
+    } else {
+      compress(p, Array.set(arr, cur, r))
+    }
+  }
+}
+
+fn uf_union(st: UfState, a: Int, b: Int) -> UfState {
+  (p1, ra) = uf_find(st.parent, a)
+  (p2, rb) = uf_find(p1, b)
+  if ra == rb {
+    UfState(p2, st.rank)
+  } else {
+    rk_a = at(st.rank, ra)
+    rk_b = at(st.rank, rb)
+    if rk_a < rk_b {
+      UfState(Array.set(p2, ra, rb), st.rank)
+    } else if rk_a > rk_b {
+      UfState(Array.set(p2, rb, ra), st.rank)
+    } else {
+      UfState(Array.set(p2, rb, ra), Array.set(st.rank, ra, rk_a + 1))
+    }
+  }
+}
+
+fn union_node_edges(s: Snapshot, color: Array[Int], u: Int, st: UfState) -> UfState {
+  begin = at(s.edge_begin, u)
+  stop = begin + at(s.edge_count, u)
+  loop go(e: begin, acc: st) {
+    if e >= stop {
+      acc
+    } else {
+      v = at(s.edges, e)
+      next = if at(color, v) == 0 { uf_union(acc, u, v) } else { acc }
+      go(e + 1, next)
+    }
+  }
+}
+
+fn union_white_edges(s: Snapshot, color: Array[Int]) -> Array[Int] {
+  n = s.node_count
+  st0 = UfState(init_parent(n), Array.repeat(0, n))
+  st1 = loop go(u: 0, st: st0) {
+    if u >= n {
+      st
+    } else if at(color, u) == 0 {
+      go(u + 1, union_node_edges(s, color, u, st))
+    } else {
+      go(u + 1, st)
+    }
+  }
+  st1.parent
+}
+
+fn assign_comp_ids(color: Array[Int], parent: Array[Int], n: Int) -> PackState {
+  st0 = PackState(Array.repeat(-1, n), Array.repeat(0, n), 0)
+  loop go(i: 0, p: parent, st: st0) {
+    if i >= n {
+      st
+    } else if at(color, i) != 0 {
+      go(i + 1, p, st)
+    } else {
+      (p1, r) = uf_find(p, i)
+      existing = at(st.comp_id, r)
+      (cid, cid_arr, cnt_arr, comps) = if existing == -1 {
+        (st.comps, Array.set(st.comp_id, r, st.comps), Array.set(st.comp_count, st.comps, 0), st.comps + 1)
+      } else {
+        (existing, st.comp_id, st.comp_count, st.comps)
+      }
+      cid_arr2 = Array.set(cid_arr, i, cid)
+      cnt_arr2 = Array.set(cnt_arr, cid, at(cnt_arr, cid) + 1)
+      go(i + 1, p1, PackState(cid_arr2, cnt_arr2, comps))
+    }
+  }
+}
+
+fn build_offsets(comp_count: Array[Int], comps: Int) -> (Array[Int], Array[Int]) {
+  offsets0 = Array.repeat(0, comps + 1)
+  cursor0 = Array.repeat(0, comps)
+  loop go(c: 0, off: 0, offsets: offsets0, cursor: cursor0) {
+    if c >= comps {
+      (Array.set(offsets, comps, off), cursor)
+    } else {
+      sz = at(comp_count, c)
+      go(c + 1, off + sz, Array.set(offsets, c, off), Array.set(cursor, c, off))
+    }
+  }
+}
+
+fn scatter_nodes(color: Array[Int], comp_id: Array[Int], cursor0: Array[Int], n: Int, white: Int) -> Array[Int] {
+  loop go(i: 0, cursor: cursor0, out: Array.repeat(0, white)) {
+    if i >= n {
+      out
+    } else if at(color, i) != 0 {
+      go(i + 1, cursor, out)
+    } else {
+      cid = at(comp_id, i)
+      pos = at(cursor, cid)
+      go(i + 1, Array.set(cursor, cid, pos + 1), Array.set(out, pos, i))
+    }
+  }
+}
+
+fn pack_components(s: Snapshot, color: Array[Int], white: Int) -> CyclePlan {
+  n = s.node_count
+  parent = union_white_edges(s, color)
+  st = assign_comp_ids(color, parent, n)
+  (offsets, cursor) = build_offsets(st.comp_count, st.comps)
+  nodes = scatter_nodes(color, st.comp_id, cursor, n, white)
+  CyclePlan(white, st.comps, nodes, offsets)
+}
+
+fn analyze_nonempty(s: Snapshot, trial: Array[Int]) -> CyclePlan {
+  color = mark_live_black(s, trial)
+  white = count_white(color, s.node_count)
+  if white == 0 {
+    CyclePlan(0, 0, Array.empty(), Array.empty())
+  } else {
+    pack_components(s, color, white)
+  }
+}
+
+pub fn analyze_snapshot(s: Snapshot) -> Option[CyclePlan] {
+  checked_trial_rc(s) match {
+    None -> None
+    Some(trial) -> {
+      if s.node_count == 0 {
+        Some(CyclePlan(0, 0, Array.empty(), Array.empty()))
+      } else {
+        Some(analyze_nonempty(s, trial))
+      }
+    }
+  }
+}
+
+# ---- 3. Safepoint ABA-proof validation & commit model ----
+
+fn find_live(live: List[LiveNode], id: Int) -> Option[LiveNode] {
+  List.find(live, |n| n.node_id == id)
+}
+
+fn valid_live_nodes(live: List[LiveNode]) -> Bool {
+  fields_ok = List.all(live, |ln| ln.node_id > 0 && ln.mut_epoch >= 0 && ln.rc > 0 && ln.borrows >= 0)
+  fields_ok && distinct_positive_ids(Array.from_list(List.map(live, |ln| ln.node_id)))
+}
+
+fn comp_indices(plan: CyclePlan, comp: Int) -> List[Int] {
+  begin = at(plan.comp_offsets, comp)
+  stop = at(plan.comp_offsets, comp + 1)
+  loop go(k: stop, acc: []) {
+    if k <= begin { acc } else { go(k - 1, [at(plan.comp_nodes, k - 1), ..acc]) }
+  }
+}
+
+fn validate_component_checked(s: Snapshot, plan: CyclePlan, comp: Int, live: List[LiveNode]) -> Bool {
+  idxs = comp_indices(plan, comp)
+  !List.is_empty(idxs) && List.all(idxs, |idx| {
+    id = at(s.node_id, idx)
+    find_live(live, id) match {
+      Some(ln) -> ln.mut_epoch == at(s.mut_epoch, idx) && ln.rc == at(s.rc, idx) && ln.borrows == 0
+      None -> False
+    }
+  })
+}
+
+pub fn validate_component(s: Snapshot, plan: CyclePlan, comp: Int, live: List[LiveNode]) -> Bool {
+  plan_ok = analyze_snapshot(s) == Some(plan)
+  bounds_ok = comp >= 0 && comp < plan.comp_count
+  plan_ok && valid_live_nodes(live) && bounds_ok && validate_component_checked(s, plan, comp, live)
+}
+
+fn live_ids_in(s: Snapshot, idxs: List[Int], live: List[LiveNode]) -> List[Int] {
+  List.filter_map(idxs, |idx| {
+    id = at(s.node_id, idx)
+    find_live(live, id) match {
+      Some(ln) -> if ln.rc > 0 { Some(id) } else { None }
+      None -> None
+    }
+  })
+}
+
+pub fn commit_plan(s: Snapshot, plan: CyclePlan, live: List[LiveNode]) -> Option[CommitResult] {
+  if analyze_snapshot(s) != Some(plan) || !valid_live_nodes(live) {
+    None
+  } else {
+    res = loop go(c: 0, freed: [], rebuf: [], committed: 0, rejected: 0) {
+      if c >= plan.comp_count {
+        CommitResult(freed, rebuf, committed, rejected)
+      } else {
+        idxs = comp_indices(plan, c)
+        if validate_component_checked(s, plan, c, live) {
+          ids = List.map(idxs, |idx| at(s.node_id, idx))
+          go(c + 1, List.append(freed, ids), rebuf, committed + 1, rejected)
+        } else {
+          reb = live_ids_in(s, idxs, live)
+          go(c + 1, freed, List.append(rebuf, reb), committed, rejected + 1)
+        }
+      }
+    }
+    Some(res)
+  }
+}
+
+# ---- 4. Canonical differential cases and formatting ----
+
+pub fn format_plan(s: Snapshot, plan: CyclePlan) -> String {
+  head = "white=#{plan.white_count} comps=#{plan.comp_count}"
+  if plan.comp_count == 0 {
+    head
+  } else {
+    parts = List.map(List.range(0, plan.comp_count), |c| {
+      ids = List.map(comp_indices(plan, c), |idx| Int.to_string(at(s.node_id, idx)))
+      "[#{String.join(ids, ",")}]"
+    })
+    "#{head} #{String.concat(parts)}"
+  }
+}
+
+pub fn make_snapshot(
+  ids: List[Int],
+  rcs: List[Int],
+  borrows: List[Int],
+  adj: List[List[Int]],
+) -> Snapshot {
+  n = List.length(ids)
+  (begins, counts, flat) = loop go(rest: adj, off: 0, bs: [], cs: [], es: []) {
+    rest match {
+      [] -> (List.reverse(bs), List.reverse(cs), List.reverse(es))
+      [row, ..tail] -> {
+        len = List.length(row)
+        es1 = List.fold(row, from: es, f: |acc, dst| [dst, ..acc])
+        go(tail, off + len, [off, ..bs], [len, ..cs], es1)
+      }
+    }
+  }
+  Snapshot(
+    n,
+    Array.from_list(ids),
+    Array.repeat(0, n),
+    Array.from_list(rcs),
+    Array.from_list(borrows),
+    Array.from_list(begins),
+    Array.from_list(counts),
+    Array.from_list(flat),
+  )
+}
+
+pub fn make_ring_260() -> Snapshot {
+  n = 260
+  ids = List.map(List.range(0, n), |i| i + 1)
+  rcs = Array.to_list(Array.repeat(3, n))
+  borrows = Array.to_list(Array.repeat(0, n))
+  adj = List.map(List.range(0, n), |i| {
+    [(i + 1) % n, (i + 7) % n, (i + 31) % n]
+  })
+  make_snapshot(ids, rcs, borrows, adj)
+}
+
+pub fn differential_cases() -> List[(String, Snapshot)] {
+  [
+    ("empty", make_snapshot([], [], [], [])),
+    ("self_cycle", make_snapshot([1], [1], [0], [[0]])),
+    ("two_cycle", make_snapshot([1, 2], [1, 1], [0, 0], [[1], [0]])),
+    ("three_cycle", make_snapshot([1, 2, 3], [1, 1, 1], [0, 0, 0], [[1], [2], [0]])),
+    ("ring_260", make_ring_260()),
+    ("external_root", make_snapshot([1, 2, 3], [2, 1, 1], [0, 0, 0], [[1], [2], [0]])),
+    ("borrowed_cycle", make_snapshot([1, 2, 3], [1, 1, 1], [0, 1, 0], [[1], [2], [0]])),
+    ("dead_to_live", make_snapshot([1, 2, 3], [1, 1, 2], [0, 0, 0], [[1], [0, 2], []])),
+    ("two_wccs", make_snapshot([1, 2, 3, 4], [1, 1, 1, 1], [0, 0, 0, 0], [[1], [0], [3], [2]])),
+    ("mixed_live_and_dead", make_snapshot([1, 2, 3, 4, 5, 6], [3, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0], [[1], [0], [3], [4], [2], [5, 0]])),
+  ]
+}
+
+pub fn differential_report() -> String {
+  lines = List.map(differential_cases(), |(name, snap)| {
+    analyze_snapshot(snap) match {
+      Some(plan) -> "#{name}: #{format_plan(snap, plan)}"
+      None -> "#{name}: INVALID"
+    }
+  })
+  String.join(lines, "\n")
+}

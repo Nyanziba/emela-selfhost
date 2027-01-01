@@ -1,0 +1,170 @@
+# The gated recurrent unit of Cho et al. (2014), unrolled over T steps on the tape with the same
+# parameters:
+#
+#   z = sigmoid(x Wz + h Uz + bz)
+#   r = sigmoid(x Wr + h Ur + br)
+#   c = tanh(x Wc + (r * h) Uc + bc)
+#   h' = (1 - z) * h + z * c
+#
+# PyTorch multiplies the reset gate after the product with Uc (`(r * (h Uc + bc))`) instead of
+# before it (`(r * h) Uc + bc`), and writes the mix as `z * h + (1 - z) * c`, so its z is the gate
+# for keeping the old state while here z is the gate for the new candidate. The task is the adding
+# problem of Hochreiter and Schmidhuber (1997): two of T numbers in 0..1 are marked, and the sum of
+# the marked numbers is asked at the last step. Predicting 1 always has mean square 1/6.
+
+import Common.Flat
+import Common.Rng
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Tape.{Constant, Normal, Program, Tape, Tensor}
+import TapeLayers
+import TapeNets
+import TapeNets.{Dense}
+import Training
+import Training.{Learner}
+
+## The three input projections (with their biases) and the three recurrent matrices.
+pub type Cell(iz: Dense, ir: Dense, ic: Dense, hz: Tensor, hr: Tensor, hc: Tensor)
+
+fn gate(t: Tape, inputs: Int, outputs: Int, gain: Float, bias: Float) -> (Tape, Dense) {
+  (t, weight) = Tape.parameter(t, inputs, outputs, Normal(gain / Math.sqrt(Float.from_int(inputs))))
+  (t, shift) = Tape.parameter(t, 1, outputs, Constant(bias))
+  (t, Dense(weight:, shift:))
+}
+
+## A cell from `inputs` numbers to `hidden` numbers. The biases of the update and reset gates can
+## be fixed; the candidate has 0.
+pub fn cell(t: Tape, inputs: Int, hidden: Int, bias_z: Float, bias_r: Float) -> (Tape, Cell) {
+  (t, iz) = gate(t, inputs, hidden, 1.0, bias_z)
+  (t, ir) = gate(t, inputs, hidden, 1.0, bias_r)
+  (t, ic) = gate(t, inputs, hidden, 1.0, 0.0)
+  start = Normal(1.0 / Math.sqrt(Float.from_int(hidden)))
+  (t, hz) = Tape.parameter(t, hidden, hidden, start)
+  (t, hr) = Tape.parameter(t, hidden, hidden, start)
+  (t, hc) = Tape.parameter(t, hidden, hidden, start)
+  (t, Cell(iz:, ir:, ic:, hz:, hr:, hc:))
+}
+
+## One step for a batch of rows of `x` and `h`.
+pub fn step(t: Tape, c: Cell, x: Tensor, h: Tensor) -> (Tape, Tensor) {
+  (t, z) = TapeNets.through(t, c.iz, x)
+  (t, hz) = Tape.matmul(t, h, c.hz)
+  (t, z) = Tape.add(t, z, hz)
+  (t, z) = TapeLayers.sigmoid(t, z)
+  (t, r) = TapeNets.through(t, c.ir, x)
+  (t, hr) = Tape.matmul(t, h, c.hr)
+  (t, r) = Tape.add(t, r, hr)
+  (t, r) = TapeLayers.sigmoid(t, r)
+  (t, rh) = Tape.mul(t, r, h)
+  (t, cand) = TapeNets.through(t, c.ic, x)
+  (t, hc) = Tape.matmul(t, rh, c.hc)
+  (t, cand) = Tape.add(t, cand, hc)
+  (t, cand) = TapeLayers.tanh(t, cand)
+  (t, diff) = Tape.sub(t, cand, h)
+  (t, change) = Tape.mul(t, z, diff)
+  Tape.add(t, h, change)
+}
+
+## The lengths of the unrolled net: steps, hidden units, sequences in a batch.
+pub type Sizes(steps: Int, hidden: Int, batch: Int)
+
+## `x` has the rows of step 0 for the whole batch, then step 1, and so on, and two columns, the
+## number and its mark.
+pub type Net(program: Program, sizes: Sizes, x: Tensor, y: Tensor, out: Tensor)
+
+pub fn network(z: Sizes) -> Net {
+  (t, c) = cell(Tape.empty(), 2, z.hidden, 0.0, 0.0)
+  (t, head) = TapeNets.dense(t, z.hidden, 1, 0.1)
+  (t, x) = Tape.room(t, z.steps * z.batch, 2)
+  (t, y) = Tape.room(t, z.batch, 1)
+  (t, h0) = Tape.room(t, z.batch, z.hidden)
+  (t, out) = loop go(i: 0, t: t, h: h0) {
+    if i == z.steps {
+      (t, h)
+    } else {
+      xt = Tape.part(x, i * z.batch, (i + 1) * z.batch)
+      (t, next) = step(t, c, xt, h)
+      go(i + 1, t, next)
+    }
+  }
+  (t, out) = TapeNets.through(t, head, out)
+  (t, loss) = Tape.mean_square(t, out, y)
+  Net(program: Tape.program(t, loss), sizes: z, x:, y:, out:)
+}
+
+## New batch into `v`: two marked places at different steps, numbers in 0..1, and their sum as the
+## answer.
+pub fn put_batch(v: Array[Float], n: Net, s: Int) -> (Int, Array[Float]) {
+  z = n.sizes
+  loop go(b: 0, s: s, v: v) {
+    if b == z.batch {
+      (s, v)
+    } else {
+      s = Rng.step(s)
+      p1 = Rng.below(s, z.steps)
+      s = Rng.step(s)
+      p2 = Rng.below(s, z.steps - 1)
+      p2 = if p2 >= p1 { p2 + 1 } else { p2 }
+      (s, v, sum) = loop seq(t: 0, s: s, v: v, sum: 0.0) {
+        if t == z.steps {
+          (s, v, sum)
+        } else {
+          s = Rng.step(s)
+          number = Rng.unit(s)
+          marked = t == p1 || t == p2
+          row = n.x.at + (t * z.batch + b) * 2
+          v = Array.set(v, row, number)
+          v = Array.set(v, row + 1, if marked { 1.0 } else { 0.0 })
+          seq(t + 1, s, v, if marked { sum + number } else { sum })
+        }
+      }
+      go(b + 1, s, Array.set(v, n.y.at + b, sum))
+    }
+  }
+}
+
+## Trains on new batches. The answer is the loss of the last batch; `test` runs a fixed number of
+## batches without learning and gives their mean square.
+pub fn bench_gru(steps: Int) -> List[String] {
+  small = steps < 20
+  z = if small {
+    Sizes(steps: 20, hidden: 4, batch: 2)
+  } else {
+    Sizes(steps: 20, hidden: 12, batch: 8)
+  }
+  n = network(z)
+  p = n.program
+  (_, start) = put_batch(Tape.initial(p, 1), n, Rng.seed(3))
+  slope = Training.slope_error_along(p, start, Array.empty(), 3)
+  l = loop go(i: 0, l: Training.learner(p, 1), s: Rng.seed(2)) {
+    if i == steps {
+      l
+    } else {
+      Learner(values:, slopes:, first:, second:, updates:) = l
+      (s, values) = put_batch(values, n, s)
+      warm = if steps < 20 { 1 } else { 30 }
+      rate = Training.cosine_rate(i, warm, steps, 0.02, 0.0004)
+      l = Training.step(
+        p,
+        Learner(values:, slopes:, first:, second:, updates:),
+        Array.empty(),
+        Training.plain(rate),
+      )
+      go(i + 1, l, s)
+    }
+  }
+  rounds = if small { 1 } else { 16 }
+  (_, _, sum) = List.range(0, rounds).fold((l.values, Rng.seed(50), 0.0), |(v, s, sum), _| {
+    (s, v) = put_batch(v, n, s)
+    v = Tape.forward(p, v, Array.empty())
+    (v, s, sum + Flat.at(v, p.loss.at))
+  })
+  miss = sum / Float.from_int(rounds)
+  [
+    "right: #{slope < 1.0e-8 && (small || miss < 0.02)}",
+    "mean square: #{miss}",
+    "parameters: #{p.learned}",
+  ]
+}

@@ -1,0 +1,386 @@
+# Runs a trained GPT without the tape: a few tokens at a time, with a cache of the keys and values
+# of all tokens before them. The weights can be full numbers or blocks of 8 or 4 bits.
+
+import Common.Flat
+import Common.Rng
+import Gpt
+import Gpt.{Gpt, Sizes, Trainer, Turns}
+import GptText
+import GptText.{Bpe}
+import GptWeights
+import GptWeights.{Weights}
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import TapeLayers
+import TapeLayers.{EPSILON}
+import TapeLoss
+import TapeNets
+
+pub type Layer(
+  norm1: Array[Float],
+  query: Weights,
+  key: Weights,
+  value: Weights,
+  join: Weights,
+  norm2: Array[Float],
+  gate: Weights,
+  up: Weights,
+  down: Weights,
+)
+
+## `room` is how many tokens a cache can hold.
+pub type Model(
+  sizes: Sizes,
+  room: Int,
+  token: Weights,
+  layers: List[Layer],
+  norm: Array[Float],
+  turns: Turns,
+)
+
+## The turned keys and the values of the first `length` tokens: `room` rows for each layer.
+pub type Cache(keys: Array[Float], values: Array[Float], length: Int)
+
+## The model with the parameters in `v`, which are those of the tape.
+pub fn model(m: Gpt, v: Array[Float], room: Int) -> Model {
+  c = m.sizes
+  Model(
+    sizes: c,
+    room:,
+    token: GptWeights.of_outputs(v, m.token),
+    layers: m.layers.map(|l| {
+      Layer(
+        norm1: Tape.read(v, l.norm1),
+        query: GptWeights.of_inputs(v, l.query),
+        key: GptWeights.of_inputs(v, l.key),
+        value: GptWeights.of_inputs(v, l.value),
+        join: GptWeights.of_inputs(v, l.join),
+        norm2: Tape.read(v, l.norm2),
+        gate: GptWeights.of_inputs(v, l.gate),
+        up: GptWeights.of_inputs(v, l.up),
+        down: GptWeights.of_inputs(v, l.down),
+      )
+    }),
+    norm: Tape.read(v, m.norm),
+    turns: Gpt.turns(room, c.width / c.heads),
+  )
+}
+
+fn matrices(m: Model) -> List[Weights] {
+  [m.token, ..m.layers.flat_map(|l| [l.query, l.key, l.value, l.join, l.gate, l.up, l.down])]
+}
+
+## The model with `f` of every matrix.
+pub fn with_weights(m: Model, f: fn(Weights) -> Weights fails {} uses {}) -> Model {
+  layers = m.layers.map(|l| {
+    Layer(
+      query: f(l.query),
+      key: f(l.key),
+      value: f(l.value),
+      join: f(l.join),
+      gate: f(l.gate),
+      up: f(l.up),
+      down: f(l.down),
+      ..l,
+    )
+  })
+  Model(token: f(m.token), layers:, ..m)
+}
+
+pub fn bytes(m: Model) -> Int {
+  matrices(m).fold(0, |sum, w| sum + GptWeights.bytes(w))
+}
+
+pub fn empty(m: Model) -> Cache {
+  n = m.sizes.layers * m.room * m.sizes.width
+  Cache(keys: Array.repeat(0.0, n), values: Array.repeat(0.0, n), length: 0)
+}
+
+## The cache with only its first `length` tokens. What is behind them is written over later.
+pub fn cut(c: Cache, length: Int) -> Cache {
+  Cache(length:, ..c)
+}
+
+fn normal(x: Array[Float], gain: Array[Float]) -> Array[Float] {
+  d = Array.size(gain)
+  n = Array.size(x) / d
+  loop go(i: 0, out: Array.repeat(0.0, n * d)) {
+    if i == n {
+      out
+    } else {
+      square = loop sum(j: 0, square: 0.0) {
+        if j == d {
+          square
+        } else {
+          a = Flat.at(x, i * d + j)
+          sum(j + 1, square + a * a)
+        }
+      }
+      scale = 1.0 / Math.sqrt(1.0 / Float.from_int(d) * square + EPSILON)
+      go(
+        i + 1,
+        loop put(j: 0, out: out) {
+          if j == d {
+            out
+          } else {
+            p = i * d + j
+            put(j + 1, Array.set(out, p, Flat.at(x, p) * scale * Flat.at(gain, j)))
+          }
+        },
+      )
+    }
+  }
+}
+
+fn add(x: Array[Float], y: Array[Float]) -> Array[Float] {
+  n = Array.size(x)
+  loop go(i: 0, x: x) {
+    if i == n { x } else { go(i + 1, Array.set(x, i, Flat.at(x, i) + Flat.at(y, i))) }
+  }
+}
+
+## Turns the pairs of each row by its place. The first row has the place `from`.
+fn turned(x: Array[Float], r: Turns, width: Int, from: Int) -> Array[Float] {
+  pairs = Array.size(x) / 2
+  in_row = width / 2
+  loop go(e: 0, x: x) {
+    if e == pairs {
+      x
+    } else {
+      at = (from + e / in_row) * r.half + e % in_row % r.half
+      (c, s) = (Flat.at(r.cos, at), Flat.at(r.sin, at))
+      (a, b) = (Flat.at(x, 2 * e), Flat.at(x, 2 * e + 1))
+      x = Array.set(x, 2 * e, c * a - s * b)
+      go(e + 1, Array.set(x, 2 * e + 1, s * a + c * b))
+    }
+  }
+}
+
+## Writes all numbers of `x` from the place `at` on.
+fn put_all(to: Array[Float], at: Int, x: Array[Float]) -> Array[Float] {
+  n = Array.size(x)
+  loop go(i: 0, to: to) {
+    if i == n { to } else { go(i + 1, Array.set(to, at + i, Flat.at(x, i))) }
+  }
+}
+
+## The attention of the rows of `q`, of which the first has the place `from`. The keys and values of
+## the layer start at `at`.
+fn attention(
+  m: Model,
+  q: Array[Float],
+  keys: Array[Float],
+  values: Array[Float],
+  at: Int,
+  from: Int,
+) -> Array[Float] {
+  (d, heads) = (m.sizes.width, m.sizes.heads)
+  part = d / heads
+  scale = 1.0 / Math.sqrt(Float.from_int(part))
+  n = Array.size(q) / d
+  loop go(i: 0, h: 0, out: Array.repeat(0.0, n * d), weight: Array.repeat(0.0, m.room)) {
+    if i == n {
+      out
+    } else if h == heads {
+      go(i + 1, 0, out, weight)
+    } else {
+      seen = from + i + 1
+      (row, first) = (i * d + h * part, at + h * part)
+      weight = loop score(j: 0, weight: weight) {
+        if j == seen {
+          weight
+        } else {
+          sum = loop dot(c: 0, sum: 0.0) {
+            if c == part {
+              sum
+            } else {
+              dot(c + 1, sum + Flat.at(q, row + c) * Flat.at(keys, first + j * d + c))
+            }
+          }
+          score(j + 1, Array.set(weight, j, scale * sum))
+        }
+      }
+      weight = TapeLayers.softmax_at(weight, 0, 0, seen)
+      out = loop mix(j: 0, c: 0, out: out) {
+        if j == seen {
+          out
+        } else if c == part {
+          mix(j + 1, 0, out)
+        } else {
+          y = Flat.at(weight, j) * Flat.at(values, first + j * d + c)
+          mix(j, c + 1, Array.set(out, row + c, Flat.at(out, row + c) + y))
+        }
+      }
+      go(i, h + 1, out, weight)
+    }
+  }
+}
+
+fn feed(l: Layer, y: Array[Float], n: Int) -> Array[Float] {
+  gate = GptWeights.times(l.gate, y, n)
+  up = GptWeights.times(l.up, y, n)
+  size = Array.size(up)
+  bent = loop go(i: 0, up: up) {
+    if i == size {
+      up
+    } else {
+      a = Flat.at(gate, i)
+      go(i + 1, Array.set(up, i, a * TapeLayers.logistic(a) * Flat.at(up, i)))
+    }
+  }
+  GptWeights.times(l.down, bent, n)
+}
+
+## Reads more tokens. The result has one row for each of them, from which `scores` tells the next
+## token.
+pub fn read(m: Model, c: Cache, tokens: Array[Int]) -> (Cache, Array[Float]) {
+  Cache(keys:, values:, length:) = c
+  (n, d) = (Array.size(tokens), m.sizes.width)
+  if length + n > m.room { panic("#{length + n} tokens in a cache for #{m.room}") }
+  x = Flat.tabulate(n * d, |e| GptWeights.at(m.token, Flat.at(tokens, e / d), e % d))
+  loop go(layers: m.layers, at: 0, x: x, keys: keys, values: values) {
+    layers match {
+      [] -> (Cache(keys, values, length + n), normal(x, m.norm))
+      [l, ..rest] -> {
+        y = normal(x, l.norm1)
+        q = turned(GptWeights.times(l.query, y, n), m.turns, d, length)
+        k = turned(GptWeights.times(l.key, y, n), m.turns, d, length)
+        keys = put_all(keys, at + length * d, k)
+        values = put_all(values, at + length * d, GptWeights.times(l.value, y, n))
+        y = attention(m, q, keys, values, at, length)
+        x = add(x, GptWeights.times(l.join, y, n))
+        x = add(x, feed(l, normal(x, l.norm2), n))
+        go(rest, at + m.room * d, x, keys, values)
+      }
+    }
+  }
+}
+
+## The scores of all tokens as the next one, a row for each row of `found`.
+pub fn scores(m: Model, found: Array[Float]) -> Array[Float] {
+  GptWeights.times(m.token, found, Array.size(found) / m.sizes.width)
+}
+
+## The scores after the last token of `found` alone.
+pub fn last_scores(m: Model, found: Array[Float]) -> Array[Float] {
+  n = Array.size(found)
+  scores(m, Array.slice(found, n - m.sizes.width, n))
+}
+
+fn best(scores: Array[Float]) -> Int {
+  TapeNets.largest(scores, 0, Array.size(scores))
+}
+
+## The prompt and the most likely token after it, again and again, `total` tokens in all.
+pub fn greedy(m: Model, prompt: Array[Int], total: Int) -> Array[Int] {
+  size = Array.size(prompt)
+  (c, found) = read(m, empty(m), prompt)
+  loop go(n: size, c: c, next: best(last_scores(m, found)), text: put(prompt, total)) {
+    text = Array.set(text, n, next)
+    if n + 1 == total {
+      text
+    } else {
+      (c, found) = read(m, c, Array.repeat(next, 1))
+      go(n + 1, c, best(last_scores(m, found)), text)
+    }
+  }
+}
+
+## `prompt` with room for `total` tokens.
+fn put(prompt: Array[Int], total: Int) -> Array[Int] {
+  Array.append(prompt, Array.repeat(0, total - Array.size(prompt)))
+}
+
+## The same without a cache between the tokens: all of the text is read again for each.
+pub fn greedy_slowly(m: Model, prompt: Array[Int], total: Int) -> Array[Int] {
+  loop go(n: Array.size(prompt), text: put(prompt, total)) {
+    if n == total {
+      text
+    } else {
+      (_, found) = read(m, empty(m), Array.slice(text, 0, n))
+      go(n + 1, Array.set(text, n, best(last_scores(m, found))))
+    }
+  }
+}
+
+## The mean loss for each token of `text`, which is read in parts as long as the room.
+pub fn loss(m: Model, text: Array[Int], parts: Int) -> Float {
+  words = m.sizes.vocabulary
+  sum = List.range(0, parts).fold(0.0, |sum, i| {
+    from = i * (m.room + 1)
+    (_, found) = read(m, empty(m), Array.slice(text, from, from + m.room))
+    all = scores(m, found)
+    List.range(0, m.room).fold(sum, |sum, j| {
+      sum - TapeLoss.log_part(all, j * words, Flat.at(text, from + j + 1), words)
+    })
+  })
+  sum / Float.from_int(parts * m.room)
+}
+
+## A model that learned the made-up sentences for a few steps, with its encoding and the text.
+pub type Reader(coding: Bpe, text: Array[Int], trainer: Trainer, model: Model)
+
+pub fn reader(width: Int, layers: Int, context: Int, steps: Int) -> Reader {
+  (coding, text) = if width < 8 { Gpt.lesson(4, 0) } else { Gpt.lesson(200, 100) }
+  heads = 2
+  vocabulary = GptText.vocabulary(coding)
+  c = Sizes(vocabulary:, width:, heads:, hidden: 2 * width, layers:, context:)
+  trainer = Gpt.trainer(c, 1)
+  l = Gpt.train(trainer, text, steps, if layers == 1 { 0.03 } else { 0.02 }, 1)
+  Reader(coding:, text:, trainer:, model: model(trainer.model, l.values, context))
+}
+
+## The first tokens of `length` that stand at a random place of the text.
+pub fn prompt(r: Reader, length: Int, seed: Int) -> Array[Int] {
+  from = Rng.below(Rng.seed(seed), Array.size(r.text) - length)
+  Array.slice(r.text, from, from + length)
+}
+
+pub fn bench_generate(texts: Int) -> List[String] {
+  small = texts < 5
+  r = if small { reader(4, 1, 6, 1) } else { reader(16, 1, 32, 240) }
+  (m, room) = (r.model, r.model.room)
+  sum = List.range(0, texts).fold(0, |sum, i| {
+    sum * 31 + GptText.hash(greedy_slowly(m, prompt(r, 4, i), room))
+  })
+  same = List.range(0, 4).all(|i| {
+    p = prompt(r, 4, i)
+    greedy(m, p, room) == greedy_slowly(m, p, room)
+  })
+  [
+    "right: #{same}",
+    "text: #{GptText.decode(r.coding, greedy_slowly(m, prompt(r, 4, 1), room))}",
+    "tokens: #{sum}",
+  ]
+}
+
+pub fn bench_cached(texts: Int) -> List[String] {
+  small = texts < 5
+  r = if small { reader(4, 1, 6, 1) } else { reader(16, 1, 32, 240) }
+  (m, room) = (r.model, r.model.room)
+  sum = List.range(0, texts).fold(0, |sum, i| {
+    sum * 31 + GptText.hash(greedy(m, prompt(r, 4, i), room))
+  })
+  same = List.range(0, 4).all(|i| {
+    p = prompt(r, 4, i)
+    greedy(m, p, room) == greedy_slowly(m, p, room)
+  })
+  ["right: #{same}", "tokens: #{sum}"]
+}
+
+## Reads a text with weights of 32, 8 and 4 bits. The loss may hardly change.
+pub fn bench_quantized(parts: Int) -> List[String] {
+  small = parts < 5
+  r = if small { reader(4, 1, 6, 1) } else { reader(32, 1, 24, 120) }
+  parts = Int.min(parts, Array.size(r.text) / (r.model.room + 1))
+  m8 = with_weights(r.model, GptWeights.to_int8)
+  m4 = with_weights(r.model, GptWeights.to_int4)
+  (a, b, c) = (loss(r.model, r.text, parts), loss(m8, r.text, parts), loss(m4, r.text, parts))
+  [
+    "right: #{Float.abs(b - a) < 0.01 * a && Float.abs(c - a) < 0.15 * a}",
+    "loss: #{a}, with 8 bits #{b}, with 4 bits #{c}",
+    "bytes: #{bytes(r.model)}, #{bytes(m8)} and #{bytes(m4)}",
+  ]
+}

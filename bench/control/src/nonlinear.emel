@@ -1,0 +1,528 @@
+# Nonlinear control: iLQR (Li and Todorov 2004, 2006) with regularization and line search, NMPC by
+# Gauss-Newton SQP on a multiple shooting problem, and computed torque for a two-link arm.
+
+import Common.Flat
+import Linalg.Cholesky
+import Linalg.Matrix
+import Linalg.Matrix.{Matrix}
+import Linalg.Vector.{Vector}
+import Dense
+import Mat
+import Math
+import Math.{PI}
+import Plant
+import Sqp
+import Std.Array.{Array}
+
+fn slice(a: Array[Float], start: Int, count: Int) -> Array[Float] {
+  Flat.tabulate(count, |i| Flat.at(a, start + i))
+}
+
+fn add_scaled(a: Array[Float], b: Array[Float], k: Float) -> Array[Float] {
+  Flat.tabulate(Array.size(a), |i| Flat.at(a, i) + k * Flat.at(b, i))
+}
+
+fn euler(system: Plant.System, x: Array[Float], u: Array[Float], dt: Float) -> Array[Float] {
+  f = Plant.derivative(system, x, u)
+  add_scaled(x, f, dt)
+}
+
+# A quadratic cost value and its derivatives at one point. `hxx` is n by n, `huu` m by m, `hux` m by n.
+pub type CostEval(
+  value: Float,
+  gx: Array[Float],
+  hxx: Array[Float],
+  gu: Array[Float],
+  huu: Array[Float],
+  hux: Array[Float],
+)
+
+fn diag_matrix(w: Array[Float]) -> Matrix[Float] {
+  n = Array.size(w)
+  Matrix.tabulate(n, n, |i, j| if i == j { Flat.at(w, i) } else { 0.0 })
+}
+
+fn quad_eval(
+  x: Array[Float],
+  u: Array[Float],
+  ref: Array[Float],
+  qw: Array[Float],
+  rw: Array[Float],
+) -> CostEval {
+  n = Array.size(x)
+  m = Array.size(u)
+  dx = Flat.tabulate(n, |i| Flat.at(x, i) - Flat.at(ref, i))
+  value = 0.5
+    * (loop go(i: 0, acc: 0.0) {
+      if i == n { acc } else { go(i + 1, acc + Flat.at(qw, i) * Flat.at(dx, i) * Flat.at(dx, i)) }
+    })
+    + 0.5
+      * (loop go(i: 0, acc: 0.0) {
+        if i == m { acc } else { go(i + 1, acc + Flat.at(rw, i) * Flat.at(u, i) * Flat.at(u, i)) }
+      })
+  gx = Flat.tabulate(n, |i| Flat.at(qw, i) * Flat.at(dx, i))
+  gu = Flat.tabulate(m, |j| Flat.at(rw, j) * Flat.at(u, j))
+  CostEval(
+    value: value,
+    gx: gx,
+    hxx: diag_matrix(qw).to_array(),
+    gu: gu,
+    huu: diag_matrix(rw).to_array(),
+    hux: Array.repeat(0.0, m * n),
+  )
+}
+
+fn terminal_eval(x: Array[Float], ref: Array[Float], qw: Array[Float], m: Int) -> CostEval {
+  n = Array.size(x)
+  dx = Flat.tabulate(n, |i| Flat.at(x, i) - Flat.at(ref, i))
+  value = 0.5
+    * (loop go(i: 0, acc: 0.0) {
+      if i == n { acc } else { go(i + 1, acc + Flat.at(qw, i) * Flat.at(dx, i) * Flat.at(dx, i)) }
+    })
+  gx = Flat.tabulate(n, |i| Flat.at(qw, i) * Flat.at(dx, i))
+  CostEval(
+    value: value,
+    gx: gx,
+    hxx: diag_matrix(qw).to_array(),
+    gu: Array.repeat(0.0, m),
+    huu: Array.repeat(0.0, m * m),
+    hux: Array.repeat(0.0, m * n),
+  )
+}
+
+## Settings of iLQR.
+pub type IlqrConfig(
+  controls: Int,
+  horizon: Int,
+  dt: Float,
+  iterations: Int,
+  line_search: Int,
+  reg: Float,
+)
+
+## A state and control trajectory in flat arrays.
+pub type Traj(states: Array[Float], controls: Array[Float])
+
+## The result of an iLQR solve.
+pub type IlqrResult(states: Array[Float], controls: Array[Float], cost: Float)
+
+# Forward rollout under a time-varying linear feedback policy.
+fn forward_policy(
+  system: Plant.System,
+  x0: Array[Float],
+  old: Traj,
+  k: Array[Float],
+  gain: Array[Float],
+  alpha: Float,
+  config: IlqrConfig,
+  cost: fn(Int, Array[Float], Array[Float]) -> CostEval,
+) -> (Traj, Float) {
+  n = Array.size(x0)
+  m = config.controls
+  horizon = config.horizon
+  zero_u = Array.repeat(0.0, m)
+  states0 = Array.repeat(0.0, (horizon + 1) * n)
+  states1 = loop go(i: 0, arr: states0) {
+    if i == n { arr } else { go(i + 1, Array.set(arr, i, Flat.at(x0, i))) }
+  }
+  loop go(t: 0, x: x0, total: 0.0, states: states1, controls: Array.repeat(0.0, horizon * m)) {
+    if t == horizon {
+      terminal = cost(horizon, x, zero_u).value
+      (Traj(states: states, controls: controls), total + terminal)
+    } else {
+      x_old = slice(old.states, t * n, n)
+      u_old = slice(old.controls, t * m, m)
+      dx = Flat.tabulate(n, |i| Flat.at(x, i) - Flat.at(x_old, i))
+      k_t = slice(k, t * m, m)
+      gain_t = Matrix.from_array(m, n, slice(gain, t * m * n, m * n))
+      du_vec = gain_t.mul_vec(Vector.from_array(dx)).to_array()
+      u_new = Flat.tabulate(m, |j| {
+        Flat.at(u_old, j) + alpha * Flat.at(k_t, j) + Flat.at(du_vec, j)
+      })
+      stage = cost(t, x, u_new).value
+      next = euler(system, x, u_new, config.dt)
+      controls1 = loop fill(j: 0, arr: controls) {
+        if j == m {
+          arr
+        } else {
+          fill(j + 1, Array.set(arr, t * m + j, Flat.at(u_new, j)))
+        }
+      }
+      states2 = loop fill(j: 0, arr: states) {
+        if j == n {
+          arr
+        } else {
+          fill(j + 1, Array.set(arr, (t + 1) * n + j, Flat.at(next, j)))
+        }
+      }
+      go(t + 1, next, total + stage, states2, controls1)
+    }
+  }
+}
+
+## Iterative LQR with Levenberg-Marquardt regularization on the input Hessian and backtracking
+## line search (Tassa, Mansard, Todorov 2014; Tassa 2012).
+pub fn ilqr(
+  system: Plant.System,
+  x0: Array[Float],
+  initial: Array[Float],
+  cost: fn(Int, Array[Float], Array[Float]) -> CostEval,
+  config: IlqrConfig,
+) -> IlqrResult {
+  n = Array.size(x0)
+  m = config.controls
+  horizon = config.horizon
+  dt = config.dt
+  zero_u = Array.repeat(0.0, m)
+  # Initial trajectory by rolling the initial controls forward.
+  start_states = Flat.tabulate((horizon + 1) * n, |i| {
+    if i < n { Flat.at(x0, i) } else { 0.0 }
+  })
+  (traj0, cost0) = loop go(
+    t: 0,
+    x: x0,
+    total: 0.0,
+    states: start_states,
+    controls: Array.repeat(0.0, horizon * m),
+  ) {
+    if t == horizon {
+      (Traj(states: states, controls: controls), total + cost(horizon, x, zero_u).value)
+    } else {
+      u = slice(initial, t * m, m)
+      stage = cost(t, x, u).value
+      next = euler(system, x, u, dt)
+      controls1 = Flat.tabulate(horizon * m, |i| {
+        if i >= t * m && i < (t + 1) * m {
+          Flat.at(u, i - t * m)
+        } else {
+          Flat.at(controls, i)
+        }
+      })
+      states1 = Flat.tabulate((horizon + 1) * n, |i| {
+        if i >= (t + 1) * n && i < (t + 2) * n {
+          Flat.at(next, i - (t + 1) * n)
+        } else {
+          Flat.at(states, i)
+        }
+      })
+      go(t + 1, next, total + stage, states1, controls1)
+    }
+  }
+  loop outer(iter: 0, traj: traj0, mu0: config.reg, current: cost0) {
+    if iter == config.iterations {
+      IlqrResult(states: traj.states, controls: traj.controls, cost: current)
+    } else {
+      # Try a backward pass with increasing mu until Quu + mu B' B is positive definite and a
+      # step satisfies the expected-improvement test.
+      (next_traj, next_cost, next_mu, accepted, improve) = loop trial(attempt: 0, mu: mu0) {
+        if attempt == 12 {
+          (traj, current, mu, False, 0.0)
+        } else {
+          xN = slice(traj.states, horizon * n, n)
+          term = cost(horizon, xN, zero_u)
+          # Backward pass with fixed mu.
+          (ok, k_all, gain_all, lin_sum, quad_sum) = loop back(
+            t: horizon - 1,
+            vx: Vector.from_array(term.gx),
+            vxx: Matrix.from_array(n, n, term.hxx),
+            k_all: Array.repeat(0.0, horizon * m),
+            gain_all: Array.repeat(0.0, horizon * m * n),
+            lin: 0.0,
+            quad: 0.0,
+            ok: True,
+          ) {
+            if t < 0 || !ok {
+              (ok, k_all, gain_all, lin, quad)
+            } else {
+              x_t = slice(traj.states, t * n, n)
+              u_t = slice(traj.controls, t * m, m)
+              lin_dyn = Plant.linearization(system, x_t, u_t)
+              a_d = Matrix.tabulate(n, n, |i, j| {
+                (if i == j { 1.0 } else { 0.0 }) + dt * Flat.at(lin_dyn.a, i * n + j)
+              })
+              b_d = Matrix.tabulate(n, m, |i, j| dt * Flat.at(lin_dyn.b, i * m + j))
+              ev = cost(t, x_t, u_t)
+              gx = Vector.from_array(ev.gx)
+              gu = Vector.from_array(ev.gu)
+              hxx = Matrix.from_array(n, n, ev.hxx)
+              huu = Matrix.from_array(m, m, ev.huu)
+              hux = Matrix.from_array(m, n, ev.hux)
+              qx = gx.add(a_d.transpose().mul_vec(vx))
+              qu = gu.add(b_d.transpose().mul_vec(vx))
+              qxx = hxx.add(a_d.transpose().mul(vxx).mul(a_d))
+              quu = huu.add(b_d.transpose().mul(vxx).mul(b_d))
+              qux = hux.add(b_d.transpose().mul(vxx).mul(a_d))
+              quu_reg = quu.add(b_d.transpose().mul(b_d).scale(mu))
+              Cholesky.factor(quu_reg) match {
+                None -> back(-1, vx, vxx, k_all, gain_all, lin, quad, False)
+                Some(chol) -> {
+                  k_t = chol.solve(qu).scale(-1.0)
+                  k_cols = Flat.tabulate(n, |j| {
+                    chol.solve(Dense.column(qux, j)).scale(-1.0).to_array()
+                  })
+                  k_matrix = Matrix.tabulate(m, n, |i, j| Flat.at(Flat.at(k_cols, j), i))
+                  vx_next = qx.add(k_matrix.transpose().mul_vec(quu.mul_vec(k_t))).add(
+                    k_matrix.transpose().mul_vec(qu),
+                  ).add(qux.transpose().mul_vec(k_t))
+                  vxx_raw = qxx.add(k_matrix.transpose().mul(quu).mul(k_matrix)).add(
+                    k_matrix.transpose().mul(qux),
+                  ).add(qux.transpose().mul(k_matrix))
+                  vxx_next = vxx_raw.add(vxx_raw.transpose()).scale(0.5)
+                  k_qu = k_t.dot(qu)
+                  k_quu_k = k_t.dot(quu.mul_vec(k_t))
+                  k_next = Mat.put(k_all, t * m, k_t.to_array())
+                  gain_next = Mat.put(gain_all, t * m * n, k_matrix.to_array())
+                  back(
+                    t - 1,
+                    vx_next,
+                    vxx_next,
+                    k_next,
+                    gain_next,
+                    lin + k_qu,
+                    quad + k_quu_k,
+                    True,
+                  )
+                }
+              }
+            }
+          }
+          if !ok {
+            trial(attempt + 1, mu * 10.0)
+          } else {
+            # Backtracking line search with the expected-improvement ratio.
+            (best_traj, best_cost, best_alpha, found) = loop search(
+              attempt2: 0,
+              alpha: 1.0,
+              best: traj,
+              best_c: current,
+              found: False,
+            ) {
+              if attempt2 == config.line_search || found {
+                (best, best_c, alpha, found)
+              } else {
+                (candidate, value) = forward_policy(
+                  system,
+                  x0,
+                  traj,
+                  k_all,
+                  gain_all,
+                  alpha,
+                  config,
+                  cost,
+                )
+                expected = -(alpha * lin_sum + 0.5 * alpha * alpha * quad_sum)
+                ratio = if expected > 0.0 { (current - value) / expected } else { -1.0 }
+                if value < current && ratio > 1.0e-4 {
+                  search(attempt2 + 1, alpha * 0.5, candidate, value, True)
+                } else {
+                  search(attempt2 + 1, alpha * 0.5, best, best_c, False)
+                }
+              }
+            }
+            if found {
+              (best_traj, best_cost, mu, True, current - best_cost)
+            } else {
+              trial(attempt + 1, mu * 10.0)
+            }
+          }
+        }
+      }
+      if !accepted || improve < 1.0e-12 {
+        IlqrResult(states: next_traj.states, controls: next_traj.controls, cost: next_cost)
+      } else {
+        outer(iter + 1, next_traj, Float.max(1.0e-6, next_mu * 0.5), next_cost)
+      }
+    }
+  }
+}
+
+# Quadratic tracking cost with a terminal weight, for the iLQR benchmarks.
+fn tracking_cost(
+  ref: Array[Float],
+  qw: Array[Float],
+  rw: Array[Float],
+  qf: Array[Float],
+  horizon: Int,
+) -> fn(Int, Array[Float], Array[Float]) -> CostEval {
+  |t, x, u| {
+    if t == horizon {
+      terminal_eval(x, ref, qf, Array.size(u))
+    } else {
+      quad_eval(x, u, ref, qw, rw)
+    }
+  }
+}
+
+## iLQR drives a unicycle to a target pose.
+pub fn ilqr_unicycle(size: Int) -> List[String] {
+  horizon = Int.max(4, size)
+  target = Array.from_list([2.0, 2.0, 0.5])
+  cost = tracking_cost(
+    target,
+    Array.from_list([0.2, 0.2, 0.05]),
+    Array.from_list([0.05, 0.02]),
+    Array.from_list([20.0, 20.0, 5.0]),
+    horizon,
+  )
+  config = IlqrConfig(
+    controls: 2,
+    horizon: horizon,
+    dt: 0.1,
+    iterations: 30,
+    line_search: 4,
+    reg: 0.01,
+  )
+  result = ilqr(
+    Plant.Unicycle,
+    Array.from_list([0.0, 0.0, 0.0]),
+    Array.repeat(0.0, horizon * 2),
+    cost,
+    config,
+  )
+  end = slice(result.states, horizon * 3, 3)
+  err = Math.sqrt(
+    (Flat.at(end, 0) - 2.0) * (Flat.at(end, 0) - 2.0)
+      + (Flat.at(end, 1) - 2.0) * (Flat.at(end, 1) - 2.0),
+  )
+  ["right: #{err < 0.2}", "error: #{err}", "cost: #{result.cost}", "angle: #{Flat.at(end, 2)}"]
+}
+
+fn swing_cost(horizon: Int) -> fn(Int, Array[Float], Array[Float]) -> CostEval {
+  |t, x, u| {
+    theta = Flat.at(x, 0)
+    omega = Flat.at(x, 1)
+    m = Array.size(u)
+    if t == horizon {
+      value = 20.0 * (1.0 + Math.cos(theta)) + 5.0 * omega * omega
+      gx = Array.from_list([-20.0 * Math.sin(theta), 10.0 * omega])
+      hxx = Array.from_list([-20.0 * Math.cos(theta), 0.0, 0.0, 10.0])
+      CostEval(
+        value: value,
+        gx: gx,
+        hxx: hxx,
+        gu: Array.repeat(0.0, m),
+        huu: Array.repeat(0.0, m * m),
+        hux: Array.repeat(0.0, m * 2),
+      )
+    } else {
+      value = 1.0 + Math.cos(theta) + 0.1 * omega * omega + 0.005 * Flat.at(u, 0) * Flat.at(u, 0)
+      gx = Array.from_list([-Math.sin(theta), 0.2 * omega])
+      hxx = Array.from_list([-Math.cos(theta), 0.0, 0.0, 0.2])
+      gu = Array.from_list([0.01 * Flat.at(u, 0)])
+      huu = Array.from_list([0.01])
+      hux = Array.repeat(0.0, m * 2)
+      CostEval(value: value, gx: gx, hxx: hxx, gu: gu, huu: huu, hux: hux)
+    }
+  }
+}
+
+## iLQR swings a pendulum up from near the bottom.
+pub fn ilqr_pendulum(size: Int) -> List[String] {
+  horizon = Int.max(4, size)
+  config = IlqrConfig(
+    controls: 1,
+    horizon: horizon,
+    dt: 0.05,
+    iterations: 160,
+    line_search: 4,
+    reg: 0.05,
+  )
+  result = ilqr(
+    Plant.Pendulum,
+    Array.from_list([0.25, 0.0]),
+    Array.repeat(0.0, horizon),
+    swing_cost(horizon),
+    config,
+  )
+  end = slice(result.states, horizon * 2, 2)
+  theta = Flat.at(end, 0)
+  angle_err = Float.abs(Math.atan2(Math.sin(theta - PI), Math.cos(theta - PI)))
+  [
+    "right: #{angle_err < 0.25}",
+    "angle: #{angle_err}",
+    "omega: #{Flat.at(end, 1)}",
+    "cost: #{result.cost}",
+  ]
+}
+
+# The multiple-shooting cost and its gradient blocks.
+
+## NMPC by Gauss-Newton SQP on a multiple-shooting problem.
+pub fn nmpc_sqp(size: Int) -> List[String] {
+  Sqp.nmpc_sqp(size)
+}
+
+fn arm_torque(
+  q1: Float,
+  q2: Float,
+  dq1: Float,
+  dq2: Float,
+  ddq1: Float,
+  ddq2: Float,
+) -> (Float, Float) {
+  g = 9.81
+  c2 = Math.cos(q2)
+  s2 = Math.sin(q2)
+  m11 = 3.0 + 2.0 * c2
+  m12 = 1.0 + c2
+  m22 = 1.0
+  h = -s2
+  c11 = h * dq2
+  c12 = h * (dq1 + dq2)
+  c21 = -h * dq1
+  g1 = 2.0 * g * Math.sin(q1) + g * Math.sin(q1 + q2)
+  g2 = g * Math.sin(q1 + q2)
+  tau1 = m11 * ddq1 + m12 * ddq2 + c11 * dq1 + c12 * dq2 + g1
+  tau2 = m12 * ddq1 + m22 * ddq2 + c21 * dq1 + g2
+  (tau1, tau2)
+}
+
+## Computed torque control of the two-link arm on a moving reference.
+pub fn feedback_linearization(size: Int) -> List[String] {
+  steps = Int.max(1, size)
+  dt = 0.0005
+  kp = 400.0
+  kd = 40.0
+  w = 1.5
+  q1d0 = 0.5 * Math.sin(0.0)
+  q2d0 = 0.4 * Math.cos(0.0)
+  dq1d0 = 0.5 * w * Math.cos(0.0)
+  dq2d0 = -0.4 * w * Math.sin(0.0)
+  # Start on the reference with exact velocity.
+  loop go(t: 0, x: Array.from_list([q1d0, q2d0, dq1d0, dq2d0]), err: 0.0) {
+    if t == steps {
+      last_err = Float.abs(Flat.at(x, 0) - 0.5 * Math.sin(w * Float.from_int(t) * dt))
+        + Float.abs(Flat.at(x, 1) - 0.4 * Math.cos(w * Float.from_int(t) * dt))
+      [
+        "right: #{err < 0.02 && last_err < 0.02}",
+        "error: #{Float.max(err, last_err)}",
+        "q1: #{Flat.at(x, 0)}",
+      ]
+    } else {
+      time = Float.from_int(t) * dt
+      q1d = 0.5 * Math.sin(w * time)
+      q2d = 0.4 * Math.cos(w * time)
+      dq1d = 0.5 * w * Math.cos(w * time)
+      dq2d = -0.4 * w * Math.sin(w * time)
+      ddq1d = -0.5 * w * w * Math.sin(w * time)
+      ddq2d = -0.4 * w * w * Math.cos(w * time)
+      e1 = q1d - Flat.at(x, 0)
+      e2 = q2d - Flat.at(x, 1)
+      de1 = dq1d - Flat.at(x, 2)
+      de2 = dq2d - Flat.at(x, 3)
+      acc1 = ddq1d + kp * e1 + kd * de1
+      acc2 = ddq2d + kp * e2 + kd * de2
+      (tau1, tau2) = arm_torque(
+        Flat.at(x, 0),
+        Flat.at(x, 1),
+        Flat.at(x, 2),
+        Flat.at(x, 3),
+        acc1,
+        acc2,
+      )
+      u = Array.from_list([tau1, tau2])
+      next = Plant.rk4(Plant.two_link, x, u, dt)
+      go(t + 1, next, Float.max(err, Float.abs(e1) + Float.abs(e2)))
+    }
+  }
+}

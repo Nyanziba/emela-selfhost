@@ -1,0 +1,571 @@
+# DRAFT 05.6 §2.4. A direct call with both literals still has its element type
+# and its library identity here. After inlining a plain array_fill might also
+# be the initialization of a map, a copy loop, or a repeat of an enum tag.
+import Core
+import Core.{CallFn, Con, Core, CoreFn, FloatVal, Local, Num, Prim, Program}
+import Holders
+import IrBuffer
+import IrBuffer.{BufferRange, PendingBufferRange}
+import IrContract
+import IrContract.{ArrayRepeat}
+import IrFacts
+import IrFactRemap
+import IrFastPath
+import IrFacts.{FactTable, Proved}
+import IrMeta
+import IrMeta.{Adopted, FastPathAdopted, FastPathPlan, OptRemark, ProgramMeta}
+import IrOpt
+import IrRepr
+import IrRepr.{ModuleReprTable, TypeLayout}
+import IrVerify.{VerifyError}
+import OptPolicy
+import Scope
+import Scope.{FLOAT, INT}
+import Table.{Table}
+import Target.{Js, MacOsArm64, Target}
+
+# This witness is private to the pass and cannot survive a change of program.
+type FreshRepeat(slot: TypeLayout, layouts: ModuleReprTable)
+
+fn fresh_repeat(
+  source: Program,
+  program: Program,
+  facts: FactTable,
+  target: Target,
+) -> Option[FreshRepeat] {
+  # Check the actual producer as well as the source contract. Only the direct
+  # allocation returns its own unaliased result, with no intervening use.
+  Table.get(program.functions, IrContract.declaration(ArrayRepeat)) match {
+    Some(CoreFn(_, _, [v, n], Prim("$ir.array_fill", [Local(x), Local(y)]), False, _)) where (
+      v == x && n == y && v != n && IrFacts.verdict(source, facts, ArrayRepeat) == Proved
+    ) -> {
+      (slot, layouts) = IrRepr.int_array_slot(target)
+      Some(FreshRepeat(slot, layouts))
+    }
+    _ -> None
+  }
+}
+
+fn checked(w: FreshRepeat, site: Int, n: Int, proof: BufferRange) -> Bool {
+  # The producer takes no destination and returns the new array itself. There
+  # is no opportunity for aliasing between its allocation and initialization.
+  IrBuffer.zero_fill_range(w.layouts, w.slot, site, n) == Some(proof)
+}
+
+fn adopt(w: FreshRepeat, site: Int, e: Core) -> Option[BufferRange] {
+  e match {
+    CallFn("Std.Array.repeat", [ty], [Num(0), Num(n)], False) where ty == INT -> {
+      IrBuffer.zero_fill_range(w.layouts, w.slot, site, n)
+    }
+    _ -> None
+  }
+}
+
+# Diagnostics follow the attempt, never the reusable site number.
+pub type Diagnostics(events: List[(String, IrFacts.Reason)])
+
+pub fn withdrawn(ds: Option[Diagnostics], name: String, t: FactTable, site: String) -> Option[Diagnostics] {
+  ds match {
+    None -> None
+    Some(Diagnostics(events)) -> IrFacts.site_reason(t, site) match {
+      None -> ds
+      Some(reason) -> Some(Diagnostics([(Holders.original(name), reason), ..events]))
+    }
+  }
+}
+
+pub fn rollback(
+  ds: Option[Diagnostics], name: String, tentative: FactTable, first: Int, end: Int, key: fn(Int) -> String,
+) -> Option[Diagnostics] {
+  if Option.is_none(ds) { ds } else {
+    List.fold(List.range(first, end), from: ds, f: |acc, id| {
+      site = key(id)
+      rejected = IrFacts.downgrade_plan(tentative, site, IrFacts.ProofRefuted)
+      withdrawn(acc, name, rejected, site)
+    })
+  }
+}
+
+pub fn diagnostic_remarks(ds: Option[Diagnostics], pass: String, callee: String) -> List[OptRemark] {
+  reasons = [
+    (IrFacts.DependencyChanged, "dependency_changed"), (IrFacts.ProofRefuted, "proof_refuted"),
+    (IrFacts.ProofUnknown, "proof_unknown"), (IrFacts.BudgetExceeded, "budget_exceeded"),
+  ]
+  events = List.reverse(Option.or(ds, Diagnostics([])).events)
+  List.flat_map(reasons, |(why, code)| {
+    List.reverse(List.fold(events, from: [], f: |rs, (name, reason)| {
+      if reason != why || Scope.is_library(name) { rs } else {
+        IrMeta.with_remark(rs, OptRemark(IrMeta.Stage2, IrMeta.FastPathDowngraded,
+          pass, name, callee, code, "Check the element type, bounds and profile budget for this operation", None, None, None))
+      }
+    }))
+  })
+}
+
+## The inliner can move, clone or drop a fill. Its second operand identifies
+## the original proof across those changes, never a shared runtime allocation.
+pub opaque type Proofs(next: Int, ranges: Table[Int, BufferRange], facts: FactTable, diagnostics: Option[Diagnostics])
+
+pub fn no_fills(facts: FactTable) -> Proofs {
+  Proofs(0, Table.empty(), facts, None)
+}
+
+fn consume(t: FactTable, id: Int, result: Option[BufferRange], target: Target) -> FactTable {
+  site = IrFacts.fill_site(id)
+  ready = IrFacts.materialize_range(t, id, result)
+  selected = IrFacts.adopt_plan(ready, site, IrFastPath.BulkFill, target)
+  IrFacts.record_lowered_op(selected, site, target)
+}
+
+fn add_fill(st: Proofs, is_const: Bool, name: String, r: BufferRange) -> Proofs {
+  pending = PendingBufferRange(st.next, r.element_count, None, None)
+  t = IrFacts.record_pending_range_with_owner(st.facts, is_const, name, pending)
+  facts = consume(t, st.next, Some(r), r.target)
+  Proofs(st.next + 1, Table.set(st.ranges, st.next, r), facts, st.diagnostics)
+}
+
+fn lower_all(
+  is_const: Bool,
+  w: FreshRepeat,
+  fs: Table[String, CoreFn],
+  proofs: Proofs,
+  plans: Table[String, List[FastPathPlan]],
+) -> (Table[String, CoreFn], Proofs, Table[String, List[FastPathPlan]]) {
+  List.fold(Table.values(fs), from: (fs, proofs, plans), f: |(fs, before, plans), f| {
+    (body, after) = Core.rewrite(
+      f.body,
+      before,
+      enter: |e, st| e match {
+        CallFn("Std.Array.repeat", [ty], [Num(0), Num(n)], False) where ty == INT -> {
+          site = st.next
+          pending = PendingBufferRange(site, n, None, None)
+          t = IrFacts.record_pending_range_with_owner(st.facts, is_const, f.name, pending)
+          result = adopt(w, site, e)
+          facts = consume(t, site, result, w.layouts.target)
+          result match {
+            Some(r) where IrFacts.fill_verdict(facts, site, r) == Proved -> {
+              op = Prim("$ir.array_zero", [Num(n), Num(site)])
+              (op, Proofs(site + 1, Table.set(st.ranges, site, r), facts, st.diagnostics))
+            }
+            _ -> {
+              ds = if Option.is_some(st.diagnostics) {
+                withdrawn(st.diagnostics, f.name, facts, IrFacts.fill_site(site))
+              } else { None }
+              (e, Proofs(facts:, diagnostics: ds, ..st))
+            }
+          }
+        }
+        _ -> (e, st)
+      },
+      leave: |e, st| (e, st),
+    )
+    if after.next == before.next {
+      (fs, after, plans)
+    } else {
+      taken = List.map(List.range(before.next, after.next), |_| FastPathPlan(ArrayRepeat, Adopted))
+      (Table.insert(fs, f.name, CoreFn(body:, ..f)), after, Table.insert(plans, f.name, taken))
+    }
+  })
+}
+
+## Value verification has already rejected any array_zero in the input.
+pub fn lower(
+  source: Program,
+  program: Program,
+  facts: FactTable,
+  target: Target,
+) -> (Program, ProgramMeta, Proofs) {
+  lower_with_diagnostics(source, program, facts, target, False)
+}
+
+pub fn withdrawals(ps: Proofs) -> List[OptRemark] {
+  diagnostic_remarks(ps.diagnostics, "IrBulkFill", "Std.Array.repeat")
+}
+
+pub fn lower_with_diagnostics(
+  source: Program,
+  program: Program,
+  facts: FactTable,
+  target: Target,
+  emit: Bool,
+) -> (Program, ProgramMeta, Proofs) {
+  empty = Proofs(diagnostics: if emit { Some(Diagnostics([])) } else { None }, ..no_fills(facts))
+  fresh_repeat(source, program, facts, target) match {
+    None -> (program, IrMeta.empty_program_meta(), empty)
+    Some(w) -> {
+      (fs, ps, plans) = lower_all(False, w, program.functions, empty, Table.empty())
+      (cs, ps, plans) = lower_all(True, w, program.consts, ps, plans)
+      (Program(fs, cs), ProgramMeta(plans), ps)
+    }
+  }
+}
+
+# Shared by the three finishes. The rewrite visits siblings in reverse order.
+# Only fold_all assigns ordinals. Operands may still contain other kinds of site IDs.
+pub type Binding(
+  op: IrFastPath.FastPathOpKind, owner: IrFactRemap.Owner, ord: Int,
+  old: Int, fresh: Int, payload: IrFactRemap.Payload,
+)
+
+pub fn collect(
+  body: Core, name: String, is_const: Bool, prim: String, op: IrFastPath.FastPathOpKind,
+  origins: Table[Int, Int], payload: fn(Int) -> Option[IrFactRemap.Payload], rows: List[Binding],
+) -> (Core, List[Binding]) fails VerifyError {
+  owner = if is_const { IrFactRemap.Constant(name) } else { IrFactRemap.Function(name) }
+  (ord, rows) = Core.fold_all(body, from: (0, rows), f: |state, e| e match {
+    Prim(p, args) where p == prim -> {
+      (ord, rows) = state
+      List.last(args) match {
+        Some(Num(id)) -> (Table.at(origins, id), payload(id)) match {
+          (Some(old), Some(proof)) -> (ord + 1, [Binding(op, owner, ord, old, id, proof), ..rows])
+          _ -> state
+        }
+        _ -> state
+      }
+    }
+    _ -> state
+  })
+  if ord != List.length(Table.keys(origins)) {
+    fail VerifyError("#{name}: incomplete proof bindings for #{prim}")
+  }
+  (stripped, _) = Core.rewrite(body, (), enter: |e, st| (e, st), leave: |e, st| e match {
+    Prim(p, args) where p == prim -> (Prim(p, List.take(args, List.length(args) - 1)), st)
+    _ -> (e, st)
+  })
+  (stripped, rows)
+}
+
+# Rebind each surviving occurrence after inlining. Clones have independent
+# allocation identities. Dead sites do not enter the backend table.
+fn finish_all(
+  fs: Table[String, CoreFn],
+  w: Option[FreshRepeat],
+  ps: Proofs,
+  start: Proofs, is_const: Bool, rows: List[Binding],
+) -> (Table[String, CoreFn], Proofs, List[Binding]) fails VerifyError {
+  List.fold(Table.values(fs), from: (fs, start, rows), f: |(fs, before, rows), f| {
+    if Core.all_in(f.body, |e| e match {
+      Prim("$ir.array_zero", _) -> False
+      _ -> True
+    }) {
+      (fs, before, rows)
+    } else {
+      (body, result) = Core.rewrite(
+        f.body,
+        (True, before, Table.empty()),
+        enter: |e, (ok, acc, origins)| e match {
+          Prim("$ir.array_zero", [Num(n), Num(site)]) -> (w, Table.at(ps.ranges, site)) match {
+            (Some(w), Some(r)) where (checked(w, site, n, r)
+              && IrFacts.fill_verdict(ps.facts, site, r) == Proved) -> {
+              rebound = BufferRange(allocation_identity: acc.next, ..r)
+              next = add_fill(acc, is_const, f.name, rebound)
+              valid = checked(w, acc.next, n, rebound)
+                && IrFacts.fill_verdict(next.facts, acc.next, rebound) == Proved
+              (Prim("$ir.array_zero", [Num(n), Num(acc.next)]), (ok && valid, next, Table.set(origins, acc.next, site)))
+            }
+            _ -> (e, (False, acc, origins))
+          }
+          Prim("$ir.array_zero", _) -> (e, (False, acc, origins))
+          _ -> (e, (ok, acc, origins))
+        },
+        leave: |e, st| (e, st),
+      )
+      (ok, after, origins) = result
+      if !ok {
+        fail VerifyError("#{f.name}: missing or stale proof of array_zero")
+      }
+      (body, rows) = collect(
+        body, f.name, is_const, "$ir.array_zero", IrFastPath.BulkFill, origins,
+        |id| Option.map(Table.at(after.ranges, id), IrFactRemap.Fill), rows,
+      )
+      (Table.insert(fs, f.name, CoreFn(body:, ..f)), after, rows)
+    }
+  })
+}
+
+## Only the fills. `IrBulkCopy` may have put its operations and facts next to them.
+fn verify_counts(program: Program, ps: Proofs) -> () fails VerifyError {
+  if !IrFacts.consistent(ps.facts, True) {
+    fail VerifyError("unresolved representation proof or inconsistent fact counters")
+  }
+  IrFacts.op_count_problems(program, ps.facts, IrFastPath.BulkFill) match {
+    [first, .._] -> fail VerifyError(first)
+    []           -> ()
+  }
+  fs = List.append(Table.values(program.functions), Table.values(program.consts))
+  total = List.fold(fs, from: 0, f: |total, f| {
+    Core.fold_all(f.body, from: total, f: |n, e| e match {
+      Prim("$ir.array_zero", _) -> n + 1
+      _ -> n
+    })
+  })
+  if total != ps.next {
+    fail VerifyError("orphaned array_zero proof")
+  }
+}
+
+pub fn facts_of(ps: Proofs) -> FactTable {
+  ps.facts
+}
+
+pub fn verify_lowered(program: Program, ps: Proofs) -> () fails VerifyError {
+  () = verify_counts(program, ps)
+  fs = List.append(Table.values(program.functions), Table.values(program.consts))
+  seen = List.fold(fs, from: Table.empty(), f: |seen, f| {
+    Core.fold_all(f.body, from: seen, f: |ids, e| e match {
+      Prim("$ir.array_zero", [Num(n), Num(id)]) -> Table.at(ps.ranges, id) match {
+        Some(r) where (r.element_count == n && IrFacts.fill_verdict(ps.facts, id, r) == Proved) -> {
+          Table.set(ids, id, True)
+        }
+        _ -> ids
+      }
+      _ -> ids
+    })
+  })
+  if List.length(Table.keys(seen)) != ps.next {
+    fail VerifyError("missing or duplicate array_zero site")
+  }
+}
+
+fn verify_exit(facts: FactTable, target: Target) -> () fails VerifyError {
+  List.flatten([
+    IrFacts.empty_table_problems(facts),
+    IrFacts.post_repr_problems(facts),
+    IrFacts.consumed_plan_problems(facts, target),
+  ]) match {
+    [first, .._] -> fail VerifyError(first)
+    [] -> ()
+  }
+}
+
+pub fn finish_with_facts(
+  source: Program, optimized: Program, program: Program, facts: FactTable,
+  target: Target, proofs: Proofs,
+) -> (Program, FactTable) fails VerifyError {
+  (out, facts, _) = finish_with_bindings(source, optimized, program, facts, target, proofs)
+  (out, facts)
+}
+
+pub fn finish_with_bindings(
+  source: Program, optimized: Program, program: Program, facts: FactTable,
+  target: Target, proofs: Proofs,
+) -> (Program, FactTable, List[Binding]) fails VerifyError {
+  () = verify_exit(proofs.facts, target)
+  () = verify_exit(facts, target)
+  if !IrFacts.reproved(source, facts) {
+    fail VerifyError("invalid fact table at backend boundary")
+  }
+  w = if proofs.next == 0 { None } else { fresh_repeat(source, optimized, facts, target) }
+  start = Proofs(0, Table.empty(), facts, None)
+  (fs, next, rows) = finish_all(program.functions, w, proofs, start, False, [])
+  (cs, done, rows) = finish_all(program.consts, w, proofs, next, True, rows)
+  out = Program(fs, cs)
+  () = verify_exit(done.facts, target)
+  () = verify_counts(out, done)
+  (out, done.facts, List.reverse(rows))
+}
+
+pub fn finish(
+  source: Program, optimized: Program, program: Program, facts: FactTable,
+  target: Target, proofs: Proofs,
+) -> Program fails VerifyError {
+  (out, _) = finish_with_facts(source, optimized, program, facts, target, proofs)
+  out
+}
+
+## A copy of a generic function has the sites of the original, and nobody can change the library.
+pub fn remarks(fills: ProgramMeta) -> List[OptRemark] {
+  List.reverse(List.fold(Table.keys(fills.plans), from: [], f: |rs, name| {
+    symbol = Holders.original(name)
+    if Scope.is_library(symbol) {
+      rs
+    } else {
+      IrMeta.with_remark(rs, OptRemark(
+        IrMeta.Stage2, FastPathAdopted, "IrBulkFill", symbol, "Std.Array.repeat", "zero_fill", "", None, None, None,
+      ))
+    }
+  }))
+}
+
+# ---- Tests ----
+
+fn lower_one(source: Program, facts: FactTable, target: Target, e: Core) -> Core {
+  optimized = IrOpt.optimize(source, OptPolicy.derive(OptPolicy.Balanced, target))
+  fresh_repeat(source, optimized.program, facts, target) match {
+    Some(w) -> adopt(w, 0, e) match {
+      Some(r) -> Prim("$ir.array_zero", [Num(r.element_count)])
+      None -> e
+    }
+    None -> e
+  }
+}
+
+fn fixture() -> (Program, FactTable) {
+  fs = List.fold(IrContract.known_bodies(ArrayRepeat), from: Table.empty(), f: |t, f| {
+    Table.insert(t, f.name, f)
+  })
+  source = Program(fs, Table.empty())
+  plans = Table.insert(Table.empty(), "Std.Array.repeat", [FastPathPlan(ArrayRepeat, Adopted)])
+  (source, IrFacts.harvest(source, ProgramMeta(plans)))
+}
+
+fn repeat_of(value: Core, count: Core) -> Core {
+  CallFn("Std.Array.repeat", [INT], [value, count], False)
+}
+
+@test
+fn unproved_calls_keep_their_original_arguments_and_order() {
+  (source, facts) = fixture()
+  calls = [
+    repeat_of(Num(7), Num(4)),
+    repeat_of(Num(0), Local(0)),
+    repeat_of(Num(0), Num(-1)),
+    repeat_of(Num(0), Num(0)),
+    repeat_of(Num(0), Num(268435455)),
+    repeat_of(CallFn("Main.log", [], [], False), Num(3)),
+    CallFn("Std.Array.repeat", [], [Num(0), Num(3)], False),
+    CallFn("Std.Array.repeat", [Con("Option.Option", [INT])], [Num(0), Num(3)], False),
+    CallFn("Std.Array.repeat", [FLOAT], [FloatVal(-2147483647 - 1, 0), Num(3)], False),
+    CallFn("Std.Array.repeat", [FLOAT], [FloatVal(0, 0), Num(3)], False),
+    Prim("$ir.array_fill", [Num(0), Num(3)]),
+  ]
+  assert List.all(calls, |call| lower_one(source, facts, MacOsArm64, call) == call)
+}
+
+@test
+fn a_range_alone_cannot_replace_the_library() {
+  (source, facts) = fixture()
+  name = "Std.Array.repeat"
+  call = repeat_of(Num(0), Num(7))
+  other = CoreFn(name, [], [0, 1], Local(0), False, Table.empty())
+  changed = Program(Table.insert(source.functions, name, other), source.consts)
+  assert lower_one(source, IrFacts.empty(), MacOsArm64, call) == call
+  assert lower_one(source, IrFacts.invalidate(facts, name), MacOsArm64, call) == call
+  assert lower_one(changed, facts, MacOsArm64, call) == call
+  assert lower_one(source, facts, MacOsArm64, call) == Prim("$ir.array_zero", [Num(7)])
+}
+
+@test
+fn a_verified_declaration_does_not_authorize_a_reused_output() {
+  (source, facts) = fixture()
+  name = "Std.Array.repeat"
+  for_body = |body| {
+    f = CoreFn(name, [], [0, 1], body, False, Table.empty())
+    program = Program(Table.insert(source.functions, name, f), source.consts)
+    Option.is_some(fresh_repeat(source, program, facts, MacOsArm64))
+  }
+  assert !for_body(Local(0))
+  assert !for_body(Prim("$ir.array_copy", [Local(0)]))
+  assert !for_body(Prim("$ir.array_fill", [Local(1), Local(0)]))
+  assert for_body(Prim("$ir.array_fill", [Local(0), Local(1)]))
+}
+
+@test
+fn a_fill_must_fit_the_actual_slot_and_target() {
+  (source, facts) = fixture()
+  can_fill = |target, n| {
+    lower_one(source, facts, target, repeat_of(Num(0), Num(n))) == Prim("$ir.array_zero", [Num(n)])
+  }
+  assert can_fill(Js, 33554432)
+  assert !can_fill(Js, 33554433)
+  assert can_fill(MacOsArm64, 268435454)
+  assert !can_fill(MacOsArm64, 268435455)
+  (slot, layouts) = IrRepr.int_array_slot(MacOsArm64)
+  assert slot.size == 8 && slot.align == 8
+  short = TypeLayout(size: 4, align: 4, ..slot)
+  other = ModuleReprTable(layouts: Table.set(layouts.layouts, short.repr_id, short), ..layouts)
+  assert adopt(FreshRepeat(short, other), 4, repeat_of(Num(0), Num(7))) == None
+}
+
+@test
+fn a_surviving_fill_needs_its_site_count_target_and_live_contract() {
+  (source, facts) = fixture()
+  target = MacOsArm64
+  f = CoreFn("Main.f", [], [], repeat_of(Num(0), Num(7)), False, Table.empty())
+  optimized = IrOpt.optimize(source, OptPolicy.derive(OptPolicy.Balanced, target)).program
+  ready = Program(Table.insert(optimized.functions, f.name, f), Table.empty())
+  (_, _, ps) = lower(source, ready, facts, target)
+  op = |n, site| Prim("$ir.array_zero", [Num(n), Num(site)])
+  accepts = |e, t, facts| {
+    after = Program(Table.insert(Table.empty(), f.name, CoreFn(body: e, ..f)), Table.empty())
+    done = Some(finish(source, ready, after, facts, t, ps)) escape { VerifyError(_) -> None }
+    Option.is_some(done)
+  }
+  assert accepts(op(7, 0), target, facts)
+  assert accepts(Core.Seq(op(7, 0), op(7, 0)), target, facts)
+  assert !accepts(op(6, 0), target, facts)
+  assert !accepts(op(7, 1), target, facts)
+  assert !accepts(op(7, 0), Js, facts)
+  assert !accepts(op(7, 0), target, IrFacts.invalidate(facts, "Std.Array.repeat"))
+  assert !accepts(Prim("$ir.array_zero", [Num(7)]), target, facts)
+}
+
+@test
+fn verifier_rejects_orphaned_or_pending_sites_and_tracks_clones() {
+  (source, facts) = fixture()
+  target = Js
+  f = CoreFn("Main.f", [], [], repeat_of(Num(0), Num(7)), False, Table.empty())
+  optimized = IrOpt.optimize(source, OptPolicy.derive(OptPolicy.Balanced, target)).program
+  ready = Program(Table.insert(optimized.functions, f.name, f), Table.empty())
+  (lowered, _, ps) = lower(source, ready, facts, target)
+  accepts = |program, proofs| {
+    result = Some(verify_lowered(program, proofs)) escape { VerifyError(_) -> None }
+    Option.is_some(result)
+  }
+  assert accepts(lowered, ps)
+  assert !accepts(ready, ps)
+  pending = IrFacts.record_pending_range_with_owner(facts, False, f.name, PendingBufferRange(0, 7, None, None))
+  assert !accepts(ready, no_fills(pending))
+  assert !accepts(lowered, no_fills(IrFacts.empty()))
+  op = Prim("$ir.array_zero", [Num(7), Num(0)])
+  clones = Program(Table.insert(Table.empty(), f.name, CoreFn(body: Core.Seq(op, op), ..f)), Table.empty())
+  (_, projected) = finish_with_facts(source, ready, clones, facts, target, ps) escape {
+    VerifyError(message:) -> panic(message)
+  }
+  assert IrFacts.counters(projected, f.name) == IrFacts.FuncFactCounters(0, 2, 2, 2)
+  assert IrFacts.live_count(projected) == 11
+}
+
+@test
+fn a_remark_names_the_function_that_the_author_wrote_once() {
+  plan = [FastPathPlan(ArrayRepeat, Adopted)]
+  names = ["Main.f$held|Std.Array.Array[_]", "Main.f", "Main.f$held|_|x", "Std.Map.empty", "Main.g"]
+  meta = ProgramMeta(List.fold(names, from: Table.empty(), f: |t, name| Table.insert(t, name, plan)))
+  assert List.sort(List.map(remarks(meta), |r| r.fn_symbol)) == ["Main.f", "Main.g"]
+}
+
+@test
+fn a_failed_fill_is_reported_before_its_id_is_reused() {
+  (source, facts) = fixture()
+  target = MacOsArm64
+  optimized = IrOpt.optimize(source, OptPolicy.derive(OptPolicy.Balanced, target)).program
+  # rewrite enters the right operand first.
+  body = Core.Seq(repeat_of(Num(0), Num(7)), repeat_of(Num(0), Num(-1)))
+  f = CoreFn("Main.zeros", [], [], body, False, Table.empty())
+  ready = Program(optimized.functions, Table.insert(Table.empty(), f.name, f))
+  (_, meta, ps) = lower_with_diagnostics(source, ready, facts, target, True)
+  assert ps.next == 1 && IrFacts.site_reason(ps.facts, IrFacts.fill_site(0)) == None
+  assert IrFacts.site_owner(ps.facts, IrFacts.fill_site(0)) == Some((True, f.name))
+  assert List.length(remarks(meta)) == 1
+  assert List.map(withdrawals(ps), |r| r.reason_code) == ["proof_unknown"]
+  (_, _, quiet) = lower(source, ready, facts, target)
+  assert Option.is_none(quiet.diagnostics) && quiet.next == ps.next
+  assert IrFacts.counters(ps.facts, f.name) == IrFacts.counters(quiet.facts, f.name)
+}
+
+@test
+fn synthetic_withdrawals_are_unique_and_ordered_by_reason() {
+  (source, facts) = fixture()
+  name = "Main.f"
+  pending = IrFacts.record_pending_range_with_owner(facts, False, name, PendingBufferRange(0, 7, None, None))
+  site = IrFacts.fill_site(0)
+  reasons = [IrFacts.BudgetExceeded, IrFacts.ProofUnknown, IrFacts.DependencyChanged, IrFacts.ProofUnknown]
+  ds = List.fold(reasons, from: Some(Diagnostics([])), f: |ds, why| {
+    withdrawn(ds, name, IrFacts.downgrade_plan(pending, site, why), site)
+  })
+  rejected = rollback(ds, name, pending, 0, 1, IrFacts.fill_site)
+  rs = diagnostic_remarks(rejected, "IrBulkFill", "Std.Array.repeat")
+  assert List.map(rs, |r| r.reason_code) == ["dependency_changed", "proof_refuted", "proof_unknown", "budget_exceeded"]
+  assert List.all(rs, |r| r.kind == IrMeta.FastPathDowngraded && r.stage == IrMeta.Stage2)
+  assert IrFacts.site_reason(pending, site) == None && IrFacts.reproved(source, facts)
+}

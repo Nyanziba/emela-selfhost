@@ -1,0 +1,481 @@
+# Benchmarks for maps: occupancy, ray traversal, TSDF, marching tetrahedra, the elevation map,
+# dynamic point removal, DUFOMap and OctoMap.
+
+import Common.Digits
+import Common.Flat
+import Common.Rng
+import Dufomap
+import Linalg.Vec3.{Vec3}
+import Maps.{
+  Grid3,
+  Occupancy,
+  Volume,
+  dynamic_points,
+  elevation_map,
+  marching_tetrahedra,
+  mesh_area,
+  mesh_closed,
+  mesh_volume,
+  occupancy_2d,
+  triangle_count,
+  tsdf_integrate,
+  traverse,
+  volume_new,
+  voxel_traversal,
+}
+import Math
+import Math.{PI}
+import Octomap
+import Scene
+import Scene.{GROUND, NOISE, PERSON, SENSOR, yard, with_person}
+import Std.Array.{Array}
+
+fn occ_at(grid: Occupancy, x: Float, y: Float) -> Float {
+  ix = Float.floor((x - grid.origin_x) / grid.resolution)
+  iy = Float.floor((y - grid.origin_y) / grid.resolution)
+  Flat.at(grid.log_odds, iy * grid.width + ix)
+}
+
+## Occupancy of a square room with rays that end outside the grid, clamped to its border.
+pub fn occupancy_2d_bench(size: Int) -> List[String] {
+  pts = loop gen(i: 0, s: Rng.seed(51), pts: Array.repeat(Vec3(x: 0.0, y: 0.0, z: 0.0), size + 2)) {
+    if i >= size {
+      # A wall point behind an interior point: the interior hit must stay occupied.
+      pts = Array.set(pts, i, Vec3(x: 1.55, y: 0.05, z: 1.0))
+      Array.set(pts, i + 1, Vec3(x: 3.0, y: 0.05, z: 1.0))
+    } else if i % 16 == 0 {
+      s1 = Rng.step(s)
+      ang = Rng.between(s1, 0.0, 2.0 * PI)
+      s2 = Rng.step(s1)
+      gen(
+        i + 1,
+        s2,
+        Array.set(pts, i, Vec3(x: 12.0 * Math.cos(ang), y: 12.0 * Math.sin(ang), z: 1.0)),
+      )
+    } else {
+      s1 = Rng.step(s)
+      side = Rng.below(s1, 4)
+      s2 = Rng.step(s1)
+      t = Rng.between(s2, -3.0, 3.0)
+      s3 = Rng.step(s2)
+      jitter = 0.02 * Rng.normal(s3)
+      s4 = Rng.step(Rng.step(s3))
+      p = if side == 0 {
+        Vec3(x: 3.0, y: t, z: 1.0 + jitter)
+      } else if side == 1 {
+        Vec3(x: -3.0, y: t, z: 1.0 + jitter)
+      } else if side == 2 {
+        Vec3(x: t, y: 3.0, z: 1.0 + jitter)
+      } else {
+        Vec3(x: t, y: -3.0, z: 1.0 + jitter)
+      }
+      gen(i + 1, s4, Array.set(pts, i, p))
+    }
+  }
+  sensor = Vec3(x: 0.0, y: 0.0, z: 1.0)
+  grid = occupancy_2d(pts, sensor, 0.1, 64, 64)
+  center_free = occ_at(grid, 0.0, 0.0) < 0.0
+  ok = loop check(t: 0) {
+    if t >= 8 {
+      center_free
+    } else {
+      p = Flat.at(pts, t + 1)
+      end_ok = occ_at(grid, p.x, p.y) > 0.0
+      free = loop along(k: 1, c: 0) {
+        if k >= 4 {
+          c
+        } else {
+          frac = Float.from_int(k) / 8.0
+          v = occ_at(grid, p.x * frac, p.y * frac)
+          along(k + 1, if v <= 0.0 { c + 1 } else { c })
+        }
+      }
+      if end_ok && free >= 3 {
+        check(t + 1)
+      } else {
+        False
+      }
+    }
+  }
+  # Far endpoints are clamped to the border and mark it occupied.
+  far_ok = loop check(t: 0, i: 0) {
+    if t >= 4 || i >= size {
+      t >= 4
+    } else if i % 16 == 0 {
+      p = Flat.at(pts, i)
+      ix = Int.min(Int.max(Float.floor((p.x - grid.origin_x) / 0.1), 0), 63)
+      iy = Int.min(Int.max(Float.floor((p.y - grid.origin_y) / 0.1), 0), 63)
+      border = ix == 0 || ix == 63 || iy == 0 || iy == 63
+      if border && Flat.at(grid.log_odds, iy * 64 + ix) > 0.0 {
+        check(t + 1, i + 1)
+      } else {
+        False
+      }
+    } else {
+      check(t, i + 1)
+    }
+  }
+  hit_wins = occ_at(grid, 1.55, 0.05) > 0.0
+  used = Array.fold(grid.log_odds, from: 0, f: |acc, v| if v != 0.0 { acc + 1 } else { acc })
+  sum = Array.fold(grid.log_odds, from: 0.0, f: |acc, v| acc + v)
+  ["right: #{ok && far_ok && hit_wins}", "used: #{used}", "sum: #{Digits.fixed(sum, 4)}"]
+}
+
+## Voxel traversal of the rays from the sensor to the scene points, folded to a checksum.
+pub fn voxel_traversal_bench(size: Int) -> List[String] {
+  s = Scene.lidar(size, 52)
+  n = Array.size(s.points)
+  g = Grid3(origin: Vec3(x: -10.0, y: -13.0, z: -1.0), cell_size: 0.5, nx: 40, ny: 52, nz: 16)
+  total = loop go(i: 0, sum: Int64.from_int(0)) {
+    if i >= n {
+      sum
+    } else {
+      p = Flat.at(s.points, i)
+      d = Vec3(x: p.x - SENSOR.x, y: p.y - SENSOR.y, z: p.z - SENSOR.z)
+      h = traverse(g, SENSOR, d, 200, Int64.from_int(17), |a, ix, iy, iz| {
+        a * 131 + Int64.from_int(ix * 7 + iy * 13 + iz * 17)
+      })
+      go(i + 1, sum + h % Int64.from_int(1000003))
+    }
+  }
+  # On a sample of rays, every cell hit by stepping by a fiftieth of a voxel must be in the path.
+  stride = Int.max(1, n / 8)
+  ok = loop check(t: 0, idx: 0) {
+    if t >= 8 || idx >= n {
+      t >= 8
+    } else {
+      p = Flat.at(s.points, idx)
+      dx = p.x - SENSOR.x
+      dy = p.y - SENSOR.y
+      dz = p.z - SENSOR.z
+      path = voxel_traversal(g, SENSOR, Vec3(x: dx, y: dy, z: dz), 200)
+      step = g.cell_size / 50.0
+      len = Math.sqrt(dx * dx + dy * dy + dz * dz)
+      samples = Int.min(4000, Float.ceil(len / step))
+      good = loop sample(k: 0, in_ok: True) {
+        if k > samples || !in_ok {
+          in_ok
+        } else {
+          frac = Float.from_int(k) / Float.from_int(Int.max(1, samples))
+          wx = SENSOR.x + dx * frac
+          wy = SENSOR.y + dy * frac
+          wz = SENSOR.z + dz * frac
+          ix = Float.floor((wx - g.origin.x) / g.cell_size)
+          iy = Float.floor((wy - g.origin.y) / g.cell_size)
+          iz = Float.floor((wz - g.origin.z) / g.cell_size)
+          inside = ix >= 0 && ix < g.nx && iy >= 0 && iy < g.ny && iz >= 0 && iz < g.nz
+          if inside {
+            found = List.any(path, |v| v.x == ix && v.y == iy && v.z == iz)
+            sample(k + 1, found)
+          } else {
+            # Once the ray has left the grid for good it does not come back.
+            sample(k + 1, True)
+          }
+        }
+      }
+      # Also an origin outside the grid must enter it.
+      out_path = voxel_traversal(
+        g,
+        Vec3(x: -15.0, y: -15.0, z: 0.2),
+        Vec3(x: 1.0, y: 1.0, z: 0.05),
+        200,
+      )
+      if good && List.length(out_path) > 0 {
+        check(t + 1, idx + stride)
+      } else {
+        False
+      }
+    }
+  }
+  ["right: #{ok}", "sum: #{total}", "points: #{size}"]
+}
+
+# Six sensors around a unit sphere at distance 5, along the axes.
+pub fn sphere_sensors() -> Array[Vec3[Float]] {
+  d = 3.0
+  Array.from_list(
+    [
+      Vec3(x: d, y: 0.0, z: 0.0),
+      Vec3(x: -d, y: 0.0, z: 0.0),
+      Vec3(x: 0.0, y: d, z: 0.0),
+      Vec3(x: 0.0, y: -d, z: 0.0),
+      Vec3(x: 0.0, y: 0.0, z: d),
+      Vec3(x: 0.0, y: 0.0, z: -d),
+    ],
+  )
+}
+
+# `per` rays from `sensor` towards the unit sphere at the origin: the first root of the quadratic
+# plus a range noise of 5 mm.
+pub fn sphere_scan(sensor: Vec3[Float], per: Int, seed: Int) -> Array[Vec3[Float]] {
+  l = Math.sqrt(sensor.x * sensor.x + sensor.y * sensor.y + sensor.z * sensor.z)
+  d0 = Vec3(x: -sensor.x / l, y: -sensor.y / l, z: -sensor.z / l)
+  e1 = if Float.abs(d0.z) < 0.9 {
+    Vec3(x: d0.y, y: -d0.x, z: 0.0).scale(1.0 / Math.sqrt(d0.x * d0.x + d0.y * d0.y))
+  } else {
+    Vec3(x: 1.0, y: 0.0, z: 0.0).scale(1.0 / Math.sqrt(d0.x * d0.x + d0.z * d0.z))
+  }
+  e2 = Vec3(
+    x: d0.y * e1.z - d0.z * e1.y,
+    y: d0.z * e1.x - d0.x * e1.z,
+    z: d0.x * e1.y - d0.y * e1.x,
+  )
+  cos_max = Math.cos(1.01 * Math.asin(1.0 / l))
+  loop go(k: 0, s: Rng.seed(seed), out: Array.repeat(sensor, per), n: 0) {
+    if k >= per {
+      Array.slice(out, 0, n)
+    } else {
+      frac = (Float.from_int(k) + 0.5) / Float.from_int(per)
+      ct = 1.0 - (1.0 - cos_max) * frac
+      st = Math.sqrt(Float.max(0.0, 1.0 - ct * ct))
+      th = Float.from_int(k) * 2.399963229728653
+      u = st * Math.cos(th)
+      v = st * Math.sin(th)
+      ux = d0.x * ct + e1.x * u + e2.x * v
+      uy = d0.y * ct + e1.y * u + e2.y * v
+      uz = d0.z * ct + e1.z * u + e2.z * v
+      b = 2.0 * (sensor.x * ux + sensor.y * uy + sensor.z * uz)
+      c = l * l - 1.0
+      disc = b * b - 4.0 * c
+      s2 = Rng.step(s)
+      if disc <= 0.0 {
+        go(k + 1, s2, out, n)
+      } else {
+        t = (-b - Math.sqrt(disc)) / 2.0
+        range = t + 0.005 * Rng.normal(s2)
+        p = Vec3(x: sensor.x + ux * range, y: sensor.y + uy * range, z: sensor.z + uz * range)
+        go(k + 1, Rng.step(s2), Array.set(out, n, p), n + 1)
+      }
+    }
+  }
+}
+
+fn sphere_volume(res: Int) -> Volume {
+  if res < 32 {
+    volume_new(res, res, res, Vec3(x: -1.5, y: -1.5, z: -1.5), 3.0 / Float.from_int(res))
+  } else {
+    volume_new(res, res, res, Vec3(x: -1.28, y: -1.28, z: -1.28), 2.56 / Float.from_int(res))
+  }
+}
+
+## TSDF of six sphere scans: in voxels with enough weight the value in voxels is the true signed
+## distance in voxels.
+pub fn tsdf_bench(size: Int) -> List[String] {
+  res = if size < 2000 { 40 } else { 64 }
+  sensors = sphere_sensors()
+  per = if size < 2000 { Int.max(5500, 8 * size) } else { Int.max(15000, 3 * size) }
+  extent = if res < 32 { 3.0 } else { 2.56 }
+  vol = loop integrate(sc: 0, vol: sphere_volume(res)) {
+    if sc >= 6 {
+      vol
+    } else {
+      s = Flat.at(sensors, sc)
+      integrate(
+        sc + 1,
+        tsdf_integrate(
+          vol,
+          sphere_scan(s, per, 71 + 10 * sc),
+          s,
+          3.0 * extent / Float.from_int(res),
+        ),
+      )
+    }
+  }
+  voxel = extent / Float.from_int(res)
+  trunc = 3.0 * voxel
+  (count, err) = loop check(i: 0, c: 0, sum: 0.0) {
+    if i >= Array.size(vol.values) {
+      (c, sum)
+    } else if Flat.at(vol.weights, i) >= 3.0 && Float.abs(Flat.at(vol.values, i)) < 0.5 {
+      ix = i % res
+      iy = (i / res) % res
+      iz = i / (res * res)
+      cx = vol.origin.x + (Float.from_int(ix) + 0.5) * voxel
+      cy = vol.origin.y + (Float.from_int(iy) + 0.5) * voxel
+      cz = vol.origin.z + (Float.from_int(iz) + 0.5) * voxel
+      d = Flat.at(vol.values, i) * trunc
+      true_d = Math.sqrt(cx * cx + cy * cy + cz * cz) - 1.0
+      check(i + 1, c + 1, sum + Float.abs(d - true_d))
+    } else {
+      check(i + 1, c, sum)
+    }
+  }
+  mean = if count > 0 { err / Float.from_int(count) / voxel } else { 1000.0 }
+  obs = Array.fold(vol.weights, from: 0, f: |a, w| if w > 0.0 { a + 1 } else { a })
+  [
+    "right: #{count > 50 && mean < 0.3}",
+    "observed: #{obs}",
+    "error in voxels: #{Digits.fixed(mean, 4)}",
+  ]
+}
+
+## Marching tetrahedra on the exact distance field of a unit sphere: area, volume and closure.
+pub fn marching_tetrahedra_bench(size: Int) -> List[String] {
+  res = if size < 2000 { 28 } else { 48 }
+  voxel = 3.0 / Float.from_int(res)
+  vol = volume_new(res, res, res, Vec3(x: -1.5, y: -1.5, z: -1.5), voxel)
+  n = Array.size(vol.values)
+  values = loop fill(i: 0, a: vol.values) {
+    if i >= n {
+      a
+    } else {
+      ix = i % res
+      iy = (i / res) % res
+      iz = i / (res * res)
+      cx = -1.5 + (Float.from_int(ix) + 0.5) * voxel
+      cy = -1.5 + (Float.from_int(iy) + 0.5) * voxel
+      cz = -1.5 + (Float.from_int(iz) + 0.5) * voxel
+      fill(i + 1, Array.set(a, i, Math.sqrt(cx * cx + cy * cy + cz * cz) - 1.0))
+    }
+  }
+  vol = Volume(values: values, weights: Array.repeat(1.0, n), ..vol)
+  mesh = marching_tetrahedra(vol)
+  area = mesh_area(mesh)
+  volume = mesh_volume(mesh)
+  want_a = 4.0 * PI
+  want_v = 4.0 * PI / 3.0
+  err_a = Float.abs(area - want_a) / want_a
+  err_v = Float.abs(volume - want_v) / want_v
+  closed = if size < 2000 { mesh_closed(mesh) } else { True }
+  tris = triangle_count(mesh)
+  [
+    "right: #{closed && volume > 0.0 && err_a < 0.01 && err_v < 0.01}",
+    "triangles: #{tris}",
+    "area error: #{Digits.fixed(err_a, 5)}",
+    "volume error: #{Digits.fixed(err_v, 5)}",
+  ]
+}
+
+## Elevation map of a wavy terrain with a few high outliers that the Mahalanobis test leaves out.
+pub fn elevation_map_bench(size: Int) -> List[String] {
+  pts = loop gen(
+    i: 0,
+    s: Rng.seed(55),
+    lx: 0.0,
+    ly: 0.0,
+    lz: 0.0,
+    pts: Array.repeat(Vec3(x: 0.0, y: 0.0, z: 0.0), size),
+  ) {
+    if i >= size {
+      pts
+    } else if i % 2 == 0 {
+      s1 = Rng.step(s)
+      x = Rng.between(s1, -4.0, 4.0)
+      s2 = Rng.step(s1)
+      y = Rng.between(s2, -4.0, 4.0)
+      s3 = Rng.step(s2)
+      base = 0.2 * Math.sin(0.7 * x) + 0.15 * Math.cos(0.5 * y)
+      z = base + 0.02 * Rng.normal(s3)
+      s4 = Rng.step(s3)
+      gen(i + 1, s4, x, y, base, Array.set(pts, i, Vec3(x: x, y: y, z: z)))
+    } else {
+      s1 = Rng.step(s)
+      outlier = i % 30 == 1
+      z = if outlier { lz + 2.0 } else { lz + 0.02 * Rng.normal(s1) }
+      gen(i + 1, s1, lx, ly, lz, Array.set(pts, i, Vec3(x: lx, y: ly, z: z)))
+    }
+  }
+  hm = elevation_map(pts, 0.5, 0.04, 9.0)
+  occupied = Array.fold(hm.counts, from: 0, f: |acc, c| if c > 0 { acc + 1 } else { acc })
+  ok = loop check(i: 0, good: 0, bad: 0) {
+    if i >= Array.size(hm.counts) {
+      bad == 0 && good > 0
+    } else if Flat.at(hm.counts, i) == 0 {
+      check(i + 1, good, bad)
+    } else {
+      ix = i % hm.cols
+      iy = i / hm.cols
+      cx = hm.min_x + (Float.from_int(ix) + 0.5) * hm.cell
+      cy = hm.min_y + (Float.from_int(iy) + 0.5) * hm.cell
+      want = 0.2 * Math.sin(0.7 * cx) + 0.15 * Math.cos(0.5 * cy)
+      ok_h = Float.abs(Flat.at(hm.heights, i) - want) < 0.1
+        && Flat.at(hm.variances, i) <= 0.04 + 1.0e-9
+      if ok_h { check(i + 1, good + 1, bad) } else { check(i + 1, good, bad + 1) }
+    }
+  }
+  var_sum = Array.fold(hm.variances, from: 0.0, f: |acc, v| acc + v)
+  ["right: #{ok}", "cells: #{occupied}", "variance sum: #{Digits.fixed(var_sum, 4)}"]
+}
+
+fn person_pair(size: Int, seed: Int) -> (Scene.Scan, Scene.Scan) {
+  w1 = with_person(yard(), 4.0, 2.0)
+  w2 = yard()
+  rings = if size / 2 >= 8192 { 64 } else { 16 }
+  cols = Int.max(128, size / 2 / rings)
+  (Scene.scan(w1, SENSOR, rings, cols, seed), Scene.scan(w2, SENSOR, rings, cols, seed + 1))
+}
+
+## Dynamic points by Removert: a person in the earlier scan, not in the later one.
+pub fn dynamic_points_bench(size: Int) -> List[String] {
+  (e, l) = person_pair(size, 56)
+  (ep, elab) = Scene.without(e, NOISE)
+  (lp, _) = Scene.without(l, NOISE)
+  dyn = dynamic_points(ep, lp, SENSOR, 0.3)
+  is_dyn = Array.repeat(0, Array.size(ep))
+  is_dyn = loop go(i: 0, a: is_dyn) {
+    if i >= Array.size(dyn) { a } else { go(i + 1, Array.set(a, Flat.at(dyn, i), 1)) }
+  }
+  (person, pdyn, other, odyn) = loop count(i: 0, person: 0, pdyn: 0, other: 0, odyn: 0) {
+    if i >= Array.size(ep) {
+      (person, pdyn, other, odyn)
+    } else if Flat.at(elab, i) == PERSON {
+      count(i + 1, person + 1, pdyn + Flat.at(is_dyn, i), other, odyn)
+    } else {
+      count(i + 1, person, pdyn, other + 1, odyn + Flat.at(is_dyn, i))
+    }
+  }
+  ok = person > 0 && pdyn * 100 >= person * 85 && odyn * 100 <= other * 4
+  ["right: #{ok}", "person: #{pdyn}/#{person}", "other: #{odyn}/#{other}"]
+}
+
+## DUFOMap: points of the earlier scan in void voxels, with the same person pair.
+pub fn dufomap_bench(size: Int) -> List[String] {
+  (e, l) = person_pair(size, 58)
+  (ep, elab) = Scene.without(e, NOISE)
+  (lp, _) = Scene.without(l, NOISE)
+  res = 0.25
+  dyn = Dufomap.dufomap(ep, lp, SENSOR, res, 0.2)
+  is_dyn = Array.repeat(0, Array.size(ep))
+  is_dyn = loop go(i: 0, a: is_dyn) {
+    if i >= Array.size(dyn) { a } else { go(i + 1, Array.set(a, Flat.at(dyn, i), 1)) }
+  }
+  gz = Scene.ground_height(4.0, 2.0)
+  (person, pdyn, other, odyn) = loop count(i: 0, person: 0, pdyn: 0, other: 0, odyn: 0) {
+    if i >= Array.size(ep) {
+      (person, pdyn, other, odyn)
+    } else if Flat.at(elab, i) == PERSON {
+      # Voxels next to the widened ground hits cannot be void by definition.
+      if Flat.at(ep, i).z > gz + 0.5 {
+        count(i + 1, person + 1, pdyn + Flat.at(is_dyn, i), other, odyn)
+      } else {
+        count(i + 1, person, pdyn, other, odyn)
+      }
+    } else {
+      count(i + 1, person, pdyn, other + 1, odyn + Flat.at(is_dyn, i))
+    }
+  }
+  ok = person > 0 && pdyn * 100 >= person * 85 && odyn * 100 <= other * 4
+  ["right: #{ok}", "person: #{pdyn}/#{person}", "other: #{odyn}/#{other}"]
+}
+
+## OctoMap of a scan: endpoints are occupied, the tree is smaller than the full grid.
+pub fn octomap_bench(size: Int) -> List[String] {
+  s = Scene.lidar(size, 53)
+  n = Array.size(s.points)
+  m = Octomap.octomap_insert(Octomap.octomap_new(32.0, 6), s.points, SENSOR)
+  stride = Int.max(1, n / 16)
+  (tried, hit) = loop check(i: 0, t: 0, h: 0) {
+    if i >= n || t >= 16 {
+      (t, h)
+    } else if i % stride != 0 {
+      check(i + 1, t, h)
+    } else {
+      v = Octomap.octomap_at(m, Flat.at(s.points, i))
+      check(i + 1, t + 1, h + (if v > 0.0 { 1 } else { 0 }))
+    }
+  }
+  leaves = Octomap.octomap_leaves(m)
+  out0 = Octomap.octomap_at(m, Vec3(x: 100.0, y: 0.0, z: 0.0)) == 0.0
+  ok = hit == tried && tried > 0 && leaves > 0 && leaves < 262144 && out0
+  ["right: #{ok}", "leaves: #{leaves}", "hit: #{hit}/#{tried}"]
+}

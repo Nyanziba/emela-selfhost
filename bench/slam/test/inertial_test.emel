@@ -1,0 +1,310 @@
+import Common.Flat
+import Common.KdTree
+import Imu
+import Imu.{GRAVITY, Nav}
+import Inertial
+import Inertial.{Filter, Options}
+import InertialBench
+import Lie.Se3
+import Lie.Se3.{Se3}
+import Lie.So3
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Mat
+import Msckf
+import Math
+import Rigid
+import Std.Array
+import Std.Array.{Array}
+import Tour
+import Tour.{ACCEL_BIAS, GYRO_BIAS, NOISE}
+import VoxelMap
+import World
+
+fn near(a: Vec3[Float], b: Vec3[Float], limit: Float) {
+  assert a.sub(b).norm() < limit
+}
+
+fn state() -> Nav {
+  Nav(
+    gyro_bias: Vec3(x: 0.1, y: -0.2, z: 0.05),
+    accel_bias: Vec3(x: 0.3, y: 0.1, z: -0.2),
+    ..Tour.nav(1.7),
+  )
+}
+
+fn unit(n: Int, i: Int, x: Float) -> Array[Float] {
+  Array.set(Array.repeat(0.0, n), i, x)
+}
+
+@test
+fn the_motion_of_the_tour_is_its_derivative() {
+  [0.0, 0.3, 1.0, 4.0, 9.0].each(|t| {
+    h = 1.0e-5
+    (a, m, b) = (Tour.motion(t - h), Tour.motion(t), Tour.motion(t + h))
+    slope = |x: Vec3[Float], y: Vec3[Float]| y.sub(x).scale(0.5 / h)
+    near(slope(a.pose.translation(), b.pose.translation()), m.velocity, 1.0e-8)
+    near(slope(a.velocity, b.velocity), m.acceleration, 1.0e-8)
+    near(So3.local(a.pose.rotation(), b.pose.rotation()).scale(0.5 / h), m.rate, 1.0e-8)
+  })
+}
+
+## The errors after 200 samples are as large as the covariance says: the sum of nine squares for each
+## of ten runs lies between 0.1 % and 99.9 % of its distribution.
+@test
+fn the_errors_fit_their_covariance() {
+  dt = 0.005
+  start = Nav(gyro_bias: GYRO_BIAS, accel_bias: ACCEL_BIAS, ..Tour.nav(0.0))
+  filter = Filter(
+    spread: Array.repeat(0.0, 576),
+    ..Inertial.start(start, Tour.mount(), VoxelMap.empty(1.0, 0.15)),
+  )
+  truth = Tour.nav(1.0)
+  sum = List.range(0, 10).fold(from: 0.0, f: |sum, seed| {
+    (end, before) = Inertial.predict(filter, Tour.inertial(seed, 201, dt), 0, 200, dt, NOISE)
+    assert before.length() == 200
+    e = Array.slice(Mat.from_vecs(Imu.change(truth, end.nav)), 0, 9)
+    p = Flat.tabulate(81, |i| Flat.at(end.spread, i / 9 * 24 + i % 9))
+    sum + (Mat.solve(p, 9, e) |> Option.map(|x| Mat.dot(x, 0, e, 0, 9)) |> Option.or(1.0e9))
+  })
+  assert sum > 52.3
+  assert sum < 137.2
+}
+
+@test
+fn the_transition_is_the_derivative_of_the_step() {
+  (gyro, accel, dt) = (Vec3(x: 0.4, y: -0.7, z: 1.1), Vec3(x: 1.0, y: -2.0, z: 9.0), 0.05)
+  nav = state()
+  f = Imu.transition(nav, gyro, accel, dt, 18)
+  end = Imu.advance(nav, gyro, accel, dt)
+  h = 1.0e-5
+  List.range(0, 18).each(|j| {
+    moved = |x: Float| {
+      Mat.from_vecs(
+        Imu.change(end, Imu.advance(Imu.moved(nav, unit(18, j, x), 0, 18), gyro, accel, dt)),
+      )
+    }
+    (a, b) = (moved(-h), moved(h))
+    List.range(0, 18).each(|i| {
+      slope = (Flat.at(b, i) - Flat.at(a, i)) / (2.0 * h)
+      assert Float.abs(slope - Flat.at(f, 18 * i + j)) < 1.0e-8
+    })
+  })
+  # The same without the gravity.
+  g = Imu.transition(nav, gyro, accel, dt, 15)
+  assert List.range(0, 225).all(|i| Flat.at(g, i) == Flat.at(f, i / 15 * 18 + i % 15))
+}
+
+## `spread` against `F P F^T` with whole matrices.
+@test
+fn the_covariance_grows_by_the_transition() {
+  (n, k) = (21, 15)
+  e = World.normals(5, n * n, 1.0)
+  p = Mat.mul(e, Mat.transpose(e, n, n), n, n, n)
+  nav = state()
+  f = Imu.transition(nav, Vec3(x: 0.4, y: -0.7, z: 1.1), Vec3(x: 1.0, y: -2.0, z: 9.0), 0.05, k)
+  whole = Flat.tabulate(n * n, |i| {
+    (row, column) = (i / n, i % n)
+    if row < k && column < k {
+      Flat.at(f, row * k + column)
+    } else if row == column {
+      1.0
+    } else {
+      0.0
+    }
+  })
+  slow = Mat.mul(Mat.mul(whole, p, n, n, n), Mat.transpose(whole, n, n), n, n, n)
+  fast = Imu.spread(p, n, f, k, Imu.Noise(0.0, 0.0, 0.0, 0.0), 0.05)
+  assert Mat.norm(Mat.add(fast, slow, -1.0)) < 1.0e-12 * Mat.norm(slow)
+}
+
+## A scan taken while moving, without its motion, lies on the walls that a body at rest sees.
+@test
+fn a_scan_without_its_motion_is_that_of_a_body_at_rest() {
+  (dt, columns, rings) = (0.005, 60, 4)
+  samples = Tour.inertial(3, 421, dt)
+  (_, before) = Inertial.predict(
+    Inertial.start(
+      Nav(gyro_bias: GYRO_BIAS, accel_bias: ACCEL_BIAS, ..Tour.nav(2.0)),
+      Tour.mount(),
+      VoxelMap.empty(0.5, 0.15),
+    ),
+    samples,
+    400,
+    420,
+    dt,
+    NOISE,
+  )
+  scan = Tour.scan(1, 2.0, 0.1, rings, columns)
+  end = Tour.motion(2.1).pose.compose(Tour.mount())
+  off = |points: Array[Float]| {
+    # How far each point is from a wall, along the beam from where it was measured.
+    List.range(0, columns * rings).fold(from: 0.0, f: |worst, i| {
+      then = Tour.motion(
+        2.0 + 0.1 * Float.from_int(i % columns) / Float.from_int(columns),
+      ).pose.compose(Tour.mount()).translation()
+      way = end.act(Mat.vec3(points, 3 * i)).sub(then)
+      Float.max(worst, Float.abs(way.norm() - Tour.cast(then, way.scale(1.0 / way.norm()))))
+    })
+  }
+  still = Inertial.unmoved(
+    scan.points,
+    columns,
+    Array.from_list(before),
+    Tour.nav(2.1),
+    Tour.mount(),
+    samples,
+    400,
+    dt,
+  )
+  assert off(still) < 0.06
+  assert off(scan.points) > 0.15
+}
+
+@test
+fn the_map_finds_what_a_tree_finds() {
+  e = World.normals(3, 1500, 1.0)
+  map = List.range(0, 500).fold(
+    from: VoxelMap.empty(1.0, 0.1),
+    f: |map, i| VoxelMap.insert(map, Mat.vec3(e, 3 * i)),
+  )
+  assert VoxelMap.count(map) < 500
+  inside = List.range(0, map.cubes).flat_map(|c| {
+    List.range(0, Flat.at(map.counts, c)).map(|i| Mat.vec3(map.points, 60 * c + 3 * i))
+  })
+  tree = KdTree.build(Array.from_list(inside))
+  # No two of one cube are next to each other.
+  inside.each(|p| {
+    KdTree.nearest_k(tree, p, 3).each(|(d2, i)| {
+      q = Array.from_list(inside).get(i).or(p)
+      cube = |v: Vec3[Float]| (Float.floor(v.x), Float.floor(v.y), Float.floor(v.z))
+      assert d2 == 0.0 || d2 >= 0.01 || cube(p) != cube(q)
+    })
+  })
+  List.range(0, 50).each(|i| {
+    p = Mat.vec3(e, 3 * i).scale(0.9)
+    (found, far) = VoxelMap.nearest(map, p, 5)
+    List.zip(KdTree.nearest_k(tree, p, 5), List.range(0, 5)).each(|((d2, _), k)| {
+      if d2 < 1.0 {
+        assert Flat.at(far, k) == d2
+        assert Float.abs(Mat.vec3(map.points, Flat.at(found, k)).sub(p).norm_squared() - d2)
+          < 1.0e-14
+      } else {
+        ()
+      }
+    })
+  })
+}
+
+## Half the sum of squares that the update of the filter makes small.
+fn cost(before: Filter, now: Filter, points: Array[Float], certain: Array[Float]) -> Float {
+  d = Mat.from_vecs(
+    Imu.change(before.nav, now.nav).append(
+      [
+        So3.local(before.mount.rotation(), now.mount.rotation()),
+        now.mount.translation().sub(before.mount.translation()),
+      ],
+    ),
+  )
+  pose = Se3.from_parts(now.nav.rotation, now.nav.position).compose(now.mount)
+  far = List.range(0, Array.size(points) / 3).fold(from: 0.0, f: |sum, i| {
+    p = Mat.vec3(points, 3 * i)
+    Inertial.plane_at(now.map, pose.act(p)) match {
+      Some((_, x)) where Float.abs(x) < 0.11 * Math.sqrt(p.norm()) -> sum + x * x
+      _                                                            -> sum
+    }
+  })
+  0.5 * (Mat.dot(Mat.mul_vec(certain, d, 24, 24), 0, d, 0, 24) + far / (0.03 * 0.03))
+}
+
+@test
+fn the_update_goes_to_the_smallest_cost() {
+  first = Inertial.start(Tour.nav(0.0), Tour.mount(), VoxelMap.empty(1.0, 0.15))
+  seen = Inertial.thinned(Tour.scan(1, 0.0, 0.0, 32, 90).points, 0.2)
+  points = Inertial.thinned(Tour.scan(2, 0.0, 0.0, 32, 90).points, 0.8)
+  off = [0.03, -0.02, 0.02, 0.05, -0.04, 0.03]
+  known = Inertial.mapped(first, seen)
+  ahead = Filter(
+    nav: Imu.moved(known.nav, Array.append(Array.from_list(off), Array.repeat(0.0, 12)), 0, 18),
+    spread: Mat.diagonal(24, 0.0025),
+    ..known,
+  )
+  certain = Mat.diagonal(24, 400.0)
+  end = Inertial.update(ahead, points, Options(rounds: 30, ..InertialBench.options()))
+  # One scan can not tell a turn of the body from one of the mount, only both together.
+  turn = |f: Filter| f.nav.rotation.compose(f.mount.rotation())
+  assert Rigid.angle(turn(end), turn(first)) < 0.01
+  slopes = |at: Filter| {
+    h = 1.0e-6
+    Flat.tabulate(24, |i| {
+      moved = |x: Float| {
+        d = unit(24, i, x)
+        Filter(
+          nav: Imu.moved(at.nav, d, 0, 18),
+          mount: Se3.from_parts(
+            at.mount.rotation().retract(Mat.vec3(d, 18)),
+            at.mount.translation().add(Mat.vec3(d, 21)),
+          ),
+          ..at,
+        )
+      }
+      (cost(ahead, moved(h), points, certain) - cost(ahead, moved(-h), points, certain)) / (2.0 * h)
+    })
+  }
+  assert cost(ahead, end, points, certain) < 0.2 * cost(ahead, ahead, points, certain)
+  assert Mat.norm(slopes(end)) < 1.0e-3 * Mat.norm(slopes(ahead))
+}
+
+@test
+fn msckf_jacobians_agree_with_numeric_derivatives() {
+  pose = Tour.motion(1.2).pose
+  point = pose.act(Vec3(x: 0.2, y: -0.1, z: 4.0))
+  q = pose.rotation().to_matrix().transpose().mul_vec(point.sub(pose.translation()))
+  (u, v) = (q.x / q.z, q.y / q.z)
+  t = Msckf.terms(pose, point, u, v)
+  hr = Mat.from_mat3(t.rotation)
+  hp = Mat.from_mat3(t.translation)
+  hf = Mat.from_mat3(t.point)
+  h = 1.0e-5
+  proj = |p: Se3[Float], f: Vec3[Float]| {
+    r = p.rotation().to_matrix()
+    d = r.transpose().mul_vec(f.sub(p.translation()))
+    (d.x / d.z, d.y / d.z)
+  }
+  List.range(0, 6).each(|j| {
+    plus = |sign: Float| {
+      d = Vec3(
+        x: if j % 3 == 0 { sign * h } else { 0.0 },
+        y: if j % 3 == 1 { sign * h } else { 0.0 },
+        z: if j % 3 == 2 { sign * h } else { 0.0 },
+      )
+      if j < 3 {
+        proj(Se3.from_parts(pose.rotation().retract(d), pose.translation()), point)
+      } else {
+        proj(Se3.from_parts(pose.rotation(), pose.translation().add(d)), point)
+      }
+    }
+    (a0, b0) = plus(-1.0)
+    (a1, b1) = plus(1.0)
+    nr = (a1 - a0) / (2.0 * h)
+    ns = (b1 - b0) / (2.0 * h)
+    if j < 3 {
+      assert Float.abs(nr - Flat.at(hr, j)) < 1.0e-6
+      assert Float.abs(ns - Flat.at(hr, 3 + j)) < 1.0e-6
+    } else {
+      assert Float.abs(nr - Flat.at(hp, j - 3)) < 1.0e-6
+      assert Float.abs(ns - Flat.at(hp, 3 + j - 3)) < 1.0e-6
+    }
+  })
+  ray = pose.rotation().to_matrix().mul_vec(Vec3(x: u, y: v, z: 1.0))
+  d0 = Flat.at(hf, 0) * ray.x + Flat.at(hf, 1) * ray.y + Flat.at(hf, 2) * ray.z
+  d1 = Flat.at(hf, 3) * ray.x + Flat.at(hf, 4) * ray.y + Flat.at(hf, 5) * ray.z
+  assert Float.abs(d0) < 1.0e-12 && Float.abs(d1) < 1.0e-9
+}
+
+@test
+fn small_benchmarks_are_right() {
+  [InertialBench.fast_lio(2), InertialBench.voxel_map(100), InertialBench.msckf(2)].each(|lines| {
+    assert lines.get(0) == Some("right: True")
+  })
+}

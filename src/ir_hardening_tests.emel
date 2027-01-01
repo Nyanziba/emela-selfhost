@@ -1,0 +1,401 @@
+# Standalone public-API regressions. See hardening_plan.md for opaque-state probes.
+import Core
+import Core.{Again, Branch, CallFn, Compare, Con, Core, CoreFn, Let, Local, Num, Open, Prim, Program, Repeat, Seq, Ty}
+import IrBulkFill
+import IrBulkCopy
+import IrBulkCompare
+import IrContract
+import IrDenseKernel
+import IrFactRemap
+import IrFactRemap.{Entry, Origin, Site}
+import IrFacts
+import IrFastPath
+import IrFusion
+import IrMeta
+import IrOpt
+import IrPipeline
+import IrProof
+import IrVerify.{VerifyError}
+import Mono
+import OptPolicy
+import Scope.{Globals, INT, UNIT, no_globals}
+import Syntax.{RecordKind}
+import Table
+import Target.{Target}
+
+const MAIN = "Main.main"
+
+fn native() -> Target {
+  Target.from_name("linux-x86_64") match {
+    Some(t) -> t
+    None -> panic("missing native target")
+  }
+}
+
+fn policy() -> OptPolicy.Policy {
+  OptPolicy.derive(OptPolicy.Balanced, native())
+}
+
+fn only(f: CoreFn) -> Program {
+  Program(Table.insert(Table.empty(), f.name, f), Table.empty())
+}
+
+fn main_of(p: Program) -> CoreFn {
+  Table.get(p.functions, MAIN) match {
+    Some(f) -> f
+    None -> panic("missing entry")
+  }
+}
+
+fn eq(ty: Ty) -> Core {
+  Compare("==", Con("Std.Array.Array", [ty]), Local(0), Local(1))
+}
+
+fn copies(ty: Ty) -> Core {
+  CallFn("Std.Array.slice", [ty], [Local(0), Num(1), Num(4)], False)
+}
+
+fn zeros(ty: Ty, n: Int) -> Core {
+  CallFn("Std.Array.repeat", [ty], [Num(0), Num(n)], False)
+}
+
+fn pipeline(p: Program, on: Bool) -> IrPipeline.PipelineOutput {
+  IrPipeline.run_with_globals(p, comparison_globals(), policy(), native(), MAIN, on) escape {
+    VerifyError(message:) -> panic(message)
+  }
+}
+
+fn function(name: String, params: List[Int], body: Core.Core) -> Core.CoreFn {
+  Core.CoreFn(name, [], params, body, False, Table.empty())
+}
+
+fn program_of(fs: List[Core.CoreFn]) -> Program {
+  library = List.flat_map(
+    [IrContract.ArrayRepeat, IrContract.ArraySet, IrContract.ArraySlice],
+    IrContract.known_bodies,
+  )
+  Program(List.fold(List.append(fs, library), from: Table.empty(), f: |t, g| Table.insert(t, g.name, g)), Table.empty())
+}
+
+fn comparison_globals() -> Globals {
+  array = Scope.TypeInfo("Std.Array.Array", "Std.Array", RecordKind, ["A"], ["Eq"], [], True, False)
+  int = Scope.TypeInfo("Int.Int", "Int", RecordKind, [], ["Eq"], [], True, False)
+  types = Table.insert(Table.insert(Table.empty(), array.name, array), int.name, int)
+  Globals(types:, ..no_globals())
+}
+
+fn same_functions(a: Table.Table[String, Core.CoreFn], b: Table.Table[String, Core.CoreFn]) -> Bool {
+  keys = List.sort(Table.keys(a))
+  keys == List.sort(Table.keys(b)) && List.all(keys, |key| (Table.get(a, key), Table.get(b, key)) match {
+    (Some(x), Some(y)) -> {
+      ids = List.sort(Table.keys(x.types))
+      x.name == y.name && x.params == y.params && x.type_params == y.type_params && x.can_fail == y.can_fail
+        && x.body == y.body && ids == List.sort(Table.keys(y.types))
+        && List.all(ids, |id| Table.at(x.types, id) == Table.at(y.types, id))
+    }
+    _ -> False
+  })
+}
+
+type Attempt(
+  p: Program, fills: IrMeta.ProgramMeta, copies: IrMeta.ProgramMeta, compares: IrBulkCompare.ComparePlans,
+  f: IrBulkFill.Proofs, c: IrBulkCopy.Proofs, b: IrBulkCompare.Proofs,
+)
+
+fn lower(source: Program, optimized: Program, input: Program, facts: IrFacts.FactTable, on: Bool) -> Attempt {
+  (x, fm, f) = IrBulkFill.lower_with_diagnostics(source, input, facts, native(), on)
+  (y, cm, c) = IrBulkCopy.lower_with_diagnostics(source, optimized, x, IrBulkFill.facts_of(f), policy(), native(), on)
+  (z, bm, b) = IrBulkCompare.lower_with_diagnostics(y, IrBulkCopy.facts_of(c), comparison_globals(), policy(), native(), on)
+  Attempt(z, fm, cm, bm, f, c, b)
+}
+
+fn prepare(source: Program) -> (Program, IrFacts.FactTable) {
+  fused = IrFusion.fuse(source, True, native())
+  opt = IrOpt.optimize(fused.program, policy())
+  (opt.program, IrFacts.harvest(source, IrMeta.both(fused.meta, opt.meta)))
+}
+
+fn same_plans(x: IrMeta.ProgramMeta, y: IrMeta.ProgramMeta) -> Bool {
+  names = List.sort(Table.keys(x.plans))
+  names == List.sort(Table.keys(y.plans)) && List.all(names, |n| IrMeta.plans_of(x, n) == IrMeta.plans_of(y, n))
+}
+
+fn same_facts(x: IrFacts.FactTable, y: IrFacts.FactTable, names: List[String]) {
+  assert IrFacts.consistent(x, True) && IrFacts.consistent(y, True)
+  assert IrFacts.live_count(x) == IrFacts.live_count(y)
+  keys = [IrFacts.fill_site(0), IrFacts.copy_site(0), IrFacts.compare_site(0), IrFacts.ARRAY_EQ_STD,
+    IrFacts.owner_dep_key(False, MAIN), ..names]
+  List.each(keys, |k| {
+    assert IrFacts.counters(x, k) == IrFacts.counters(y, k)
+    assert IrFacts.version(x, k) == IrFacts.version(y, k)
+    assert IrFacts.site_owner(x, k) == IrFacts.site_owner(y, k)
+    assert IrFacts.site_reason(x, k) == IrFacts.site_reason(y, k)
+  })
+  #@ assert IrFacts.same_snapshot(x, y)
+}
+
+fn withdrawal_pair() -> (Attempt, Attempt) {
+  body = Seq(zeros(INT, -1), Seq(copies(INT), eq(INT)))
+  source = program_of([function(MAIN, [0, 1], body)])
+  (opt, facts) = prepare(source)
+  # Introduce the duplicate only after optimization, so both tentative bodies roll back.
+  bad = function(MAIN, [0, 1], Let(0, Num(1), body))
+  input = Program(Table.insert(opt.functions, MAIN, bad), opt.consts)
+  (lower(source, opt, input, facts, True), lower(source, opt, input, facts, False))
+}
+
+@test
+fn withdrawal_preserves_all_three_passes() {
+  (a, b) = withdrawal_pair()
+  assert List.map(IrBulkFill.withdrawals(a.f), |r| r.reason_code) == ["proof_unknown"]
+  assert List.map(IrBulkCopy.withdrawals(a.c), |r| r.reason_code) == ["proof_refuted"]
+  assert List.map(IrBulkCompare.withdrawals(a.b), |r| r.reason_code) == ["proof_refuted"]
+  assert IrBulkFill.withdrawals(b.f) == [] && IrBulkCopy.withdrawals(b.c) == [] && IrBulkCompare.withdrawals(b.b) == []
+  assert same_functions(a.p.functions, b.p.functions) && same_functions(a.p.consts, b.p.consts)
+  assert same_plans(a.fills, b.fills) && same_plans(a.copies, b.copies)
+  keys = List.sort(Table.keys(a.compares.adopted))
+  assert keys == List.sort(Table.keys(b.compares.adopted))
+  assert List.all(keys, |k| Table.get(a.compares.adopted, k) == Table.get(b.compares.adopted, k))
+  names = Table.keys(a.p.functions)
+  same_facts(IrBulkFill.facts_of(a.f), IrBulkFill.facts_of(b.f), names)
+  same_facts(IrBulkCopy.facts_of(a.c), IrBulkCopy.facts_of(b.c), names)
+  same_facts(IrBulkCompare.facts_of(a.b), IrBulkCompare.facts_of(b.b), names)
+  #@ assert IrBulkFill.cursor(a.f) == 0 && IrBulkFill.cursor(a.f) == IrBulkFill.cursor(b.f)
+  #@ assert IrBulkCopy.cursor(a.c) == 0 && IrBulkCopy.cursor(a.c) == IrBulkCopy.cursor(b.c)
+  #@ assert IrBulkCompare.cursor(a.b) == 0 && IrBulkCompare.cursor(a.b) == IrBulkCompare.cursor(b.b)
+}
+
+fn attach(
+  program: Program, before: Int, generation: Int, fills: List[IrBulkFill.Binding],
+  copies: List[IrBulkFill.Binding], compares: List[IrBulkFill.Binding],
+) -> IrFactRemap.Remap fails VerifyError {
+  fs = List.flat_map(Table.values(program.functions), |f| IrFactRemap.occurrences(IrFactRemap.Function(f.name), f.body))
+  cs = List.flat_map(Table.values(program.consts), |f| IrFactRemap.occurrences(IrFactRemap.Constant(f.name), f.body))
+  ops = List.append(fs, cs)
+  groups = [(IrFastPath.BulkFill, fills), (IrFastPath.BulkCopy, copies), (IrFastPath.BulkByteCompare, compares)]
+  List.fold(groups, from: IrFactRemap.empty(before, generation), f: |m, (kind, rows)| {
+    actual = List.filter(ops, |o| o.op_kind == kind)
+    if List.length(actual) != List.length(rows) {
+      fail VerifyError("bulk proof binding count changed")
+    }
+    List.fold(List.zip(rows, actual), from: m, f: |m, (row, o)| {
+      at_op = IrFactRemap.Occurrence(row.op, row.owner, row.ord, o.actual_operands)
+      entry = IrFactRemap.Entry(at_op, IrFactRemap.Site(before, row.old), IrFactRemap.Site(generation, row.fresh), row.payload)
+      IrFactRemap.record(m, entry) match {
+        Some(next) -> next
+        None -> fail VerifyError("duplicate or invalid bulk proof binding")
+      }
+    })
+  })
+}
+
+type Snapshot(program: Program, facts: IrFacts.FactTable, remap: IrFactRemap.Remap, old: List[Origin])
+
+fn snapshot(clone: Bool) -> Snapshot fails VerifyError {
+  source = program_of([function(MAIN, [0, 1], Seq(zeros(INT, 8), Seq(copies(INT), eq(INT))))])
+  (opt, facts) = prepare(source)
+  input = Program(Table.insert(opt.functions, MAIN, main_of(source)), opt.consts)
+  a = lower(source, opt, input, facts, False)
+  f = main_of(a.p)
+  twin = CoreFn(name: "Main.twin", ..f)
+  p = if clone { Program(Table.insert(a.p.functions, twin.name, twin), a.p.consts) } else { a.p }
+  old = IrFactRemap.old_sites(0, p)
+  (x, fx, fs) = IrBulkFill.finish_with_bindings(source, opt, p, facts, native(), a.f)
+  (y, fy, cs) = IrBulkCopy.finish_with_bindings(source, opt, x, fx, policy(), native(), a.c)
+  (z, fz, bs) = IrBulkCompare.finish_with_bindings(source, y, fy, comparison_globals(), policy(), native(), a.b)
+  Snapshot(z, fz, attach(z, 0, 1, fs, cs, bs), old)
+}
+
+fn valid(s: Snapshot, old: List[Origin]) -> Bool {
+  IrFactRemap.verify(s.remap, 0, 1, old, s.program, s.facts, native())
+}
+
+fn fixture(clone: Bool) -> Snapshot {
+  s = snapshot(clone) escape { VerifyError(message:) -> panic(message) }
+  assert valid(s, s.old)
+  s
+}
+
+@test
+fn remap_rejects_one_axis_per_operation() {
+  s = fixture(False)
+  assert List.length(s.old) == 3
+  assert !IrFactRemap.verify(s.remap, 0, 2, s.old, s.program, s.facts, native())
+  assert !IrFactRemap.verify(s.remap, 1, 1, s.old, s.program, s.facts, native())
+  List.each(s.old, |o| {
+    change = |x| valid(s, List.map(s.old, |v| if v == o { x } else { v }))
+    assert !change(Origin(old_site: Site(2, o.old_site.id), ..o))
+    assert !valid(s, List.filter(s.old, |v| v != o))
+    assert !change(Origin(occurrence_ord: o.occurrence_ord + 1, ..o))
+    assert !change(Origin(old_site: Site(0, o.old_site.id + 77), ..o))
+  })
+}
+
+@test
+fn remap_rejects_cycle_and_preserves_clones() {
+  s = fixture(True)
+  assert List.length(s.old) == 6
+  kinds = [IrFastPath.BulkFill, IrFastPath.BulkCopy, IrFastPath.BulkByteCompare]
+  List.each(kinds, |k| {
+    rows = IrFactRemap.survivors(s.remap, k, Site(0, 0))
+    rows match {
+      Some([a, b]) -> assert a.new_site != b.new_site && a.at_op.owner != b.at_op.owner
+      _ -> assert False
+    }
+  })
+  swapped = List.map(s.old, |o| {
+    k = o.op_kind match {
+      IrFastPath.BulkFill -> IrFastPath.BulkCopy
+      IrFastPath.BulkCopy -> IrFastPath.BulkByteCompare
+      _ -> IrFastPath.BulkFill
+    }
+    Origin(op_kind: k, ..o)
+  })
+  assert !valid(s, swapped)
+}
+
+@test
+fn same_length_fake_site_fails_final_verification() {
+  s = fixture(False)
+  fake = List.map(s.old, |o| if o.op_kind == IrFastPath.BulkCopy { Origin(old_site: Site(0, 999), ..o) } else { o })
+  assert List.length(fake) == List.length(s.old) && !valid(s, fake)
+  #@ forged = IrFacts.fake_consumed(s.facts, IrFacts.copy_site(0))
+  #@ assert !IrFacts.consistent(forged, True)
+  #@ assert IrFacts.consumed_plan_problems(forged, native()) != []
+  #@ assert !valid(Snapshot(facts: forged, ..s), s.old)
+}
+
+fn declarations() -> Globals {
+  a = Scope.ResolvedTypeParam("A", [])
+  int = Con("Int.Int", [])
+  element = Con("'A", [])
+  array = Con("Std.Array.Array", [element])
+  info = |name, params| Scope.FnInfo(
+    name, "Std.Array", [a], List.map(params, |ty| ("x", ty)), array, 0, [], [], 0, [], [], [], [], [], True, False, [], False,
+    [], True, True, [], [],
+  )
+  functions = Table.empty()
+    |> Table.insert("Std.Array.slice", info("Std.Array.slice", [array, int, int]))
+    |> Table.insert("Std.Array.repeat", info("Std.Array.repeat", [element, int]))
+  Globals(functions:, ..no_globals())
+}
+
+fn specialized(ty: Ty) -> Program {
+  body = Let(0, zeros(ty, 8), copies(ty))
+  p = only(function(MAIN, [], body))
+  q = Mono.specialize(declarations(), p) escape { Mono.MonoError(message:) -> panic(message) }
+  assert main_of(q).body == body
+  program_of([main_of(q)])
+}
+
+@test
+fn open_survives_mono_and_pipeline() {
+  known = pipeline(specialized(INT), False)
+  assert IrFacts.counters(known.facts, MAIN).proof_required_lowered_op == 2
+  out = pipeline(specialized(Open(7)), True)
+  assert IrFacts.counters(out.facts, MAIN).proof_required_lowered_op == 0
+  assert IrFactRemap.occurrences(IrFactRemap.Function(MAIN), main_of(out.program).body) == []
+}
+
+fn map_body(out: Core, value: Core, index: Int) -> Core {
+  put = Prim("$ir.array_put", [Local(2), Local(index), Local(5)])
+  next = Again(10, [Prim("+", [Local(3), Num(1)])])
+  read = Prim("Std.Array.item_at", [Local(0), Local(3)])
+  go = Let(4, read, Let(5, value, Seq(put, next)))
+  region = Repeat(10, [(3, Num(0))], Branch(Compare("<", INT, Local(3), Local(1)), go, Local(2)))
+  Let(1, Prim("Std.Array.size", [Local(0)]), Let(2, out, region))
+}
+
+fn classify(body: Core) -> String {
+  c = IrContract.ArrayMap
+  call = CallFn(IrContract.declaration(c), [INT, INT], [Local(0)], False)
+  p = program_of([function(MAIN, [0], call), ..IrContract.known_bodies(c)])
+  meta = IrMeta.ProgramMeta(Table.insert(Table.empty(), MAIN, [IrMeta.FastPathPlan(c, IrMeta.Adopted)]))
+  record = IrDenseKernel.LoopRecord(False, MAIN, 10, c, Some(INT), Some(INT))
+  ev = IrDenseKernel.recorded_evidence(p, meta, IrFacts.harvest(p, meta), record)
+  d = IrDenseKernel.classify(body, IrDenseKernel.VerifiedStdContract(c), ev, native())
+  IrDenseKernel.decision_code(d)
+}
+
+@test
+fn map_distinguishes_alias_and_fresh_boundaries() {
+  fresh = Prim("$ir.array_fill", [Num(0), Local(1)])
+  value = Prim("+", [Local(4), Num(1)])
+  assert classify(map_body(fresh, value, 3)) == "independent_map"
+  assert classify(map_body(Local(0), value, 3)) == "in_place_map_unsupported_phase1"
+  List.each([fresh, Local(0)], |out| {
+    assert classify(Let(2, Local(0), map_body(out, value, 3))) == "duplicate_binder_id"
+    assert classify(map_body(out, value, 1)) == "not_a_lowered_array_loop"
+    reread = Prim("Std.Array.item_at", [Local(0), Local(3)])
+    code = classify(map_body(out, reread, 3))
+    if out == fresh {
+      assert code == "loop_carried_memory_dep"
+    } else {
+      assert code == "in_place_map_unsupported_phase1"
+    }
+  })
+}
+
+fn comparison(g: Globals, ty: Ty, n: Int) -> (Core, Int, Int) {
+  p = only(function(MAIN, List.range(0, n), eq(ty)))
+  (after, plans, ps) = IrBulkCompare.lower(p, IrFacts.empty(), g, policy(), native())
+  count = Table.get(plans.adopted, MAIN) |> Option.or(0)
+  facts = IrBulkCompare.facts_of(ps)
+  (main_of(after).body, count, IrFacts.counters(facts, MAIN).proof_required_lowered_op)
+}
+
+@test
+fn comparison_reserves_exactly_two_locals() {
+  limit = OptPolicy.MOST_NUMBERS - 2
+  List.each([limit - 1, limit], |n| {
+    (body, plans, proofs) = comparison(comparison_globals(), INT, n)
+    assert plans == 1 && proofs == 1
+    assert body == Let(n, Local(0), Let(n + 1, Local(1), Prim("$ir.array_same", [Local(n), Local(n + 1), Num(0)])))
+  })
+  assert comparison(comparison_globals(), INT, limit + 1) == (eq(INT), 0, 0)
+}
+
+@test
+fn custom_eq_unit_and_words_have_distinct_proofs() {
+  g = comparison_globals()
+  List.each(["Int.Int", "Std.Array.Array"], |name| {
+    info = Scope.ImplInfo("Eq.Eq", name, "Main", [], Table.empty(), 0)
+    custom = Globals(impls: Table.insert(g.impls, Scope.impl_key(name, "Eq.Eq"), info), ..g)
+    assert comparison(custom, INT, 2) == (eq(INT), 0, 0)
+  })
+  sizes = Compare("==", INT, Prim("Std.Array.size", [Local(2)]), Prim("Std.Array.size", [Local(3)]))
+  assert comparison(g, UNIT, 2) == (Let(2, Local(0), Let(3, Local(1), sizes)), 1, 0)
+  (_, plans, proofs) = comparison(g, INT, 2)
+  assert plans == 1 && proofs == 1
+}
+
+@test
+fn fabricated_nonnegative_sites_have_no_provenance() {
+  List.each([Prim("$ir.array_zero", [Num(8), Num(77)]), Prim("$ir.array_same", [Local(0), Local(1), Num(77)])], |e| {
+    assert IrProof.search_for([0, 1], e, native()).wrong == []
+    p = only(function(MAIN, [0, 1], e))
+    result = Some(IrPipeline.run_with_globals(p, comparison_globals(), policy(), native(), MAIN, False)) escape {
+      VerifyError(_) -> None
+    }
+    assert Option.is_none(result)
+  })
+}
+
+@test
+fn pipeline_withdrawals_are_observational_only() {
+  body = Let(2, zeros(INT, -1), Compare("==", Con("Std.Array.Array", [INT]), copies(INT), Local(2)))
+  source = program_of([function(MAIN, [0, 1, 0], body)])
+  a = pipeline(source, True)
+  b = pipeline(source, False)
+  assert b.remarks == []
+  List.each(["IrBulkFill", "IrBulkCopy", "IrBulkCompare"], |pass| {
+    if !List.any(a.remarks, |r| r.pass == pass && r.kind == IrMeta.FastPathDowngraded) { panic(pass) }
+  })
+  assert same_functions(a.program.functions, b.program.functions)
+  assert same_functions(a.program.consts, b.program.consts)
+  assert same_plans(a.meta, b.meta)
+  same_facts(a.facts, b.facts, Table.keys(source.functions))
+  List.each([a, b], |out| {
+    assert IrFactRemap.verify(IrFactRemap.empty(0, 1), 0, 1, [], out.program, out.facts, native())
+  })
+}

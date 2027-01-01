@@ -1,0 +1,1287 @@
+# What the generator for AArch64 has to know about a function before it writes the first instruction.
+#
+# The walk goes from the end of a function to its start. So every place where a local is used knows
+# if it is the last one, and the generator can give the register of the local to the next value. It
+# also finds out in which form a local is wanted, which locals live through a loop, and which parts
+# of a function never come back, like those that end in a panic.
+
+import Aarch
+import Aarch.{JumpTo}
+import ArmPrims
+import ArmPrims.{COMPARED, Operation, REAL, Routine, SIGNED, TestText, UNSIGNED, WORD}
+import Core
+import Core.{
+  Again,
+  Any,
+  Apply,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Con,
+  Core,
+  FloatVal,
+  FnValue,
+  Global,
+  Int64Is,
+  IntIs,
+  Join,
+  Let,
+  Local,
+  Make,
+  Num,
+  Num64,
+  NumU32,
+  Part,
+  Pat,
+  Prim,
+  Raise,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  Shape,
+  ShowOf,
+  Str,
+  Tagged,
+  TextIs,
+  Ty,
+  UIntIs,
+}
+import Scope.{cons_shape}
+import Table.{Table}
+
+## The local that stands for the object of a function value in the code of its body. It is there until
+## the end, because the captured locals are read from it.
+pub const OBJECT = -1
+
+## The label of the start of a function that calls itself at its end.
+pub const ENTRY = -1
+
+## The number of the first local that holds a Float literal during a loop. The locals of the program
+## have small numbers.
+const LITERALS_FROM = 0x40000000
+
+pub enum Node {
+  ## The values that need no instruction of their own.
+  Word(Int)
+  Long(form: Int, hi: Int, lo: Int)
+  Real(hi: Int, lo: Int)
+  Text(String)
+  Use(Int)
+  ## One of them as the value of a body. The locals of `ends` are used here for the last time, as in
+  ## all that follow.
+  Result(of: Node, ends: List[Int])
+  Do(operation: Operation, args: List[Node], ends: List[Int])
+  Object(tag: Int, fields: List[Node], ends: List[Int])
+  Field(object: Node, index: Int, ends: List[Int])
+  ## `fields` are what the function takes from around it.
+  Lambda(function: Lifted, fields: List[Node], ends: List[Int])
+  FunctionValue(String)
+  ConstValue(String)
+  ## `dies` are the locals that nothing needs once the arguments are there.
+  Call(name: String, args: List[Node], can_fail: Bool, ends: List[Int], dies: List[Int])
+  ## The first of `args` is the function value.
+  Invoke(args: List[Node], can_fail: Bool, ends: List[Int], dies: List[Int])
+  Steps(steps: List[Step], last: Node)
+  ## Here and below, `calls` is how often the way after it calls something.
+  If(test: Node, yes: Arm, no: Arm, calls: Int)
+  ## The cases in their order. The last one takes what gets to it.
+  Match(on: Int, cases: List[MatchCase], calls: Int)
+  Loop(
+    label: Int,
+    params: List[Param],
+    inits: List[Node],
+    ends: List[Int],
+    ## The locals that hold literals during the loop.
+    literals: List[(Int, Node)],
+    body: Node,
+    facts: Facts,
+  )
+  Next(label: Int, args: List[Node], ends: List[Int])
+  Fail(of: Node, ends: List[Int])
+  ## `kept` are the locals that are needed after an error, and those of `after` are only for the
+  ## cases. An error that none of the cases takes goes on.
+  Catch(
+    body: Node,
+    kept: List[Int],
+    after: List[Int],
+    caught: Int,
+    cases: List[MatchCase],
+    calls: Int,
+  )
+  ## `caught` is `OBJECT` if nothing needs the message.
+  CatchDefect(
+    body: Node,
+    kept: List[Int],
+    after: List[Int],
+    caught: Int,
+    on_defect: Arm,
+    calls: Int,
+  )
+}
+
+pub enum Step {
+  ## `form` is the one in which the local is wanted. If it `stays`, there is a call on every way
+  ## before its last use.
+  Bind(id: Int, form: Int, stays: Bool, of: Node)
+  Ignore(Node)
+}
+
+## A body that is only reached on one of several ways. If it `returns`, `ends` are the locals that
+## other ways need and this one does not. If not, only those of `ends` are needed. `goes_on` is
+## whether it gets to the next round of a loop.
+pub type Arm(ends: List[Int], body: Node, returns: Bool, goes_on: Bool)
+
+## The locals of `drops` belong to the case before, whose guard was False.
+pub type MatchCase(pattern: Pattern, guard: Option[Node], arm: Arm, drops: List[Int])
+
+pub enum Pattern {
+  Always
+  Named(id: Int, form: Int)
+  IsWord(Int)
+  IsLong(form: Int, hi: Int, lo: Int)
+  IsText(String)
+  ## With the fields that matter.
+  IsObject(shape: Shape, fields: List[(Int, Pattern)])
+}
+
+pub type Param(id: Int, form: Int, stays: Bool, is_used: Bool)
+
+## `inside` are the locals from outside that the body uses, with their forms. `rounds` is how often a
+## round of the loop calls something, and `calls` how often the way after the loop does: `NEVER`,
+## `SOMETIMES` or `ALWAYS`.
+pub type Facts(inside: List[(Int, Int)], rounds: Int, calls: Int)
+
+pub const NEVER = 0
+pub const SOMETIMES = 1
+pub const ALWAYS = 2
+
+## The body of a function value, compiled as a function. `captures` are the locals it takes from the
+## function around it, in the order of its object. `names` is what is known of the locals there.
+pub type Lifted(
+  name: String,
+  own: Int,
+  params: List[Int],
+  captures: List[Int],
+  body: Core,
+  can_fail: Bool,
+  names: Table[Int, Node],
+)
+
+## What is the same for the whole function. `literals` are the consts that are written down as a
+## number or a text.
+pub type Home(name: String, types: Table[Int, Ty], literals: Table[String, Node], own: Int)
+
+## `names` has the locals that are only another name for a value, and `sizes` those that hold the size
+## of something. `on_error` and `on_defect` are the locals that are needed after an error or a defect.
+type Context(
+  home: Home,
+  names: Table[Int, Node],
+  sizes: List[Int],
+  loops: List[LoopEnd],
+  ## The Float literals that a local holds, the one of `LITERALS_FROM` last.
+  reals: List[(Int, Int)],
+  on_error: List[Int],
+  on_defect: List[Int],
+)
+
+## `params` are the parameters, with `OBJECT` for each one that keeps its value in all rounds.
+type LoopEnd(label: Int, ids: List[Int], params: List[Int])
+
+## What comes after a place in the function. `ids` are the locals that are needed there: first the
+## `count` ones that were found since the start of the arm, then those that are needed after the arm.
+## `forms` has the locals that are wanted as a number. `way` is how it goes on from here: `TO_END`,
+## `NOWHERE`, or the depth of the loop that gets to its next round, 1 for the outermost one. `calls`
+## is how often the way to the end calls something, `rounds` the same for the way to the next round
+## of the loop, and `stay` are the locals that are needed after the next call, if there always is one.
+type Live(
+  ids: List[Int],
+  count: Int,
+  forms: Table[Int, Int],
+  way: Int,
+  calls: Int,
+  rounds: Int,
+  stay: List[Int],
+)
+
+const TO_END = 0
+const NOWHERE = -1
+
+type Planned(node: Node, live: Live)
+
+type Operands(nodes: List[Node], ends: List[Int], live: Live)
+
+## A function that is ready for the generator. `captures` are the locals from outside of a function
+## value, and `is_object_used` is whether it needs its object for more than those.
+pub type Plan(params: List[Param], captures: List[Param], is_object_used: Bool, body: Node)
+
+pub fn plan_function(home: Home, f: Lifted) -> Plan {
+  names = if f.own == OBJECT { f.names } else { Table.set(f.names, f.own, Use(OBJECT)) }
+  c = Context(home, names, [], [], [], [], [])
+  nothing = Live([], 0, Table.empty(), TO_END, NEVER, NEVER, [])
+  p = if List.is_empty(rounds(home, ENTRY, f.body)) {
+    plan(c, nothing, f.body, True)
+  } else {
+    # The parameters of the loop have the numbers of those of the function.
+    whole_loop(c, nothing, ENTRY, List.map(f.params, |p| (p, Local(p))), f.body, True)
+  }
+  places = |ids| List.map(ids, |id| param(p.live, id))
+  is_object_used = Option.is_some(Table.at(p.live.forms, OBJECT))
+  Plan(places(f.params), places(f.captures), is_object_used, p.node)
+}
+
+fn param(live: Live, id: Int) -> Param {
+  Param(id, form_of(live, id), has(live.stay, id), needs(live, id))
+}
+
+## The arguments with which `e` starts another round of the loop `label`. `Again` is a jump, so it can
+## be in any part of `e`. For `ENTRY` these are the calls that the function makes of itself as the
+## last thing it does.
+fn rounds(home: Home, label: Int, e: Core) -> List[List[Core]] {
+  if label == ENTRY {
+    last_calls(home, e, [])
+  } else {
+    Core.fold_all(e, from: [], f: |acc, x| {
+      x match {
+        Again(label: l, args:) where l == label -> [args, ..acc]
+        _                                       -> acc
+      }
+    })
+  }
+}
+
+fn last_calls(home: Home, e: Core, acc: List[List[Core]]) -> List[List[Core]] {
+  e match {
+    CallFn(name:, args:, ..)     -> if name == home.name { [args, ..acc] } else { acc }
+    Apply(Local(id), args, _) -> {
+      if id == home.own && id != OBJECT { [args, ..acc] } else { acc }
+    }
+    Let(_, _, body)              -> last_calls(home, body, acc)
+    Seq(_, after)                -> last_calls(home, after, acc)
+    Branch(_, yes, no)           -> last_calls(home, no, last_calls(home, yes, acc))
+    Select(_, cases)             -> last_calls_of(home, cases, acc)
+    Repeat(body:, ..)            -> last_calls(home, body, acc)
+    Rescue(cases:, ..)           -> last_calls_of(home, cases, acc)
+    RescueDefect(on_defect:, ..) -> last_calls(home, on_defect, acc)
+    _                            -> acc
+  }
+}
+
+fn last_calls_of(home: Home, cases: List[Case], acc: List[List[Core]]) -> List[List[Core]] {
+  List.fold(cases, from: acc, f: |acc, one| last_calls(home, one.body, acc))
+}
+
+# ---- Locals that are needed ----
+
+fn has(ids: List[Int], id: Int) -> Bool {
+  loop go(rest: ids) {
+    rest match {
+      []          -> False
+      [x, ..more] -> if x == id { True } else { go(more) }
+    }
+  }
+}
+
+fn without(ids: List[Int], id: Int) -> List[Int] {
+  ids match {
+    []          -> []
+    [x, ..more] -> if x == id { more } else { [x, ..without(more, id)] }
+  }
+}
+
+fn needs(live: Live, id: Int) -> Bool {
+  id == OBJECT || has(live.ids, id)
+}
+
+## Before a use of the local `id`.
+fn with_use(live: Live, id: Int) -> Live {
+  Live(ids: [id, ..live.ids], count: live.count + 1, ..live)
+}
+
+## Before the place where the local `id` gets its value.
+fn without_local(live: Live, id: Int) -> Live {
+  if has(live.ids, id) {
+    Live(ids: without(live.ids, id), count: live.count - 1, ..live)
+  } else {
+    live
+  }
+}
+
+fn with_all(live: Live, ids: List[Int]) -> Live {
+  List.fold(ids, from: live, f: |live, id| if needs(live, id) { live } else { with_use(live, id) })
+}
+
+fn form_of(live: Live, id: Int) -> Int {
+  Table.at(live.forms, id) |> Option.or(WORD)
+}
+
+fn with_form(live: Live, id: Int, form: Int) -> Live {
+  if form == WORD || Option.is_some(Table.at(live.forms, id)) {
+    live
+  } else {
+    Live(forms: Table.set(live.forms, id, form), ..live)
+  }
+}
+
+## Before a call, after which it goes on with `live`.
+fn at_call(live: Live) -> Live {
+  Live(calls: ALWAYS, rounds: ALWAYS, stay: live.ids, ..live)
+}
+
+## Before a place that needs the locals `ids` and never gets to what comes after it.
+fn at_end(live: Live, ids: List[Int]) -> Live {
+  Live(ids, List.length(ids), live.forms, NOWHERE, NEVER, NEVER, [])
+}
+
+## The end of an arm, after which it goes on with `live`.
+fn at_arm(live: Live, forms: Table[Int, Int]) -> Live {
+  Live(live.ids, 0, forms, TO_END, live.calls, live.rounds, live.stay)
+}
+
+## The locals that were found since the start of the arm.
+fn found(live: Live) -> List[Int] {
+  List.take(live.ids, live.count)
+}
+
+# ---- Expressions ----
+
+fn plan(c: Context, live: Live, e: Core, is_last: Bool) -> Planned {
+  e match {
+    Let(_, _, _)                      -> steps(c, live, e, is_last)
+    Seq(_, _)                         -> steps(c, live, e, is_last)
+    CallFn(name:, args:, can_fail:, ..) -> rounding(name, args) match {
+      Some(o) -> operation(c, live, o, List.take(args, 1))
+      None -> if is_last && name == c.home.name {
+        next(c, live, ENTRY, args)
+      } else {
+        call(c, live, name, args, can_fail)
+      }
+    }
+    Prim(name, args)                  -> primitive(c, live, name, args)
+    Branch(test, yes, no)             -> branch(c, live, test, yes, no, is_last)
+    Select(id, cases)                 -> select(c, live, e, id, cases, is_last)
+    Compare(op:, ty:, left:, right:)  -> compare(c, live, op, ty, left, right)
+    Make(shape, args) where !List.is_empty(args) -> {
+      o = operands(c, live, args, [])
+      Planned(Object(shape.tag, o.nodes, o.ends), o.live)
+    }
+    Part(record, index) -> {
+      o = operands(c, live, [record], [])
+      Planned(Field(first(o.nodes), index, o.ends), o.live)
+    }
+    Apply(f, args, can_fail)          -> apply(c, live, f, args, can_fail, is_last)
+    Again(label:, args:)              -> next(c, live, label, args)
+    Repeat(label:, inits:, body:)     -> whole_loop(c, live, label, inits, body, is_last)
+    Closure(own:, params:, body:, ..) -> lambda(c, live, own, params, body)
+    Join(parts) -> {
+      list = List.fold(List.reverse(parts), from: Num(0), f: |acc, p| Make(cons_shape(), [p, acc]))
+      primitive(c, live, "String.concat", [list])
+    }
+    ShowOf(_, _, shown)               -> plan(c, live, shown, is_last)
+    Raise(e)                          -> raise(c, live, e)
+    Rescue(body:, caught:, cases:)    -> rescue(c, live, body, caught, cases, is_last)
+    RescueDefect(body:, caught:, on_defect:) -> {
+      rescue_defect(c, live, body, caught, on_defect, is_last)
+    }
+    FnValue(name:, ..)                -> Planned(FunctionValue(name), live)
+    _ -> simple(c, e) match {
+      Some(node) -> {
+        o = operands(c, live, [e], [])
+        Planned(Result(node, o.ends), o.live)
+      }
+      None -> e match {
+        Global(name, _) -> Planned(ConstValue(name), live)
+        _               -> panic("codegen: unexpected transient Core node")
+      }
+    }
+  }
+}
+
+## The value that `e` is without any instruction, if it is one.
+fn simple(c: Context, e: Core) -> Option[Node] {
+  literal(c, e) match {
+    Some(Real(hi, lo)) -> Some(held(c, hi, lo))
+    node               -> node
+  }
+}
+
+## A Float literal, or the local that holds it.
+fn held(c: Context, hi: Int, lo: Int) -> Node {
+  loop go(rest: c.reals) {
+    rest match {
+      [] -> Real(hi, lo)
+      [(h, l), ..more] -> {
+        if h == hi && l == lo { Use(LITERALS_FROM + List.length(more)) } else { go(more) }
+      }
+    }
+  }
+}
+
+fn literal(c: Context, e: Core) -> Option[Node] {
+  e match {
+    Local(id) -> Table.at(c.names, id) match {
+      None  -> Some(Use(id))
+      known -> known
+    }
+    Num(n)                     -> Some(Word(n))
+    NumU32(n)                  -> Some(Word(n))
+    Num64(hi, lo, is_unsigned) -> Some(Long(if is_unsigned { UNSIGNED } else { SIGNED }, hi, lo))
+    FloatVal(hi, lo)           -> Some(Real(hi, lo))
+    Str(s)                     -> Some(Text(s))
+    Make(shape, [])            -> Some(Word(shape.tag))
+    Global(name, _)            -> Table.get(c.home.literals, name)
+    Prim("Float.from_int", [n]) -> literal(c, n) match {
+      Some(Word(n)) -> Some(real_of(n))
+      _             -> None
+    }
+    Prim("Float.neg", [x]) -> literal(c, x) match {
+      Some(Real(hi, lo)) -> Some(Real(Int.bit_xor(hi, Int.shift_left(1, 31)), lo))
+      _                  -> None
+    }
+    _                          -> None
+  }
+}
+
+## The Float with the value of the Int `n`.
+fn real_of(n: Int) -> Node {
+  if n == 0 {
+    Real(0, 0)
+  } else {
+    sign = Int.bit_and(n, Int.shift_left(1, 31))
+    size = if n < 0 { -n } else { n }
+    # How far the highest 1 has to go up to get to bit 31.
+    up = loop go(size: size, up: 0) {
+      if size < 0 { up } else { go(Int.shift_left(size, 1), up + 1) }
+    }
+    # Without that 1, the rest are the first of 52 bits, 20 of them in `hi`.
+    rest = Int.shift_left(Int.shift_left(size, up), 1)
+    exponent = Int.shift_left(1023 + 31 - up, 20)
+    hi = Int.bit_or(Int.bit_or(sign, exponent), Int.shift_right_unsigned(rest, 12))
+    Real(hi, Int.shift_left(rest, 20))
+  }
+}
+
+fn first(nodes: List[Node]) -> Node {
+  List.head(nodes) |> Option.or(Word(0))
+}
+
+## The operands of a node, which wants them in `forms` (words if there are none). Those that are no
+## simple values are evaluated from the first to the last, and then the node uses all of them.
+fn operands(c: Context, live: Live, args: List[Core], forms: List[Int]) -> Operands {
+  args match {
+    [] -> Operands([], [], live)
+    [a, ..more] -> {
+      form = List.head(forms) |> Option.or(WORD)
+      others = List.drop(forms, 1)
+      simple(c, a) match {
+        Some(Use(id)) -> {
+          ends = !needs(live, id)
+          # The object of a function value has no form, so that one tells that it is used.
+          form = if id == OBJECT { REAL } else { form }
+          live = with_form(if ends { with_use(live, id) } else { live }, id, form)
+          o = operands(c, live, more, others)
+          Operands([Use(id), ..o.nodes], if ends { [id, ..o.ends] } else { o.ends }, o.live)
+        }
+        Some(node) -> {
+          o = operands(c, live, more, others)
+          Operands([node, ..o.nodes], o.ends, o.live)
+        }
+        None -> {
+          o = operands(c, live, more, others)
+          p = plan(c, o.live, a, False)
+          Operands([p.node, ..o.nodes], o.ends, p.live)
+        }
+      }
+    }
+  }
+}
+
+## A chain of `Let` and `Seq`, without going deeper for each of them.
+fn steps(c: Context, live: Live, e: Core, is_last: Bool) -> Planned {
+  (c, todo, last) = loop down(c: c, e: e, todo: []) {
+    e match {
+      Let(id, bound, body) -> literal(c, bound) match {
+        Some(node) -> down(Context(names: Table.set(c.names, id, node), ..c), body, todo)
+        None -> {
+          c = if is_size(c, bound) { Context(sizes: [id, ..c.sizes], ..c) } else { c }
+          down(c, body, [(id, bound), ..todo])
+        }
+      }
+      Seq(first, after) -> {
+        down(
+          c,
+          after,
+          if Option.is_some(simple(c, first)) { todo } else { [(OBJECT, first), ..todo] },
+        )
+      }
+      Select(id, [Case(Tagged(shape, fields), None, body)]) where only_names(shape, fields) -> {
+        down(c, body, parts(id, fields, todo))
+      }
+      _ -> (c, todo, e)
+    }
+  }
+  p = plan(c, live, last, is_last)
+  (done, live) = loop up(todo: todo, done: [], live: p.live) {
+    todo match {
+      [] -> (done, live)
+      [(id, bound), ..more] -> {
+        is_used = id != OBJECT && has(live.ids, id)
+        b = plan(c, if is_used { without_local(live, id) } else { live }, bound, False)
+        step = if is_used {
+          Bind(id, form_of(live, id), has(live.stay, id), b.node)
+        } else {
+          Ignore(b.node)
+        }
+        up(more, [step, ..done], b.live)
+      }
+    }
+  }
+  Planned(if List.is_empty(done) { p.node } else { Steps(done, p.node) }, live)
+}
+
+## True if every value has the shape, and its fields only get names.
+fn only_names(shape: Shape, fields: List[Pat]) -> Bool {
+  List.length(shape.all) == 1
+    && List.all(fields, |p| {
+      p match {
+        Any      -> True
+        Bound(_) -> True
+        _        -> False
+      }
+    })
+}
+
+fn parts(id: Int, fields: List[Pat], todo: List[(Int, Core)]) -> List[(Int, Core)] {
+  List.fold(List.enumerate(fields), from: todo, f: |todo, (i, p)| {
+    p match {
+      Bound(field) -> [(field, Part(Local(id), i)), ..todo]
+      _            -> todo
+    }
+  })
+}
+
+## True if `e` is a size, which is never negative.
+fn is_size(c: Context, e: Core) -> Bool {
+  e match {
+    Prim("Std.Array.size", _)   -> True
+    Prim("Std.Bytes.size", _)   -> True
+    Prim("String.byte_size", _) -> True
+    Local(id)                   -> has(c.sizes, id)
+    Num(n)                      -> n >= 0
+    _                           -> False
+  }
+}
+
+# ---- Calls and operations ----
+
+## The calls that end the program, or go on at a `RescueDefect`.
+pub fn never_returns(name: String) -> Bool {
+  name match {
+    "Prelude.panic"              -> True
+    "Prelude.panic_neg_shift"    -> True
+    "Prelude.panic_float_to_int" -> True
+    "Prelude.panic_const_cycle"  -> True
+    "Prelude.exit"               -> True
+    _                            -> False
+  }
+}
+
+## The operation for a call of a function of the library that makes an Int of a Float. That function
+## still has to stop the program for a Float that has none.
+fn rounding(name: String, args: List[Core]) -> Option[Operation] {
+  (name, args) match {
+    ("Float.truncate", _) -> Some(ArmPrims.rounded(0, [JumpTo(name)]))
+    ("Float.floor", _)    -> Some(ArmPrims.rounded(1, [JumpTo(name)]))
+    ("Float.ceil", _)     -> Some(ArmPrims.rounded(2, [JumpTo(name)]))
+    ("Float.round", _)    -> Some(ArmPrims.rounded(3, [JumpTo(name)]))
+    ("Float.float_to_int_mode", [_, Num(mode)]) -> {
+      Some(ArmPrims.rounded(mode, [Aarch.movz(1, mode, 0), JumpTo(name)]))
+    }
+    _                     -> None
+  }
+}
+
+fn call(c: Context, live: Live, name: String, args: List[Core], can_fail: Bool) -> Planned {
+  after = if never_returns(name) { at_end(live, c.on_defect) } else { at_call(live) }
+  o = operands(c, after, args, [])
+  dies = List.take(o.live.ids, o.live.count - after.count)
+  Planned(Call(name, o.nodes, can_fail, o.ends, dies), o.live)
+}
+
+fn apply(
+  c: Context,
+  live: Live,
+  f: Core,
+  args: List[Core],
+  can_fail: Bool,
+  is_last: Bool,
+) -> Planned {
+  is_self = f match {
+    Local(id) -> id == c.home.own && id != OBJECT
+    _         -> False
+  }
+  if is_last && is_self {
+    next(c, live, ENTRY, args)
+  } else {
+    after = at_call(live)
+    o = operands(c, after, [f, ..args], [])
+    dies = List.take(o.live.ids, o.live.count - after.count)
+    Planned(Invoke(o.nodes, can_fail, o.ends, dies), o.live)
+  }
+}
+
+fn primitive(c: Context, live: Live, name: String, args: List[Core]) -> Planned {
+  (name, args) match {
+    ("Ord.compare", _) -> {
+      p = operation(c, live, COMPARED, args)
+      Planned(Do(ArmPrims.find("+"), [p.node, Word(1)], []), p.live)
+    }
+    ("Eq.eq", [a, b])  -> compare(c, live, "==", Con("()", []), a, b)
+    ("$ir.item_at", _) -> operation(c, live, ArmPrims.find("Std.Array.item_at"), args)
+    _                  -> operation(c, live, ArmPrims.find(name), args)
+  }
+}
+
+fn operation(c: Context, live: Live, o: Operation, args: List[Core]) -> Planned {
+  after = o.how match {
+    Routine("exit") -> at_end(live, c.on_defect)
+    Routine(_)      -> at_call(live)
+    _               -> live
+  }
+  ops = operands(c, after, args, o.takes)
+  Planned(Do(o, ops.nodes, ops.ends), ops.live)
+}
+
+fn compare(c: Context, live: Live, op: String, ty: Ty, left: Core, right: Core) -> Planned {
+  # A number on the left goes to the right, where it can be part of the instruction.
+  (op, left, right) = if is_number(left) && !is_number(right) {
+    (Core.flip_op(op), right, left)
+  } else {
+    (op, left, right)
+  }
+  is_equality = op == "==" || op == "!="
+  Core.head_of(c.home.types, ty) match {
+    Con("Int64.Int64", _)   -> operation(c, live, ArmPrims.comparison(op, SIGNED), [left, right])
+    Con("UInt64.UInt64", _) -> operation(c, live, ArmPrims.comparison(op, UNSIGNED), [left, right])
+    Con("String.String", _) where is_equality -> compare_texts(c, live, op, left, right)
+    Con("Std.Bytes.Bytes", _) where is_equality -> compare_texts(c, live, op, left, right)
+    head -> if Core.is_word_ty(c.home.types, head) {
+      operation(c, live, ArmPrims.comparison(op, WORD), [left, right])
+    } else {
+      p = operation(c, live, COMPARED, [left, right])
+      Planned(Do(ArmPrims.comparison(op, WORD), [p.node, Word(0)], []), p.live)
+    }
+  }
+}
+
+fn compare_texts(c: Context, live: Live, op: String, left: Core, right: Core) -> Planned {
+  o = Operation([WORD, WORD], WORD, TestText(ArmPrims.signed_condition(op)))
+  operation(c, live, o, [left, right])
+}
+
+fn is_number(e: Core) -> Bool {
+  e match {
+    Num(_)         -> True
+    NumU32(_)      -> True
+    Num64(_, _, _) -> True
+    _              -> False
+  }
+}
+
+## An error goes to the next `Rescue`, or to the caller.
+fn raise(c: Context, live: Live, e: Core) -> Planned {
+  o = operands(c, at_end(live, c.on_error), [e], [])
+  Planned(Fail(first(o.nodes), o.ends), o.live)
+}
+
+# ---- Arms ----
+
+## The locals of `ids` that are not in `others`.
+fn only_in(ids: List[Int], others: List[Int]) -> List[Int] {
+  List.filter(ids, |id| !has(others, id))
+}
+
+## The arm `p`, where `both` is what this and the other arms need.
+fn arm(p: Planned, both: Live) -> Arm {
+  if p.live.way == NOWHERE {
+    Arm(p.live.ids, p.node, False, False)
+  } else {
+    Arm(only_in(found(both), p.live.ids), p.node, True, p.live.way > 0)
+  }
+}
+
+## What the arms `a` and `b` need, of which one is taken. Nobody needs what comes after them if they
+## never get there.
+fn either(a: Live, b: Live) -> Live {
+  (one, other) = if a.way == NOWHERE { (b, a) } else { (a, b) }
+  more = only_in(found(other), one.ids)
+  ids = if List.is_empty(more) { one.ids } else { List.append(more, one.ids) }
+  way = way_of(a.way, b.way)
+  if other.way == NOWHERE {
+    Live(ids, one.count + List.length(more), b.forms, way, one.calls, one.rounds, one.stay)
+  } else {
+    rounds = if (one.way > 0) == (other.way > 0) {
+      one_of(one.rounds, other.rounds)
+    } else if one.way > 0 {
+      one.rounds
+    } else {
+      other.rounds
+    }
+    calls = one_of(one.calls, other.calls)
+    stay = in_both(one.stay, other.stay)
+    Live(ids, one.count + List.length(more), b.forms, way, calls, rounds, stay)
+  }
+}
+
+## How often one of two ways calls something.
+fn one_of(a: Int, b: Int) -> Int {
+  if a == b { a } else { SOMETIMES }
+}
+
+## The locals that are in both lists. Only the first ones of long lists count: this is about a
+## better place for a store, not about what is right.
+fn in_both(a: List[Int], b: List[Int]) -> List[Int] {
+  if List.is_empty(a) || List.is_empty(b) {
+    []
+  } else {
+    b = List.take(b, 24)
+    List.filter(List.take(a, 24), |id| has(b, id))
+  }
+}
+
+fn way_of(a: Int, b: Int) -> Int {
+  if a == NOWHERE || (a == TO_END && b != NOWHERE) {
+    b
+  } else if b == NOWHERE || b == TO_END {
+    a
+  } else {
+    Int.min(a, b)
+  }
+}
+
+## What comes after the place where the arms start, of which `arms` has the needs. `live` is what
+## comes after them.
+fn before_arms(live: Live, arms: Live) -> Live {
+  if arms.way == NOWHERE {
+    arms
+  } else {
+    way = if arms.way == TO_END { live.way } else { arms.way }
+    Live(way:, count: arms.count + live.count, ..arms)
+  }
+}
+
+fn branch(c: Context, live: Live, test: Core, yes: Core, no: Core, is_last: Bool) -> Planned {
+  range_check(c, test, yes, no) match {
+    Some(e) -> plan(c, live, e, is_last)
+    None -> {
+      y = plan(c, at_arm(live, live.forms), yes, is_last)
+      n = plan(c, at_arm(live, y.live.forms), no, is_last)
+      both = either(y.live, n.live)
+      t = plan(c, before_arms(live, both), test, False)
+      Planned(If(t.node, arm(y, both), arm(n, both), live.calls), t.live)
+    }
+  }
+}
+
+# ---- Checks of an index ----
+
+## `0 <= x && x < size` is one comparison, because a negative number is a large one without its sign.
+## So is `x < 0 || x >= size`. The arguments are those of the `Branch` that these two are.
+fn range_check(c: Context, test: Core, yes: Core, no: Core) -> Option[Core] {
+  (test, yes, no) match {
+    (_, Num(1), _) -> pair_of(c, test, no, False) match {
+      None -> test match {
+        Branch(before, Num(1), last) -> {
+          pair_of(c, last, no, False) |> Option.map(|check| Branch(before, Num(1), check))
+        }
+        _ -> None
+      }
+      check -> check
+    }
+    (_, _, Num(0)) -> pair_of(c, test, yes, True) match {
+      None -> test match {
+        Branch(before, last, Num(0)) -> {
+          pair_of(c, last, yes, True) |> Option.map(|check| Branch(before, check, Num(0)))
+        }
+        _ -> None
+      }
+      check -> check
+    }
+    _ -> None
+  }
+}
+
+fn pair_of(c: Context, a: Core, b: Core, is_inside: Bool) -> Option[Core] {
+  (at_start(c, a, is_inside), at_size(c, b, is_inside)) match {
+    (Some(x), Some((y, size))) where x == y -> Some(range_test(x, size, is_inside))
+    _ -> (at_start(c, b, is_inside), at_size(c, a, is_inside)) match {
+      (Some(x), Some((y, size))) where x == y -> Some(range_test(x, size, is_inside))
+      _                                       -> None
+    }
+  }
+}
+
+fn range_test(x: Int, size: Core, is_inside: Bool) -> Core {
+  Prim(if is_inside { "UInt.<" } else { "UInt.>=" }, [Local(x), size])
+}
+
+## The local that `e` compares with 0: `x >= 0` if it is inside of the range, `x < 0` if not.
+fn at_start(c: Context, e: Core, is_inside: Bool) -> Option[Int] {
+  (e, is_inside) match {
+    (Compare(">=", ty, Local(x), Num(0)), True) -> an_int(c, ty, x)
+    (Compare("<=", ty, Num(0), Local(x)), True) -> an_int(c, ty, x)
+    (Compare("<", ty, Local(x), Num(0)), False) -> an_int(c, ty, x)
+    (Compare(">", ty, Num(0), Local(x)), False) -> an_int(c, ty, x)
+    _                                           -> None
+  }
+}
+
+fn an_int(c: Context, ty: Ty, x: Int) -> Option[Int] {
+  if Core.is_word_ty(c.home.types, ty) { Some(x) } else { None }
+}
+
+## The local that `e` compares with a size, and the size.
+fn at_size(c: Context, e: Core, is_inside: Bool) -> Option[(Int, Core)] {
+  found = (e, is_inside) match {
+    (Compare("<", _, Local(x), size), True)   -> Some((x, size))
+    (Compare(">", _, size, Local(x)), True)   -> Some((x, size))
+    (Compare(">=", _, Local(x), size), False) -> Some((x, size))
+    (Compare("<=", _, size, Local(x)), False) -> Some((x, size))
+    _                                         -> None
+  }
+  Option.and_then(found, |(x, size)| if is_size(c, size) { Some((x, size)) } else { None })
+}
+
+# ---- Matches ----
+
+fn select(c: Context, live: Live, e: Core, id: Int, cases: List[Case], is_last: Bool) -> Planned {
+  Table.at(c.names, id) match {
+    None -> {
+      m = plan_cases(c, live, id, cases, is_last)
+      Planned(Match(id, m.cases, live.calls), before_arms(live, m.live))
+    }
+    Some(Use(other)) where other == id -> {
+      m = plan_cases(c, live, id, cases, is_last)
+      Planned(Match(id, m.cases, live.calls), before_arms(live, m.live))
+    }
+    Some(Use(other)) -> select(c, live, e, other, cases, is_last)
+    Some(node) -> {
+      # A match on a number that is written down: it gets a place, as if it was not known.
+      here = Context(names: Table.set(c.names, id, Use(id)), ..c)
+      m = plan_cases(here, live, id, cases, is_last)
+      before = before_arms(live, m.live)
+      bind = Bind(id, WORD, has(before.stay, id), Result(node, []))
+      Planned(Steps([bind], Match(id, m.cases, live.calls)), without_local(before, id))
+    }
+  }
+}
+
+type Cases(cases: List[MatchCase], live: Live)
+
+## A case with the plan of its body.
+type Body(pattern: Pat, guard: Option[Core], names: Context, body: Planned)
+
+## The cases of a match on the local `id`. The needs are relative to `live`, as those of an arm, and
+## the local itself is one of them.
+fn plan_cases(c: Context, live: Live, id: Int, cases: List[Case], is_last: Bool) -> Cases {
+  (rev, forms) = List.fold(cases, from: ([], live.forms), f: |(rev, forms), one| {
+    c = one.pattern match {
+      Bound(name) -> Context(names: Table.set(c.names, name, Use(id)), ..c)
+      _           -> c
+    }
+    p = plan(c, at_arm(live, forms), one.body, is_last)
+    ([Body(one.pattern, one.guard, c, p), ..rev], p.live.forms)
+  })
+  needs_of = |b: Body| without_names(b.body.live, b.pattern)
+  arms = rev match {
+    []          -> at_arm(live, forms)
+    [b, ..more] -> List.fold(more, from: needs_of(b), f: |all, b| either(needs_of(b), all))
+  }
+  arms = Live(forms:, ..arms)
+  arms = if needs(arms, id) { arms } else { with_use(arms, id) }
+  # From the last case to the first: a guard has to leave what the cases after it need.
+  (guarded, arms) = List.fold(rev, from: ([], arms), f: |(done, arms), b| {
+    b.guard match {
+      None -> ([(b, None, b.body.live), ..done], arms)
+      Some(g) -> {
+        names = List.filter(names_in(b.pattern, []), |n| has(b.body.live.ids, n))
+        p = plan(b.names, with_all(arms, names), g, False)
+        # A failed pattern skips the guard, even when the guard never returns.
+        before = either(arms, without_names(p.live, b.pattern))
+        ([(b, Some(p.node), p.live), ..done], before)
+      }
+    }
+  })
+  (rev, _) = List.fold(guarded, from: ([], []), f: |(rev, drops), (b, guard, live)| {
+    names = if Option.is_some(guard) { names_in(b.pattern, []) } else { [] }
+    ([MatchCase(pattern(live, b.pattern), guard, arm(b.body, arms), drops), ..rev], names)
+  })
+  Cases(List.reverse(rev), arms)
+}
+
+fn names_in(p: Pat, acc: List[Int]) -> List[Int] {
+  p match {
+    Bound(id)         -> [id, ..acc]
+    Tagged(_, fields) -> List.fold(fields, from: acc, f: |acc, p| names_in(p, acc))
+    _                 -> acc
+  }
+}
+
+fn without_names(live: Live, p: Pat) -> Live {
+  List.fold(names_in(p, []), from: live, f: without_local)
+}
+
+## The pattern without the names that `live`, which comes after it, does not need.
+fn pattern(live: Live, p: Pat) -> Pattern {
+  p match {
+    Any       -> Always
+    Bound(id) -> if has(live.ids, id) { Named(id, form_of(live, id)) } else { Always }
+    IntIs(n)  -> IsWord(n)
+    UIntIs(n) -> IsWord(n)
+    Int64Is(hi, lo, is_unsigned) -> IsLong(if is_unsigned { UNSIGNED } else { SIGNED }, hi, lo)
+    TextIs(s) -> IsText(s)
+    Tagged(shape, fields) -> {
+      kept = List.filter_map(
+        List.enumerate(fields),
+        |(i, p)| pattern(live, p) match {
+          Always                                                         -> None
+          # Only an error can be of another type than its pattern, and an error is no field.
+          IsObject(shape:, fields: []) where List.length(shape.all) == 1 -> None
+          q                                                              -> Some((i, q))
+        },
+      )
+      IsObject(shape, kept)
+    }
+    _         -> panic("codegen: unexpected transient pattern")
+  }
+}
+
+# ---- Errors and defects ----
+
+## `after` is what the cases need, of which `taken` tells how they go on, and `live` what comes after
+## both. An error or a defect can come from anywhere in the body, so all of that has to be there
+## until its end.
+fn around(live: Live, taken: Live, b: Planned, after: Live) -> Live {
+  more = only_in(b.live.ids, after.ids)
+  way = way_of(b.live.way, taken.way)
+  Live(
+    ids: List.append(more, after.ids),
+    count: List.length(more) + after.count,
+    way: if way == TO_END { live.way } else { way },
+    ..b.live,
+  )
+}
+
+## What the cases need, and what comes after them.
+fn before_body(live: Live, taken: Live) -> Live {
+  after = before_arms(live, taken)
+  Live(way: TO_END, ..with_all(after, only_in(live.ids, after.ids)))
+}
+
+fn rescue(
+  c: Context,
+  live: Live,
+  body: Core,
+  caught: Int,
+  cases: List[Case],
+  is_last: Bool,
+) -> Planned {
+  m = plan_cases(c, live, caught, cases, is_last)
+  # What no case takes goes on to the next `Rescue`.
+  taken = with_all(without_local(m.live, caught), c.on_error)
+  after = before_body(live, taken)
+  inner = Context(on_error: List.append(only_in(c.on_defect, after.ids), after.ids), ..c)
+  b = plan(inner, after, body, False)
+  node = Catch(b.node, after.ids, only_in(after.ids, live.ids), caught, m.cases, live.calls)
+  Planned(node, around(live, taken, b, after))
+}
+
+fn rescue_defect(
+  c: Context,
+  live: Live,
+  body: Core,
+  caught: Int,
+  on_defect: Core,
+  is_last: Bool,
+) -> Planned {
+  h = plan(c, at_arm(live, live.forms), on_defect, is_last)
+  taken = without_local(h.live, caught)
+  after = before_body(live, taken)
+  ids = List.append(only_in(c.on_error, after.ids), after.ids)
+  inner = Context(on_error: ids, on_defect: after.ids, ..c)
+  b = plan(inner, after, body, False)
+  known = if needs(h.live, caught) { caught } else { OBJECT }
+  only_after = only_in(after.ids, live.ids)
+  node = CatchDefect(b.node, after.ids, only_after, known, arm(h, taken), live.calls)
+  Planned(node, around(live, taken, b, after))
+}
+
+# ---- Loops and function values ----
+
+fn whole_loop(
+  c: Context,
+  live: Live,
+  label: Int,
+  inits: List[(Int, Core)],
+  body: Core,
+  is_last: Bool,
+) -> Planned {
+  (outside, ends, inits) = lasting(c, label, inits, body)
+  seen = look(body, Seen(Table.empty(), Table.empty(), Table.empty(), [], False))
+  ids = List.map(inits, |(id, _)| id)
+  (c, held) = if seen.has_calls { (outside, []) } else { with_reals(outside, seen.reals) }
+  inside = only_in(outer_locals(c, seen), ids)
+  # A literal can use a local of an enclosing loop, even through a name.
+  # All such locals must survive a new round. Only those of `held` start here.
+  reals = List.range(LITERALS_FROM, LITERALS_FROM + List.length(c.reals))
+  start = with_all(at_arm(live, live.forms), List.append(reals, inside))
+  # A body that starts the next round of a loop around this one needs what that loop needs.
+  start = List.fold(c.loops, from: start, f: |start, l| {
+    if List.is_empty(rounds(c.home, l.label, body)) { start } else { with_all(start, l.ids) }
+  })
+  depth = List.length(c.loops) + 1
+  c = Context(loops: [LoopEnd(label, start.ids, ends), ..c.loops], ..c)
+  forms = List.fold(ids, from: live.forms, f: |forms, id| {
+    (Table.at(seen.forms, id), Table.at(forms, id)) match {
+      (Some(form), None) -> Table.set(forms, id, form)
+      _                  -> forms
+    }
+  })
+  p = plan(c, at_arm(live, forms), body, is_last)
+  params = List.map(ids, |id| param(p.live, id))
+  # A loop inside of another one can go on with the outer one.
+  way = if p.live.way > 0 && p.live.way < depth { p.live.way } else { live.way }
+  rounds = Int.max(live.rounds, p.live.rounds)
+  # What is needed after a call in each round is not among the parameters.
+  stay = if p.live.rounds == ALWAYS { start.ids } else { in_both(p.live.stay, start.ids) }
+  count = start.count + live.count
+  before = Live(start.ids, count, p.live.forms, way, p.live.calls, rounds, stay)
+  # The literals get their places right before the loop.
+  before = List.fold(held, from: before, f: without_local)
+  o = operands(outside, before, List.map(inits, |(_, e)| e), List.map(params, |x| x.form))
+  forms = List.map(inside, |id| (id, form_of(p.live, id)))
+  facts = Facts(forms, p.live.rounds, live.calls)
+  Planned(Loop(label, params, o.nodes, o.ends, literals_of(c, held), p.node, facts), o.live)
+}
+
+## Leaves out the parameters of a loop that keep their first value in all rounds, if this is a simple
+## one. `ends` is for `LoopEnd`.
+fn lasting(
+  c: Context,
+  label: Int,
+  inits: List[(Int, Core)],
+  body: Core,
+) -> (Context, List[Int], List[(Int, Core)]) {
+  all = rounds(c.home, label, body)
+  (c, ends, rest, _) = List.fold(inits, from: (c, [], [], 0), f: |(c, ends, rest, i), (id, init)| {
+    stays = List.all(
+      all,
+      |args| List.get(args, i) match {
+        Some(Local(x)) -> x == id
+        _              -> False
+      },
+    )
+    (if stays { literal(c, init) } else { None }) match {
+      Some(Use(x)) where x == id -> (c, [OBJECT, ..ends], rest, i + 1)
+      Some(node) -> {
+        names = Table.set(c.names, id, node)
+        sizes = if is_size(c, init) { [id, ..c.sizes] } else { c.sizes }
+        (Context(names:, sizes:, ..c), [OBJECT, ..ends], rest, i + 1)
+      }
+      None                       -> (c, [id, ..ends], [(id, init), ..rest], i + 1)
+    }
+  })
+  (c, List.reverse(ends), List.reverse(rest))
+}
+
+fn has_real(reals: List[(Int, Int)], hi: Int, lo: Int) -> Bool {
+  List.any(reals, |(h, l)| h == hi && l == lo)
+}
+
+## Gives the Float literals of a loop numbers like locals, if they have none yet and are not too many.
+fn with_reals(c: Context, reals: List[(Int, Int)]) -> (Context, List[Int]) {
+  List.fold(reals, from: (c, []), f: |(c, held), (hi, lo)| {
+    n = List.length(c.reals)
+    if n < 12 && !has_real(c.reals, hi, lo) {
+      (Context(reals: [(hi, lo), ..c.reals], ..c), [LITERALS_FROM + n, ..held])
+    } else {
+      (c, held)
+    }
+  })
+}
+
+fn literals_of(c: Context, held: List[Int]) -> List[(Int, Node)] {
+  all = List.reverse(c.reals)
+  List.filter_map(held, |id| {
+    List.get(all, id - LITERALS_FROM) |> Option.map(|(hi, lo)| (id, Real(hi, lo)))
+  })
+}
+
+fn next(c: Context, live: Live, label: Int, args: List[Core]) -> Planned {
+  (depth, end) = loop find(loops: c.loops, depth: List.length(c.loops)) {
+    loops match {
+      []          -> panic("a loop of #{c.home.name} is not known")
+      [l, ..more] -> if l.label == label { (depth, l) } else { find(more, depth - 1) }
+    }
+  }
+  used = List.filter(List.zip(end.params, args), |(id, _)| id != OBJECT)
+  live = List.fold(used, from: live, f: |live, (id, a)| with_form(live, id, gives(c, live, a)))
+  # What only comes after this place counts as needed too: the ways that meet there expect that.
+  more = only_in(end.ids, live.ids)
+  ids = List.append(more, live.ids)
+  after = Live(ids, live.count + List.length(more), live.forms, depth, NEVER, NEVER, [])
+  forms = List.map(used, |(id, _)| form_of(live, id))
+  o = operands(c, after, List.map(used, |(_, a)| a), forms)
+  Planned(Next(label, o.nodes, o.ends), o.live)
+}
+
+## The form in which `e` gives its value.
+fn gives(c: Context, live: Live, e: Core) -> Int {
+  e match {
+    Prim(name, _)     -> if name == "Ord.compare" { WORD } else { ArmPrims.find(name).gives }
+    Let(_, _, body)   -> gives(c, live, body)
+    Seq(_, after)     -> gives(c, live, after)
+    Branch(_, a, b)   -> Int.max(gives(c, live, a), gives(c, live, b))
+    Select(_, cases) -> List.fold(cases, from: WORD, f: |form, one| {
+      Int.max(form, gives(c, live, one.body))
+    })
+    Repeat(body:, ..) -> gives(c, live, body)
+    _ -> simple(c, e) match {
+      Some(Real(_, _))       -> REAL
+      Some(Long(form, _, _)) -> form
+      Some(Use(id))          -> form_of(live, id)
+      _                      -> WORD
+    }
+  }
+}
+
+fn lambda(c: Context, live: Live, own: Int, params: List[Int], body: Core) -> Planned {
+  seen = look(body, Seen(Table.empty(), Table.empty(), Table.empty(), [], False))
+  used = only_in(outer_locals(c, seen), [own, ..params])
+  # In the new function, `OBJECT` is another one than here.
+  is_nested = has(used, OBJECT)
+  captures = List.map(used, |id| if id == OBJECT { c.home.own } else { id })
+  names = if is_nested { Table.set(c.names, c.home.own, Use(c.home.own)) } else { c.names }
+  o = operands(c, live, List.map(captures, Local), [])
+  # Whoever calls a function value may look at its error, so all of them give one, or 0.
+  function = Lifted(c.home.name, own, params, captures, body, True, names)
+  Planned(Lambda(function, o.nodes, o.ends), o.live)
+}
+
+## What a walk over an expression finds: the locals that it uses, and those that get their values in
+## it, the forms in which it wants locals, its Float literals, and whether it calls something.
+type Seen(
+  used: Table[Int, Bool],
+  inner: Table[Int, Bool],
+  forms: Table[Int, Int],
+  reals: List[(Int, Int)],
+  has_calls: Bool,
+)
+
+## The locals from outside that were seen, by their places. `OBJECT` can be one of them.
+fn outer_locals(c: Context, seen: Seen) -> List[Int] {
+  List.fold(Table.keys(seen.used), from: [], f: |acc, id| {
+    if Option.is_some(Table.at(seen.inner, id)) {
+      acc
+    } else {
+      literal(c, Local(id)) match {
+        Some(Use(at)) where !has(acc, at) -> [at, ..acc]
+        _                                 -> acc
+      }
+    }
+  })
+}
+
+fn use_of(seen: Seen, id: Int) -> Seen {
+  if Option.is_some(Table.at(seen.used, id)) {
+    seen
+  } else {
+    Seen(used: Table.set(seen.used, id, True), ..seen)
+  }
+}
+
+fn local_in(seen: Seen, id: Int) -> Seen {
+  Seen(inner: Table.set(seen.inner, id, True), ..seen)
+}
+
+fn with_call(seen: Seen) -> Seen {
+  if seen.has_calls { seen } else { Seen(has_calls: True, ..seen) }
+}
+
+fn look(e: Core, seen: Seen) -> Seen {
+  e match {
+    Local(id)         -> use_of(seen, id)
+    Num(_)            -> seen
+    FloatVal(hi, lo) -> {
+      if has_real(seen.reals, hi, lo) {
+        seen
+      } else {
+        Seen(reals: [(hi, lo), ..seen.reals], ..seen)
+      }
+    }
+    Prim(name, args)  -> look_at_operands(name, args, seen)
+    CallFn(name:, args:, ..) -> rounding(name, args) match {
+      Some(o) -> look_at_all(args, o.takes, seen)
+      None -> {
+        seen = if never_returns(name) { seen } else { with_call(seen) }
+        List.fold(args, from: seen, f: |seen, a| look(a, seen))
+      }
+    }
+    Apply(f, args, _) -> List.fold([f, ..args], from: with_call(seen), f: |seen, a| look(a, seen))
+    Join(parts)       -> List.fold(parts, from: with_call(seen), f: |seen, a| look(a, seen))
+    Let(id, bound, body) -> look(body, local_in(look(bound, seen), id))
+    Select(id, cases) -> look_at_cases(cases, use_of(seen, id))
+    Closure(own:, params:, body:, ..) -> {
+      # Its literals and calls are those of another function.
+      inner = look(body, List.fold(params, from: local_in(seen, own), f: local_in))
+      Seen(reals: seen.reals, has_calls: seen.has_calls, forms: seen.forms, ..inner)
+    }
+    Repeat(inits:, body:, ..) -> {
+      look(body, List.fold(inits, from: seen, f: |seen, (id, x)| local_in(look(x, seen), id)))
+    }
+    Rescue(body:, caught:, cases:) -> look_at_cases(cases, local_in(look(body, seen), caught))
+    RescueDefect(body:, caught:, on_defect:) -> look(on_defect, local_in(look(body, seen), caught))
+    _                 -> Core.fold_parts(e, from: seen, f: |seen, part| look(part, seen))
+  }
+}
+
+fn look_at_operands(name: String, args: List[Core], seen: Seen) -> Seen {
+  if name == "Ord.compare" || name == "Eq.eq" {
+    List.fold(args, from: with_call(seen), f: |seen, a| look(a, seen))
+  } else {
+    o = ArmPrims.find(if name == "$ir.item_at" { "Std.Array.item_at" } else { name })
+    seen = o.how match {
+      Routine("exit") -> seen
+      Routine(_)      -> with_call(seen)
+      _               -> seen
+    }
+    look_at_all(args, o.takes, seen)
+  }
+}
+
+## The operands `args`, which are wanted in `forms`.
+fn look_at_all(args: List[Core], forms: List[Int], seen: Seen) -> Seen {
+  List.fold(List.zip(args, forms), from: seen, f: |seen, (a, form)| {
+    a match {
+      Local(id) where form != WORD && Option.is_none(Table.at(seen.forms, id)) -> {
+        use_of(Seen(forms: Table.set(seen.forms, id, form), ..seen), id)
+      }
+      _ -> look(a, seen)
+    }
+  })
+}
+
+fn look_at_cases(cases: List[Case], seen: Seen) -> Seen {
+  List.fold(cases, from: seen, f: |seen, one| {
+    seen = List.fold(names_in(one.pattern, []), from: seen, f: local_in)
+    seen = one.guard match {
+      Some(g) -> look(g, seen)
+      None    -> seen
+    }
+    look(one.body, seen)
+  })
+}

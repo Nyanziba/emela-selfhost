@@ -1,25 +1,36 @@
-# The runtime of generated Linux x86_64 programs.
+# The runtime of the programs for Linux on x86-64.
 #
-# Value representation is identical to AArch64 (`Runtime`): every value is a 64-bit word; an Int is
-# 32-bit zero-extended (< 4 GiB), nullary constructors are small tags (< 65536), and heap objects
-# and static strings live at >= 4 GiB.
+# Every value is a word of 64 bits, as on arm64 (`Runtime`). An Int, a Bool or a constructor without
+# fields is a number below 2^32. Objects and texts are at 4 GiB and above.
 #
-# Dedicated registers (preserved across all Emela calls and Linux syscalls):
-#   r12  mapped size of the heap (bytes)
-#   r13  start of the heap
-#   r14  end (top) of the stack
-#   r15  heap allocation limit
-#   rbx  globals base ([rbx+0]=argc, [rbx+8]=argv, [rbx+16+8*i]=consts)
-#   rbp  next free word in the heap (bump pointer)
-#   rsp  stack pointer; frame slots are at [rsp + 8 * slot]
+# The word of a Float is its bits with the upper 16 of them flipped. No Float in a program has all of
+# these 16 bits set: only a NaN could, and the NaNs of a program are 0x7ff8000000000000 and, from the
+# arithmetic of the processor, 0xfff8000000000000. All others are replaced where bits come in
+# (`Float.from_bits`), an operation on a NaN gives that NaN, and a change of the sign gives the other
+# one. So the upper 16 bits of the word are never all 0, as they are in every other word, and
+# the collector never takes a Float for an address. `Float.to_bits` gives the same bits for both.
 #
-# Calling convention:
-#   arguments (<= 8): rax, rcx, rdx, rsi, rdi, r8, r9, r10
-#   closure object:   r11
-#   return value:     rax
-#   error return:     rcx (0 = ok, non-zero = error)
+# The tag of a constructor, an array or a closure is the low 16 bits of the header. Bit 16 is the mark
+# of `IrShare`: something else can have this object too. Texts and boxes have a tag below 0 in the
+# low 32 bits. The bytes after the last one of a text, up to a multiple of 8, are 0.
+#
+# Registers with a fixed use:
+#   rsp    the stack, with the frame of the running function at the bottom
+#   rbp    the next free byte of the heap
+#   r15    an object can be made without a collection as long as rbp is not above this
+#   xmm15  the 16 upper bits of 64, which turn the bits of a Float to its word and back
+#   xmm14  is free for a moment, within one instruction of `X64Codegen`
+#
+# A call takes up to 8 arguments in rax, rcx, rdx, rsi, rdi, r8, r9 and r10, and the closure in r11.
+# The result is in rax. A function that can fail gives 0 or the error in rcx. All other registers can
+# have changed after a call.
+#
+# The collector moves objects. It looks for pointers in every word of the stack, in the consts, and in
+# the registers that `collect_live` is told about, and knows them by their address. So a number of
+# 64 bits, or an address inside of an object, must not be in one of these places.
 
 import Amd64.{
+  AtGlobal,
   CC_A,
   CC_AE,
   CC_B,
@@ -31,11 +42,15 @@ import Amd64.{
   CC_LE,
   CC_NE,
   CC_P,
+  CMP,
   CallTo,
   Ins,
   Jcc,
   Jmp,
   JumpTo,
+  LEA,
+  LOAD,
+  MOVQ_IN,
   Mark,
   R10,
   R11,
@@ -53,7 +68,11 @@ import Amd64.{
   RDX,
   RSI,
   RSP,
-  TextAt,
+  Raw,
+  STORE,
+  UCOMISD,
+  WIDE,
+  XORPS,
   add64_ri,
   add64_rr,
   cdq,
@@ -67,6 +86,7 @@ import Amd64.{
   idiv32,
   idiv64,
   jmp_r,
+  load16,
   load32,
   load64,
   load64_idx8,
@@ -76,11 +96,12 @@ import Amd64.{
   mov_imm64,
   mov_rr,
   mov_simm32,
-  movq_xmm_r64,
+  near,
   neg32,
   neg64,
-  or64_rr,
   ret,
+  rr,
+  rx,
   shl64_ri,
   shr64_ri,
   store32,
@@ -92,70 +113,94 @@ import Amd64.{
   syscall_ins,
   test32_rr,
   test64_rr,
+  text_at,
   trap,
-  ucomisd,
   xor32_rr,
   xor64_rr,
 }
-import X64Assembler.{X64Routine}
+import X64Assembler.{X64Routine, written}
 
-pub const CONSTS_FROM = 3
+# The memory of the runtime (`AtGlobal`), in bytes.
+pub const ARGC = 0
+const ARGV = 8
+## The record of the innermost `RescueDefect` or const: the one before it, the stack pointer, 0, and
+## where the program goes on.
+pub const HANDLER = 16
+## A word with the value and one with the state for every const.
+pub const CONSTS = 24
+const HEAP_SIZE = 0x10000
+const HEAP_START = 0x10008
+const STACK_TOP = 0x10010
+## A bit for every register of `SAVED` that holds a word and not a number of 64 bits.
+const LIVE = 0x10018
+const SAVED = 0x10020
+const MEMORY = 0x11000
+
+## The SSE registers with a fixed use.
+pub const MASK = 15
+pub const SPARE = 14
 
 pub fn routines(const_count: Int, entry_name: String, returns_code: Bool) -> List[X64Routine] {
   [
-    X64Routine("start", start_code(entry_name, returns_code)),
-    X64Routine("map", map_code()),
-    X64Routine("collect", collect_code(const_count)),
-    X64Routine("move", move_code()),
-    X64Routine("allocate", allocate_code()),
-    X64Routine("box64", box64_code()),
-    X64Routine("compare", compare_code()),
-    X64Routine("concat", concat_code()),
-    X64Routine("current_const", current_const_code()),
-    X64Routine("throw_defect", throw_defect_code()),
-    X64Routine("prepend_const_name", prepend_const_name_code()),
-    X64Routine("cycle_defect", cycle_defect_code()),
-    X64Routine("slice", slice_code()),
-    X64Routine("bytes", bytes_code()),
-    X64Routine("words_le_rev", words_le_rev_code()),
-    X64Routine("byte_chunks", byte_chunks_code()),
-    X64Routine("array", array_code()),
-    X64Routine("from_cstr", from_cstr_code()),
-    X64Routine("argument", argument_code()),
-    X64Routine("program_path", program_path_code()),
-    X64Routine("write", write_code()),
-    X64Routine("cstr", cstr_code()),
-    X64Routine("fs_read_chunks", fs_read_chunks_code()),
-    X64Routine("fs_read_dir_chunks", fs_read_dir_chunks_code()),
-    X64Routine("fs_write_file", fs_write_file_code()),
-    X64Routine("fs_exists", fs_exists_code()),
-    X64Routine("fs_is_dir", fs_is_dir_code()),
-    X64Routine("fs_mkdir", fs_mkdir_code()),
-    X64Routine("fs_unlink", fs_unlink_code()),
-    X64Routine("div_s32", div_s32_code()),
-    X64Routine("rem_s32", rem_s32_code()),
-    X64Routine("div_u32", div_u32_code()),
-    X64Routine("rem_u32", rem_u32_code()),
-    X64Routine("div_s64", div_s64_code()),
-    X64Routine("rem_s64", rem_s64_code()),
-    X64Routine("div_u64", div_u64_code()),
-    X64Routine("rem_u64", rem_u64_code()),
-    X64Routine("divided by zero", divided_code()),
-    X64Routine("shift", shift_code()),
-    X64Routine("sys_map", sys_map_code()),
-    X64Routine("sys_unmap", sys_unmap_code()),
-    X64Routine("sys_write", sys_write_code()),
-    X64Routine("sys_read", sys_read_code()),
-    X64Routine("sys_close", sys_close_code()),
-    X64Routine("sys_open_ro", sys_open_ro_code()),
-    X64Routine("sys_open_dir", sys_open_dir_code()),
-    X64Routine("sys_open_create", sys_open_create_code()),
-    X64Routine("sys_unlink", sys_unlink_code()),
-    X64Routine("sys_mkdir", sys_mkdir_code()),
-    X64Routine("sys_access", sys_access_code()),
-    X64Routine("sys_getdirents", sys_getdirents_code()),
-    X64Routine("sys_is_linux", [load_int(RAX, 1), ret()]),
-    X64Routine("exit", exit_code()),
+    written("start", start_code(entry_name, returns_code)),
+    written("map", map_code()),
+    written("collect", collect_code(const_count)),
+    written("collect_live", collect_live_code()),
+    written("move", move_code()),
+    written("allocate", allocate_code()),
+    written("compare", compare_code()),
+    written("same_text", same_text_code()),
+    written("concat", concat_code()),
+    written("throw_defect", throw_defect_code()),
+    written("prepend_const_name", prepend_const_name_code()),
+    written("cycle_defect", cycle_defect_code()),
+    written("slice", slice_code()),
+    written("bytes", bytes_code()),
+    written("words_le_rev", words_le_rev_code()),
+    written("byte_chunks", byte_chunks_code()),
+    written("array", array_code()),
+    written("array_zero", array_zero_code()),
+    written("array_slice", array_slice_code()),
+    written("array_same", array_same_code()),
+    written("array_scan", array_scan_code()),
+    written("dense_sum32", dense_reduce(Amd64.ADD, 0)),
+    written("dense_and32", dense_reduce(Amd64.AND, -1)),
+    written("dense_or32", dense_reduce(Amd64.OR, 0)),
+    written("dense_xor32", dense_reduce(Amd64.XOR, 0)),
+    written("dense_copy_words", dense_map([])),
+    written("dense_inc32", dense_map([Amd64.add32_ri(R8, 1)])),
+    written("dense_not_bool", dense_map([Amd64.ri(Amd64.XOR_I, False, R8, 1)])),
+    written("concat_parts", concat_parts_code()),
+    written("array_fill", array_fill_code()),
+    written("array_copy", array_copy_code()),
+    written("array_append", array_append_code()),
+    written("from_cstr", from_cstr_code()),
+    written("argument", argument_code()),
+    written("program_path", program_path_code()),
+    written("write", write_code()),
+    written("cstr", cstr_code()),
+    written("fs_read_chunks", fs_read_chunks_code()),
+    written("fs_read_dir_chunks", fs_read_dir_chunks_code()),
+    written("fs_write_file", fs_write_file_code()),
+    written("fs_exists", fs_exists_code()),
+    written("fs_is_dir", fs_is_dir_code()),
+    written("fs_mkdir", fs_mkdir_code()),
+    written("fs_unlink", fs_unlink_code()),
+    written("divided by zero", divided_code()),
+    written("sys_map", sys_map_code()),
+    written("sys_unmap", sys_unmap_code()),
+    written("sys_write", sys_write_code()),
+    written("sys_read", sys_read_code()),
+    written("sys_close", sys_close_code()),
+    written("sys_open_ro", sys_open_ro_code()),
+    written("sys_open_dir", sys_open_dir_code()),
+    written("sys_open_create", sys_open_create_code()),
+    written("sys_unlink", sys_unlink_code()),
+    written("sys_mkdir", sys_mkdir_code()),
+    written("sys_access", sys_access_code()),
+    written("sys_getdirents", sys_getdirents_code()),
+    written("sys_is_linux", [load_int(RAX, 1), ret()]),
+    written("exit", exit_code()),
   ]
 }
 
@@ -194,7 +239,14 @@ fn sys_close_code() -> List[Ins] {
 
 ## openat(AT_FDCWD, rsi, O_RDONLY, 0)
 fn sys_open_ro_code() -> List[Ins] {
-  [mov_simm32(RDI, -100), load_int(RDX, 0), load_int(R10, 0), load_int(RAX, 257), syscall_ins(), ret()]
+  [
+    mov_simm32(RDI, -100),
+    load_int(RDX, 0),
+    load_int(R10, 0),
+    load_int(RAX, 257),
+    syscall_ins(),
+    ret(),
+  ]
 }
 
 ## openat(AT_FDCWD, rsi, O_RDONLY | O_DIRECTORY (0x10000 on x86_64 Linux), 0)
@@ -226,7 +278,14 @@ fn sys_mkdir_code() -> List[Ins] {
 
 ## faccessat(AT_FDCWD, rsi, F_OK=0, 0)
 fn sys_access_code() -> List[Ins] {
-  [mov_simm32(RDI, -100), load_int(RDX, 0), load_int(R10, 0), load_int(RAX, 269), syscall_ins(), ret()]
+  [
+    mov_simm32(RDI, -100),
+    load_int(RDX, 0),
+    load_int(R10, 0),
+    load_int(RAX, 269),
+    syscall_ins(),
+    ret(),
+  ]
 }
 
 ## getdents64(rdi, rsi, rdx)
@@ -241,84 +300,19 @@ fn exit_code() -> List[Ins] {
 
 # ---- Process entry ----
 
-fn current_const_code() -> List[Ins] {
-  l_non_empty = 0
-  l_multi = 1
-  l_loop = 2
-  l_skip_sep = 3
-  l_done = 4
-  [
-    load64(RCX, RBX, 16),
-    test64_rr(RCX, RCX),
-    Jcc(CC_NE, l_non_empty),
-    TextAt(RAX, ""),
-    ret(),
-    Mark(l_non_empty),
-    cmp64_ri(RCX, 1),
-    Jcc(CC_NE, l_multi),
-    load64(RAX, RBX, 32768),
-    ret(),
-    Mark(l_multi),
-    sub64_ri(RSP, 16),
-    store64(RSP, 0, RCX),
-    store64_zero(RSP, 8),
-    # rax = (2 * depth - 1) * 24 = (2*depth - 1) * 3 * 8
-    mov_rr(RAX, RCX),
-    add64_rr(RAX, RAX),
-    sub64_ri(RAX, 1),
-    mov_rr(RDX, RAX),
-    add64_rr(RDX, RDX),
-    add64_rr(RAX, RDX),
-    shl64_ri(RAX, 3),
-    CallTo("allocate"),
-    load64(RCX, RSP, 0),
-    xor64_rr(RDX, RDX),
-    mov_rr(RSI, RBX),
-    add64_ri(RSI, 32768),
-    mov_imm64(R8, 1, 2),
-    TextAt(R9, ": while evaluating const "),
-    mov_rr(R10, RCX),
-    sub64_ri(R10, 1),
-    mov_rr(R11, R10),
-    Mark(l_loop),
-    cmp64_rr(R10, R11),
-    Jcc(CC_E, l_skip_sep),
-    store64(RAX, 0, R8),
-    store64(RAX, 8, R9),
-    store64(RAX, 16, RDX),
-    mov_rr(RDX, RAX),
-    add64_ri(RAX, 24),
-    Mark(l_skip_sep),
-    load64_idx8(RDI, RSI, R10, 0),
-    store64(RAX, 0, R8),
-    store64(RAX, 8, RDI),
-    store64(RAX, 16, RDX),
-    mov_rr(RDX, RAX),
-    add64_ri(RAX, 24),
-    test64_rr(R10, R10),
-    Jcc(CC_E, l_done),
-    sub64_ri(R10, 1),
-    Jmp(l_loop),
-    Mark(l_done),
-    mov_rr(RAX, RDX),
-    add64_ri(RSP, 16),
-    JumpTo("concat"),
-  ]
-}
-
-## Unwinds to the top defect handler (`[rbx + 16]`), or prints `defect: <msg>\n` to stderr and
+## Unwinds to the innermost handler of defects, or prints `defect: <msg>\n` to stderr and
 ## exits 101 if uncaught. Inputs: `rax` = msg (`String`), `rcx` = is_cycle (`0` or `1`).
 fn throw_defect_code() -> List[Ins] {
   l_uncaught = 0
   l_zero_loop = 1
   l_zero_done = 2
   [
-    load64(RDX, RBX, 16),
+    near(LOAD, RDX, AtGlobal(HANDLER)),
     test64_rr(RDX, RDX),
     Jcc(CC_E, l_uncaught),
     # Caught: pop handler, zero unwound stack words [rsp..saved_rsp), set rsp = saved_rsp, jmp catch.
     load64(RSI, RDX, 0),
-    store64(RBX, 16, RSI),
+    near(STORE, RSI, AtGlobal(HANDLER)),
     load64(RDI, RDX, 8),
     load64(R8, RDX, 24),
     mov_rr(R9, RSP),
@@ -337,13 +331,13 @@ fn throw_defect_code() -> List[Ins] {
     store64(RSP, 0, RAX),
     store64_zero(RSP, 8),
     load_int(RAX, 2),
-    TextAt(RCX, "defect: "),
+    text_at(RCX, "defect: "),
     CallTo("write"),
     load_int(RAX, 2),
     load64(RCX, RSP, 0),
     CallTo("write"),
     load_int(RAX, 2),
-    TextAt(RCX, "\n"),
+    text_at(RCX, "\n"),
     CallTo("write"),
     load_int(RAX, 101),
     JumpTo("exit"),
@@ -385,9 +379,9 @@ fn cycle_defect_code() -> List[Ins] {
     load_int(RAX, 72),
     CallTo("allocate"),
     mov_imm64(R8, 1, 2),
-    TextAt(RCX, "const "),
+    text_at(RCX, "const "),
     load64(RDX, RSP, 0),
-    TextAt(RSI, " refers to itself while being evaluated"),
+    text_at(RSI, " refers to itself while being evaluated"),
     # Cell 2 at +48: Cons(suffix, Nil)
     store64(RAX, 48, R8),
     store64(RAX, 56, RSI),
@@ -419,31 +413,37 @@ fn start_code(entry_name: String, returns_code: Bool) -> List[Ins] {
   }
   List.append(
     [
-      # Save argc and argv from initial kernel stack.
-      load64(R12, RSP, 0),
-      mov_rr(R13, RSP),
-      add64_ri(R13, 8),
-      # Stack: 1 GiB.
+      mov_rr(RBX, RSP),
+      # The memory of the runtime: mmap(address, MEMORY, PROT_READ | PROT_WRITE,
+      # MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
+      near(LEA, RDI, AtGlobal(0)),
+      load_int(RSI, MEMORY),
+      load_int(RDX, 3),
+      load_int(R10, 0x32),
+      mov_simm32(R8, -1),
+      load_int(R9, 0),
+      load_int(RAX, 9),
+      syscall_ins(),
+      load64(RCX, RBX, 0),
+      near(STORE, RCX, AtGlobal(ARGC)),
+      add64_ri(RBX, 8),
+      near(STORE, RBX, AtGlobal(ARGV)),
+      # The stack: 1 GiB.
       load_int(RAX, 0x40000000),
       CallTo("map"),
-      mov_rr(R14, RAX),
-      add64_ri(R14, 0x40000000),
-      mov_rr(RSP, R14),
-      # Consts: 64 KiB.
-      load_int(RAX, 0x10000),
+      add64_ri(RAX, 0x40000000),
+      near(STORE, RAX, AtGlobal(STACK_TOP)),
+      mov_rr(RSP, RAX),
+      # The heap: 64 MiB, and 64 KiB for the objects between two looks at the limit.
+      load_int(RAX, 0x04010000),
+      near(STORE, RAX, AtGlobal(HEAP_SIZE)),
       CallTo("map"),
-      mov_rr(RBX, RAX),
-      store64(RBX, 0, R12),
-      store64(RBX, 8, R13),
-      # Heap: 64 MiB + 64 KiB guard.
-      load_int(R12, 0x04010000),
-      mov_rr(RAX, R12),
-      CallTo("map"),
-      mov_rr(R13, RAX),
+      near(STORE, RAX, AtGlobal(HEAP_START)),
       mov_rr(RBP, RAX),
-      mov_rr(R15, R13),
-      add64_rr(R15, R12),
-      sub64_ri(R15, 0x10000),
+      mov_rr(R15, RAX),
+      add64_ri(R15, 0x04000000),
+      mov_imm64(RAX, 0, -65536),
+      rr(MOVQ_IN, MASK, RAX),
       CallTo(entry_name),
     ],
     after,
@@ -459,11 +459,12 @@ fn map_code() -> List[Ins] {
     Jcc(CC_L, 0),
     ret(),
     Mark(0),
-    TextAt(RAX, "out of memory"),
+    text_at(RAX, "out of memory"),
     JumpTo("Prelude.panic"),
   ]
 }
 
+## Moves everything that is still needed to another heap, and makes room for rax bytes.
 fn collect_code(const_count: Int) -> List[Ins] {
   l_stack = 0
   l_consts = 1
@@ -476,9 +477,15 @@ fn collect_code(const_count: Int) -> List[Ins] {
   l_more = 8
   l_clear = 9
   l_zero = 10
+  l_register = 11
+  l_no_word = 12
+  l_registers_done = 13
   [
     sub64_ri(RSP, 16),
     store64(RSP, 0, RAX),
+    near(LOAD, R12, AtGlobal(HEAP_SIZE)),
+    near(LOAD, R13, AtGlobal(HEAP_START)),
+    near(LOAD, R14, AtGlobal(STACK_TOP)),
     # New heap size: 3 * in_use + room + 1026 * 64 KiB, rounded down to 64 KiB.
     mov_rr(RCX, RBP),
     sub64_rr(RCX, R13),
@@ -502,8 +509,7 @@ fn collect_code(const_count: Int) -> List[Ins] {
     CallTo("move"),
     Jmp(l_stack),
     Mark(l_consts),
-    mov_rr(R10, RBX),
-    add64_ri(R10, 24),
+    near(LEA, R10, AtGlobal(CONSTS)),
     load_int(R11, const_count),
     shl64_ri(R11, 4),
     add64_rr(R11, R10),
@@ -513,6 +519,20 @@ fn collect_code(const_count: Int) -> List[Ins] {
     CallTo("move"),
     Jmp(l_const),
     Mark(l_heap),
+    near(LEA, R10, AtGlobal(SAVED)),
+    near(LOAD, R11, AtGlobal(LIVE)),
+    Mark(l_register),
+    test64_rr(R11, R11),
+    Jcc(CC_E, l_registers_done),
+    # The lowest bit is in the carry flag.
+    shr64_ri(R11, 1),
+    Jcc(CC_AE, l_no_word),
+    CallTo("move"),
+    Jmp(l_register),
+    Mark(l_no_word),
+    add64_ri(R10, 8),
+    Jmp(l_register),
+    Mark(l_registers_done),
     mov_rr(R10, R8),
     Mark(l_object),
     cmp64_rr(R10, R9),
@@ -542,6 +562,8 @@ fn collect_code(const_count: Int) -> List[Ins] {
     mov_rr(R13, R8),
     mov_rr(RBP, R9),
     load64(R12, RSP, 8),
+    near(STORE, R12, AtGlobal(HEAP_SIZE)),
+    near(STORE, R13, AtGlobal(HEAP_START)),
     CallTo("sys_unmap"),
     # Limit: 3 * live + room + 64 MiB.
     mov_rr(RCX, RBP),
@@ -572,6 +594,35 @@ fn collect_code(const_count: Int) -> List[Ins] {
     add64_ri(RSP, 16),
     ret(),
   ]
+}
+
+## The registers that generated code keeps values in.
+pub fn kept_registers() -> List[Int] {
+  [RAX, RCX, RDX, RBX, RSI, RDI, R8, R9, R10, R11, R12, R13, R14]
+}
+
+## A collection that changes no register but those with a pointer to an object, which has moved. The
+## two bytes after the call have a bit for every register that holds a word.
+fn collect_live_code() -> List[Ins] {
+  each = |op| List.map(kept_registers(), |r| near(op, r, AtGlobal(SAVED + r * 8)))
+  List.flatten(
+    [
+      each(STORE),
+      [
+        load64(RCX, RSP, 0),
+        load16(RAX, RCX, 0),
+        near(STORE, RAX, AtGlobal(LIVE)),
+        add64_ri(RCX, 2),
+        store64(RSP, 0, RCX),
+        load_int(RAX, 0),
+        CallTo("collect"),
+        load_int(RAX, 0),
+        near(STORE, RAX, AtGlobal(LIVE)),
+      ],
+      each(LOAD),
+      [ret()],
+    ],
+  )
 }
 
 ## Moves object referenced by [r10], advances r10 by 8. Preserves r8 and r11.
@@ -646,41 +697,6 @@ fn allocate_code() -> List[Ins] {
   ]
 }
 
-## Boxes raw 64-bit payload rax with negative 32-bit tag rcx (-2 Float, -3 Int64, -4 UInt64).
-fn box64_code() -> List[Ins] {
-  l_ready = 0
-  [
-    cmp64_rr(RBP, R15),
-    Jcc(CC_BE, l_ready),
-    sub64_ri(RSP, 32),
-    mov32_rr(RDX, RAX),
-    mov_rr(RSI, RAX),
-    shr64_ri(RSI, 32),
-    mov32_rr(RCX, RCX),
-    store64(RSP, 0, RDX),
-    store64(RSP, 8, RSI),
-    store64(RSP, 16, RCX),
-    store64_zero(RSP, 24),
-    load_int(RAX, 16),
-    CallTo("collect"),
-    load64(RAX, RSP, 0),
-    load64(RSI, RSP, 8),
-    load64(RCX, RSP, 16),
-    shl64_ri(RSI, 32),
-    or64_rr(RAX, RSI),
-    add64_ri(RSP, 32),
-    Mark(l_ready),
-    mov32_rr(RCX, RCX),
-    mov_imm64(RDX, 0, 8),
-    or64_rr(RCX, RDX),
-    store64(RBP, 0, RCX),
-    store64(RBP, 8, RAX),
-    mov_rr(RAX, RBP),
-    add64_ri(RBP, 16),
-    ret(),
-  ]
-}
-
 # ---- Structural comparison ----
 
 fn compare_code() -> List[Ins] {
@@ -709,6 +725,8 @@ fn compare_code() -> List[Ins] {
     Jcc(CC_E, l_equal),
     mov_rr(RDX, RAX),
     shr64_ri(RDX, 32),
+    cmp32_ri(RDX, 0xFFFF),
+    Jcc(CC_A, l_floats),
     mov_rr(RSI, RCX),
     shr64_ri(RSI, 32),
     test64_rr(RDX, RDX),
@@ -716,9 +734,10 @@ fn compare_code() -> List[Ins] {
     test64_rr(RSI, RSI),
     Jcc(CC_E, l_right),
     load32(R8, RAX, 0),
-    load32(R9, RCX, 0),
     cmp32_ri(R8, 0),
     Jcc(CC_L, l_raw),
+    load16(R8, RAX, 0),
+    load16(R9, RCX, 0),
     cmp32_rr(R8, R9),
     Jcc(CC_NE, l_order),
     store64(RSP, 0, RAX),
@@ -754,10 +773,10 @@ fn compare_code() -> List[Ins] {
     Mark(l_left),
     test64_rr(RSI, RSI),
     Jcc(CC_E, l_words),
-    load32(RCX, RCX, 0),
+    load16(RCX, RCX, 0),
     Jmp(l_words),
     Mark(l_right),
-    load32(RAX, RAX, 0),
+    load16(RAX, RAX, 0),
     Mark(l_words),
     cmp32_rr(RAX, RCX),
     Mark(l_order),
@@ -778,8 +797,6 @@ fn compare_code() -> List[Ins] {
     Mark(l_raw),
     cmp32_ri(R8, -1),
     Jcc(CC_E, l_strings),
-    cmp32_ri(R8, -2),
-    Jcc(CC_E, l_floats),
     cmp32_ri(R8, -3),
     Jcc(CC_E, l_i64s),
     # UInt64 (-4)
@@ -795,21 +812,21 @@ fn compare_code() -> List[Ins] {
     cmp64_rr(RAX, RCX),
     Jmp(l_order),
     Mark(l_floats),
-    load64(RAX, RAX, 8),
-    load64(RCX, RCX, 8),
-    movq_xmm_r64(0, RAX),
-    movq_xmm_r64(1, RCX),
-    ucomisd(0, 1),
+    rr(MOVQ_IN, 0, RAX),
+    rr(MOVQ_IN, 1, RCX),
+    rr(XORPS, 0, MASK),
+    rr(XORPS, 1, MASK),
+    rr(UCOMISD, 0, 1),
     Jcc(CC_P, l_float_nan),
     Jcc(CC_B, l_less),
     Jcc(CC_A, l_greater),
     Jmp(l_equal),
     Mark(l_float_nan),
-    ucomisd(0, 0),
+    rr(UCOMISD, 0, 0),
     Jcc(CC_P, l_left_nan),
     Jmp(l_less),
     Mark(l_left_nan),
-    ucomisd(1, 1),
+    rr(UCOMISD, 1, 1),
     Jcc(CC_P, l_equal),
     Jmp(l_greater),
     Mark(l_strings),
@@ -837,14 +854,40 @@ fn compare_code() -> List[Ins] {
   ]
 }
 
+## Whether the texts rax and rcx are the same, in the flags. Changes only rax, rcx, rdx and rsi.
+fn same_text_code() -> List[Ins] {
+  l_word = 0
+  l_end = 1
+  [
+    cmp64_rr(RAX, RCX),
+    Jcc(CC_E, l_end),
+    load32(RDX, RAX, 4),
+    load32(RSI, RCX, 4),
+    cmp32_rr(RDX, RSI),
+    Jcc(CC_NE, l_end),
+    # The bytes after the last one are 0, so whole words can be compared, from the last one on.
+    add64_ri(RDX, 7),
+    shr64_ri(RDX, 3),
+    Jcc(CC_E, l_end),
+    Mark(l_word),
+    load64_idx8(RSI, RAX, RDX, 0),
+    rx(CMP + WIDE, RSI, RCX, RDX, 3, 0),
+    Jcc(CC_NE, l_end),
+    sub64_ri(RDX, 1),
+    Jcc(CC_NE, l_word),
+    Mark(l_end),
+    ret(),
+  ]
+}
+
 # ---- Strings, Bytes, Arrays ----
 
 fn concat_code() -> List[Ins] {
   l_size = 0
   l_sized = 1
   l_part = 2
-  l_copy = 3
-  l_copied = 4
+  l_words = 3
+  l_bytes = 4
   l_end = 5
   [
     sub64_ri(RSP, 16),
@@ -876,28 +919,38 @@ fn concat_code() -> List[Ins] {
     Mark(l_part),
     test64_rr(R8, R8),
     Jcc(CC_E, l_end),
-    load64(RCX, R8, 8),
+    load64(RSI, R8, 8),
     load64(R8, R8, 16),
-    load32(RDX, RCX, 4),
-    add64_ri(RCX, 8),
-    mov_rr(RSI, RAX),
-    add64_rr(RSI, RDX),
-    Mark(l_copy),
-    cmp64_rr(RAX, RSI),
-    Jcc(CC_AE, l_copied),
-    load64(RDI, RCX, 0),
-    add64_ri(RCX, 8),
-    store64(RAX, 0, RDI),
+    load32(RDX, RSI, 4),
+    add64_ri(RSI, 8),
+    Mark(l_words),
+    cmp64_ri(RDX, 8),
+    Jcc(CC_B, l_bytes),
+    load64(RCX, RSI, 0),
+    add64_ri(RSI, 8),
+    store64(RAX, 0, RCX),
     add64_ri(RAX, 8),
-    Jmp(l_copy),
-    Mark(l_copied),
-    mov_rr(RAX, RSI),
-    Jmp(l_part),
+    sub64_ri(RDX, 8),
+    Jmp(l_words),
+    Mark(l_bytes),
+    test64_rr(RDX, RDX),
+    Jcc(CC_E, l_part),
+    load8(RCX, RSI, 0),
+    add64_ri(RSI, 1),
+    store8(RAX, 0, RCX),
+    add64_ri(RAX, 1),
+    sub64_ri(RDX, 1),
+    Jmp(l_bytes),
     Mark(l_end),
     load64(RAX, RSP, 8),
     add64_ri(RSP, 16),
     ret(),
   ]
+}
+
+## Tail-call the exact copy with the list still in rax.
+fn concat_parts_code() -> List[Ins] {
+  [JumpTo("concat")]
 }
 
 ## Bytes of rax from rcx up to rdx.
@@ -1144,6 +1197,211 @@ fn array_code() -> List[Ins] {
   ]
 }
 
+## Save the source object and two Ints. Only form the source cursor after the last call.
+fn array_slice_code() -> List[Ins] {
+  [
+    sub64_ri(RSP, 32),
+    sub64_rr(RDX, RCX),
+    store64(RSP, 0, RAX),
+    store64(RSP, 8, RCX),
+    store64(RSP, 16, RDX),
+    store64_zero(RSP, 24),
+    mov_rr(RAX, RDX),
+    shl64_ri(RAX, 3),
+    add64_ri(RAX, 8),
+    CallTo("allocate"),
+    load64(RSI, RSP, 0),
+    load64(RDX, RSP, 8),
+    load64(RCX, RSP, 16),
+    add64_ri(RSP, 32),
+    shl64_ri(RDX, 3),
+    add64_rr(RSI, RDX),
+    add64_ri(RSI, 8),
+    mov_rr(RDX, RCX),
+    shl64_ri(RDX, 32),
+    store64(RAX, 0, RDX),
+    mov_rr(RDI, RAX),
+    add64_ri(RDI, 8),
+    # cld; rep movsq leaves the fresh array in rax.
+    Raw([0xFC, 0xF3, 0x48, 0xA5]),
+    ret(),
+  ]
+}
+
+## Only the high 32 bits hold the length. The share flag can differ.
+fn array_same_code() -> List[Ins] {
+  l_true = 1
+  l_false = 2
+  [
+    load32(R8, RAX, 4),
+    load32(R9, RCX, 4),
+    cmp32_rr(R8, R9),
+    Jcc(CC_NE, l_false),
+    cmp32_ri(R8, 0),
+    Jcc(CC_E, l_true),
+    cmp64_rr(RAX, RCX),
+    Jcc(CC_E, l_true),
+    mov_rr(RSI, RAX),
+    add64_ri(RSI, 8),
+    mov_rr(RDI, RCX),
+    add64_ri(RDI, 8),
+    mov_rr(RCX, R8),
+    # cld; repe cmpsq. RCX was positive, so the last comparison set ZF.
+    Raw([0xFC, 0xF3, 0x48, 0xA7]),
+    Jcc(CC_NE, l_false),
+    Mark(l_true),
+    load_int(RAX, 1),
+    ret(),
+    Mark(l_false),
+    load_int(RAX, 0),
+    ret(),
+  ]
+}
+
+## First equal word or the zero-extended Int -1. Skip the tag and share mark.
+fn array_scan_code() -> List[Ins] {
+  item = 1
+  found = 2
+  missing = 3
+  [
+    load32(R8, RAX, 4),
+    load_int(R9, 0),
+    Mark(item),
+    cmp32_rr(R9, R8),
+    Jcc(CC_E, missing),
+    # cmp qword ptr [rax + r9*8 + 8], rcx
+    Raw([0x4A, 0x39, 0x4C, 0xC8, 0x08]),
+    Jcc(CC_E, found),
+    add64_ri(R9, 1),
+    Jmp(item),
+    Mark(found),
+    mov_rr(RAX, R9),
+    ret(),
+    Mark(missing),
+    load_int(RAX, -1),
+    ret(),
+  ]
+}
+
+## A fresh array of rax zero words. No interior pointer is live across allocation.
+fn array_zero_code() -> List[Ins] {
+  [
+    sub64_ri(RSP, 16),
+    store64(RSP, 0, RAX),
+    store64_zero(RSP, 8),
+    shl64_ri(RAX, 3),
+    add64_ri(RAX, 8),
+    CallTo("allocate"),
+    load64(RCX, RSP, 0),
+    add64_ri(RSP, 16),
+    mov_rr(RDX, RAX),
+    mov_rr(RDI, RAX),
+    add64_ri(RDI, 8),
+    mov_rr(RAX, RCX),
+    shl64_ri(RAX, 32),
+    store64(RDX, 0, RAX),
+    xor32_rr(RAX, RAX),
+    # cld; rep stosq writes exactly rcx words upwards from rdi.
+    Raw([0xFC, 0xF3, 0x48, 0xAB]),
+    mov_rr(RAX, RDX),
+    ret(),
+  ]
+}
+
+## An Array with rcx times rax as its elements. It is empty if the number rcx is below one.
+fn array_fill_code() -> List[Ins] {
+  l_sized = 0
+  l_item = 1
+  l_end = 2
+  [
+    sub64_ri(RSP, 16),
+    cmp32_ri(RCX, 0),
+    Jcc(CC_GE, l_sized),
+    load_int(RCX, 0),
+    Mark(l_sized),
+    store64(RSP, 0, RAX),
+    store64(RSP, 8, RCX),
+    mov_rr(RAX, RCX),
+    shl64_ri(RAX, 3),
+    add64_ri(RAX, 8),
+    CallTo("allocate"),
+    load64(RDX, RSP, 0),
+    load64(RCX, RSP, 8),
+    mov_rr(RSI, RCX),
+    shl64_ri(RSI, 32),
+    store64(RAX, 0, RSI),
+    mov_rr(RSI, RAX),
+    Mark(l_item),
+    test64_rr(RCX, RCX),
+    Jcc(CC_E, l_end),
+    add64_ri(RSI, 8),
+    store64(RSI, 0, RDX),
+    sub64_ri(RCX, 1),
+    Jmp(l_item),
+    Mark(l_end),
+    add64_ri(RSP, 16),
+    ret(),
+  ]
+}
+
+## An Array with the elements of the Array rax followed by those of rcx.
+fn array_append_code() -> List[Ins] {
+  [
+    sub64_ri(RSP, 32),
+    store64(RSP, 0, RAX),
+    store64(RSP, 8, RCX),
+    load32(RDX, RAX, 4),
+    load32(RSI, RCX, 4),
+    add64_rr(RDX, RSI),
+    store64(RSP, 16, RDX),
+    store64_zero(RSP, 24),
+    mov_rr(RAX, RDX),
+    shl64_ri(RAX, 3),
+    add64_ri(RAX, 8),
+    CallTo("allocate"),
+    load64(RDX, RSP, 16),
+    shl64_ri(RDX, 32),
+    store64(RAX, 0, RDX),
+    mov_rr(RDI, RAX),
+    add64_ri(RDI, 8),
+    load64(RSI, RSP, 0),
+    load32(RCX, RSI, 4),
+    add64_ri(RSI, 8),
+    Raw([0xFC, 0xF3, 0x48, 0xA5]),
+    load64(RSI, RSP, 8),
+    load32(RCX, RSI, 4),
+    add64_ri(RSI, 8),
+    Raw([0xFC, 0xF3, 0x48, 0xA5]),
+    add64_ri(RSP, 32),
+    ret(),
+  ]
+}
+
+## An Array with the elements of the Array rax.
+fn array_copy_code() -> List[Ins] {
+  [
+    sub64_ri(RSP, 16),
+    store64(RSP, 0, RAX),
+    store64_zero(RSP, 8),
+    load32(RAX, RAX, 4),
+    shl64_ri(RAX, 3),
+    add64_ri(RAX, 8),
+    CallTo("allocate"),
+    load64(RSI, RSP, 0),
+    load32(RCX, RSI, 4),
+    # The copy has the size of the array, but not its mark.
+    mov_rr(RDX, RCX),
+    shl64_ri(RDX, 32),
+    store64(RAX, 0, RDX),
+    mov_rr(RDI, RAX),
+    add64_ri(RSI, 8),
+    add64_ri(RDI, 8),
+    Raw([0xFC, 0xF3, 0x48, 0xA5]),
+    add64_ri(RSP, 16),
+    ret(),
+  ]
+}
+
 # ---- Process & C strings ----
 
 ## Allocates an Emela String from a NUL-terminated C string in rax (outside the heap).
@@ -1198,7 +1456,7 @@ fn from_cstr_code() -> List[Ins] {
 
 fn argument_code() -> List[Ins] {
   [
-    load64(RCX, RBX, 8),
+    near(LOAD, RCX, AtGlobal(ARGV)),
     add64_ri(RAX, 1),
     load64_idx8(RAX, RCX, RAX, 0),
     JumpTo("from_cstr"),
@@ -1206,7 +1464,7 @@ fn argument_code() -> List[Ins] {
 }
 
 fn program_path_code() -> List[Ins] {
-  [load64(RCX, RBX, 8), load64(RAX, RCX, 0), JumpTo("from_cstr")]
+  [near(LOAD, RCX, AtGlobal(ARGV)), load64(RAX, RCX, 0), JumpTo("from_cstr")]
 }
 
 ## Writes string rcx to fd rax.
@@ -1561,147 +1819,45 @@ fn fs_unlink_code() -> List[Ins] {
   ]
 }
 
-# ---- Division, Remainder, and Shifts ----
-
-## Signed 32-bit division: eax / ecx -> eax (handles ecx == 0 and INT32_MIN / -1).
-fn div_s32_code() -> List[Ins] {
-  l_ok = 0
-  l_neg1 = 1
-  [
-    test32_rr(RCX, RCX),
-    Jcc(CC_NE, l_ok),
-    JumpTo("divided by zero"),
-    Mark(l_ok),
-    cmp32_ri(RCX, -1),
-    Jcc(CC_E, l_neg1),
-    cdq(),
-    idiv32(RCX),
-    ret(),
-    Mark(l_neg1),
-    neg32(RAX),
-    ret(),
-  ]
-}
-
-## Signed 32-bit remainder: eax % ecx -> eax (handles ecx == 0 and INT32_MIN % -1).
-fn rem_s32_code() -> List[Ins] {
-  l_ok = 0
-  l_neg1 = 1
-  [
-    test32_rr(RCX, RCX),
-    Jcc(CC_NE, l_ok),
-    JumpTo("divided by zero"),
-    Mark(l_ok),
-    cmp32_ri(RCX, -1),
-    Jcc(CC_E, l_neg1),
-    cdq(),
-    idiv32(RCX),
-    mov32_rr(RAX, RDX),
-    ret(),
-    Mark(l_neg1),
-    xor32_rr(RAX, RAX),
-    ret(),
-  ]
-}
-
-fn div_u32_code() -> List[Ins] {
-  [
-    test32_rr(RCX, RCX),
-    Jcc(CC_NE, 0),
-    JumpTo("divided by zero"),
-    Mark(0),
-    xor32_rr(RDX, RDX),
-    div32(RCX),
-    ret(),
-  ]
-}
-
-fn rem_u32_code() -> List[Ins] {
-  [
-    test32_rr(RCX, RCX),
-    Jcc(CC_NE, 0),
-    JumpTo("divided by zero"),
-    Mark(0),
-    xor32_rr(RDX, RDX),
-    div32(RCX),
-    mov32_rr(RAX, RDX),
-    ret(),
-  ]
-}
-
-fn div_s64_code() -> List[Ins] {
-  [
-    test64_rr(RCX, RCX),
-    Jcc(CC_NE, 0),
-    JumpTo("divided by zero"),
-    Mark(0),
-    cmp64_ri(RCX, -1),
-    Jcc(CC_E, 1),
-    cqo(),
-    idiv64(RCX),
-    ret(),
-    Mark(1),
-    neg64(RAX),
-    ret(),
-  ]
-}
-
-fn rem_s64_code() -> List[Ins] {
-  [
-    test64_rr(RCX, RCX),
-    Jcc(CC_NE, 0),
-    JumpTo("divided by zero"),
-    Mark(0),
-    cmp64_ri(RCX, -1),
-    Jcc(CC_E, 1),
-    cqo(),
-    idiv64(RCX),
-    mov_rr(RAX, RDX),
-    ret(),
-    Mark(1),
-    xor32_rr(RAX, RAX),
-    ret(),
-  ]
-}
-
-fn div_u64_code() -> List[Ins] {
-  [
-    test64_rr(RCX, RCX),
-    Jcc(CC_NE, 0),
-    JumpTo("divided by zero"),
-    Mark(0),
-    xor32_rr(RDX, RDX),
-    div64(RCX),
-    ret(),
-  ]
-}
-
-fn rem_u64_code() -> List[Ins] {
-  [
-    test64_rr(RCX, RCX),
-    Jcc(CC_NE, 0),
-    JumpTo("divided by zero"),
-    Mark(0),
-    xor32_rr(RDX, RDX),
-    div64(RCX),
-    mov_rr(RAX, RDX),
-    ret(),
-  ]
-}
+# ---- Division ----
 
 fn divided_code() -> List[Ins] {
-  [TextAt(RAX, "division by zero"), JumpTo("Prelude.panic")]
+  [text_at(RAX, "division by zero"), JumpTo("Prelude.panic")]
 }
 
-## Clamps shift amount ecx (> 63 unsigned) to 63, or panics if negative. Preserves rax.
-fn shift_code() -> List[Ins] {
+# No safepoint. Displacements include the header. Every arithmetic write is r32.
+fn dense_reduce(op: Int, unit: Int) -> List[Ins] {
+  combine = |d, s| Amd64.rr(op, d, s)
   [
-    cmp32_ri(RCX, 0),
-    Jcc(CC_GE, 0),
-    mov32_rr(RAX, RCX),
-    JumpTo("Prelude.panic_neg_shift"),
-    Mark(0),
-    load_int(RCX, 63),
-    ret(),
+    load32(RDX, RAX, 4),
+    load_int(R8, unit), load_int(R9, unit), load_int(R10, unit), load_int(R11, unit),
+    Mark(1), Amd64.cmp32_ri(RDX, 4), Jcc(CC_B, 2),
+    load32(RSI, RAX, 8), combine(R8, RSI),
+    load32(RSI, RAX, 16), combine(R9, RSI),
+    load32(RSI, RAX, 24), combine(R10, RSI),
+    load32(RSI, RAX, 32), combine(R11, RSI),
+    add64_ri(RAX, 32), sub64_ri(RDX, 4), Jmp(1),
+    Mark(2), combine(R8, R9), combine(R10, R11), combine(R8, R10), combine(RCX, R8),
+    Mark(3), Amd64.cmp32_ri(RDX, 0), Jcc(CC_E, 4),
+    load32(RSI, RAX, 8), combine(RCX, RSI),
+    add64_ri(RAX, 8), sub64_ri(RDX, 1), Jmp(3),
+    Mark(4), Amd64.mov32_rr(RAX, RCX), ret(),
   ]
+}
+
+fn dense_map(transform: List[Ins]) -> List[Ins] {
+  lane = |offset| List.flatten([[load64(R8, RAX, offset)], transform, [store64(RDI, offset, R8)]])
+  List.flatten([
+    [load32(RDX, RAX, 4), mov_rr(RDI, RCX), Mark(1), Amd64.cmp32_ri(RDX, 4), Jcc(CC_B, 2)],
+    lane(8), lane(16), lane(24), lane(32),
+    [
+      add64_ri(RAX, 32), add64_ri(RDI, 32), sub64_ri(RDX, 4), Jmp(1),
+      Mark(2), Amd64.cmp32_ri(RDX, 0), Jcc(CC_E, 3),
+    ],
+    lane(8),
+    [
+      add64_ri(RAX, 8), add64_ri(RDI, 8), sub64_ri(RDX, 1), Jmp(2),
+      Mark(3), mov_rr(RAX, RCX), ret(),
+    ],
+  ])
 }

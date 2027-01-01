@@ -1,1353 +1,202 @@
-# Core IR to self-contained Node.js ESM (.mjs).
+# From `Core` to a program for Node.js, one file that needs nothing else.
 #
-# Value representation:
-# - Int: signed 32-bit JS number (`| 0`).
-# - Bool, (), zero-arity constructors: JS integer tag (`0`, `1`, ...).
-# - Non-zero-arity constructors, tuples, lists, arrays: `{ t: tag, f: [...] }` (Array has tag 0).
-# - String and Bytes: `Uint8Array` of UTF-8 / raw bytes (`encode_utf8`/`decode_valid_utf8` are no-ops).
-# - Closures / function values: JS functions.
-# - `fails` / `escape`: `class $Fail { constructor(v) { this.v = v; } }` thrown and caught.
-# - Tail calls: self-tail-calls become `while (true)` loops; non-self tail calls use a bounded
-#   zero-allocation trampoline (`$TC`).
-# - Non-tail self-recursion: lowered via `SelfRec` to an explicit heap stack so 1,000,000+ frames
-#   never overflow the JS call stack.
+# Values:
+# - `Int`, `UInt`, `UInt8`, `Float`: numbers. `Int64` and `UInt64`: `BigInt`s in their range.
+# - `Bool`, `()` and constructors without fields: the number of their tag.
+# - Other constructors: `{t: tag, a: .., b: ..}` with a letter for each field (see `JsRuntime`).
+# - Arrays: `{t: 0, f: [..]}`.
+# - `String` and `Bytes`: strings with one character, 0 to 255, for each byte.
+# - Functions: functions. An error is thrown as a `$Fail`, a defect as a `$Defect`.
+#
+# Tail calls: a call of itself is a jump. Other calls stay on the stack, except in a circle of
+# functions (see `JsCalls`), where every 500th goes back to `$run`.
+#
+# Deep calls: a function that goes on after a call of itself is made twice. `r7` really calls itself
+# and counts in `d` about how many bytes of the stack that has taken. Too many, and the rest is done
+# by `m7`, which has a stack of its own (see `JsMachine`). All others call `f7`. If the function is
+# small, it takes turns with a copy `q7`, because V8 puts the code of a small function in its caller,
+# but never in itself.
 
-import Core.{
-  Again,
-  Any,
-  Apply,
-  Bound,
-  Branch,
-  CallFn,
-  Case,
-  Closure,
-  Compare,
-  Con,
-  Core,
-  CoreFn,
-  FloatVal,
-  FnValue,
-  Global,
-  Int64Is,
-  IntIs,
-  Join,
-  Let,
-  Local,
-  Make,
-  Num,
-  Num64,
-  NumU32,
-  Part,
-  Pat,
-  Prim,
-  Program,
-  Raise,
-  Repeat,
-  Rescue,
-  RescueDefect,
-  Select,
-  Seq,
-  Shape,
-  ShowOf,
-  Str,
-  Tagged,
-  TextIs,
-  Ty,
-  UIntIs,
-  head_of,
-  is_word_ty,
-}
-import Ieee754
+import Core
+import Core.{CallFn, Core, CoreFn, Program}
+import JsBody
+import JsBody.{Function, Here, Names}
+import JsCalls
+import JsCode
+import JsCode.{Code, Give, NAME, Nothing, OBJECT, Text}
+import JsMachine
+import JsOutput
+import JsOutput.{Output}
+import JsRuntime
+import JsUses
+import JsUses.{Uses}
 import Scope
-import SelfRec.{
-  SmBranch,
-  SmCall,
-  SmCase,
-  SmFn,
-  SmGoto,
-  SmLet,
-  SmNode,
-  SmReturn,
-  SmSelect,
-  SmSeq,
-  SmState,
-  SmTailCall,
-}
-import Std.Bytes.{Bytes}
+import SelfRec
 import Table.{Table}
 
-# ---- Codegen state ----
-
-type JsState(
-  out: List[String],
-  fn_ids: Table[String, Int],
-  const_ids: Table[String, Int],
-  str_ids: Table[String, Int],
-  strs_rev: List[(Int, String)],
-  next_str: Int,
-  next_tmp: Int,
-)
-
-type FnCtx(
-  self_name: String,
-  self_params: List[Int],
-  has_self_loop: Bool,
-  can_fail: Bool,
-  in_sm: Bool,
-  types: Table[Int, Ty],
-  loops: Table[Int, List[Int]],
-)
-
-enum Dest {
-  DReturn
-  DAssign(String)
-  DDiscard
+fn numbered(functions: List[CoreFn]) -> Table[String, Int] {
+  List.fold(
+    List.enumerate(functions),
+    from: Table.empty(),
+    f: |t, (n, f)| Table.insert(t, f.name, n),
+  )
 }
 
-fn emit(st: JsState, s: String) -> JsState {
-  JsState(out: [s, ..st.out], ..st)
+fn is_in_runtime(f: CoreFn) -> Bool {
+  f.name == "Prelude.panic" || f.name == "Prelude.panic_const_cycle"
 }
-
-fn fresh(st: JsState, prefix: String) -> (String, JsState) {
-  n = st.next_tmp
-  ("#{prefix}#{n}", JsState(next_tmp: n + 1, ..st))
-}
-
-fn intern_str(st: JsState, s: String) -> (String, JsState) {
-  Table.get(st.str_ids, s) match {
-    Some(id) -> ("$s#{id}", st)
-    None -> {
-      id = st.next_str
-      next = JsState(
-        str_ids: Table.insert(st.str_ids, s, id),
-        strs_rev: [(id, s), ..st.strs_rev],
-        next_str: id + 1,
-        ..st,
-      )
-      ("$s#{id}", next)
-    }
-  }
-}
-
-fn fn_var(st: JsState, name: String) -> String {
-  id = Table.get(st.fn_ids, name) |> Option.or(0)
-  "$f#{id}"
-}
-
-fn const_var(st: JsState, name: String) -> String {
-  id = Table.get(st.const_ids, name) |> Option.or(0)
-  "$cg#{id}"
-}
-
-# ---- Reachability ----
-
-fn refs_in_core(types: Table[Int, Ty], e: Core, acc: List[String]) -> List[String] {
-  e match {
-    Global(name, _)           -> [name, ..acc]
-    FnValue(name:, ..)        -> [name, ..acc]
-    CallFn(name:, args:, ..)  -> List.fold(args, from: [name, ..acc], f: |a, x| refs_in_core(types, x, a))
-    Prim(_, args)             -> List.fold(args, from: acc, f: |a, x| refs_in_core(types, x, a))
-    Apply(f, args, _)         -> List.fold(args, from: refs_in_core(types, f, acc), f: |a, x| refs_in_core(types, x, a))
-    Make(_, args)             -> List.fold(args, from: acc, f: |a, x| refs_in_core(types, x, a))
-    Part(r, _)                -> refs_in_core(types, r, acc)
-    Let(_, a, b)              -> refs_in_core(types, b, refs_in_core(types, a, acc))
-    Seq(a, b)                 -> refs_in_core(types, b, refs_in_core(types, a, acc))
-    Branch(c, y, n)           -> refs_in_core(types, n, refs_in_core(types, y, refs_in_core(types, c, acc)))
-    Select(_, cases) -> List.fold(cases, from: acc, f: |a, c| {
-      a1 = c.guard match {
-        Some(g) -> refs_in_core(types, g, a)
-        None    -> a
-      }
-      refs_in_core(types, c.body, a1)
-    })
-    Closure(body:, ..)        -> refs_in_core(types, body, acc)
-    Repeat(inits:, body:, ..) -> {
-      a1 = List.fold(inits, from: acc, f: |a, (_, x)| refs_in_core(types, x, a))
-      refs_in_core(types, body, a1)
-    }
-    Again(args:, ..)           -> List.fold(args, from: acc, f: |a, x| refs_in_core(types, x, a))
-    Compare(left:, right:, ..) -> refs_in_core(types, right, refs_in_core(types, left, acc))
-    ShowOf(_, _, a)            -> refs_in_core(types, a, acc)
-    Join(parts)                -> List.fold(parts, from: acc, f: |a, x| refs_in_core(types, x, a))
-    Raise(a)                   -> refs_in_core(types, a, acc)
-    Rescue(body:, cases:, ..) -> {
-      a1 = refs_in_core(types, body, acc)
-      List.fold(cases, from: a1, f: |a, c| {
-        a2 = c.guard match {
-          Some(g) -> refs_in_core(types, g, a)
-          None    -> a
-        }
-        refs_in_core(types, c.body, a2)
-      })
-    }
-    RescueDefect(body:, on_defect:, ..) -> {
-      refs_in_core(types, on_defect, refs_in_core(types, body, acc))
-    }
-    _ -> acc
-  }
-}
-
-fn collect_reachable(program: Program, entry_name: String) -> (List[CoreFn], List[CoreFn]) {
-  base_seeds = [entry_name, "Prelude.panic", "Prelude.panic_neg_shift", "Prelude.panic_const_cycle"]
-  seeds = List.filter(base_seeds, |n| Option.is_some(Table.get(program.functions, n)))
-  loop go(
-    pending: seeds,
-    seen: Table.empty(),
-    fns: [],
-    consts: [],
-  ) {
-    pending match {
-      [] -> (List.reverse(fns), List.reverse(consts))
-      [name, ..rest] -> {
-        if Table.contains(seen, name) {
-          go(rest, seen, fns, consts)
-        } else {
-          seen1 = Table.insert(seen, name, True)
-          Table.get(program.functions, name) match {
-            Some(f) -> {
-              more = refs_in_core(f.types, f.body, [])
-              go(List.append(List.reverse(more), rest), seen1, [f, ..fns], consts)
-            }
-            None -> Table.get(program.consts, name) match {
-              Some(c) -> {
-                more = refs_in_core(c.types, c.body, [])
-                go(List.append(List.reverse(more), rest), seen1, fns, [c, ..consts])
-              }
-              None -> go(rest, seen1, fns, consts)
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-# ---- Self tail-call detection ----
-
-fn has_tail_self_call(self_name: String, can_fail: Bool, e: Core) -> Bool {
-  e match {
-    CallFn(name:, ..) -> name == self_name
-    Let(_, _, b)      -> has_tail_self_call(self_name, can_fail, b)
-    Seq(_, b)                       -> has_tail_self_call(self_name, can_fail, b)
-    Branch(_, y, n) -> {
-      has_tail_self_call(self_name, can_fail, y) || has_tail_self_call(self_name, can_fail, n)
-    }
-    Select(_, cases) -> List.any(cases, |c| has_tail_self_call(self_name, can_fail, c.body))
-    Repeat(body:, ..) -> has_tail_self_call(self_name, can_fail, body)
-    Rescue(cases:, ..) -> List.any(cases, |c| has_tail_self_call(self_name, can_fail, c.body))
-    _ -> False
-  }
-}
-
-# ---- Entry point ----
 
 pub fn generate(program: Program, entry_name: String, returns_code: Bool) -> String {
-  (fns, consts) = collect_reachable(program, entry_name)
-  fn_ids = List.fold(
-    List.enumerate(fns),
-    from: Table.empty(),
-    f: |m, (i, f)| Table.insert(m, f.name, i),
-  )
-  const_ids = List.fold(
-    List.enumerate(consts),
-    from: Table.empty(),
-    f: |m, (i, c)| Table.insert(m, c.name, i),
-  )
-  st0 = JsState([], fn_ids, const_ids, Table.empty(), [], 0, 0)
-  st1 = List.fold(fns, from: st0, f: emit_function)
-  st2 = List.fold(consts, from: st1, f: emit_const)
-
-  neg_shift_call = Table.get(fn_ids, "Prelude.panic_neg_shift") match {
-    Some(id) -> "$run($f#{id}(b))"
-    None     -> "throw new $Defect($S(\"negative shift amount: \" + b), false)"
-  }
-  main_id = Table.get(fn_ids, entry_name) |> Option.or(0)
-  run_main = if returns_code {
-    "const $res = $run($f#{main_id}());\nprocess.exit($res.f[0]);\n"
-  } else {
-    "$run($f#{main_id}());\n"
-  }
-  entry = "try {\n#{run_main}} catch ($e) {\nif ($e instanceof $Defect) { $write(2, $S(\"defect: \" + $U($e.m) + \"\\n\")); process.exit(101); }\nthrow $e;\n}\n"
-
-  str_decls = List.map(List.reverse(st2.strs_rev), |(id, s)| {
-    "const $s#{id}=$S(#{js_string_lit(s)});\n"
+  calls = JsCalls.of(program, [entry_name])
+  names = Names(numbered(calls.functions), numbered(calls.consts), calls)
+  functions = List.filter(calls.functions, |f| !is_in_runtime(f))
+  (function_texts, st) = List.fold(functions, from: ([], JsOutput.empty()), f: |(texts, st), f| {
+    (text, st) = apart_as_text(st, |st| gen_function(names, st, f))
+    ([text, ..texts], st)
   })
-
+  (const_texts, st) = List.fold(calls.consts, from: ([], st), f: |(texts, st), c| {
+    (text, st) = apart_as_text(st, |st| gen_const(names, st, c))
+    ([text, ..texts], st)
+  })
+  start = "$run(#{JsBody.function_name(names, entry_name)}())"
   String.concat(
-    List.flatten([
+    List.flatten(
       [
-        RUNTIME_PREAMBLE,
-        "\nfunction $panic(m){throw new $Defect(m,false);}\nfunction $panic_neg_shift(b){",
-        neg_shift_call,
-        ";}\nfunction $panic_cycle(n){throw new $Defect($S(\"const \"+$U(n)+\" refers to itself while being evaluated\"),true);}\n",
+        [JsRuntime.text(), JsCode.to_text(st.text_lines)],
+        List.reverse(function_texts),
+        List.reverse(const_texts),
+        ["try{\n", if returns_code { "process.exit(#{start}.a);\n" } else { "#{start};\n" }, END],
       ],
-      str_decls,
-      List.reverse(st2.out),
-      [entry],
-    ]),
+    ),
   )
 }
 
-# ---- String literal encoding ----
+const END = "}catch(e){\n$write(2,\"defect: \"+$caught(e).m+\"\\n\");\nprocess.exit(101);\n}\n"
 
-fn hex_nibble(n: Int) -> Int {
-  if n < 10 { 0x30 + n } else { 0x61 + n - 10 }
+fn apart_as_text(st: Output, f: fn(Output) -> Output) -> (String, Output) {
+  (code, _, st) = JsOutput.apart(st, f)
+  (JsCode.to_text(code), st)
 }
 
-fn escape_byte(c: Int) -> Option[String] {
-  c match {
-    0x22 -> Some("\\\"")
-    0x5C -> Some("\\\\")
-    0x0A -> Some("\\n")
-    0x0D -> Some("\\r")
-    0x09 -> Some("\\t")
-    _ -> if c < 0x20 || c == 0x7F {
-      Some(Bytes.text_of([0x5C, 0x78, hex_nibble(c / 16), hex_nibble(c % 16)]))
-    } else {
-      None
-    }
+fn here_of(names: Names, f: CoreFn, uses: Uses, function: Function) -> Here {
+  Here(names, f.types, function, uses, Table.empty(), Table.empty(), Table.empty())
+}
+
+fn gen_const(names: Names, st: Output, c: CoreFn) -> Output {
+  n = Table.get(names.consts, c.name) |> Option.or(0)
+  function = Function("", -1, [], False, False, None)
+  here = here_of(names, c, JsUses.of([], c.body), function)
+  (code, _, st) = JsOutput.apart(st, |st| JsBody.gen_body(here, st, c.body))
+  title = JsCode.string_literal(Scope.const_display_name(c.name))
+  value = code match {
+    Give(x) -> if x.level == OBJECT { JsCode.raw(x, NAME) } else { x.code }
+    _       -> JsCode.all([Text("{\n"), code, Text("}")])
   }
+  JsOutput.line(st, [Text("const c#{n}=$const(#{title},()=>"), value, Text(")")])
 }
 
-fn js_string_lit(s: String) -> String {
-  b = Bytes.encode_utf8(s)
-  n = Bytes.size(b)
-  parts = loop go(i: 0, start: 0, acc: ["\""]) {
-    if i >= n {
-      final = if i > start { [Bytes.text_between(b, start, i), ..acc] } else { acc }
-      List.reverse(["\"", ..final])
-    } else {
-      c = Bytes.byte_at(b, i)
-      escape_byte(c) match {
-        Some(esc) -> {
-          acc1 = if i > start { [Bytes.text_between(b, start, i), ..acc] } else { acc }
-          go(i + 1, i + 1, [esc, ..acc1])
-        }
-        None -> go(i + 1, start, acc)
-      }
-    }
-  }
-  String.concat(parts)
-}
-
-# ---- Function and const emission ----
-
-fn emit_const(st: JsState, c: CoreFn) -> JsState {
-  id = Table.get(st.const_ids, c.name) |> Option.or(0)
-  short = Scope.const_display_name(c.name)
-  (name_var, st) = intern_str(st, short)
-  (prefix_var, st) = intern_str(st, "while evaluating const #{short}: ")
-  st = emit(
-    st,
-    "let $g#{id},$gs#{id}=0;\nfunction $cg#{id}(){\nif($gs#{id}===2)return $g#{id};\nif($gs#{id}===3)throw new $Defect($g#{id},false);\nif($gs#{id}===1)$panic_cycle(#{name_var});\n$gs#{id}=1;\ntry{\n",
-  )
-  ctx = FnCtx("", [], False, False, False, c.types, Table.empty())
-  st = gen_stmt(ctx, st, DAssign("$g#{id}"), c.body)
-  emit(
-    st,
-    "$gs#{id}=2;\nreturn $g#{id};\n}catch($de){\nif($de instanceof $Defect){\nif($de.c){$gs#{id}=0;throw $de;}\nconst $dm=$concat_arr([#{prefix_var},$de.m]);\n$g#{id}=$dm;$gs#{id}=3;throw new $Defect($dm,false);\n}\n$gs#{id}=0;throw $de;\n}\n}\n",
-  )
-}
-
-fn emit_function(st: JsState, f: CoreFn) -> JsState {
-  id = Table.get(st.fn_ids, f.name) |> Option.or(0)
-  if f.name == "Prelude.panic" {
-    emit(st, "// Prelude.panic\nfunction $f#{id}(v0){throw new $Defect(v0,false);}\n")
-  } else if f.name == "Prelude.panic_const_cycle" {
-    emit(
-      st,
-      "// Prelude.panic_const_cycle\nfunction $f#{id}(v0){$panic_cycle(v0);}\n",
-    )
-  } else if SelfRec.is_candidate(f) {
-    emit_sm_function(st, f, SelfRec.compile_sm(f))
-  } else {
-    self_loop = has_tail_self_call(f.name, f.can_fail, f.body)
-    params_str = if self_loop {
-      List.join(List.map(f.params, |p| "$p#{p}"), ",")
-    } else {
-      List.join(List.map(f.params, |p| "v#{p}"), ",")
-    }
-    st = emit(st, "// #{f.name}\nfunction $f#{id}(#{params_str}){\n")
-    st = if self_loop {
-      st = emit(st, "$self:while(true){\n")
-      List.fold(f.params, from: st, f: |s, p| emit(s, "const v#{p}=$p#{p};\n"))
-    } else {
-      st
-    }
-    ctx = FnCtx(f.name, f.params, self_loop, f.can_fail, False, f.types, Table.empty())
-    st = gen_stmt(ctx, st, DReturn, f.body)
-    if self_loop {
-      emit(st, "}\n}\n")
-    } else {
-      emit(st, "}\n")
-    }
-  }
-}
-
-fn emit_sm_function(st: JsState, f: CoreFn, sm: SmFn) -> JsState {
-  id = Table.get(st.fn_ids, f.name) |> Option.or(0)
-  params_str = List.join(List.map(sm.params, |p| "v#{p}"), ",")
-  param_set = List.fold(sm.params, from: Table.empty(), f: |t, p| Table.set(t, p, True))
-  extra_locals = List.filter(sm.all_locals, |lid| Option.is_none(Table.at(param_set, lid)))
-  decls = if List.is_empty(extra_locals) {
-    ""
-  } else {
-    "let #{List.join(List.map(extra_locals, |lid| "v#{lid}"), ",")};\n"
-  }
-  st = emit(
-    st,
-    "// #{f.name} (stackless)\nfunction $f#{id}(#{params_str}){\nconst $stk=[];let $pc=0,$ret,$fr;\n#{decls}while(true){\nswitch($pc){\n",
-  )
-  ctx = FnCtx(f.name, sm.params, False, False, True, f.types, Table.empty())
-  st = List.fold(sm.states, from: st, f: |s, state| emit_sm_state(ctx, s, state))
-  emit(
-    st,
-    "default:{if($stk.length===0)return $ret;$fr=$stk.pop();$pc=$fr[0];continue;}\n}\n}\n}\n",
-  )
-}
-
-fn emit_sm_state(ctx: FnCtx, st: JsState, state: SmState) -> JsState {
-  st = emit(st, "case #{state.id}:{\n")
-  st = List.fold(List.enumerate(state.restore), from: st, f: |s, (i, lid)| {
-    emit(s, "v#{lid}=$fr[#{i + 1}];\n")
-  })
-  st = if state.result_id >= 0 {
-    emit(st, "v#{state.result_id}=$ret;\n")
-  } else {
-    st
-  }
-  st = emit_sm_node(ctx, st, state.body)
-  emit(st, "}\n")
-}
-
-fn emit_sm_node(ctx: FnCtx, st: JsState, node: SmNode) -> JsState {
-  node match {
-    SmReturn(e) -> {
-      st = gen_stmt(ctx, st, DAssign("$ret"), e)
-      emit(st, "$pc=-1;continue;\n")
-    }
-    SmTailCall(args) -> {
-      (arg_exprs, st) = eval_list_temps(ctx, st, args)
-      st = List.fold(List.zip(ctx.self_params, arg_exprs), from: st, f: |s, (p, ae)| {
-        emit(s, "v#{p}=#{ae};\n")
-      })
-      emit(st, "$pc=0;continue;\n")
-    }
-    SmCall(args:, save:, resume_state:) -> {
-      (arg_exprs, st) = eval_list_temps(ctx, st, args)
-      frame_items = [Int.to_string(resume_state), ..List.map(save, |lid| "v#{lid}")]
-      st = emit(st, "$stk.push([#{List.join(frame_items, ",")}]);\n")
-      st = List.fold(List.zip(ctx.self_params, arg_exprs), from: st, f: |s, (p, ae)| {
-        emit(s, "v#{p}=#{ae};\n")
-      })
-      emit(st, "$pc=0;continue;\n")
-    }
-    SmGoto(assign_id:, val:, target:) -> {
-      st = if assign_id >= 0 {
-        gen_stmt(ctx, st, DAssign("v#{assign_id}"), val)
-      } else {
-        val match {
-          Num(0) -> st
-          _      -> gen_stmt(ctx, st, DDiscard, val)
-        }
-      }
-      emit(st, "$pc=#{target};continue;\n")
-    }
-    SmLet(id:, rhs:, next:) -> {
-      st = gen_stmt(ctx, st, DAssign("v#{id}"), rhs)
-      emit_sm_node(ctx, st, next)
-    }
-    SmSeq(first:, next:) -> {
-      st = gen_stmt(ctx, st, DDiscard, first)
-      emit_sm_node(ctx, st, next)
-    }
-    SmBranch(cond:, yes:, no:) -> {
-      (ce, st) = eval_expr(ctx, st, cond)
-      st = emit(st, "if(#{ce}){\n")
-      st = emit_sm_node(ctx, st, yes)
-      st = emit(st, "}else{\n")
-      st = emit_sm_node(ctx, st, no)
-      emit(st, "}\n")
-    }
-    SmSelect(scrut:, cases:) -> {
-      (sel_lbl, st) = fresh(st, "$S")
-      st = emit(st, "#{sel_lbl}:{\n")
-      st = emit_sm_cases(ctx, st, "v#{scrut}", cases, sel_lbl)
-      emit(st, "}\n")
-    }
-  }
-}
-
-fn emit_sm_cases(
-  ctx: FnCtx,
-  st: JsState,
-  scrut: String,
-  cases: List[SmCase],
-  sel_lbl: String,
-) -> JsState {
-  cases match {
-    [] -> st
-    [c, ..rest] -> {
-      is_sure = List.is_empty(rest) && Option.is_none(c.guard)
-      (case_lbl, st) = fresh(st, "$C")
-      st = emit(st, "#{case_lbl}:{\n")
-      st = emit_pat(ctx, st, c.pattern, scrut, case_lbl, is_sure, False, True)
-      st = c.guard match {
-        Some(g) -> {
-          (ge, s1) = eval_expr(ctx, st, g)
-          emit(s1, "if(!(#{ge}))break #{case_lbl};\n")
-        }
-        None -> st
-      }
-      st = emit_sm_node(ctx, st, c.body)
-      st = emit(st, "break #{sel_lbl};\n}\n")
-      emit_sm_cases(ctx, st, scrut, rest, sel_lbl)
-    }
-  }
-}
-
-# ---- Statement & Expression Codegen ----
-
-fn emit_dest(st: JsState, dest: Dest, expr: String) -> JsState {
-  dest match {
-    DReturn    -> emit(st, "return #{expr};\n")
-    DAssign(v) -> emit(st, "#{v}=#{expr};\n")
-    DDiscard   -> emit(st, "#{expr};\n")
-  }
-}
-
-fn is_inline_expr(e: Core) -> Bool {
-  e match {
-    Num(_)         -> True
-    NumU32(_)      -> True
-    Num64(_, _, _) -> True
-    FloatVal(_, _) -> True
-    Str(_)         -> True
-    Local(_)       -> True
-    FnValue(_, _)  -> True
-    Make(_, [])    -> True
-    _              -> False
-  }
-}
-
-## Evaluates `e` and returns a JS expression string holding its value (emitting any setup statements
-## into `st` first).
-fn eval_expr(ctx: FnCtx, st: JsState, e: Core) -> (String, JsState) {
-  e match {
-    Num(n)          -> (Int.to_string(n), st)
-    NumU32(n)       -> (Ieee754.u32_to_dec(n), st)
-    Num64(hi, lo, is_u) -> {
-      dec = if is_u { Ieee754.u64_to_dec(hi, lo) } else { Ieee754.i64_to_dec(hi, lo) }
-      ("#{dec}n", st)
-    }
-    FloatVal(hi, lo) -> (
-      "$f64_bits(#{Ieee754.u32_to_dec(hi)},#{Ieee754.u32_to_dec(lo)})",
-      st,
-    )
-    Str(s)          -> intern_str(st, s)
-    Local(id)       -> ("v#{id}", st)
-    Global(name, _) -> ("#{const_var(st, name)}()", st)
-    FnValue(name:, ..) -> (fn_var(st, name), st)
-    Make(shape, []) -> (Int.to_string(shape.tag), st)
-    Part(rec, idx) -> {
-      (re, st) = eval_expr(ctx, st, rec)
-      ("#{re}.f[#{idx}]", st)
-    }
-    Compare(op:, ty:, left:, right:) -> {
-      (es, st) = eval_list(ctx, st, [left, right])
-      (le, re) = es match {
-        [a, b] -> (a, b)
-        _      -> ("0", "0")
-      }
-      (cmp_expr(ctx.types, op, ty, le, re), st)
-    }
-    Prim(name, args) -> eval_prim(ctx, st, name, args)
-    Make(shape, args) -> {
-      (aes, st) = eval_list(ctx, st, args)
-      ("{t:#{shape.tag},f:[#{List.join(aes, ",")}]}", st)
-    }
-    Join(parts) -> {
-      (pes, st) = eval_list(ctx, st, parts)
-      ("$concat_arr([#{List.join(pes, ",")}])", st)
-    }
-    ShowOf(_, _, a) -> eval_expr(ctx, st, a)
-    CallFn(name:, args:, ..) -> {
-      (aes, st) = eval_list(ctx, st, args)
-      (tmp, st) = fresh(st, "$r")
-      st = emit(st, "const #{tmp}=$run(#{fn_var(st, name)}(#{List.join(aes, ",")}));\n")
-      (tmp, st)
-    }
-    Apply(f, args, _) -> {
-      (all, st) = eval_list(ctx, st, [f, ..args])
-      (fe, aes) = all match {
-        [head, ..tail] -> (head, tail)
-        []             -> ("null", [])
-      }
-      (tmp, st) = fresh(st, "$r")
-      st = emit(st, "const #{tmp}=$run((#{fe})(#{List.join(aes, ",")}));\n")
-      (tmp, st)
-    }
-    Closure(own:, params:, body:, can_fail:) -> emit_closure(ctx, st, own, params, body, can_fail)
-    _ -> {
-      (tmp, st) = fresh(st, "$t")
-      st = emit(st, "let #{tmp};\n")
-      st = gen_stmt(ctx, st, DAssign(tmp), e)
-      (tmp, st)
-    }
-  }
-}
-
-## Evaluates all arguments left-to-right, always materializing into fresh `const` temps when
-## there are multiple arguments so parallel parameter updates never clobber live variables.
-fn eval_list_temps(ctx: FnCtx, st: JsState, args: List[Core]) -> (List[String], JsState) {
-  if List.length(args) <= 1 {
-    eval_list(ctx, st, args)
-  } else {
-    (rev, st) = List.fold(args, from: ([], st), f: |(acc, s), a| {
-      (ae, s1) = eval_expr(ctx, s, a)
-      (tmp, s2) = fresh(s1, "$ta")
-      s3 = emit(s2, "const #{tmp}=#{ae};\n")
-      ([tmp, ..acc], s3)
-    })
-    (List.reverse(rev), st)
-  }
-}
-
-## Evaluates a list of arguments left-to-right, materializing non-trivial expressions into `const`
-## temps when later arguments may have side effects or complex statements.
-fn eval_list(ctx: FnCtx, st: JsState, args: List[Core]) -> (List[String], JsState) {
-  (rev, st) = List.fold(args, from: ([], st), f: |(acc, s), a| {
-    if is_inline_expr(a) {
-      (ae, s1) = eval_expr(ctx, s, a)
-      ([ae, ..acc], s1)
-    } else {
-      (ae, s1) = eval_expr(ctx, s, a)
-      (tmp, s2) = fresh(s1, "$a")
-      s3 = emit(s2, "const #{tmp}=#{ae};\n")
-      ([tmp, ..acc], s3)
+fn gen_function(names: Names, st: Output, f: CoreFn) -> Output {
+  n = Table.get(names.functions, f.name) |> Option.or(0)
+  uses = JsUses.of(f.params, f.body)
+  restarts = JsBody.can_end_with(f.body, |e| {
+    e match {
+      CallFn(name:, ..) -> name == f.name
+      _                 -> False
     }
   })
-  (List.reverse(rev), st)
-}
-
-fn gen_stmt(ctx: FnCtx, st: JsState, dest: Dest, e: Core) -> JsState {
-  e match {
-    Let(id, bound, body) -> {
-      if is_inline_expr(bound) {
-        (be, st) = eval_expr(ctx, st, bound)
-        st = emit(st, "const v#{id}=#{be};\n")
-        gen_stmt(ctx, st, dest, body)
-      } else {
-        st = emit(st, "let v#{id};\n")
-        st = gen_stmt(ctx, st, DAssign("v#{id}"), bound)
-        gen_stmt(ctx, st, dest, body)
-      }
-    }
-    Seq(first, after) -> {
-      st = gen_stmt(ctx, st, DDiscard, first)
-      gen_stmt(ctx, st, dest, after)
-    }
-    Branch(cond, yes, no) -> {
-      (ce, st) = eval_expr(ctx, st, cond)
-      st = emit(st, "if(#{ce}){\n")
-      st = gen_stmt(ctx, st, dest, yes)
-      st = emit(st, "}else{\n")
-      st = gen_stmt(ctx, st, dest, no)
-      emit(st, "}\n")
-    }
-    Select(id, cases) -> {
-      (sel_lbl, st) = fresh(st, "$S")
-      st = emit(st, "#{sel_lbl}:{\n")
-      st = gen_cases(ctx, st, dest, "v#{id}", cases, sel_lbl, True)
-      emit(st, "}\n")
-    }
-    Repeat(label: lid, inits:, body:) -> {
-      (init_exprs, st) = eval_list(ctx, st, List.map(inits, |(_, x)| x))
-      params = List.map(inits, |(p, _)| p)
-      st = List.fold(List.zip(params, init_exprs), from: st, f: |s, (p, ie)| {
-        emit(s, "let $lp#{p}=#{ie};\n")
-      })
-      st = emit(st, "$L#{lid}:while(true){\n")
-      st = List.fold(params, from: st, f: |s, p| emit(s, "const v#{p}=$lp#{p};\n"))
-      inner_ctx = FnCtx(loops: Table.set(ctx.loops, lid, params), ..ctx)
-      st = gen_stmt(inner_ctx, st, dest, body)
-      emit(st, "break $L#{lid};\n}\n")
-    }
-    Again(label: lid, args:) -> {
-      params = Table.at(ctx.loops, lid) |> Option.or([])
-      (aes, st) = eval_list(ctx, st, args)
-      st = List.fold(List.zip(params, aes), from: st, f: |s, (p, ae)| {
-        emit(s, "$lp#{p}=#{ae};\n")
-      })
-      emit(st, "continue $L#{lid};\n")
-    }
-    Raise(err_val) -> {
-      (ee, st) = eval_expr(ctx, st, err_val)
-      emit(st, "throw new $Fail(#{ee});\n")
-    }
-    Rescue(body:, caught:, cases:) -> {
-      (err_var, st) = fresh(st, "$e")
-      (sel_lbl, st) = fresh(st, "$S")
-      st = dest match {
-        DReturn -> {
-          (res_var, s0) = fresh(st, "$tr")
-          s1 = emit(s0, "let #{res_var};\ntry{\n")
-          s2 = gen_stmt(ctx, s1, DAssign(res_var), body)
-          emit(s2, "return #{res_var};\n")
-        }
-        _ -> {
-          s1 = emit(st, "try{\n")
-          gen_stmt(ctx, s1, dest, body)
-        }
-      }
-      st = emit(st, "}catch(#{err_var}){\nif(!(#{err_var} instanceof $Fail))throw #{err_var};\nconst v#{caught}=#{err_var}.v;\n#{sel_lbl}:{\n")
-      st = gen_cases(ctx, st, dest, "v#{caught}", cases, sel_lbl, False)
-      emit(st, "throw #{err_var};\n}\n}\n")
-    }
-    RescueDefect(body:, caught:, on_defect:) -> {
-      (err_var, st) = fresh(st, "$de")
-      st = dest match {
-        DReturn -> {
-          (res_var, s0) = fresh(st, "$tr")
-          s1 = emit(s0, "let #{res_var};\ntry{\n")
-          s2 = gen_stmt(ctx, s1, DAssign(res_var), body)
-          emit(s2, "return #{res_var};\n")
-        }
-        _ -> {
-          s1 = emit(st, "try{\n")
-          gen_stmt(ctx, s1, dest, body)
-        }
-      }
-      st = emit(st, "}catch(#{err_var}){\nif(!(#{err_var} instanceof $Defect))throw #{err_var};\nconst v#{caught}=#{err_var}.m;\n")
-      st = gen_stmt(ctx, st, dest, on_defect)
-      emit(st, "}\n")
-    }
-    CallFn(name:, args:, can_fail:, ..) -> dest match {
-      DReturn -> {
-        (aes, st) = eval_list(ctx, st, args)
-        if ctx.has_self_loop && name == ctx.self_name {
-          st = List.fold(List.zip(ctx.self_params, aes), from: st, f: |s, (p, ae)| {
-            emit(s, "$p#{p}=#{ae};\n")
-          })
-          emit(st, "continue $self;\n")
-        } else if can_fail == ctx.can_fail {
-          target = fn_var(st, name)
-          emit_tail_trampoline(st, target, aes)
-        } else {
-          target = fn_var(st, name)
-          emit(st, "return $run(#{target}(#{List.join(aes, ",")}));\n")
-        }
-      }
-      _ -> {
-        (expr, st) = eval_expr(ctx, st, e)
-        emit_dest(st, dest, expr)
-      }
-    }
-    Apply(f, args, can_fail) -> dest match {
-      DReturn -> {
-        (all, st) = eval_list(ctx, st, [f, ..args])
-        (fe, aes) = all match {
-          [head, ..tail] -> (head, tail)
-          []             -> ("null", [])
-        }
-        if ctx.can_fail || !can_fail {
-          emit_tail_trampoline(st, fe, aes)
-        } else {
-          emit(st, "return $run((#{fe})(#{List.join(aes, ",")}));\n")
-        }
-      }
-      _ -> {
-        (expr, st) = eval_expr(ctx, st, e)
-        emit_dest(st, dest, expr)
-      }
-    }
-    _ -> {
-      (expr, st) = eval_expr(ctx, st, e)
-      emit_dest(st, dest, expr)
-    }
+  leaves_calls = JsCalls.is_circular(names.calls, f.name)
+  params = JsBody.parameters(uses, f.params, restarts)
+  function = Function(f.name, -1, params, restarts, leaves_calls, None)
+  st = JsOutput.add(st, Text("// #{f.name}\n"))
+  if SelfRec.is_candidate(f) {
+    gen_deep(here_of(names, f, uses, function), st, f, n)
+  } else {
+    here = here_of(names, f, uses, function)
+    (code, _, st) = JsOutput.apart(st, |st| JsBody.gen_body(here, st, f.body))
+    add_function(st, "f#{n}", params, "", JsCode.then(short_way(f.name, params), code))
   }
 }
 
-fn emit_tail_trampoline(st: JsState, fn_expr: String, aes: List[String]) -> JsState {
-  set_args = List.map(List.enumerate(aes), |(i, ae)| "$t#{i}=#{ae};")
-  emit(
+## What JavaScript can do faster than the body of a function of the library, which comes after it
+## and has the last word on everything that this leaves out. The body works on the bits of the number,
+## which are a `BigInt`.
+fn short_way(name: String, params: List[JsBody.Variable]) -> Code {
+  if name == "Float.float_to_int_mode" {
+    JsCode.all(
+      [
+        Text("let whole=$whole("),
+        JsBody.names_of(params),
+        Text(");\nif(whole>=-2147483648&&whole<=2147483647)return whole|0;\n"),
+      ],
+    )
+  } else {
+    Nothing
+  }
+}
+
+fn add_function(
+  st: Output,
+  name: String,
+  params: List[JsBody.Variable],
+  last: String,
+  code: Code,
+) -> Output {
+  head = [Text("function #{name}("), JsBody.names_of(params), Text("#{last}){\n")]
+  JsOutput.add(st, JsCode.all([JsCode.all(head), code, Text("}\n")]))
+}
+
+## The most bytes of the stack that functions may use for calls of themselves. V8 has 984 kB, and
+## the frames of other functions are not counted.
+const MOST_BYTES = 250000
+
+## About what V8 needs for a call before the function is compiled: a fixed part, and 8 bytes for each
+## variable and argument.
+fn frame_size(uses: Uses, params: Int, made: Int) -> Int {
+  120 + 8 * (uses.count + made + 2 * params)
+}
+
+## The most parts of a function that gets a copy.
+const SMALL = 100
+
+fn is_small(e: Core) -> Bool {
+  Core.fold_all(e, from: 0, f: |n, _| n + 1) <= SMALL
+}
+
+fn gen_deep(here: Here, st: Output, f: CoreFn, n: Int) -> Output {
+  params = here.function.params
+  list = JsBody.names_of(params)
+  has_copy = is_small(f.body)
+  calling = |itself: String| Here(function: Function(counts: Some(itself), ..here.function), ..here)
+  body = |st: Output, itself: String| {
+    JsOutput.apart(st, |st| JsBody.gen_body(calling(itself), st, f.body))
+  }
+  before = st.next
+  (direct, _, st) = body(Output(told: False, ..st), if has_copy { "q#{n}" } else { "r#{n}" })
+  size = frame_size(here.uses, List.length(params), st.next - before)
+  st = if has_copy {
+    (code, _, st) = body(st, "r#{n}")
+    add_function(st, "q#{n}", params, ",d", code)
+  } else {
+    st
+  }
+  limit = [
+    Text("if(d>#{MOST_BYTES})return m#{n}("),
+    list,
+    Text(",d);\nd=d+#{if has_copy { 2 * size } else { size }}|0;\n"),
+  ]
+  st = add_function(st, "r#{n}", params, ",d", JsCode.all([JsCode.all(limit), direct]))
+  machine_here = calling("r#{n}")
+  (machine, _, st) = JsOutput.apart(st, |st| JsMachine.gen(machine_here, st, SelfRec.compile_sm(f)))
+  st = add_function(st, "m#{n}", params, ",d", machine)
+  add_function(
     st,
-    "if(++$td>500){$tf=#{fn_expr};#{String.concat(set_args)}return $TC;}\nreturn #{fn_expr}(#{List.join(aes, ",")});\n",
+    "f#{n}",
+    params,
+    "",
+    if st.told {
+      JsCode.all([Text("let d=$used,x=r#{n}("), list, Text(",d);\n$used=d;\nreturn x;\n")])
+    } else {
+      JsCode.all([Text("return r#{n}("), list, Text(",$used);\n")])
+    },
   )
 }
-
-fn emit_closure(
-  ctx: FnCtx,
-  st: JsState,
-  own: Int,
-  params: List[Int],
-  body: Core,
-  can_fail: Bool,
-) -> (String, JsState) {
-  (cname, st) = fresh(st, "$cl")
-  pstr = List.join(List.map(params, |p| "v#{p}"), ",")
-  st = emit(st, "const #{cname}=function v#{own}(#{pstr}){\n")
-  inner_ctx = FnCtx("", [], False, can_fail, False, ctx.types, Table.empty())
-  st = gen_stmt(inner_ctx, st, DReturn, body)
-  st = emit(st, "};\n")
-  (cname, st)
-}
-
-# ---- Patterns ----
-
-fn gen_cases(
-  ctx: FnCtx,
-  st: JsState,
-  dest: Dest,
-  scrut: String,
-  cases: List[Case],
-  sel_lbl: String,
-  is_total: Bool,
-) -> JsState {
-  cases match {
-    [] -> st
-    [c, ..rest] -> {
-      is_sure = is_total && List.is_empty(rest) && Option.is_none(c.guard)
-      (case_lbl, st) = fresh(st, "$C")
-      st = emit(st, "#{case_lbl}:{\n")
-      st = emit_pat(ctx, st, c.pattern, scrut, case_lbl, is_sure, !is_total, False)
-      st = c.guard match {
-        Some(g) -> {
-          (ge, s1) = eval_expr(ctx, st, g)
-          emit(s1, "if(!(#{ge}))break #{case_lbl};\n")
-        }
-        None -> st
-      }
-      st = gen_stmt(ctx, st, dest, c.body)
-      st = emit(st, "break #{sel_lbl};\n}\n")
-      gen_cases(ctx, st, dest, scrut, rest, sel_lbl, is_total)
-    }
-  }
-}
-
-fn emit_pat(
-  ctx: FnCtx,
-  st: JsState,
-  pat: Pat,
-  val: String,
-  fail_lbl: String,
-  is_sure: Bool,
-  is_error: Bool,
-  assign_only: Bool,
-) -> JsState {
-  pat match {
-    Any -> st
-    Bound(id) -> if assign_only {
-      emit(st, "v#{id}=#{val};\n")
-    } else {
-      emit(st, "const v#{id}=#{val};\n")
-    }
-    IntIs(n) -> if is_sure {
-      st
-    } else {
-      emit(st, "if(#{val}!==#{n})break #{fail_lbl};\n")
-    }
-    UIntIs(n) -> if is_sure {
-      st
-    } else {
-      emit(st, "if(#{val}!==#{Ieee754.u32_to_dec(n)})break #{fail_lbl};\n")
-    }
-    Int64Is(hi, lo, is_u) -> if is_sure {
-      st
-    } else {
-      dec = if is_u { Ieee754.u64_to_dec(hi, lo) } else { Ieee754.i64_to_dec(hi, lo) }
-      emit(st, "if(#{val}!==#{dec}n)break #{fail_lbl};\n")
-    }
-    TextIs(s) -> if is_sure {
-      st
-    } else {
-      (sid, st) = intern_str(st, s)
-      emit(st, "if($cmp(#{val},#{sid})!==0)break #{fail_lbl};\n")
-    }
-    Tagged(shape, fields) -> {
-      st = if is_sure {
-        st
-      } else {
-        emit_tag_check(st, shape, val, fail_lbl, is_error)
-      }
-      List.fold(List.enumerate(fields), from: st, f: |s, (i, fp)| {
-        fp match {
-          Any -> s
-          Bound(id) -> if assign_only {
-            emit(s, "v#{id}=#{val}.f[#{i}];\n")
-          } else {
-            emit(s, "const v#{id}=#{val}.f[#{i}];\n")
-          }
-          _ -> {
-            (tmp, s1) = fresh(s, "$p")
-            s2 = emit(s1, "const #{tmp}=#{val}.f[#{i}];\n")
-            emit_pat(ctx, s2, fp, tmp, fail_lbl, is_sure, False, assign_only)
-          }
-        }
-      })
-    }
-    _ -> st
-  }
-}
-
-fn emit_tag_check(
-  st: JsState,
-  shape: Shape,
-  val: String,
-  fail_lbl: String,
-  is_error: Bool,
-) -> JsState {
-  objects = List.length(List.filter(shape.all, |(_, arity)| arity > 0))
-  has_words = is_error || objects < List.length(shape.all)
-  if List.length(shape.all) == 1 && !is_error {
-    st
-  } else if shape.arity == 0 {
-    emit(st, "if(#{val}!==#{shape.tag})break #{fail_lbl};\n")
-  } else if has_words {
-    if is_error || objects > 1 {
-      emit(st, "if(typeof #{val}!==\"object\"||#{val}.t!==#{shape.tag})break #{fail_lbl};\n")
-    } else {
-      emit(st, "if(typeof #{val}!==\"object\")break #{fail_lbl};\n")
-    }
-  } else if objects > 1 {
-    emit(st, "if(#{val}.t!==#{shape.tag})break #{fail_lbl};\n")
-  } else {
-    st
-  }
-}
-
-# ---- Comparisons & Primitives ----
-
-fn cmp_expr(types: Table[Int, Ty], op: String, ty: Ty, l: String, r: String) -> String {
-  if is_word_ty(types, ty) {
-    js_op = op match {
-      "==" -> "==="
-      "!=" -> "!=="
-      _    -> op
-    }
-    "((#{l})#{js_op}(#{r})?1:0)"
-  } else {
-    js_op = op match {
-      "==" -> "==="
-      "!=" -> "!=="
-      _    -> op
-    }
-    "($cmp(#{l},#{r})#{js_op}0?1:0)"
-  }
-}
-
-fn eval_prim(ctx: FnCtx, st: JsState, name: String, args: List[Core]) -> (String, JsState) {
-  (aes, st) = eval_list(ctx, st, args)
-  expr = aes match {
-    [] -> name match {
-      "Prelude.current_const"    -> "$curConst()"
-      "Prelude.clear_const"      -> "($evalConst.length=0,0)"
-      "Std.Process.arg_count"    -> "(process.argv.length>2?process.argv.length-2:0)"
-      "Std.Process.program_path" -> "$S(process.argv[1]||\"\")"
-      "Std.Fs.is_linux"          -> "(process.platform===\"linux\"?1:0)"
-      _                          -> panic("js_codegen: unknown 0-arg intrinsic #{name}")
-    }
-    [a] -> name match {
-      "neg"                         -> "((-(#{a}))|0)"
-      "not"                         -> "((#{a})^1)"
-      "Int.bit_not"                 -> "(~(#{a}))"
-      "Int64.neg"                   -> "BigInt.asIntN(64,-(#{a}))"
-      "Int64.from_int"              -> "BigInt(#{a})"
-      "Int64.to_int"                -> "Number(BigInt.asIntN(32,#{a}))"
-      "Int64.bit_not"               -> "(~(#{a}))"
-      "UInt.to_int64"               -> "BigInt(#{a})"
-      "UInt.from_int_bits"          -> "((#{a})>>>0)"
-      "UInt.to_int_bits"            -> "((#{a})|0)"
-      "UInt.bit_not"                -> "((~(#{a}))>>>0)"
-      "UInt64.from_uint"            -> "BigInt(#{a})"
-      "UInt64.from_int64_bits"      -> "BigInt.asUintN(64,#{a})"
-      "UInt64.to_int64_bits"        -> "BigInt.asIntN(64,#{a})"
-      "UInt64.bit_not"              -> "BigInt.asUintN(64,~(#{a}))"
-      "UInt8.to_int"                -> a
-      "UInt8.from_int_bits"         -> "((#{a})&255)"
-      "UInt8.bit_not"               -> "((~(#{a}))&255)"
-      "Float.neg"                   -> "(-(#{a}))"
-      "Float.from_int"              -> a
-      "Float.to_bits"               -> "$f64_to_u64(#{a})"
-      "Float.from_bits"             -> "$f64_from_u64(#{a})"
-      "Prelude.exit"                -> "process.exit(#{a})"
-      "String.byte_size"            -> "(#{a}).length"
-      "String.concat"               -> "$concat(#{a})"
-      "Std.Bytes.size"              -> "(#{a}).length"
-      "Std.Bytes.concat"            -> "$concat(#{a})"
-      "Std.Bytes.of_bytes"          -> "$of_bytes(#{a})"
-      "Std.Bytes.of_u32_le_rev"     -> "$of_u32_le_rev(#{a})"
-      "Std.Bytes.of_byte_chunks"    -> "$of_byte_chunks(#{a})"
-      "Std.Bytes.encode_utf8"       -> a
-      "Std.Bytes.decode_valid_utf8" -> a
-      "Std.Array.from_list"         -> "$array_from_list(#{a})"
-      "Std.Array.size"              -> "(#{a}).f.length"
-      "Std.Process.arg_at"          -> "$S(process.argv[(#{a})+2]||\"\")"
-      "Std.Fs.read_chunks"          -> "$fs_read_chunks(#{a})"
-      "Std.Fs.read_dir_chunks"      -> "$fs_read_dir_chunks(#{a})"
-      "Std.Fs.exists"               -> "$fs_exists(#{a})"
-      "Std.Fs.is_dir"               -> "$fs_is_dir(#{a})"
-      "Std.Fs.mkdir"                -> "$fs_mkdir(#{a})"
-      "Std.Fs.remove"               -> "$fs_remove(#{a})"
-      _                             -> panic("js_codegen: unknown 1-arg intrinsic #{name}")
-    }
-    [a, b] -> name match {
-      "+"                          -> "(((#{a})+(#{b}))|0)"
-      "-"                          -> "(((#{a})-(#{b}))|0)"
-      "*"                          -> "Math.imul(#{a},#{b})"
-      "/"                          -> "$div(#{a},#{b})"
-      "%"                          -> "$rem(#{a},#{b})"
-      "Int.bit_and"                -> "((#{a})&(#{b}))"
-      "Int.bit_or"                 -> "((#{a})|(#{b}))"
-      "Int.bit_xor"                -> "((#{a})^(#{b}))"
-      "Int.shift_left"             -> "$shl(#{a},#{b})"
-      "Int.shift_right"            -> "$shr(#{a},#{b})"
-      "Int.shift_right_unsigned"   -> "$shru(#{a},#{b})"
-      "Int64.+"                    -> "BigInt.asIntN(64,(#{a})+(#{b}))"
-      "Int64.-"                    -> "BigInt.asIntN(64,(#{a})-(#{b}))"
-      "Int64.*"                    -> "BigInt.asIntN(64,(#{a})*(#{b}))"
-      "Int64./"                    -> "$i64div(#{a},#{b})"
-      "Int64.%"                    -> "$i64rem(#{a},#{b})"
-      "Int64.bit_and"              -> "((#{a})&(#{b}))"
-      "Int64.bit_or"               -> "((#{a})|(#{b}))"
-      "Int64.bit_xor"              -> "((#{a})^(#{b}))"
-      "Int64.shift_left"           -> "$i64shl(#{a},#{b})"
-      "Int64.shift_right"          -> "$i64shr(#{a},#{b})"
-      "Int64.shift_right_unsigned" -> "$i64shru(#{a},#{b})"
-      "UInt.+"                     -> "(((#{a})+(#{b}))>>>0)"
-      "UInt.-"                     -> "(((#{a})-(#{b}))>>>0)"
-      "UInt.*"                     -> "(Math.imul(#{a},#{b})>>>0)"
-      "UInt./"                     -> "$udiv(#{a},#{b})"
-      "UInt.%"                     -> "$urem(#{a},#{b})"
-      "UInt.bit_and"               -> "(((#{a})&(#{b}))>>>0)"
-      "UInt.bit_or"                -> "(((#{a})|(#{b}))>>>0)"
-      "UInt.bit_xor"               -> "(((#{a})^(#{b}))>>>0)"
-      "UInt.shift_left"            -> "$ushl(#{a},#{b})"
-      "UInt.shift_right"           -> "$ushr(#{a},#{b})"
-      "UInt.<"                     -> "((#{a})<(#{b})?1:0)"
-      "UInt.<="                    -> "((#{a})<=(#{b})?1:0)"
-      "UInt.>"                     -> "((#{a})>(#{b})?1:0)"
-      "UInt.>="                    -> "((#{a})>=(#{b})?1:0)"
-      "UInt.ord"                   -> "((#{a})<(#{b})?0:(#{a})>(#{b})?2:1)"
-      "UInt64.+"                   -> "BigInt.asUintN(64,(#{a})+(#{b}))"
-      "UInt64.-"                   -> "BigInt.asUintN(64,(#{a})-(#{b}))"
-      "UInt64.*"                   -> "BigInt.asUintN(64,(#{a})*(#{b}))"
-      "UInt64./"                   -> "$u64div(#{a},#{b})"
-      "UInt64.%"                   -> "$u64rem(#{a},#{b})"
-      "UInt64.bit_and"             -> "((#{a})&(#{b}))"
-      "UInt64.bit_or"              -> "((#{a})|(#{b}))"
-      "UInt64.bit_xor"             -> "((#{a})^(#{b}))"
-      "UInt64.shift_left"          -> "$u64shl(#{a},#{b})"
-      "UInt64.shift_right"         -> "$u64shr(#{a},#{b})"
-      "UInt8.+"                    -> "(((#{a})+(#{b}))&255)"
-      "UInt8.-"                    -> "(((#{a})-(#{b}))&255)"
-      "UInt8.*"                    -> "(((#{a})*(#{b}))&255)"
-      "UInt8./"                    -> "$udiv(#{a},#{b})"
-      "UInt8.%"                    -> "$urem(#{a},#{b})"
-      "UInt8.bit_and"              -> "((#{a})&(#{b}))"
-      "UInt8.bit_or"               -> "((#{a})|(#{b}))"
-      "UInt8.bit_xor"              -> "((#{a})^(#{b}))"
-      "UInt8.shift_left"           -> "$u8shl(#{a},#{b})"
-      "UInt8.shift_right"          -> "$u8shr(#{a},#{b})"
-      "Float.+"                    -> "((#{a})+(#{b}))"
-      "Float.-"                    -> "((#{a})-(#{b}))"
-      "Float.*"                    -> "((#{a})*(#{b}))"
-      "Float./"                    -> "((#{a})/(#{b}))"
-      "Float.=="                   -> "((#{a})===(#{b})?1:0)"
-      "Float.!="                   -> "((#{a})!==(#{b})?1:0)"
-      "Float.<"                    -> "((#{a})<(#{b})?1:0)"
-      "Float.<="                   -> "((#{a})<=(#{b})?1:0)"
-      "Float.>"                    -> "((#{a})>(#{b})?1:0)"
-      "Float.>="                   -> "((#{a})>=(#{b})?1:0)"
-      "Ord.compare"                -> "($cmp(#{a},#{b})+1)"
-      "Eq.eq"                      -> "($cmp(#{a},#{b})===0?1:0)"
-      "Prelude.write"              -> "$write(#{a},#{b})"
-      "Std.Process.write"          -> "$write(#{a},#{b})"
-      "Std.Bytes.byte_at"          -> "(#{a})[#{b}]"
-      "Std.Array.item_at"          -> "(#{a}).f[#{b}]"
-      _                            -> panic("js_codegen: unknown 2-arg intrinsic #{name}")
-    }
-    [a, b, c] -> name match {
-      "Std.Bytes.slice_between" -> "(#{a}).subarray(#{b},#{c})"
-      "Std.Fs.write_file"       -> "$fs_write_file(#{a},#{b},#{c})"
-      _                         -> panic("js_codegen: unknown 3-arg intrinsic #{name}")
-    }
-    _ -> panic("js_codegen: unknown intrinsic #{name}")
-  }
-  (expr, st)
-}
-
-# ---- JS Runtime Preamble ----
-
-const RUNTIME_PREAMBLE = """
-#!/usr/bin/env node
-import * as $fs from "node:fs";
-const $enc = new TextEncoder();
-const $dec = new TextDecoder("utf-8");
-function $S(s) { return $enc.encode(s); }
-function $U(b) { return $dec.decode(b); }
-const $evalConst = [];
-function $curConst() { return $evalConst.length === 0 ? $S("") : $S($evalConst.map($U).join(": while evaluating const ")); }
-const $fbuf = new ArrayBuffer(8);
-const $fview = new DataView($fbuf);
-function $f64_bits(hi, lo) { $fview.setUint32(4, hi >>> 0, true); $fview.setUint32(0, lo >>> 0, true); return $fview.getFloat64(0, true); }
-function $f64_to_u64(x) { $fview.setFloat64(0, x, true); return $fview.getBigUint64(0, true); }
-function $f64_from_u64(b) { $fview.setBigUint64(0, b, true); return $fview.getFloat64(0, true); }
-class $Fail { constructor(v) { this.v = v; } }
-class $Defect { constructor(m, c) { this.m = m; this.c = c; } }
-const $TC = {};
-let $tf = null, $t0, $t1, $t2, $t3, $t4, $t5, $t6, $t7, $td = 0;
-function $run(r) {
-  while (r === $TC) {
-    $td = 0;
-    r = $tf($t0, $t1, $t2, $t3, $t4, $t5, $t6, $t7);
-  }
-  return r;
-}
-function $div(a, b) {
-  if (b === 0) $panic($S("division by zero"));
-  if (a === -2147483648 && b === -1) return -2147483648;
-  return (a / b) | 0;
-}
-function $rem(a, b) {
-  if (b === 0) $panic($S("division by zero"));
-  if (a === -2147483648 && b === -1) return 0;
-  return (a % b) | 0;
-}
-function $udiv(a, b) {
-  if (b === 0) $panic($S("division by zero"));
-  return Math.trunc(a / b) >>> 0;
-}
-function $urem(a, b) {
-  if (b === 0) $panic($S("division by zero"));
-  return (a % b) >>> 0;
-}
-function $i64div(a, b) {
-  if (b === 0n) $panic($S("division by zero"));
-  if (a === -9223372036854775808n && b === -1n) return -9223372036854775808n;
-  return a / b;
-}
-function $i64rem(a, b) {
-  if (b === 0n) $panic($S("division by zero"));
-  if (a === -9223372036854775808n && b === -1n) return 0n;
-  return a % b;
-}
-function $u64div(a, b) {
-  if (b === 0n) $panic($S("division by zero"));
-  return a / b;
-}
-function $u64rem(a, b) {
-  if (b === 0n) $panic($S("division by zero"));
-  return a % b;
-}
-function $shl(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return b >= 32 ? 0 : (a << b);
-}
-function $shr(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return b >= 32 ? (a < 0 ? -1 : 0) : (a >> b);
-}
-function $shru(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return b >= 32 ? 0 : ((a >>> b) | 0);
-}
-function $u8shl(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return b >= 8 ? 0 : ((a << b) & 255);
-}
-function $u8shr(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return b >= 8 ? 0 : (a >>> b);
-}
-function $ushl(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return b >= 32 ? 0 : ((a << b) >>> 0);
-}
-function $ushr(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return b >= 32 ? 0 : (a >>> b);
-}
-function $i64shl(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return b >= 64 ? 0n : BigInt.asIntN(64, a << BigInt(b));
-}
-function $i64shr(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return a >> BigInt(b >= 64 ? 63 : b);
-}
-function $i64shru(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return b >= 64 ? 0n : BigInt.asIntN(64, BigInt.asUintN(64, a) >> BigInt(b));
-}
-function $u64shl(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return b >= 64 ? 0n : BigInt.asUintN(64, a << BigInt(b));
-}
-function $u64shr(a, b) {
-  if (b < 0) $panic_neg_shift(b);
-  return b >= 64 ? 0n : (a >> BigInt(b));
-}
-function $cmp(a, b) {
-  outer: while (true) {
-    if (a === b) return 0;
-    const ta = typeof a, tb = typeof b;
-    if (ta === "bigint") return a < b ? -1 : a > b ? 1 : 0;
-    if (ta === "number") {
-      if (Number.isNaN(a)) return Number.isNaN(b) ? 0 : 1;
-      if (tb === "number" && Number.isNaN(b)) return -1;
-      const bv = tb === "number" ? b : b.t;
-      return a < bv ? -1 : a > bv ? 1 : 0;
-    }
-    if (tb === "number") {
-      const av = a.t;
-      return av < b ? -1 : av > b ? 1 : 0;
-    }
-    if (a instanceof Uint8Array) {
-      const an = a.length, bn = b.length, n = an < bn ? an : bn;
-      for (let i = 0; i < n; i++) {
-        if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-      }
-      return an < bn ? -1 : an > bn ? 1 : 0;
-    }
-    if (a.t !== b.t) return a.t < b.t ? -1 : 1;
-    const af = a.f, bf = b.f, an = af.length, bn = bf.length;
-    const n = an < bn ? an : bn;
-    for (let i = 0; i < n; i++) {
-      if (i === n - 1 && an === bn) {
-        a = af[i]; b = bf[i];
-        continue outer;
-      }
-      const c = $cmp(af[i], bf[i]);
-      if (c !== 0) return c;
-    }
-    return an < bn ? -1 : an > bn ? 1 : 0;
-  }
-}
-function $concat(xs) {
-  let total = 0, cur = xs;
-  while (cur !== 0) { total += cur.f[0].length; cur = cur.f[1]; }
-  const out = new Uint8Array(total);
-  let off = 0; cur = xs;
-  while (cur !== 0) { const p = cur.f[0]; out.set(p, off); off += p.length; cur = cur.f[1]; }
-  return out;
-}
-function $concat_arr(parts) {
-  let total = 0;
-  for (let i = 0; i < parts.length; i++) total += parts[i].length;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (let i = 0; i < parts.length; i++) { out.set(parts[i], off); off += parts[i].length; }
-  return out;
-}
-function $of_bytes(xs) {
-  let n = 0, cur = xs;
-  while (cur !== 0) { n++; cur = cur.f[1]; }
-  const out = new Uint8Array(n);
-  let i = 0; cur = xs;
-  while (cur !== 0) { out[i++] = cur.f[0] & 255; cur = cur.f[1]; }
-  return out;
-}
-function $of_u32_le_rev(xs) {
-  let n = 0, cur = xs;
-  while (cur !== 0) { n++; cur = cur.f[1]; }
-  const out = new Uint8Array(n * 4);
-  let pos = n * 4; cur = xs;
-  while (cur !== 0) {
-    const w = cur.f[0];
-    pos -= 4;
-    out[pos] = w & 255;
-    out[pos + 1] = (w >>> 8) & 255;
-    out[pos + 2] = (w >>> 16) & 255;
-    out[pos + 3] = (w >>> 24) & 255;
-    cur = cur.f[1];
-  }
-  return out;
-}
-function $of_byte_chunks(xss) {
-  let total = 0, c1 = xss;
-  while (c1 !== 0) {
-    let c2 = c1.f[0];
-    while (c2 !== 0) { total++; c2 = c2.f[1]; }
-    c1 = c1.f[1];
-  }
-  const out = new Uint8Array(total);
-  let i = 0; c1 = xss;
-  while (c1 !== 0) {
-    let c2 = c1.f[0];
-    while (c2 !== 0) { out[i++] = c2.f[0] & 255; c2 = c2.f[1]; }
-    c1 = c1.f[1];
-  }
-  return out;
-}
-function $array_from_list(xs) {
-  const f = [];
-  let cur = xs;
-  while (cur !== 0) { f.push(cur.f[0]); cur = cur.f[1]; }
-  return { t: 0, f };
-}
-function $write(fd, b) {
-  let off = 0;
-  while (off < b.length) {
-    try {
-      const n = $fs.writeSync(fd, b, off, b.length - off);
-      if (n <= 0) break;
-      off += n;
-    } catch (e) {
-      if (e && (e.code === "EINTR" || e.code === "EAGAIN")) continue;
-      break;
-    }
-  }
-  return 0;
-}
-function $fs_read_chunks(p) {
-  try {
-    const buf = $fs.readFileSync($U(p));
-    const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    return { t: 1, f: [{ t: 1, f: [u8, 0] }] };
-  } catch { return 0; }
-}
-function $fs_read_dir_chunks(p) {
-  try {
-    const names = $fs.readdirSync($U(p));
-    const isLinux = process.platform === "linux";
-    const enc = names.map((s) => $S(s));
-    let total = 0;
-    for (const nb of enc) {
-      total += isLinux ? ((19 + nb.length + 1 + 7) & ~7) : ((21 + nb.length + 1 + 7) & ~7);
-    }
-    const raw = new Uint8Array(total);
-    let off = 0;
-    for (const nb of enc) {
-      const rec = isLinux ? ((19 + nb.length + 1 + 7) & ~7) : ((21 + nb.length + 1 + 7) & ~7);
-      raw[off] = 1;
-      raw[off + 16] = rec & 255;
-      raw[off + 17] = (rec >>> 8) & 255;
-      if (isLinux) {
-        raw.set(nb, off + 19);
-      } else {
-        raw[off + 18] = nb.length & 255;
-        raw[off + 19] = (nb.length >>> 8) & 255;
-        raw.set(nb, off + 21);
-      }
-      off += rec;
-    }
-    return { t: 1, f: [{ t: 1, f: [raw, 0] }] };
-  } catch { return 0; }
-}
-function $fs_write_file(p, data, mode) {
-  try { $fs.writeFileSync($U(p), data, { mode }); return 1; } catch { return 0; }
-}
-function $fs_exists(p) {
-  try { $fs.accessSync($U(p)); return 1; } catch { return 0; }
-}
-function $fs_is_dir(p) {
-  try { return $fs.statSync($U(p)).isDirectory() ? 1 : 0; } catch { return 0; }
-}
-function $fs_mkdir(p) {
-  try { $fs.mkdirSync($U(p), 0o755); return 1; } catch { return 0; }
-}
-function $fs_remove(p) {
-  try { $fs.unlinkSync($U(p)); return 1; } catch { return 0; }
-}
-"""

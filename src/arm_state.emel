@@ -1,0 +1,1313 @@
+# Where the values of a function are while its AArch64 code is written: in registers, in slots of the
+# frame, or in the fields of a function value. And how ways that part bring them together again.
+#
+# x0 to x15, x19 to x22 and d0 to d28 hold values. x16, x17, d29 and d30 only hold what one
+# instruction leaves for the next ones. d31 is always 0xFFFF_0000_0000_0000, for the word of a Float.
+#
+# A call keeps no register. What is needed after it is in a slot by then: as a word, or as the two
+# halves of a 64-bit number, because the collector takes every slot for a value.
+
+import Aarch
+import Aarch.{CallTo, Enter, Goto, GotoIf, HI, Ins, JumpTo, Leave, Mark, Op, SP, ZERO, word}
+import ArmPlan.{ALWAYS, Lifted, NEVER, OBJECT}
+import ArmPrims.{REAL, WORD}
+import Table.{Table}
+
+## No register, no slot, or no wish.
+pub const NONE = -1
+
+## The number of the value that a way brings to the place where it meets others.
+pub const RESULT = -2
+
+## A value and all the places where it is. A value never changes, so they stay the same.
+pub type Value(
+  id: Int,
+  ## The general register with its word.
+  word: Int,
+  ## The register with the number in the form `form`.
+  raw: Int,
+  form: Int,
+  ## The slot with its word. Below `NONE` it is the word `-slot` of the object of the function.
+  slot: Int,
+  ## The first of the two slots with the halves of a 64-bit number.
+  wide: Int,
+)
+
+## The slots from `top` on have not been used, and those of `spare` are free again. The ones below
+## `fixed` belong to a loop as long as it runs.
+pub type Frame(is_open: Bool, top: Int, fixed: Int, spare: List[Int])
+
+pub type State(
+  ## The instructions, the last one first.
+  out: List[Ins],
+  ## The values that are in registers, and those that are not. The last ones to get there come first.
+  near: List[Value],
+  far: List[Value],
+  ## A bit for each register that is free.
+  free: Int,
+  free_real: Int,
+  ## The register, slot or condition that the last step has found.
+  reg: Int,
+  ## The bytes that are free at x28 for sure, or `LOST` where the program never gets to.
+  room: Int,
+  frame: Frame,
+  made: Made,
+)
+
+const LOST = -1
+
+## What belongs to the whole function. `fixes` are the instructions that take the place of a jump,
+## `cold` are pieces of code for the end, and `stubs` the labels of jumps to routines. All code is
+## the last instruction first.
+pub type Made(
+  labels: Int,
+  temps: Int,
+  slots: Int,
+  groups: List[Group],
+  fixes: Table[Int, List[Ins]],
+  cold: List[List[Ins]],
+  lifted: List[Lifted],
+  stubs: List[(String, Int)],
+  is_object_used: Bool,
+)
+
+## The jumps to a label that has no place yet.
+type Group(label: Int, exits: List[Exit])
+
+## A jump to `mark`. If it `is_sure`, it is always taken.
+type Exit(mark: Int, is_sure: Bool, state: State)
+
+## A label to go to, and the locals that are not needed there any more.
+pub type Way(label: Int, ends: List[Int])
+
+## x0 to x15 and x19 to x22, and d0 to d28.
+const GENERAL = 0x0078FFFF
+const REALS = 0x1FFFFFFF
+
+## Above the limit of x26 is always room for this many bytes.
+const ROOM = 65536
+
+## Before the first instruction. `is_object_used` is whether the function needs its object for more
+## than the values in it.
+pub fn first_state(near: List[Value], far: List[Value], is_object_used: Bool) -> State {
+  made = Made(0, -3, 0, [], Table.empty(), [], [], [], is_object_used)
+  with_free(State([], near, far, 0, 0, NONE, 0, Frame(False, 0, 0, []), made))
+}
+
+pub fn has(ids: List[Int], id: Int) -> Bool {
+  loop go(rest: ids) {
+    rest match {
+      []          -> False
+      [x, ..more] -> if x == id { True } else { go(more) }
+    }
+  }
+}
+
+# ---- Code ----
+
+pub fn put(s: State, i: Ins) -> State {
+  State(out: [i, ..s.out], ..s)
+}
+
+pub fn put_all(s: State, code: List[Ins]) -> State {
+  State(out: onto(s.out, code), ..s)
+}
+
+## `code` after `out`, which has the last instruction first.
+pub fn onto(out: List[Ins], code: List[Ins]) -> List[Ins] {
+  code match {
+    []          -> out
+    [i, ..more] -> onto([i, ..out], more)
+  }
+}
+
+## True where the program never gets to.
+pub fn is_lost(s: State) -> Bool {
+  s.room == LOST
+}
+
+pub fn lost(s: State) -> State {
+  State(room: LOST, ..s)
+}
+
+pub fn new_label(s: State) -> (Int, State) {
+  n = s.made.labels
+  (n, State(made: Made(labels: n + 1, ..s.made), ..s))
+}
+
+## A number for a value that has no local.
+pub fn new_temp(s: State) -> (Int, State) {
+  n = s.made.temps
+  (n, State(made: Made(temps: n - 1, ..s.made), ..s))
+}
+
+## Writes a piece of code that is not on the usual way behind the function.
+pub fn in_cold(s: State, write: fn(State) -> State) -> State {
+  out = s.out
+  s = write(State(out: [], ..s))
+  State(out:, made: Made(cold: [s.out, ..s.made.cold], ..s.made), ..s)
+}
+
+## The label of a jump to the routine `name`, for the jumps on a condition. Without a name it is the
+## end of the function with an error in x1.
+pub fn stub(s: State, name: String) -> (Int, State) {
+  List.find(s.made.stubs, |(n, _)| n == name) match {
+    Some((_, label)) -> (label, s)
+    None -> {
+      (label, s) = new_label(s)
+      (label, State(made: Made(stubs: [(name, label), ..s.made.stubs], ..s.made), ..s))
+    }
+  }
+}
+
+# ---- Values ----
+
+# No value has this number: those without a local count down from -3.
+const NOWHERE = Value(-0x40000000, NONE, NONE, WORD, NONE, NONE)
+
+pub fn look_up(s: State, id: Int) -> Value {
+  loop go(rest: s.near, others: s.far) {
+    rest match {
+      [v, ..more] -> if v.id == id { v } else { go(more, others) }
+      [] -> others match {
+        [] -> NOWHERE
+        _  -> go(others, [])
+      }
+    }
+  }
+}
+
+pub fn find(s: State, id: Int) -> Value {
+  v = look_up(s, id)
+  if v.id != id { panic("the local #{id} has no place") }
+  v
+}
+
+fn is_near(s: State, id: Int) -> Bool {
+  List.any(s.near, |v| v.id == id)
+}
+
+fn drop(values: List[Value], id: Int) -> List[Value] {
+  values match {
+    []          -> []
+    [v, ..more] -> if v.id == id { more } else { [v, ..drop(more, id)] }
+  }
+}
+
+fn exchange(values: List[Value], by: Value) -> List[Value] {
+  values match {
+    []          -> []
+    [v, ..more] -> if v.id == by.id { [by, ..more] } else { [v, ..exchange(more, by)] }
+  }
+}
+
+## Puts `v` in the place of what was known of it.
+fn placed(s: State, v: Value) -> State {
+  has_register = v.word >= 0 || v.raw >= 0
+  if is_near(s, v.id) {
+    if has_register {
+      State(near: exchange(s.near, v), ..s)
+    } else {
+      State(near: drop(s.near, v.id), far: [v, ..s.far], ..s)
+    }
+  } else if has_register {
+    State(near: [v, ..s.near], far: drop(s.far, v.id), ..s)
+  } else {
+    State(far: exchange(s.far, v), ..s)
+  }
+}
+
+## The local `id` is in the register `r` in the form `form`.
+pub fn bind(s: State, id: Int, form: Int, r: Int) -> State {
+  v = if form == WORD {
+    Value(id, r, NONE, WORD, NONE, NONE)
+  } else {
+    Value(id, NONE, r, form, NONE, NONE)
+  }
+  State(near: [v, ..s.near], ..s)
+}
+
+## After the last use of the locals `ids`.
+pub fn release(s: State, ids: List[Int]) -> State {
+  ids match {
+    [] -> s
+    [id, ..more] -> {
+      v = look_up(s, id)
+      if v.id == id { release(without(s, v), more) } else { release(s, more) }
+    }
+  }
+}
+
+fn without(s: State, v: Value) -> State {
+  (free, free_real) = registers_of(v)
+  frame = if v.slot >= s.frame.fixed {
+    Frame(spare: [v.slot, ..s.frame.spare], ..s.frame)
+  } else if v.wide >= s.frame.fixed {
+    Frame(spare: [v.wide, v.wide + 1, ..s.frame.spare], ..s.frame)
+  } else {
+    s.frame
+  }
+  if free == 0 && free_real == 0 {
+    State(far: drop(s.far, v.id), frame:, ..s)
+  } else {
+    State(
+      near: drop(s.near, v.id),
+      free: s.free + free,
+      free_real: s.free_real + free_real,
+      frame:,
+      ..s,
+    )
+  }
+}
+
+## After the last use of the value `id`, which is in a register in the form `form`: that register is
+## in `reg`, and it is not free yet.
+pub fn taken(s: State, id: Int, form: Int) -> State {
+  r = register(s, id, form)
+  claim(release(s, [id]), form, r)
+}
+
+## The value `id` is the one of the local `as_id` from now on.
+pub fn renamed(s: State, id: Int, as_id: Int) -> State {
+  v = find(s, id)
+  if v.raw >= 0 {
+    bind(taken(s, id, v.form), as_id, v.form, v.raw)
+  } else if v.word >= 0 {
+    bind(taken(s, id, WORD), as_id, WORD, v.word)
+  } else {
+    State(far: [Value(id: as_id, ..v), ..drop(s.far, id)], ..s)
+  }
+}
+
+## Leaves only the locals of `ids`, and the values without a local, on a way that never comes back.
+pub fn only(s: State, ids: List[Int]) -> State {
+  is_needed = |v: Value| v.id < 0 || has(ids, v.id)
+  with_free(State(near: List.filter(s.near, is_needed), far: List.filter(s.far, is_needed), ..s))
+}
+
+# ---- Registers ----
+
+fn bit(r: Int) -> Int {
+  Int.shift_left(1, r)
+}
+
+fn is_in(mask: Int, r: Int) -> Bool {
+  Int.bit_and(Int.shift_right_unsigned(mask, r), 1) == 1
+}
+
+## The bits of the general and of the other registers that a value has.
+fn registers_of(v: Value) -> (Int, Int) {
+  general = if v.word >= 0 { bit(v.word) } else { 0 }
+  if v.raw < 0 {
+    (general, 0)
+  } else if v.form == REAL {
+    (general, bit(v.raw))
+  } else {
+    (general + bit(v.raw), 0)
+  }
+}
+
+## The state with all registers free that no value has.
+fn with_free(s: State) -> State {
+  (free, free_real) = List.fold(s.near, from: (GENERAL, REALS), f: |(free, free_real), v| {
+    (a, b) = registers_of(v)
+    (free - a, free_real - b)
+  })
+  State(free:, free_real:, ..s)
+}
+
+## Those of the arguments are taken last.
+fn pick(mask: Int) -> Int {
+  if Int.shift_right_unsigned(mask, 8) != 0 {
+    loop up(r: 8) {
+      if is_in(mask, r) { r } else { up(r + 1) }
+    }
+  } else {
+    loop down(r: 7) {
+      if is_in(mask, r) { r } else { down(r - 1) }
+    }
+  }
+}
+
+## Takes a free register for a number in the form `form`: `hint` if it is free. The locals of
+## `others` stay in theirs.
+pub fn take(s: State, form: Int, hint: Int, others: List[Int]) -> State {
+  is_real = form == REAL
+  free = if is_real { s.free_real } else { s.free }
+  if free == 0 {
+    take(make_free(s, is_real, others), form, hint, others)
+  } else {
+    r = if hint >= 0 && is_in(free, hint) { hint } else { pick(free) }
+    if is_real {
+      State(free_real: free - bit(r), reg: r, ..s)
+    } else {
+      State(free: free - bit(r), reg: r, ..s)
+    }
+  }
+}
+
+## Takes the register `r`, which is free.
+pub fn claim(s: State, form: Int, r: Int) -> State {
+  if form == REAL {
+    State(free_real: s.free_real - bit(r), reg: r, ..s)
+  } else {
+    State(free: s.free - bit(r), reg: r, ..s)
+  }
+}
+
+pub fn give_back(s: State, form: Int, r: Int) -> State {
+  if form == REAL {
+    State(free_real: s.free_real + bit(r), ..s)
+  } else {
+    State(free: s.free + bit(r), ..s)
+  }
+}
+
+## True if there are enough free registers in `mask` to put a value there only to save loads.
+pub fn has_many(mask: Int) -> Bool {
+  loop go(mask: mask, count: 0) {
+    if count == 6 {
+      True
+    } else if mask == 0 {
+      False
+    } else {
+      go(Int.bit_and(mask, mask - 1), count + 1)
+    }
+  }
+}
+
+pub fn is_free(s: State, form: Int, r: Int) -> Bool {
+  is_in(if form == REAL { s.free_real } else { s.free }, r)
+}
+
+## How easily a value gives a register away: 2 if it is in another place too, 1 if it has to be
+## stored first, and 0 if it has none.
+fn ease(v: Value, is_real: Bool) -> Int {
+  if is_real {
+    if v.form != REAL || v.raw < 0 { 0 } else if v.word >= 0 || v.slot != NONE { 2 } else { 1 }
+  } else if v.form != REAL && v.raw >= 0 {
+    if v.word >= 0 || v.slot != NONE || v.wide >= 0 { 2 } else { 1 }
+  } else if v.word < 0 {
+    0
+  } else if v.slot != NONE || v.raw >= 0 {
+    2
+  } else {
+    1
+  }
+}
+
+## Takes a register from the value that has been in one for the longest time.
+fn make_free(s: State, is_real: Bool, others: List[Int]) -> State {
+  (_, best) = List.fold(s.near, from: (0, NOWHERE), f: |(most, best), v| {
+    e = ease(v, is_real)
+    if e > 0 && e >= most && !has(others, v.id) { (e, v) } else { (most, best) }
+  })
+  if best.id == NOWHERE.id { panic("an operation has too many operands") }
+  if ease(best, is_real) == 2 {
+    away(s, best, is_real)
+  } else {
+    s = stored(s, best)
+    away(s, find(s, best.id), is_real)
+  }
+}
+
+fn away(s: State, v: Value, is_real: Bool) -> State {
+  if is_real {
+    placed(State(free_real: s.free_real + bit(v.raw), ..s), Value(raw: NONE, ..v))
+  } else if v.form != REAL && v.raw >= 0 {
+    placed(State(free: s.free + bit(v.raw), ..s), Value(raw: NONE, ..v))
+  } else {
+    placed(State(free: s.free + bit(v.word), ..s), Value(word: NONE, ..v))
+  }
+}
+
+# ---- The frame ----
+
+pub fn opened(s: State) -> State {
+  if s.frame.is_open {
+    s
+  } else {
+    State(out: [Enter, ..s.out], frame: Frame(is_open: True, ..s.frame), ..s)
+  }
+}
+
+## The word of the frame that is the slot `slot`. x29 and x30 come first.
+pub fn word_at(slot: Int) -> Int {
+  slot + 2
+}
+
+## Past this slot, all values share one: the function is refused at its end.
+const LAST_SLOT = 4090
+
+## A function that has more values than there are slots.
+pub fn refused(s: State) -> State {
+  State(made: Made(slots: LAST_SLOT, ..s.made), ..s)
+}
+
+## Takes `count` slots in a row. The first one is in `reg`.
+pub fn take_slots(s: State, count: Int) -> State {
+  s = opened(s)
+  top = s.frame.top + count
+  made = if top > s.made.slots { Made(slots: top, ..s.made) } else { s.made }
+  reg = Int.min(s.frame.top, LAST_SLOT)
+  State(frame: Frame(top:, ..s.frame), reg:, made:, ..s)
+}
+
+fn take_slot(s: State) -> State {
+  s.frame.spare match {
+    []           -> take_slots(s, 1)
+    # A join can leave spare slots from a way that closed its frame.
+    [k, ..spare] -> opened(State(frame: Frame(spare:, ..s.frame), reg: k, ..s))
+  }
+}
+
+## The slots of the parameters of a loop are theirs until its end.
+pub fn with_fixed_slots(s: State) -> State {
+  State(frame: Frame(fixed: s.frame.top, ..s.frame), ..s)
+}
+
+## Gives `v`, which is only in a register, a place in the frame.
+fn stored(s: State, v: Value) -> State {
+  if v.word >= 0 {
+    s = take_slot(s)
+    placed(State(out: store(s.out, v.word, s.reg), ..s), Value(slot: s.reg, ..v))
+  } else if v.form == REAL {
+    s = take_slot(s)
+    code = [Aarch.turn_d(30, v.raw), Aarch.str_d(30, SP, word_at(s.reg))]
+    placed(put_all(s, code), Value(slot: s.reg, ..v))
+  } else {
+    s = take_slots(s, 2)
+    placed(put_all(s, split(v.raw, s.reg)), Value(wide: s.reg, ..v))
+  }
+}
+
+## The first 10 bits of `str` and `ldr` of a word.
+const STORE = 0x3E4
+const LOAD = 0x3E5
+
+fn is_kind(w: Int, kind: Int, base: Int) -> Bool {
+  Int.shift_right_unsigned(w, 22) == kind && Int.bit_and(Int.shift_right_unsigned(w, 5), 31) == base
+}
+
+## The number of the word that a load or a store is about.
+fn index_of(w: Int) -> Int {
+  Int.bit_and(Int.shift_right_unsigned(w, 10), 0xFFF)
+}
+
+## `str r, [slot]`, together with the store before it if the slots are neighbours.
+fn store(out: List[Ins], r: Int, slot: Int) -> List[Ins] {
+  at = word_at(slot)
+  out match {
+    [Op(w), ..before] where at < 64 && is_kind(w, STORE, SP) && index_of(w) == at - 1 -> {
+      [Aarch.stp(Int.bit_and(w, 31), r, SP, at - 1), ..before]
+    }
+    _ -> [Aarch.str(r, SP, at), ..out]
+  }
+}
+
+fn load(out: List[Ins], r: Int, slot: Int) -> List[Ins] {
+  load_from(out, r, SP, word_at(slot))
+}
+
+## `ldr r, [base, #index]`, together with the load before it if that was from the word next to it.
+pub fn load_from(out: List[Ins], r: Int, base: Int, index: Int) -> List[Ins] {
+  out match {
+    [Op(w), ..before] where index < 63 && is_kind(w, LOAD, base) -> {
+      other = Int.bit_and(w, 31)
+      at = index_of(w)
+      if other == r || (other == base && base != SP) {
+        [Aarch.ldr(r, base, index), ..out]
+      } else if at == index - 1 {
+        [Aarch.ldp(other, r, base, at), ..before]
+      } else if at == index + 1 {
+        [Aarch.ldp(r, other, base, index), ..before]
+      } else {
+        [Aarch.ldr(r, base, index), ..out]
+      }
+    }
+    _ -> [Aarch.ldr(r, base, index), ..out]
+  }
+}
+
+## Puts the halves of the 64 bits of `r` in two slots. Uses x16.
+pub fn split(r: Int, slot: Int) -> List[Ins] {
+  at = word_at(slot)
+  [Aarch.mov_w(16, r), Aarch.str(16, SP, at), Aarch.lsr_i(16, r, 32), Aarch.str(16, SP, at + 1)]
+}
+
+## The 64 bits whose halves are in two slots. Uses x16.
+fn joined(d: Int, slot: Int) -> List[Ins] {
+  at = word_at(slot)
+  [Aarch.ldr(d, SP, at), Aarch.ldr(16, SP, at + 1), Aarch.with_shift(word(0xAA00, 0), d, d, 16, 32)]
+}
+
+# ---- Forms ----
+
+## Makes sure that the local `id` is in a register in the form `form`, in `hint` if that is free. The
+## locals of `others` stay in their registers.
+pub fn ready(s: State, id: Int, form: Int, hint: Int, others: List[Int]) -> State {
+  v = find(s, id)
+  if form == WORD {
+    if v.word >= 0 { s } else { with_word(s, v, hint, [id, ..others]) }
+  } else if v.raw >= 0 {
+    s
+  } else {
+    with_raw(s, v, form, hint, [id, ..others])
+  }
+}
+
+## The register with the local `id` in the form `form`, after `ready`.
+pub fn register(s: State, id: Int, form: Int) -> Int {
+  v = find(s, id)
+  if form == WORD { v.word } else { v.raw }
+}
+
+## The word of the Float in the register `n`.
+pub fn word_of_real(d: Int, n: Int) -> List[Ins] {
+  [Aarch.turn_d(30, n), Aarch.fmov_x_d(d, 30)]
+}
+
+pub fn real_of_word(d: Int, n: Int) -> List[Ins] {
+  [Aarch.fmov_d_x(d, n), Aarch.turn_d(d, d)]
+}
+
+## The register with the object of the function, which `ready` has brought there.
+fn object_of(s: State, v: Value, others: List[Int]) -> State {
+  if v.slot < NONE && v.word < 0 && v.wide < 0 {
+    ready(s, OBJECT, WORD, NONE, others)
+  } else {
+    s
+  }
+}
+
+fn with_word(s: State, v: Value, hint: Int, others: List[Int]) -> State {
+  if v.slot >= 0 {
+    s = take(s, WORD, hint, others)
+    placed(State(out: load(s.out, s.reg, v.slot), ..s), Value(word: s.reg, ..v))
+  } else if v.slot != NONE {
+    s = object_of(s, v, others)
+    s = take(s, WORD, hint, [OBJECT, ..others])
+    object = register(s, OBJECT, WORD)
+    placed(State(out: load_from(s.out, s.reg, object, -v.slot), ..s), Value(word: s.reg, ..v))
+  } else if v.form == REAL {
+    s = take(s, WORD, hint, others)
+    placed(put_all(s, word_of_real(s.reg, v.raw)), Value(word: s.reg, ..v))
+  } else {
+    s = if v.raw >= 0 { s } else { with_raw(s, v, v.form, NONE, others) }
+    s = take(room_for(s, 16), WORD, hint, others)
+    v = find(s, v.id)
+    placed(put_all(s, box(s.reg, v.raw, v.form)), Value(word: s.reg, ..v))
+  }
+}
+
+## An object at x28 for the 64-bit number in the register `raw`.
+pub fn box(d: Int, raw: Int, form: Int) -> List[Ins] {
+  # The tags of the two forms are -3 and -4.
+  header = [Aarch.load_small(16, -1 - form), Aarch.movk(16, 8, 2), Aarch.stp(16, raw, 28, 0)]
+  List.append(header, [Aarch.mov(d, 28), Aarch.add_i(28, 28, 16)])
+}
+
+fn with_raw(s: State, v: Value, form: Int, hint: Int, others: List[Int]) -> State {
+  s = object_of(s, v, others)
+  s = take(s, form, hint, [OBJECT, ..others])
+  r = s.reg
+  code = if v.word >= 0 {
+    if form == REAL { real_of_word(r, v.word) } else { [Aarch.ldr(r, v.word, 1)] }
+  } else if v.wide >= 0 {
+    joined(r, v.wide)
+  } else {
+    (from, index) = if v.slot >= 0 {
+      (SP, word_at(v.slot))
+    } else {
+      (register(s, OBJECT, WORD), -v.slot)
+    }
+    if form == REAL {
+      [Aarch.ldr_d(r, from, index), Aarch.turn_d(r, r)]
+    } else {
+      [Aarch.ldr(r, from, index), Aarch.ldr(r, r, 1)]
+    }
+  }
+  placed(put_all(s, code), Value(raw: r, form:, ..v))
+}
+
+# ---- Memory ----
+
+## Makes sure that there are `size` bytes at x28. The collector keeps the registers, and it gets the
+## new places of the objects in those that have words.
+pub fn room_for(s: State, size: Int) -> State {
+  if s.room >= size {
+    State(room: s.room - size, ..s)
+  } else {
+    (slow, s) = new_label(s)
+    (back, s) = new_label(s)
+    words = List.fold(
+      s.near,
+      from: 0,
+      f: |mask, v| if v.word >= 0 { mask + bit(v.word) } else { mask },
+    )
+    # Without the bits of x16 to x18, which have no values.
+    mask = Int.bit_and(words, 0xFFFF) + Int.bit_and(Int.shift_right(words, 3), 0xF0000)
+    collect = List.append(Aarch.load_int(16, mask), [CallTo("collect_keep")])
+    code = if s.frame.is_open {
+      [Mark(slow), ..List.append(collect, [Goto(back)])]
+    } else {
+      # The call changes x30.
+      around = List.append(Aarch.enter_frame(16), List.append(collect, Aarch.leave_frame(16)))
+      [Mark(slow), ..List.append(around, [Goto(back)])]
+    }
+    s = in_cold(s, |s| put_all(s, code))
+    s = put_all(s, [Aarch.cmp(28, 26), GotoIf(HI, slow), Mark(back)])
+    State(room: ROOM - size, ..s)
+  }
+}
+
+# ---- Calls ----
+
+## Gives every value that is needed after a call a place in the frame, but for the locals of `dies`.
+pub fn kept(s: State, dies: List[Int]) -> State {
+  List.fold(List.reverse(s.near), from: s, f: |s, v| {
+    if v.slot != NONE || v.wide >= 0 || has(dies, v.id) || (v.id == OBJECT && !needs_object(s)) {
+      s
+    } else {
+      stored(s, v)
+    }
+  })
+}
+
+## Without the object of the function, if nothing needs it any more.
+pub fn without_idle_object(s: State) -> State {
+  if is_near(s, OBJECT) && !needs_object(s) { release(s, [OBJECT]) } else { s }
+}
+
+## Gives the local `id` a place in the frame.
+pub fn store_local(s: State, id: Int) -> State {
+  v = find(s, id)
+  if v.slot != NONE || v.wide >= 0 { s } else { stored(s, v) }
+}
+
+## Leaves the word of a Float that is in a register for itself.
+pub fn without_word(s: State, id: Int) -> State {
+  v = find(s, id)
+  if v.word >= 0 && v.raw >= 0 && v.form == REAL { away(s, v, False) } else { s }
+}
+
+## Before a loop: a 64-bit number that has halves in the frame and an object only in a register would
+## need another object after each call. Those of `ids`, which are used as an object in the loop, get
+## it in the frame, and the others are without one.
+pub fn with_lasting_words(s: State, ids: List[Int]) -> State {
+  List.fold(s.near, from: s, f: |s, v| {
+    if v.word < 0 || v.wide < 0 || v.slot != NONE {
+      s
+    } else if has(ids, v.id) {
+      stored(s, v)
+    } else {
+      placed(State(free: s.free + bit(v.word), ..s), Value(word: NONE, ..v))
+    }
+  })
+}
+
+fn needs_object(s: State) -> Bool {
+  is_in_it = |v: Value| v.slot < NONE
+  s.made.is_object_used || List.any(s.near, is_in_it) || List.any(s.far, is_in_it)
+}
+
+## After a call: the values that are left are in the frame.
+pub fn after_call(s: State) -> State {
+  far = List.fold(List.reverse(s.near), from: s.far, f: |far, v| {
+    if v.slot != NONE || v.wide >= 0 { [Value(word: NONE, raw: NONE, ..v), ..far] } else { far }
+  })
+  State(near: [], far:, free: GENERAL, free_real: REALS, room: 0, ..s)
+}
+
+## Takes a value out of its registers, if it is in the frame too.
+pub fn unload(s: State, v: Value) -> State {
+  if v.slot != NONE || v.wide >= 0 {
+    with_free(placed(s, Value(word: NONE, raw: NONE, ..v)))
+  } else {
+    s
+  }
+}
+
+## The instructions around a call that is hardly ever made, after which all registers have their
+## values again. They only need slots that are free.
+pub fn around_call(s: State, call: List[Ins]) -> (List[Ins], State) {
+  top = s.frame.top
+  place = |k: Int| word_at(Int.min(k, LAST_SLOT))
+  (saves, loads, slots) = List.fold(s.near, from: ([], [], top), f: |(saves, loads, k), v| {
+    (saves, loads, k) = if v.word < 0 {
+      (saves, loads, k)
+    } else {
+      at = place(k)
+      ([Aarch.str(v.word, SP, at), ..saves], [Aarch.ldr(v.word, SP, at), ..loads], k + 1)
+    }
+    if v.raw < 0 {
+      (saves, loads, k)
+    } else if v.form == REAL {
+      at = place(k)
+      save = [Aarch.turn_d(30, v.raw), Aarch.str_d(30, SP, at)]
+      back = [Aarch.ldr_d(v.raw, SP, at), Aarch.turn_d(v.raw, v.raw)]
+      (List.append(save, saves), List.append(back, loads), k + 1)
+    } else {
+      first = Int.min(k, LAST_SLOT)
+      (List.append(split(v.raw, first), saves), List.append(joined(v.raw, first), loads), k + 2)
+    }
+  })
+  made = if slots > s.made.slots { Made(slots:, ..s.made) } else { s.made }
+  code = List.flatten([saves, call, loads])
+  s = State(made:, ..s)
+  if s.frame.is_open { (code, s) } else { ([Enter, ..List.append(code, [Leave])], s) }
+}
+
+# ---- Moves ----
+
+## A copy of the word or number at `from` to `to`. The places are a general register, `REAL_AT` and a
+## register of floating point, `SLOT_AT` and a slot, `WIDE_AT` and the first of two slots, or, below
+## `NONE`, a word of the object of the function. If it `is_boxed`, the number is in the object that
+## is at `from`.
+pub type Move(to: Int, from: Int, is_boxed: Bool)
+
+const REAL_AT = 32
+const SLOT_AT = 64
+const WIDE_AT = 16384
+
+fn word_source(v: Value) -> Int {
+  if v.word >= 0 {
+    v.word
+  } else if v.slot >= 0 {
+    SLOT_AT + v.slot
+  } else if v.raw >= 0 && v.form == REAL {
+    REAL_AT + v.raw
+  } else if v.slot != NONE {
+    v.slot
+  } else {
+    panic("a number has no word")
+  }
+}
+
+fn to_raw(to: Int, v: Value, form: Int) -> Move {
+  if form == REAL {
+    Move(to, if v.raw >= 0 { REAL_AT + v.raw } else { word_source(v) }, False)
+  } else if v.raw >= 0 {
+    Move(to, v.raw, False)
+  } else if v.wide >= 0 {
+    Move(to, WIDE_AT + v.wide, False)
+  } else {
+    Move(to, word_source(v), True)
+  }
+}
+
+## What brings the value `have` to all the places of `want`.
+pub fn moves_to(want: Value, have: Value, others: List[Move]) -> List[Move] {
+  moves = if want.word >= 0 && want.word != have.word {
+    [Move(want.word, word_source(have), False), ..others]
+  } else {
+    others
+  }
+  moves = if want.slot >= 0 && want.slot != have.slot {
+    [Move(SLOT_AT + want.slot, word_source(have), False), ..moves]
+  } else {
+    moves
+  }
+  moves = if want.wide >= 0 && want.wide != have.wide {
+    [to_raw(WIDE_AT + want.wide, have, want.form), ..moves]
+  } else {
+    moves
+  }
+  if want.raw >= 0 && want.raw != have.raw {
+    to = if want.form == REAL { REAL_AT + want.raw } else { want.raw }
+    [to_raw(to, have, want.form), ..moves]
+  } else {
+    moves
+  }
+}
+
+## True if writing to `place` changes what `m` reads.
+fn reads(m: Move, place: Int) -> Bool {
+  if m.from < SLOT_AT || place < SLOT_AT {
+    m.from == place
+  } else {
+    (first, last) = slots_at(m.from)
+    (from, to) = slots_at(place)
+    first <= to && from <= last
+  }
+}
+
+fn slots_at(place: Int) -> (Int, Int) {
+  if place >= WIDE_AT {
+    (place - WIDE_AT, place - WIDE_AT + 1)
+  } else {
+    (place - SLOT_AT, place - SLOT_AT)
+  }
+}
+
+## Writes the moves as if they all happened at the same time. `object` is where the object of the
+## function is afterwards.
+pub fn arrange(out: List[Ins], moves: List[Move], object: Value) -> List[Ins] {
+  (late, now) = List.partition(moves, |m| m.from < NONE)
+  out = loop go(todo: now, out: out) {
+    todo match {
+      [] -> out
+      [first, ..] -> {
+        List.find(todo, |m| !List.any(todo, |o| o.to != m.to && reads(o, m.to))) match {
+          Some(m) -> go(List.filter(todo, |o| o.to != m.to), onto(out, code_of(m, object)))
+          None -> {
+            # Moves in a circle: one of them reads from a copy.
+            m = List.find(todo, |o| o.to != first.to && reads(o, first.to)) |> Option.or(first)
+            (spare, copy) = if m.from >= REAL_AT && m.from < SLOT_AT {
+              (REAL_AT + 29, [Aarch.fmov_d_d(29, m.from - REAL_AT)])
+            } else {
+              (17, code_of(Move(17, m.from, False), object))
+            }
+            next = List.map(todo, |o| if o.from == m.from { Move(from: spare, ..o) } else { o })
+            go(next, onto(out, copy))
+          }
+        }
+      }
+    }
+  }
+  List.fold(late, from: out, f: |out, m| onto(out, code_of(m, object)))
+}
+
+## Uses x16 and d30.
+fn code_of(m: Move, object: Value) -> List[Ins] {
+  if m.to >= WIDE_AT {
+    slot = m.to - WIDE_AT
+    if m.is_boxed {
+      List.append(code_of(Move(16, m.from, True), object), split(16, slot))
+    } else if m.from < REAL_AT {
+      split(m.from, slot)
+    } else {
+      from = m.from - WIDE_AT
+      List.append(
+        code_of(Move(SLOT_AT + slot, SLOT_AT + from, False), object),
+        code_of(Move(SLOT_AT + slot + 1, SLOT_AT + from + 1, False), object),
+      )
+    }
+  } else if m.to >= SLOT_AT {
+    at = word_at(m.to - SLOT_AT)
+    if m.from >= 0 && m.from < REAL_AT {
+      [Aarch.str(m.from, SP, at)]
+    } else if m.from >= REAL_AT && m.from < SLOT_AT {
+      [Aarch.turn_d(30, m.from - REAL_AT), Aarch.str_d(30, SP, at)]
+    } else {
+      List.append(code_of(Move(16, m.from, False), object), [Aarch.str(16, SP, at)])
+    }
+  } else if m.to >= REAL_AT {
+    d = m.to - REAL_AT
+    if m.from >= REAL_AT && m.from < SLOT_AT {
+      [Aarch.fmov_d_d(d, m.from - REAL_AT)]
+    } else if m.from >= 0 && m.from < REAL_AT {
+      real_of_word(d, m.from)
+    } else if m.from >= SLOT_AT {
+      [Aarch.ldr_d(d, SP, word_at(m.from - SLOT_AT)), Aarch.turn_d(d, d)]
+    } else {
+      (object_at, code) = object_register(object)
+      List.append(code, [Aarch.ldr_d(d, object_at, -m.from), Aarch.turn_d(d, d)])
+    }
+  } else {
+    code = to_general(m, object)
+    if m.is_boxed {
+      # The object of the number is in the register, or it is where `from` says.
+      if m.from >= 0 && m.from < REAL_AT {
+        [Aarch.ldr(m.to, m.from, 1)]
+      } else {
+        List.append(code, [Aarch.ldr(m.to, m.to, 1)])
+      }
+    } else {
+      code
+    }
+  }
+}
+
+fn to_general(m: Move, object: Value) -> List[Ins] {
+  if m.from >= WIDE_AT {
+    joined(m.to, m.from - WIDE_AT)
+  } else if m.from >= SLOT_AT {
+    [Aarch.ldr(m.to, SP, word_at(m.from - SLOT_AT))]
+  } else if m.from >= REAL_AT {
+    word_of_real(m.to, m.from - REAL_AT)
+  } else if m.from >= 0 {
+    [Aarch.mov(m.to, m.from)]
+  } else {
+    (object_at, code) = object_register(object)
+    List.append(code, [Aarch.ldr(m.to, object_at, -m.from)])
+  }
+}
+
+fn object_register(object: Value) -> (Int, List[Ins]) {
+  if object.word >= 0 {
+    (object.word, [])
+  } else {
+    (16, [Aarch.ldr(16, SP, word_at(object.slot))])
+  }
+}
+
+# ---- Ways that meet ----
+
+## A label where ways meet, before the first one goes there.
+pub fn new_join(s: State) -> (Int, State) {
+  (label, s) = new_label(s)
+  (label, State(made: Made(groups: [Group(label, []), ..s.made.groups], ..s.made), ..s))
+}
+
+## The mark for a jump from here to `way`, which is always taken if it `is_sure`.
+pub fn exit_to(s: State, way: Way, is_sure: Bool) -> (Int, State) {
+  (mark, s) = new_label(s)
+  e = Exit(mark, is_sure, release(s, way.ends))
+  groups = with_exit(s.made.groups, way.label, e)
+  (mark, State(made: Made(groups:, ..s.made), ..s))
+}
+
+fn with_exit(groups: List[Group], label: Int, e: Exit) -> List[Group] {
+  groups match {
+    [] -> panic("nothing meets at a label")
+    [g, ..more] -> if g.label == label {
+      [Group(label, [e, ..g.exits]), ..more]
+    } else {
+      [g, ..with_exit(more, label, e)]
+    }
+  }
+}
+
+## The register of the result that the last way to `label` has brought, or `NONE`.
+pub fn result_at(s: State, label: Int) -> Int {
+  List.find(s.made.groups, |g| g.label == label) match {
+    Some(Group(_, [e, ..])) -> {
+      v = look_up(e.state, RESULT)
+      if v.word >= 0 { v.word } else { v.raw }
+    }
+    _ -> NONE
+  }
+}
+
+## The place of `label`, where all ways that go there come together. `calls` is how often the way
+## after it calls something.
+pub fn meet(s: State, label: Int, calls: Int) -> State {
+  (exits, s) = without_group(s, label)
+  meet_all(s, label, exits, calls)
+}
+
+## The same for a place where only the locals `ids` are needed, and the values without a local that are
+## older than `temps`.
+pub fn meet_with(s: State, label: Int, ids: List[Int], temps: Int) -> State {
+  is_needed = |v: Value| {
+    if v.id < RESULT { v.id > temps } else { v.id == OBJECT || v.id == RESULT || has(ids, v.id) }
+  }
+  (exits, s) = without_group(s, label)
+  exits = List.map(exits, |e| {
+    near = List.filter(e.state.near, is_needed)
+    far = List.filter(e.state.far, is_needed)
+    Exit(state: with_free(State(near:, far:, ..e.state)), ..e)
+  })
+  meet_all(s, label, exits, ALWAYS)
+}
+
+fn meet_all(s: State, label: Int, exits: List[Exit], calls: Int) -> State {
+  exits match {
+    []  -> lost(s)
+    [e] -> State(out: arrive(s.out, e.mark), made: s.made, ..e.state)
+    _   -> merged(s, label, exits, calls)
+  }
+}
+
+fn without_group(s: State, label: Int) -> (List[Exit], State) {
+  (found, groups) = List.partition(s.made.groups, |g| g.label == label)
+  exits = found match {
+    [g, ..] -> g.exits
+    []      -> []
+  }
+  (exits, State(made: Made(groups:, ..s.made), ..s))
+}
+
+## The place of `mark`. A jump right before it is not needed.
+fn arrive(out: List[Ins], mark: Int) -> List[Ins] {
+  out match {
+    [Goto(to), ..before] where to == mark -> before
+    _                                     -> [Mark(mark), ..out]
+  }
+}
+
+## A value of the way `base`, and the places that it has on all ways. `holders` is on how many of them
+## it is in a register, `can_move` whether the others are sure to come here, and `lacks_word` whether
+## one of them only has its number.
+type View(base: Value, common: Value, holders: Int, can_move: Bool, lacks_word: Bool)
+
+fn has_register(v: Value) -> Bool {
+  v.word >= 0 || v.raw >= 0
+}
+
+fn view(v: Value, is_sure: Bool) -> View {
+  View(
+    v,
+    v,
+    if has_register(v) { 1 } else { 0 },
+    is_sure || has_register(v),
+    v.word < 0 && v.slot == NONE,
+  )
+}
+
+fn same(a: Int, b: Int) -> Int {
+  if a == b { a } else { NONE }
+}
+
+## What is left of the values when the way `e` comes in addition.
+fn narrowed(views: List[View], e: Exit) -> List[View] {
+  List.filter_map(views, |w| {
+    v = look_up(e.state, w.base.id)
+    if v.id != w.base.id {
+      None
+    } else {
+      one = view(v, e.is_sure)
+      c = w.common
+      form = Int.max(c.form, v.form)
+      common = Value(
+        v.id,
+        same(c.word, v.word),
+        same(c.raw, v.raw),
+        form,
+        same(c.slot, v.slot),
+        same(c.wide, v.wide),
+      )
+      Some(
+        View(
+          w.base,
+          common,
+          w.holders + one.holders,
+          w.can_move && one.can_move,
+          w.lacks_word || one.lacks_word,
+        ),
+      )
+    }
+  })
+}
+
+## A register that is still to be found.
+const FRESH = 99
+
+## Where the value is after `count` ways have met.
+fn meeting_place(w: View, count: Int, calls: Int) -> Value {
+  b = w.base
+  c = w.common
+  one = Value(b.id, NONE, NONE, c.form, NONE, NONE)
+  if has_register(c) {
+    c
+  } else if c.slot != NONE || c.wide >= 0 {
+    if calls != ALWAYS && c.slot >= 0 && w.can_move && w.holders * 2 >= count && has_register(b) {
+      if b.raw >= 0 { Value(raw: b.raw, ..c) } else { Value(word: b.word, ..c) }
+    } else {
+      c
+    }
+  } else if b.raw >= 0 {
+    Value(raw: b.raw, ..one)
+  } else if b.wide >= 0 || (w.lacks_word && c.form != REAL) {
+    Value(raw: FRESH, ..one)
+  } else if b.word >= 0 {
+    Value(word: b.word, ..one)
+  } else {
+    Value(slot: b.slot, ..one)
+  }
+}
+
+## The way that all others follow: the one with the most values in registers, and one with a jump on a
+## condition before the others, because its jump has no room for moves.
+fn best(exits: List[Exit]) -> Exit {
+  score = |e: Exit| List.length(e.state.near) * 2 + if e.is_sure { 0 } else { 1 }
+  exits match {
+    [first, ..more] -> List.fold(
+      more,
+      from: first,
+      f: |a, b| if score(b) > score(a) { b } else { a },
+    )
+    [] -> panic("no way to go")
+  }
+}
+
+fn merged(s: State, label: Int, exits: List[Exit], calls: Int) -> State {
+  base = best(exits)
+  all = List.append(base.state.near, base.state.far)
+  views = List.fold(exits, from: List.map(all, |v| view(v, base.is_sure)), f: |views, e| {
+    if e.mark == base.mark { views } else { narrowed(views, e) }
+  })
+  count = List.length(exits)
+  # The values that some way still has to bring to their places.
+  (near, far, open) = List.fold(List.reverse(views), from: ([], [], []), f: |(near, far, open), w| {
+    v = meeting_place(w, count, calls)
+    open = if is_same(v, w.common) { open } else { [v, ..open] }
+    if has_register(v) { ([v, ..near], far, open) } else { (near, [v, ..far], open) }
+  })
+  is_any_open = List.any(exits, |e| e.state.frame.is_open)
+  # With so many values, one of them may need a slot.
+  is_crowded = List.length(near) > 16
+  is_open = is_crowded || (is_any_open && (base.state.frame.is_open || calls != NEVER))
+  top = List.fold(exits, from: 0, f: |top, e| Int.max(top, e.state.frame.top))
+  room = List.fold(exits, from: base.state.room, f: |room, e| Int.min(room, e.state.room))
+  frame = frame_after(base.state.frame, all, List.append(near, far), top, is_open)
+  out = s.out
+  start = State(near:, far:, room:, frame:, made: s.made, ..base.state)
+  (next, open) = with_fresh(start, open)
+  goes_on = |e: Exit| {
+    have = e.state
+    from = if have.frame.is_open || !is_open { [] } else { [Enter] }
+    moves = List.fold(open, from: [], f: |moves, v| moves_to(v, look_up(have, v.id), moves))
+    code = arrange(from, moves, look_up(next, OBJECT))
+    if have.frame.is_open && !is_open { [Leave, ..code] } else { code }
+  }
+  if List.is_empty(open) && List.all(exits, |e| e.state.frame.is_open == is_open) {
+    State(out: List.fold(first_arrival(out, exits), from: out, f: arrive_at), ..next)
+  } else {
+    (out, fixes, cold, is_marked) = List.fold(
+      first_arrival(out, exits),
+      from: (out, s.made.fixes, next.made.cold, False),
+      f: |(out, fixes, cold, is_marked), e| {
+        code = goes_on(e)
+        out match {
+          [Goto(to), ..before] where to == e.mark -> (
+            List.append(code, before),
+            fixes,
+            cold,
+            is_marked,
+          )
+          _ -> if List.is_empty(code) {
+            ([Mark(e.mark), ..out], fixes, cold, is_marked)
+          } else {
+            code = [Goto(label), ..code]
+            if e.is_sure {
+              (out, Table.set(fixes, e.mark, code), cold, True)
+            } else {
+              (out, fixes, [List.append(code, [Mark(e.mark)]), ..cold], True)
+            }
+          }
+        }
+      },
+    )
+    out = if is_marked { [Mark(label), ..out] } else { out }
+    State(out:, made: Made(fixes:, cold:, ..next.made), ..next)
+  }
+}
+
+fn arrive_at(out: List[Ins], e: Exit) -> List[Ins] {
+  arrive(out, e.mark)
+}
+
+## The ways with the one first whose jump is the last instruction.
+fn first_arrival(out: List[Ins], exits: List[Exit]) -> List[Exit] {
+  out match {
+    [Goto(to), ..] -> {
+      (last, others) = List.partition(exits, |e| e.mark == to)
+      List.append(last, others)
+    }
+    _ -> exits
+  }
+}
+
+fn is_same(a: Value, b: Value) -> Bool {
+  a.word == b.word && a.raw == b.raw && a.slot == b.slot && a.wide == b.wide
+}
+
+## The frame `f` of the way that the others follow, with the slots free that its values `all` have
+## left. `values` are those after it.
+fn frame_after(f: Frame, all: List[Value], values: List[Value], top: Int, is_open: Bool) -> Frame {
+  is_left = |slot: Int| slot >= f.fixed && !List.any(values, |v| v.slot == slot || v.wide == slot)
+  spare = List.fold(all, from: f.spare, f: |spare, v| {
+    if v.slot >= 0 && is_left(v.slot) {
+      [v.slot, ..spare]
+    } else if v.wide >= 0 && is_left(v.wide) {
+      [v.wide, v.wide + 1, ..spare]
+    } else {
+      spare
+    }
+  })
+  Frame(is_open, top, f.fixed, List.append(List.range(f.top, top), spare))
+}
+
+## Finds places for the numbers that no way had in the right form.
+fn with_fresh(s: State, open: List[Value]) -> (State, List[Value]) {
+  is_fresh = |v: Value| v.raw == FRESH
+  if !List.any(open, is_fresh) {
+    (with_free(s), open)
+  } else {
+    known = with_free(State(near: List.filter(s.near, |v| !is_fresh(v)), ..s))
+    List.fold(open, from: (known, []), f: |(s, open), v| {
+      if !is_fresh(v) {
+        (s, [v, ..open])
+      } else if s.free != 0 {
+        s = take(s, v.form, NONE, [])
+        v = Value(raw: s.reg, ..v)
+        (State(near: [v, ..s.near], ..s), [v, ..open])
+      } else {
+        s = take_slots(s, 2)
+        v = Value(raw: NONE, wide: s.reg, ..v)
+        (State(far: [v, ..s.far], ..s), [v, ..open])
+      }
+    })
+  }
+}
+
+## Takes the result in the form `form` that the ways have brought: its register is in `reg`.
+pub fn taken_result(s: State, form: Int) -> State {
+  taken(ready(s, RESULT, form, NONE, []), RESULT, form)
+}
+
+# ---- Loops ----
+
+## The start of a loop, and where its parameters and the locals from outside are there. `handlers` is
+## the number of defect handlers there.
+pub type Head(
+  label: Int,
+  mark: Int,
+  params: List[Value],
+  near: List[Value],
+  is_open: Bool,
+  handlers: Int,
+)
+
+## The next round. `moves` bring the parameters to their places, and `last` are the instructions for
+## those that get a number that is written down.
+pub fn go_round(s: State, head: Head, moves: List[Move], last: List[Ins]) -> State {
+  moves = List.fold(head.near, from: moves, f: |moves, v| moves_to(v, find(s, v.id), moves))
+  object = List.find(head.near, |v| v.id == OBJECT)
+    |> Option.or(Value(word: NONE, ..look_up(s, OBJECT)))
+  out = if s.frame.is_open || !head.is_open { s.out } else { [Enter, ..s.out] }
+  out = onto(arrange(out, moves, object), last)
+  out = if s.frame.is_open && !head.is_open { [Leave, ..out] } else { out }
+  lost(State(out: [Goto(head.mark), ..out], ..s))
+}
+
+# ---- The end ----
+
+## All code of the function in its order. The frame has its size now.
+pub fn finished(s: State) -> List[Ins] {
+  size = (s.made.slots + 3) / 2 * 16
+  stubs = List.flat_map(s.made.stubs, |(name, label)| {
+    if name == "" { [Aarch.ret(), Leave, Mark(label)] } else { [JumpTo(name), Mark(label)] }
+  })
+  loop go(rest: stubs, chunks: s.made.cold, is_main: False, acc: []) {
+    rest match {
+      [] -> chunks match {
+        [c, ..more] -> go(c, more, is_main, acc)
+        []          -> if is_main { acc } else { go(s.out, [], True, acc) }
+      }
+      [Goto(to), ..more] -> {
+        Table.at(s.made.fixes, to) match {
+          Some(code) -> go(List.append(code, more), chunks, is_main, acc)
+          None -> go(more, chunks, is_main, if is_next(acc, to) { acc } else { [Goto(to), ..acc] })
+        }
+      }
+      [Enter, ..more] -> {
+        go(more, chunks, is_main, List.append(Aarch.enter_frame(size), acc))
+      }
+      [Leave, ..more] -> {
+        go(more, chunks, is_main, List.append(Aarch.leave_frame(size), acc))
+      }
+      [i, ..more] -> go(more, chunks, is_main, [i, ..acc])
+    }
+  }
+}
+
+## True if `label` is one of the marks at the start of `code`.
+fn is_next(code: List[Ins], label: Int) -> Bool {
+  code match {
+    [Mark(n), ..more] -> n == label || is_next(more, label)
+    _                 -> False
+  }
+}

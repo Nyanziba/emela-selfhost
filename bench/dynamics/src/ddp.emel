@@ -1,0 +1,474 @@
+# Trajectory optimization of an articulated arm by iterative linear quadratic regulation (Tassa,
+# Mansard, Todorov, "Control-Limited Differential Dynamic Programming", 2014; the iLQR of Tassa
+# 2012). Only the first derivatives of the dynamics are used: no second derivatives of ABA.
+#
+# The state is (q, v), 14 numbers, the control 7 torques. One step is ABA with the new velocity and
+# then the new place. The derivatives of ABA come from `Gradient.aba_derivatives`, and the cost is
+# quadratic: a small penalty on the torques around the gravity forces of the goal at each step, a
+# large penalty on the place and a unit penalty on the velocity at the end.
+
+import Common.Flat
+import Dense
+import Gradient
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Math
+import Robot
+import Robot.{Robot}
+import Spatial
+import Std.Array
+import Std.Array.{Array}
+import Tree
+
+pub const DT = 0.02
+pub const STATE = 14
+pub const CONTROL = 7
+pub const RUNNING = 1.0e-3
+pub const FINAL_PLACE = 100.0
+pub const FINAL_SPEED = 1.0
+
+# The state after one step: v' = v + dt a, q' = q + dt v'.
+fn advanced(
+  m: Robot,
+  q: Array[Float],
+  v: Array[Float],
+  u: Array[Float],
+  dt: Float,
+) -> (Array[Float], Array[Float]) {
+  a = Tree.aba(m, q, v, u)
+  v2 = Spatial.plus(v, dt, a)
+  q2 = Flat.tabulate(Array.size(q), |i| Flat.at(q, i))
+  (Robot.integrate(m, q2, v2, dt), v2)
+}
+
+## The mat_a and mat_b of one step of the arm at (q, v) with the torque u.
+pub fn linearized(
+  m: Robot,
+  q: Array[Float],
+  v: Array[Float],
+  u: Array[Float],
+  dt: Float,
+) -> (Array[Float], Array[Float]) {
+  (_, slopes) = Gradient.aba_derivatives(m, q, v, u)
+  nv = m.nv
+  mat_a = Flat.tabulate(STATE * STATE, |at| {
+    i = at / STATE
+    j = at % STATE
+    if i < nv && j < nv {
+      (if i == j { 1.0 } else { 0.0 }) + dt * dt * Flat.at(slopes.by_q, i * nv + j)
+    } else if i < nv {
+      dt * (if i == j - nv { 1.0 } else { 0.0 }) + dt * dt * Flat.at(slopes.by_v, i * nv + j - nv)
+    } else if j < nv {
+      dt * Flat.at(slopes.by_q, (i - nv) * nv + j)
+    } else {
+      (if i - nv == j - nv { 1.0 } else { 0.0 }) + dt * Flat.at(slopes.by_v, (i - nv) * nv + j - nv)
+    }
+  })
+  mat_b = Flat.tabulate(STATE * CONTROL, |at| {
+    i = at / CONTROL
+    j = at % CONTROL
+    if i < nv {
+      dt * dt * Flat.at(slopes.by_a, i * nv + j)
+    } else {
+      dt * Flat.at(slopes.by_a, (i - nv) * nv + j)
+    }
+  })
+  (mat_a, mat_b)
+}
+
+# The state along `horizon` steps with the torques `us`, one state after another.
+pub fn rollout(
+  m: Robot,
+  q0: Array[Float],
+  v0: Array[Float],
+  us: Array[Float],
+  horizon: Int,
+  dt: Float,
+) -> Array[Float] {
+  empty = Array.repeat(0.0, STATE * (horizon + 1))
+  start = loop put(i: 0, xs: empty) {
+    if i == STATE {
+      xs
+    } else if i < CONTROL {
+      put(i + 1, Array.set(xs, i, Flat.at(q0, i)))
+    } else {
+      put(i + 1, Array.set(xs, i, Flat.at(v0, i - CONTROL)))
+    }
+  }
+  loop go(k: 0, q: q0, v: v0, xs: start) {
+    if k == horizon {
+      xs
+    } else {
+      u = Array.slice(us, CONTROL * k, CONTROL * (k + 1))
+      (q2, v2) = advanced(m, q, v, u, dt)
+      at = STATE * (k + 1)
+      xs = loop put(i: 0, xs: xs) {
+        if i == STATE {
+          xs
+        } else if i < CONTROL {
+          put(i + 1, Array.set(xs, at + i, Flat.at(q2, i)))
+        } else {
+          put(i + 1, Array.set(xs, at + i, Flat.at(v2, i - CONTROL)))
+        }
+      }
+      go(k + 1, q2, v2, xs)
+    }
+  }
+}
+
+fn stage(ug: Array[Float], u: Array[Float], dt: Float) -> Float {
+  loop go(i: 0, sum: 0.0) {
+    if i == CONTROL {
+      0.5 * RUNNING * sum * dt
+    } else {
+      d = Flat.at(u, i) - Flat.at(ug, i)
+      go(i + 1, sum + d * d)
+    }
+  }
+}
+
+fn ending(q: Array[Float], v: Array[Float], qg: Array[Float]) -> Float {
+  place = loop go(i: 0, sum: 0.0) {
+    if i == CONTROL {
+      sum
+    } else {
+      d = Flat.at(q, i) - Flat.at(qg, i)
+      go(i + 1, sum + d * d)
+    }
+  }
+  speed = loop go(i: 0, sum: 0.0) {
+    if i == CONTROL {
+      sum
+    } else {
+      x = Flat.at(v, i)
+      go(i + 1, sum + x * x)
+    }
+  }
+  0.5 * FINAL_PLACE * place + 0.5 * FINAL_SPEED * speed
+}
+
+## The total cost of the torques `us` from the start state to the end.
+pub fn total_cost(
+  m: Robot,
+  q0: Array[Float],
+  v0: Array[Float],
+  us: Array[Float],
+  horizon: Int,
+  dt: Float,
+  ug: Array[Float],
+  qg: Array[Float],
+) -> Float {
+  loop go(k: 0, q: q0, v: v0, sum: 0.0) {
+    if k == horizon {
+      sum + ending(q, v, qg)
+    } else {
+      u = Array.slice(us, CONTROL * k, CONTROL * (k + 1))
+      (q2, v2) = advanced(m, q, v, u, dt)
+      go(k + 1, q2, v2, sum + stage(ug, u, dt))
+    }
+  }
+}
+
+fn sym(a: Array[Float], n: Int) -> Array[Float] {
+  Flat.tabulate(n * n, |at| {
+    i = at / n
+    j = at % n
+    0.5 * (Flat.at(a, i * n + j) + Flat.at(a, j * n + i))
+  })
+}
+
+# The feedback and feedforward gains of all steps, from the end to the start.
+pub fn gains(
+  m: Robot,
+  xs: Array[Float],
+  us: Array[Float],
+  horizon: Int,
+  dt: Float,
+  ug: Array[Float],
+  mu: Float,
+  qg: Array[Float],
+) -> (Array[Float], Array[Float]) {
+  vx = Flat.tabulate(STATE, |i| {
+    if i < CONTROL {
+      FINAL_PLACE * (Flat.at(xs, STATE * horizon + i) - Flat.at(qg, i))
+    } else {
+      Flat.at(xs, STATE * horizon + i)
+    }
+  })
+  vxx0 = Flat.tabulate(STATE * STATE, |at| {
+    i = at / STATE
+    j = at % STATE
+    if i == j {
+      if i < CONTROL { FINAL_PLACE } else { FINAL_SPEED }
+    } else {
+      0.0
+    }
+  })
+  loop go(
+    k: horizon - 1,
+    vx: vx,
+    vxx: vxx0,
+    feedbacks: Array.repeat(0.0, CONTROL * STATE * horizon),
+    feeds: Array.repeat(0.0, CONTROL * horizon),
+  ) {
+    if k < 0 {
+      (feedbacks, feeds)
+    } else {
+      q = Array.slice(xs, STATE * k, STATE * k + CONTROL)
+      v = Array.slice(xs, STATE * k + CONTROL, STATE * k + STATE)
+      u = Array.slice(us, CONTROL * k, CONTROL * (k + 1))
+      (mat_a, mat_b) = linearized(m, q, v, u, dt)
+      mat_at = Dense.transposed(mat_a, STATE, STATE)
+      mat_bt = Dense.transposed(mat_b, STATE, CONTROL)
+      qu = Dense.times(mat_bt, CONTROL, STATE, vx)
+      qu = Flat.tabulate(CONTROL, |i| {
+        Flat.at(qu, i) + RUNNING * dt * (Flat.at(u, i) - Flat.at(ug, i))
+      })
+      qx = Dense.times(mat_at, STATE, STATE, vx)
+      # quu = luu + mat_b' vxx mat_b, qux = mat_b' vxx mat_a, and both with mu added to vxx.
+      bt_v = Dense.product(mat_bt, vxx, CONTROL, STATE, STATE)
+      quu = Dense.product(bt_v, mat_b, CONTROL, STATE, CONTROL)
+      qux = Dense.product(bt_v, mat_a, CONTROL, STATE, STATE)
+      vxx_mu = Dense.plus_diagonal(Flat.tabulate(STATE * STATE, |i| Flat.at(vxx, i)), STATE, mu)
+      bt_vm = Dense.product(mat_bt, vxx_mu, CONTROL, STATE, STATE)
+      quu_r = Dense.product(bt_vm, mat_b, CONTROL, STATE, CONTROL)
+      qux_r = Dense.product(bt_vm, mat_a, CONTROL, STATE, STATE)
+      quu_r = Dense.plus_diagonal(quu_r, CONTROL, RUNNING * dt)
+      quu = Dense.plus_diagonal(quu, CONTROL, RUNNING * dt)
+      c = Dense.factored(quu_r, CONTROL)
+      kf = Dense.solved(c, qu).map(|x| -x)
+      feedback = Flat.tabulate(CONTROL * STATE, |at| {
+        row = at / STATE
+        col = at % STATE
+        rhs = Flat.tabulate(CONTROL, |i| Flat.at(qux_r, i * STATE + col))
+        -Flat.at(Dense.solved(c, rhs), row)
+      })
+      at_vxx_a = Dense.product(
+        mat_at,
+        Dense.product(vxx_mu, mat_a, STATE, STATE, STATE),
+        STATE,
+        STATE,
+        STATE,
+      )
+      qxx = sym(at_vxx_a, STATE)
+      feedback_t = Dense.transposed(feedback, CONTROL, STATE)
+      qux_t = Dense.transposed(qux_r, CONTROL, STATE)
+      quu_k = Dense.times(quu_r, CONTROL, CONTROL, kf)
+      vx2 = Flat.tabulate(STATE, |i| {
+        Flat.at(qx, i)
+          + Flat.at(Dense.times(feedback_t, STATE, CONTROL, quu_k), i)
+          + Flat.at(Dense.times(feedback_t, STATE, CONTROL, qu), i)
+          + Flat.at(Dense.times(qux_t, STATE, CONTROL, kf), i)
+      })
+      kt_quu_k = Dense.product(
+        feedback_t,
+        Dense.product(quu_r, feedback, CONTROL, CONTROL, STATE),
+        STATE,
+        CONTROL,
+        STATE,
+      )
+      kt_qux = Dense.product(feedback_t, qux_r, STATE, CONTROL, STATE)
+      qux_k = Dense.product(qux_t, feedback, STATE, CONTROL, STATE)
+      vxx2 = sym(
+        Flat.tabulate(STATE * STATE, |at| {
+          Flat.at(qxx, at) + Flat.at(kt_quu_k, at) + Flat.at(kt_qux, at) + Flat.at(qux_k, at)
+        }),
+        STATE,
+      )
+      feedbacks2 = loop put(at: 0, feedbacks: feedbacks) {
+        if at == CONTROL * STATE {
+          feedbacks
+        } else {
+          put(at + 1, Array.set(feedbacks, k * CONTROL * STATE + at, Flat.at(feedback, at)))
+        }
+      }
+      feeds2 = loop put2(i: 0, feeds: feeds) {
+        if i == CONTROL {
+          feeds
+        } else {
+          put2(i + 1, Array.set(feeds, k * CONTROL + i, Flat.at(kf, i)))
+        }
+      }
+      go(k - 1, vx2, vxx2, feedbacks2, feeds2)
+    }
+  }
+}
+
+# mat_a new trajectory for one step of the line search: u = u_old + alpha k + feedback (x - x_old).
+pub fn forward(
+  m: Robot,
+  xs_old: Array[Float],
+  us_old: Array[Float],
+  feedbacks: Array[Float],
+  feeds: Array[Float],
+  alpha: Float,
+  horizon: Int,
+  dt: Float,
+  ug: Array[Float],
+  qg: Array[Float],
+) -> (Array[Float], Array[Float], Float) {
+  q0 = Array.slice(xs_old, 0, CONTROL)
+  v0 = Array.slice(xs_old, CONTROL, STATE)
+  loop go(
+    k: 0,
+    q: q0,
+    v: v0,
+    xs: Array.repeat(0.0, STATE * (horizon + 1)),
+    us: Array.repeat(0.0, CONTROL * horizon),
+    sum: 0.0,
+  ) {
+    # Keep the state at this knot in the new trajectory.
+    xs = loop put(i: 0, xs: xs) {
+      if i == STATE {
+        xs
+      } else if i < CONTROL {
+        put(i + 1, Array.set(xs, STATE * k + i, Flat.at(q, i)))
+      } else {
+        put(i + 1, Array.set(xs, STATE * k + i, Flat.at(v, i - CONTROL)))
+      }
+    }
+    if k == horizon {
+      (xs, us, sum + ending(q, v, qg))
+    } else {
+      u = Flat.tabulate(CONTROL, |i| {
+        flat = Flat.at(feeds, k * CONTROL + i)
+        loop gain(j: 0, value: Flat.at(us_old, k * CONTROL + i) + alpha * flat) {
+          if j == STATE {
+            value
+          } else {
+            dx = if j < CONTROL {
+              Flat.at(q, j) - Flat.at(xs_old, STATE * k + j)
+            } else {
+              Flat.at(v, j - CONTROL) - Flat.at(xs_old, STATE * k + j)
+            }
+            gain(j + 1, value + Flat.at(feedbacks, (k * CONTROL + i) * STATE + j) * dx)
+          }
+        }
+      })
+      us = loop put_u(i: 0, us: us) {
+        if i == CONTROL {
+          us
+        } else {
+          put_u(i + 1, Array.set(us, k * CONTROL + i, Flat.at(u, i)))
+        }
+      }
+      (q2, v2) = advanced(m, q, v, u, dt)
+      go(k + 1, q2, v2, xs, us, sum + stage(ug, u, dt))
+    }
+  }
+}
+
+# The best step of the line search from `xs` and `us`, or the same trajectory if none lowers the cost.
+fn descent(
+  m: Robot,
+  xs: Array[Float],
+  us: Array[Float],
+  feedbacks: Array[Float],
+  feeds: Array[Float],
+  cost: Float,
+  horizon: Int,
+  dt: Float,
+  ug: Array[Float],
+  qg: Array[Float],
+) -> (Array[Float], Array[Float], Float, Bool) {
+  loop go(trial: 0) {
+    if trial == 14 {
+      (xs, us, cost, False)
+    } else {
+      alpha = Math.pow(0.5, Float.from_int(trial))
+      (nx, nu, nc) = forward(m, xs, us, feedbacks, feeds, alpha, horizon, dt, ug, qg)
+      if nc <= cost {
+        (nx, nu, nc, True)
+      } else {
+        go(trial + 1)
+      }
+    }
+  }
+}
+
+## The torques that bring the arm from `q0`, `v0` to `qg`, the states at the knots, the cost and the
+## number of accepted steps.
+pub type Answer(xs: Array[Float], us: Array[Float], cost: Float, steps: Int, mu: Float)
+
+pub fn optimize(
+  m: Robot,
+  q0: Array[Float],
+  v0: Array[Float],
+  qg: Array[Float],
+  horizon: Int,
+  dt: Float,
+  most: Int,
+  mu0: Float,
+) -> Answer {
+  ug = Tree.gravity_forces(m, qg)
+  us0 = Array.repeat(0.0, CONTROL * horizon)
+  xs0 = rollout(m, q0, v0, us0, horizon, dt)
+  cost0 = total_cost(m, q0, v0, us0, horizon, dt, ug, qg)
+  loop go(done: 0, tries: 0, mu: mu0, xs: xs0, us: us0, cost: cost0) {
+    if done == most || tries == 6 * most {
+      Answer(xs:, us:, cost:, steps: done, mu:)
+    } else {
+      (feedbacks, feeds) = gains(m, xs, us, horizon, dt, ug, mu, qg)
+      (nx, nu, nc, ok) = descent(m, xs, us, feedbacks, feeds, cost, horizon, dt, ug, qg)
+      if ok {
+        go(done + 1, tries + 1, Float.max(mu * 0.1, 1.0e-5), nx, nu, nc)
+      } else {
+        go(done, tries + 1, mu * 10.0, xs, us, cost)
+      }
+    }
+  }
+}
+
+## The Euclidean size of the gradient of the total cost by all controls, by central differences on
+## the rollout.
+pub fn gradient_norm(
+  m: Robot,
+  q0: Array[Float],
+  v0: Array[Float],
+  us: Array[Float],
+  horizon: Int,
+  dt: Float,
+  ug: Array[Float],
+  qg: Array[Float],
+  h: Float,
+) -> Float {
+  loop go(i: 0, sum: 0.0) {
+    if i == CONTROL * horizon {
+      Math.sqrt(sum)
+    } else {
+      at = Flat.at(us, i)
+      up = Flat.tabulate(CONTROL * horizon, |j| if j == i { at + h } else { Flat.at(us, j) })
+      down = Flat.tabulate(CONTROL * horizon, |j| if j == i { at - h } else { Flat.at(us, j) })
+      cp = total_cost(m, q0, v0, up, horizon, dt, ug, qg)
+      cm = total_cost(m, q0, v0, down, horizon, dt, ug, qg)
+      d = (cp - cm) / (2.0 * h)
+      go(i + 1, sum + d * d)
+    }
+  }
+}
+
+## The arm from a bend to the upright goal in `n` steps of 20 ms, with the gradient by finite
+## differences before and after.
+pub fn ddp(n: Int) -> List[String] {
+  m = Robot.arm()
+  qg = Flat.tabulate(CONTROL, |i| if i == 1 { 3.0 } else { 0.0 })
+  q0 = Flat.tabulate(CONTROL, |i| Flat.at(qg, i) + if i % 2 == 0 { 0.05 } else { -0.04 })
+  v0 = Array.repeat(0.0, CONTROL)
+  ug = Tree.gravity_forces(m, qg)
+  zero = Array.repeat(0.0, CONTROL * n)
+  first = gradient_norm(m, q0, v0, zero, n, DT, ug, qg, 1.0e-5)
+  a = optimize(m, q0, v0, qg, n, DT, 60, 1.0e-3)
+  last = gradient_norm(m, q0, v0, a.us, n, DT, ug, qg, 1.0e-5)
+  cost0 = total_cost(m, q0, v0, zero, n, DT, ug, qg)
+  never = a.cost <= cost0
+  small = last < 1.0e-4 * first
+  [
+    "right: #{never && small}",
+    "cost: #{a.cost} of #{cost0}",
+    "first: #{first}",
+    "last: #{last}",
+    "steps: #{a.steps}",
+    "mu: #{a.mu}",
+    "q: #{Flat.at(a.xs, STATE * n)}",
+  ]
+}

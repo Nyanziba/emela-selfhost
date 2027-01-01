@@ -1,0 +1,858 @@
+# Maps from point clouds: a 2D log odds occupancy grid with rays that hit the border (Thrun, Burgard
+# and Fox 2005), voxel traversal (Amanatides and Woo 1987), a truncated signed distance volume
+# integrated along the rays (Curless and Levoy 1996), marching tetrahedra on that volume, an
+# elevation map with Kalman fusion (Fankhauser 2014), and removal of dynamic points (Kim and Kim
+# 2020).
+
+import Arrays
+import Cells
+import Common.Flat
+import Common.IntTable
+import Common.Rng
+import Linalg.Vec3.{Vec3}
+import Math
+import Math.{PI}
+import Scene
+import Scene.{SENSOR}
+import Std.Array.{Array}
+import Surface
+
+const L_OCC = 0.85
+const L_FREE = -0.4
+const L_MIN = -2.0
+const L_MAX = 3.5
+
+pub type Occupancy(
+  width: Int,
+  height: Int,
+  origin_x: Float,
+  origin_y: Float,
+  resolution: Float,
+  log_odds: Array[Float],
+)
+
+# One scan into the grid: free counts and hit flags per cell, then a single update per cell.
+# A cell that a ray ends in is not cleared by the other rays of the same scan.
+pub fn occupancy_integrate(
+  grid: Occupancy,
+  points: Array[Vec3[Float]],
+  sensor: Vec3[Float],
+) -> Occupancy {
+  w = grid.width
+  h = grid.height
+  res = grid.resolution
+  sx = Int.min(Int.max(Float.floor((sensor.x - grid.origin_x) / res), 0), w - 1)
+  sy = Int.min(Int.max(Float.floor((sensor.y - grid.origin_y) / res), 0), h - 1)
+  n = Array.size(points)
+  (free, hits) = loop mark(i: 0, free: Array.repeat(0, w * h), hits: Array.repeat(0, w * h)) {
+    if i >= n {
+      (free, hits)
+    } else {
+      p = Flat.at(points, i)
+      ex = Int.min(Int.max(Float.floor((p.x - grid.origin_x) / res), 0), w - 1)
+      ey = Int.min(Int.max(Float.floor((p.y - grid.origin_y) / res), 0), h - 1)
+      dx = Int.abs(ex - sx)
+      dy = -Int.abs(ey - sy)
+      step_x = if sx < ex { 1 } else { -1 }
+      step_y = if sy < ey { 1 } else { -1 }
+      (free, hits) = loop go(x: sx, y: sy, err: dx + dy, free: free, hits: hits) {
+        if x == ex && y == ey {
+          k = y * w + x
+          (free, Array.set(hits, k, Flat.at(hits, k) + 1))
+        } else {
+          k = y * w + x
+          free = Array.set(free, k, Flat.at(free, k) + 1)
+          e2 = 2 * err
+          go_x = e2 >= dy
+          go_y = e2 <= dx
+          if go_x && go_y {
+            go(x + step_x, y + step_y, err + dx + dy, free, hits)
+          } else if go_x {
+            go(x + step_x, y, err + dy, free, hits)
+          } else {
+            go(x, y + step_y, err + dx, free, hits)
+          }
+        }
+      }
+      mark(i + 1, free, hits)
+    }
+  }
+  log_odds = loop apply(i: 0, g: grid.log_odds) {
+    if i >= w * h {
+      g
+    } else if Flat.at(hits, i) > 0 {
+      apply(i + 1, Array.set(g, i, Float.min(L_MAX, Flat.at(g, i) + L_OCC)))
+    } else if Flat.at(free, i) > 0 {
+      apply(i + 1, Array.set(g, i, Float.max(L_MIN, Flat.at(g, i) + L_FREE)))
+    } else {
+      apply(i + 1, g)
+    }
+  }
+  Occupancy(log_odds: log_odds, ..grid)
+}
+
+## A log odds occupancy grid centered on the sensor. Each ray is free up to its last cell and
+## occupied at it; an endpoint outside the grid is clamped to its border. Hits win within a scan.
+pub fn occupancy_2d(
+  points: Array[Vec3[Float]],
+  sensor: Vec3[Float],
+  resolution: Float,
+  width: Int,
+  height: Int,
+) -> Occupancy {
+  ox = sensor.x - 0.5 * Float.from_int(width) * resolution
+  oy = sensor.y - 0.5 * Float.from_int(height) * resolution
+  empty = Occupancy(
+    width: width,
+    height: height,
+    origin_x: ox,
+    origin_y: oy,
+    resolution: resolution,
+    log_odds: Array.repeat(0.0, width * height),
+  )
+  occupancy_integrate(empty, points, sensor)
+}
+
+pub type Grid3(origin: Vec3[Float], cell_size: Float, nx: Int, ny: Int, nz: Int)
+
+# The distance along the ray to the slab [lo, hi], or the empty interval.
+fn slab(o: Float, d: Float, lo: Float, hi: Float) -> (Float, Float) {
+  if Float.abs(d) < 1.0e-15 {
+    if o >= lo && o <= hi { (-1.0e30, 1.0e30) } else { (1.0e30, -1.0e30) }
+  } else {
+    a = (lo - o) / d
+    b = (hi - o) / d
+    if a <= b { (a, b) } else { (b, a) }
+  }
+}
+
+## Folds `step(value, ix, iy, iz)` over the cells that a ray passes through (Amanatides and Woo
+## 1987), starting inside the grid or at the place where the ray enters it from outside.
+pub fn traverse[T](
+  g: Grid3,
+  origin: Vec3[Float],
+  dir: Vec3[Float],
+  max_steps: Int,
+  init: T,
+  step: fn(T, Int, Int, Int) -> T fails {} uses {},
+) -> T {
+  if dir.x == 0.0 && dir.y == 0.0 && dir.z == 0.0 {
+    init
+  } else {
+    cs = g.cell_size
+    (x0, x1) = slab(origin.x, dir.x, g.origin.x, g.origin.x + Float.from_int(g.nx) * cs)
+    (y0, y1) = slab(origin.y, dir.y, g.origin.y, g.origin.y + Float.from_int(g.ny) * cs)
+    (z0, z1) = slab(origin.z, dir.z, g.origin.z, g.origin.z + Float.from_int(g.nz) * cs)
+    enter = Float.max(x0, Float.max(y0, z0))
+    leave = Float.min(x1, Float.min(y1, z1))
+    if leave < Float.max(enter, 0.0) {
+      init
+    } else {
+      start = Float.max(enter, 0.0)
+      qx = origin.x + start * dir.x
+      qy = origin.y + start * dir.y
+      qz = origin.z + start * dir.z
+      ix0 = Int.min(Int.max(Float.floor((qx - g.origin.x) / cs), 0), g.nx - 1)
+      iy0 = Int.min(Int.max(Float.floor((qy - g.origin.y) / cs), 0), g.ny - 1)
+      iz0 = Int.min(Int.max(Float.floor((qz - g.origin.z) / cs), 0), g.nz - 1)
+      sx = if dir.x > 0.0 { 1 } else if dir.x < 0.0 { -1 } else { 0 }
+      sy = if dir.y > 0.0 { 1 } else if dir.y < 0.0 { -1 } else { 0 }
+      sz = if dir.z > 0.0 { 1 } else if dir.z < 0.0 { -1 } else { 0 }
+      tdx = if sx == 0 { 1.0e30 } else { cs / Float.abs(dir.x) }
+      tdy = if sy == 0 { 1.0e30 } else { cs / Float.abs(dir.y) }
+      tdz = if sz == 0 { 1.0e30 } else { cs / Float.abs(dir.z) }
+      tmx = if sx > 0 {
+        (g.origin.x + (Float.from_int(ix0) + 1.0) * cs - origin.x) / dir.x
+      } else if sx < 0 {
+        (g.origin.x + Float.from_int(ix0) * cs - origin.x) / dir.x
+      } else {
+        1.0e30
+      }
+      tmy = if sy > 0 {
+        (g.origin.y + (Float.from_int(iy0) + 1.0) * cs - origin.y) / dir.y
+      } else if sy < 0 {
+        (g.origin.y + Float.from_int(iy0) * cs - origin.y) / dir.y
+      } else {
+        1.0e30
+      }
+      tmz = if sz > 0 {
+        (g.origin.z + (Float.from_int(iz0) + 1.0) * cs - origin.z) / dir.z
+      } else if sz < 0 {
+        (g.origin.z + Float.from_int(iz0) * cs - origin.z) / dir.z
+      } else {
+        1.0e30
+      }
+      loop go(steps: 0, ix: ix0, iy: iy0, iz: iz0, tmx: tmx, tmy: tmy, tmz: tmz, acc: init) {
+        if (
+          steps >= max_steps || ix < 0 || ix >= g.nx || iy < 0 || iy >= g.ny || iz < 0 || iz >= g.nz
+        ) {
+          acc
+        } else {
+          acc = step(acc, ix, iy, iz)
+          if tmx <= tmy && tmx <= tmz {
+            go(steps + 1, ix + sx, iy, iz, tmx + tdx, tmy, tmz, acc)
+          } else if tmy <= tmz {
+            go(steps + 1, ix, iy + sy, iz, tmx, tmy + tdy, tmz, acc)
+          } else {
+            go(steps + 1, ix, iy, iz + sz, tmx, tmy, tmz + tdz, acc)
+          }
+        }
+      }
+    }
+  }
+}
+
+## The cells a ray passes through from end to end (only small tests and the end of a list need it).
+pub fn voxel_traversal(
+  g: Grid3,
+  origin: Vec3[Float],
+  dir: Vec3[Float],
+  max_steps: Int,
+) -> List[Vec3[Int]] {
+  out = traverse(g, origin, dir, max_steps, [], |acc, ix, iy, iz| {
+    [Vec3(x: ix, y: iy, z: iz), ..acc]
+  })
+  List.reverse(out)
+}
+
+pub type Volume(
+  nx: Int,
+  ny: Int,
+  nz: Int,
+  origin: Vec3[Float],
+  voxel: Float,
+  values: Array[Float],
+  weights: Array[Float],
+)
+
+## An empty volume of nx by ny by nz voxels of the given size, with the corner at origin.
+pub fn volume_new(nx: Int, ny: Int, nz: Int, origin: Vec3[Float], voxel: Float) -> Volume {
+  Volume(
+    nx: nx,
+    ny: ny,
+    nz: nz,
+    origin: origin,
+    voxel: voxel,
+    values: Array.repeat(0.0, nx * ny * nz),
+    weights: Array.repeat(0.0, nx * ny * nz),
+  )
+}
+
+## Integrates one scan into the volume (Curless and Levoy 1996): for every point walk along its
+## ray from the sensor over range - trunc to range + trunc, and in each new voxel update
+## D = (W D + w min(1, d / trunc)) / (W + w) and W = min(W + w, 100) with w = 1 and
+## d = range - distance(center, sensor). Positive D is in front of the surface.
+pub fn tsdf_integrate(
+  vol: Volume,
+  points: Array[Vec3[Float]],
+  sensor: Vec3[Float],
+  trunc: Float,
+) -> Volume {
+  vs = vol.voxel
+  n = Array.size(points)
+  (values, weights) = loop go(i: 0, values: vol.values, weights: vol.weights) {
+    if i >= n {
+      (values, weights)
+    } else {
+      p = Flat.at(points, i)
+      dx = p.x - sensor.x
+      dy = p.y - sensor.y
+      dz = p.z - sensor.z
+      range = Math.sqrt(dx * dx + dy * dy + dz * dz)
+      if range < 1.0e-9 || trunc <= 0.0 {
+        go(i + 1, values, weights)
+      } else {
+        ux = dx / range
+        uy = dy / range
+        uz = dz / range
+        first = Float.max(0.0, range - trunc)
+        step = 0.5 * vs
+        count = Int.max(1, Float.ceil((range + trunc - first) / step)) + 1
+        (values, weights) = loop walk(
+          k: 0,
+          t: first,
+          last: -1,
+          last_y: -1,
+          last_z: -1,
+          values: values,
+          weights: weights,
+        ) {
+          if k > count {
+            (values, weights)
+          } else {
+            qx = sensor.x + ux * t
+            qy = sensor.y + uy * t
+            qz = sensor.z + uz * t
+            ix = Float.floor((qx - vol.origin.x) / vs)
+            iy = Float.floor((qy - vol.origin.y) / vs)
+            iz = Float.floor((qz - vol.origin.z) / vs)
+            same = ix == last && iy == last_y && iz == last_z
+            if same {
+              walk(k + 1, t + step, last, last_y, last_z, values, weights)
+            } else {
+              last = ix
+              last_y = iy
+              last_z = iz
+              if ix < 0 || ix >= vol.nx || iy < 0 || iy >= vol.ny || iz < 0 || iz >= vol.nz {
+                walk(k + 1, t + step, last, last_y, last_z, values, weights)
+              } else {
+                cx = vol.origin.x + (Float.from_int(ix) + 0.5) * vs
+                cy = vol.origin.y + (Float.from_int(iy) + 0.5) * vs
+                cz = vol.origin.z + (Float.from_int(iz) + 0.5) * vs
+                ex = cx - sensor.x
+                ey = cy - sensor.y
+                ez = cz - sensor.z
+                d = range - Math.sqrt(ex * ex + ey * ey + ez * ez)
+                if d < -trunc {
+                  walk(k + 1, t + step, last, last_y, last_z, values, weights)
+                } else {
+                  idx = ix + vol.nx * (iy + vol.ny * iz)
+                  old_w = Flat.at(weights, idx)
+                  old_d = Flat.at(values, idx)
+                  sd = Float.min(1.0, d / trunc)
+                  nv = (old_d * old_w + sd) / (old_w + 1.0)
+                  walk(
+                    k + 1,
+                    t + step,
+                    last,
+                    last_y,
+                    last_z,
+                    Array.set(values, idx, nv),
+                    Array.set(weights, idx, Float.min(old_w + 1.0, 100.0)),
+                  )
+                }
+              }
+            }
+          }
+        }
+        go(i + 1, values, weights)
+      }
+    }
+  }
+  Volume(values: values, weights: weights, ..vol)
+}
+
+pub type Mesh(points: Array[Vec3[Float]])
+
+# The point on the edge between a and b where the linear function is zero. The endpoints are
+# ordered by their coordinates so that two cells sharing the edge get the same point.
+fn cut(pa: Vec3[Float], fa: Float, pb: Vec3[Float], fb: Float) -> Vec3[Float] {
+  a_first = pa.x < pb.x || (pa.x == pb.x && (pa.y < pb.y || (pa.y == pb.y && pa.z <= pb.z)))
+  if a_first {
+    t = fa / (fa - fb)
+    Vec3(x: pa.x + (pb.x - pa.x) * t, y: pa.y + (pb.y - pa.y) * t, z: pa.z + (pb.z - pa.z) * t)
+  } else {
+    t = fb / (fb - fa)
+    Vec3(x: pb.x + (pa.x - pb.x) * t, y: pb.y + (pa.y - pb.y) * t, z: pb.z + (pa.z - pb.z) * t)
+  }
+}
+
+fn sub3(a: Vec3[Float], b: Vec3[Float]) -> Vec3[Float] {
+  Vec3(x: a.x - b.x, y: a.y - b.y, z: a.z - b.z)
+}
+
+fn cross3(a: Vec3[Float], b: Vec3[Float]) -> Vec3[Float] {
+  Vec3(x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x)
+}
+
+fn dot3(a: Vec3[Float], b: Vec3[Float]) -> Float {
+  a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+# The corner `k` of the tetrahedron with corners i0, i1, i2, i3 of the cube.
+fn tet_p(p: Array[Vec3[Float]], i0: Int, i1: Int, i2: Int, i3: Int, k: Int) -> Vec3[Float] {
+  if k == 0 {
+    Flat.at(p, i0)
+  } else if k == 1 {
+    Flat.at(p, i1)
+  } else if k == 2 {
+    Flat.at(p, i2)
+  } else {
+    Flat.at(p, i3)
+  }
+}
+
+fn tet_f(f: Array[Float], i0: Int, i1: Int, i2: Int, i3: Int, k: Int) -> Float {
+  if k == 0 {
+    Flat.at(f, i0)
+  } else if k == 1 {
+    Flat.at(f, i1)
+  } else if k == 2 {
+    Flat.at(f, i2)
+  } else {
+    Flat.at(f, i3)
+  }
+}
+
+# The cut between the corners a and b of this tetrahedron.
+fn tet_cut(
+  f: Array[Float],
+  p: Array[Vec3[Float]],
+  i0: Int,
+  i1: Int,
+  i2: Int,
+  i3: Int,
+  a: Int,
+  b: Int,
+) -> Vec3[Float] {
+  cut(
+    tet_p(p, i0, i1, i2, i3, a),
+    tet_f(f, i0, i1, i2, i3, a),
+    tet_p(p, i0, i1, i2, i3, b),
+    tet_f(f, i0, i1, i2, i3, b),
+  )
+}
+
+# Marching tetrahedra: the triangles of each of the 14 cases with their normals pointing from the
+# negative corners to the positive ones. The tetrahedron i0, i1, i2, i3 has positive volume.
+fn march_tet(
+  f: Array[Float],
+  p: Array[Vec3[Float]],
+  i0: Int,
+  i1: Int,
+  i2: Int,
+  i3: Int,
+  acc: List[Vec3[Float]],
+) -> List[Vec3[Float]] {
+  m = (if Flat.at(f, i0) <= 0.0 { 1 } else { 0 })
+    + (if Flat.at(f, i1) <= 0.0 { 2 } else { 0 })
+    + (if Flat.at(f, i2) <= 0.0 { 4 } else { 0 })
+    + (if Flat.at(f, i3) <= 0.0 { 8 } else { 0 })
+  c = |a: Int, b: Int| tet_cut(f, p, i0, i1, i2, i3, a, b)
+  if m == 1 {
+    [c(0, 3), c(0, 2), c(0, 1), ..acc]
+  } else if m == 2 {
+    [c(1, 2), c(1, 3), c(0, 1), ..acc]
+  } else if m == 3 {
+    [c(1, 3), c(0, 3), c(0, 2), c(1, 2), c(1, 3), c(0, 2), ..acc]
+  } else if m == 4 {
+    [c(2, 3), c(1, 2), c(0, 2), ..acc]
+  } else if m == 5 {
+    [c(0, 3), c(2, 3), c(0, 1), c(2, 3), c(1, 2), c(0, 1), ..acc]
+  } else if m == 6 {
+    [c(2, 3), c(1, 3), c(0, 1), c(0, 2), c(2, 3), c(0, 1), ..acc]
+  } else if m == 7 {
+    [c(2, 3), c(1, 3), c(0, 3), ..acc]
+  } else if m == 8 {
+    [c(1, 3), c(2, 3), c(0, 3), ..acc]
+  } else if m == 9 {
+    [c(2, 3), c(0, 2), c(0, 1), c(1, 3), c(2, 3), c(0, 1), ..acc]
+  } else if m == 10 {
+    [c(1, 2), c(2, 3), c(0, 1), c(2, 3), c(0, 3), c(0, 1), ..acc]
+  } else if m == 11 {
+    [c(1, 2), c(2, 3), c(0, 2), ..acc]
+  } else if m == 12 {
+    [c(1, 3), c(1, 2), c(0, 2), c(0, 3), c(1, 3), c(0, 2), ..acc]
+  } else if m == 13 {
+    [c(1, 3), c(1, 2), c(0, 1), ..acc]
+  } else if m == 14 {
+    [c(0, 2), c(0, 3), c(0, 1), ..acc]
+  } else {
+    acc
+  }
+}
+
+# One cube of 8 corners split into 6 tetrahedra around the diagonal 0-7. All cubes use this
+# diagonal, so the diagonals of their shared faces agree and the surface has no cracks.
+fn march_cube(f: Array[Float], p: Array[Vec3[Float]], acc: List[Vec3[Float]]) -> List[Vec3[Float]] {
+  a = march_tet(f, p, 0, 1, 3, 7, acc)
+  a = march_tet(f, p, 0, 3, 2, 7, a)
+  a = march_tet(f, p, 0, 2, 6, 7, a)
+  a = march_tet(f, p, 0, 6, 4, 7, a)
+  a = march_tet(f, p, 0, 4, 5, 7, a)
+  march_tet(f, p, 0, 5, 1, 7, a)
+}
+
+## The zero surface of a volume by marching tetrahedra. The values belong to the voxel centers.
+## Cubes with an unobserved corner (weight 0) are skipped. Normals point from negative to positive.
+pub fn marching_tetrahedra(vol: Volume) -> Mesh {
+  nx = vol.nx
+  ny = vol.ny
+  nz = vol.nz
+  cx = vol.nx - 1
+  cy = vol.ny - 1
+  cz = vol.nz - 1
+  total = cx * cy * cz
+  vs = vol.voxel
+  acc = loop go(c: 0, acc: []) {
+    if c >= total {
+      acc
+    } else {
+      ix = c % cx
+      iy = (c / cx) % cy
+      iz = c / (cx * cy)
+      base = ix + nx * (iy + ny * iz)
+      ok = Flat.at(vol.weights, base) > 0.0
+        && Flat.at(vol.weights, base + 1) > 0.0
+        && Flat.at(vol.weights, base + nx) > 0.0
+        && Flat.at(vol.weights, base + nx + 1) > 0.0
+        && Flat.at(vol.weights, base + nx * ny) > 0.0
+        && Flat.at(vol.weights, base + nx * ny + 1) > 0.0
+        && Flat.at(vol.weights, base + nx * ny + nx) > 0.0
+        && Flat.at(vol.weights, base + nx * ny + nx + 1) > 0.0
+      if ok {
+        # Corner coordinates are voxel centers: origin + (index + 0.5) * voxel.
+        x0 = vol.origin.x + (Float.from_int(ix) + 0.5) * vs
+        y0 = vol.origin.y + (Float.from_int(iy) + 0.5) * vs
+        z0 = vol.origin.z + (Float.from_int(iz) + 0.5) * vs
+        p = Array.from_list(
+          [
+            Vec3(x: x0, y: y0, z: z0),
+            Vec3(x: x0 + vs, y: y0, z: z0),
+            Vec3(x: x0, y: y0 + vs, z: z0),
+            Vec3(x: x0 + vs, y: y0 + vs, z: z0),
+            Vec3(x: x0, y: y0, z: z0 + vs),
+            Vec3(x: x0 + vs, y: y0, z: z0 + vs),
+            Vec3(x: x0, y: y0 + vs, z: z0 + vs),
+            Vec3(x: x0 + vs, y: y0 + vs, z: z0 + vs),
+          ],
+        )
+        offs = [0, 1, nx, nx + 1, nx * ny, nx * ny + 1, nx * ny + nx, nx * ny + nx + 1]
+        f = Array.from_list(List.map(offs, |o| Flat.at(vol.values, base + o)))
+        go(c + 1, march_cube(f, p, acc))
+      } else {
+        go(c + 1, acc)
+      }
+    }
+  }
+  Mesh(points: Array.from_list(List.reverse(acc)))
+}
+
+## The number of triangles of a mesh.
+pub fn triangle_count(m: Mesh) -> Int {
+  Array.size(m.points) / 3
+}
+
+## The total area of the triangles of a mesh.
+pub fn mesh_area(m: Mesh) -> Float {
+  n = Array.size(m.points) / 3
+  loop go(t: 0, area: 0.0) {
+    if t >= n {
+      area
+    } else {
+      a = Flat.at(m.points, 3 * t)
+      b = Flat.at(m.points, 3 * t + 1)
+      c = Flat.at(m.points, 3 * t + 2)
+      n3 = cross3(sub3(b, a), sub3(c, a))
+      go(t + 1, area + 0.5 * Math.sqrt(dot3(n3, n3)))
+    }
+  }
+}
+
+## The signed volume enclosed by an outward oriented mesh: sum a . (b x c) / 6.
+pub fn mesh_volume(m: Mesh) -> Float {
+  n = Array.size(m.points) / 3
+  loop go(t: 0, volume: 0.0) {
+    if t >= n {
+      volume
+    } else {
+      a = Flat.at(m.points, 3 * t)
+      b = Flat.at(m.points, 3 * t + 1)
+      c = Flat.at(m.points, 3 * t + 2)
+      go(t + 1, volume + dot3(a, cross3(b, c)) / 6.0)
+    }
+  }
+}
+
+# A vertex key that is exact for coordinates within two metres to a hundredth of a millimetre.
+fn vertex_key(p: Vec3[Float]) -> Int64 {
+  qx = Int64.from_int(Float.round(p.x * 100000.0)) + 262144
+  qy = Int64.from_int(Float.round(p.y * 100000.0)) + 262144
+  qz = Int64.from_int(Float.round(p.z * 100000.0)) + 262144
+  qx * 274877906944 + qy * 524288 + qz
+}
+
+fn find_key(a: Array[Int64], key: Int64) -> Bool {
+  loop go(lo: 0, hi: Array.size(a)) {
+    if lo >= hi {
+      False
+    } else {
+      mid = (lo + hi) / 2
+      v = Flat.at(a, mid)
+      if v == key { True } else if v < key { go(mid + 1, hi) } else { go(lo, mid) }
+    }
+  }
+}
+
+## Whether every directed edge of the mesh appears once and has its reverse as well, so that the
+## surface is closed and oriented.
+pub fn mesh_closed(m: Mesh) -> Bool {
+  tris = Array.size(m.points) / 3
+  k = Array.map(m.points, vertex_key)
+  sorted = Array.sort(k)
+  nv = loop count(i: 0, c: 0) {
+    if i >= Array.size(sorted) {
+      c
+    } else if i == 0 || Flat.at(sorted, i) != Flat.at(sorted, i - 1) {
+      count(i + 1, c + 1)
+    } else {
+      count(i + 1, c)
+    }
+  }
+  unique = loop build(i: 0, c: 0, a: Array.repeat(Int64.from_int(0), nv)) {
+    if i >= Array.size(sorted) {
+      a
+    } else if i == 0 || Flat.at(sorted, i) != Flat.at(sorted, i - 1) {
+      build(i + 1, c + 1, Array.set(a, c, Flat.at(sorted, i)))
+    } else {
+      build(i + 1, c, a)
+    }
+  }
+  # Binary search the id of each key in the sorted unique keys.
+  ids = Flat.tabulate(Array.size(k), |i| {
+    key = Flat.at(k, i)
+    loop go(lo: 0, hi: Array.size(unique), first: 0) {
+      if lo >= hi {
+        first
+      } else {
+        mid = (lo + hi) / 2
+        v = Flat.at(unique, mid)
+        if v < key {
+          go(mid + 1, hi, first)
+        } else if v > key {
+          go(lo, mid, first)
+        } else if mid > 0 && Flat.at(unique, mid - 1) == v {
+          go(lo, mid, first)
+        } else {
+          mid
+        }
+      }
+    }
+  })
+  edges = Flat.tabulate(tris * 3, |e| {
+    t = e / 3
+    c = e % 3
+    a = Int64.from_int(Flat.at(ids, 3 * t + c))
+    b = Int64.from_int(Flat.at(ids, 3 * t + (c + 1) % 3))
+    a * Int64.from_int(nv) + b
+  })
+  edges = Array.sort(edges)
+  loop check(i: 0) {
+    if i >= Array.size(edges) {
+      True
+    } else {
+      e = Flat.at(edges, i)
+      a = e / Int64.from_int(nv)
+      b = e % Int64.from_int(nv)
+      prev_same = i > 0 && Flat.at(edges, i - 1) == e
+      if prev_same {
+        False
+      } else if find_key(edges, b * Int64.from_int(nv) + a) {
+        check(i + 1)
+      } else {
+        False
+      }
+    }
+  }
+}
+
+pub type ElevationMap(
+  cols: Int,
+  rows: Int,
+  min_x: Float,
+  min_y: Float,
+  cell: Float,
+  heights: Array[Float],
+  variances: Array[Float],
+  counts: Array[Int],
+)
+
+## Height and its variance in each XY cell, fused as a Kalman filter (Fankhauser 2014). A point
+## above the current surface by more than the Mahalanobis threshold leaves the map alone.
+pub fn elevation_map(
+  points: Array[Vec3[Float]],
+  cell_size: Float,
+  measurement_var: Float,
+  threshold: Float,
+) -> ElevationMap {
+  n = Array.size(points)
+  if n == 0 {
+    ElevationMap(
+      cols: 0,
+      rows: 0,
+      min_x: 0.0,
+      min_y: 0.0,
+      cell: cell_size,
+      heights: Array.empty(),
+      variances: Array.empty(),
+      counts: Array.empty(),
+    )
+  } else {
+    p0 = Flat.at(points, 0)
+    (lo, hi) = loop bounds(i: 1, lo: p0, hi: p0) {
+      if i >= n {
+        (lo, hi)
+      } else {
+        p = Flat.at(points, i)
+        bounds(
+          i + 1,
+          Vec3(Float.min(lo.x, p.x), Float.min(lo.y, p.y), Float.min(lo.z, p.z)),
+          Vec3(Float.max(hi.x, p.x), Float.max(hi.y, p.y), Float.max(hi.z, p.z)),
+        )
+      }
+    }
+    cols = Float.floor((hi.x - lo.x) / cell_size) + 1
+    rows = Float.floor((hi.y - lo.y) / cell_size) + 1
+    total = cols * rows
+    (heights, variances, counts) = loop fill(
+      i: 0,
+      h: Array.repeat(0.0, total),
+      v: Array.repeat(0.0, total),
+      c: Array.repeat(0, total),
+    ) {
+      if i >= n {
+        (h, v, c)
+      } else {
+        p = Flat.at(points, i)
+        ix = Int.min(Int.max(Float.floor((p.x - lo.x) / cell_size), 0), cols - 1)
+        iy = Int.min(Int.max(Float.floor((p.y - lo.y) / cell_size), 0), rows - 1)
+        k = iy * cols + ix
+        if Flat.at(c, k) == 0 {
+          fill(i + 1, Array.set(h, k, p.z), Array.set(v, k, measurement_var), Array.set(c, k, 1))
+        } else {
+          old_h = Flat.at(h, k)
+          old_v = Flat.at(v, k)
+          s = old_v + measurement_var
+          d = p.z - old_h
+          if d > 0.0 && d * d > threshold * s {
+            fill(i + 1, h, v, c)
+          } else {
+            gain = old_v / s
+            fill(
+              i + 1,
+              Array.set(h, k, old_h + gain * d),
+              Array.set(v, k, old_v * (1.0 - gain)),
+              Array.set(c, k, Flat.at(c, k) + 1),
+            )
+          }
+        }
+      }
+    }
+    ElevationMap(
+      cols: cols,
+      rows: rows,
+      min_x: lo.x,
+      min_y: lo.y,
+      cell: cell_size,
+      heights: heights,
+      variances: variances,
+      counts: counts,
+    )
+  }
+}
+
+# A spherical depth image of a scan from its sensor, the nearest range in each pixel.
+fn depth_image(
+  points: Array[Vec3[Float]],
+  sensor: Vec3[Float],
+  w: Int,
+  h: Int,
+) -> (Array[Int], Array[Float]) {
+  n = Array.size(points)
+  loop fill(i: 0, idx: Array.repeat(-1, w * h), rng: Array.repeat(1.0e30, w * h)) {
+    if i >= n {
+      (idx, rng)
+    } else {
+      p = Flat.at(points, i)
+      qx = p.x - sensor.x
+      qy = p.y - sensor.y
+      qz = p.z - sensor.z
+      d = Math.sqrt(qx * qx + qy * qy + qz * qz)
+      az = Math.atan2(qy, qx)
+      el = Math.atan2(qz, Math.sqrt(qx * qx + qy * qy))
+      u = Int.min(Int.max(Float.floor((az + PI) / (2.0 * PI) * Float.from_int(w)), 0), w - 1)
+      v = Int.min(Int.max(Float.floor((el + PI * 0.5) / PI * Float.from_int(h)), 0), h - 1)
+      k = v * w + u
+      if d < Flat.at(rng, k) {
+        fill(i + 1, Array.set(idx, k, i), Array.set(rng, k, d))
+      } else {
+        fill(i + 1, idx, rng)
+      }
+    }
+  }
+}
+
+# The smallest range in the 3 by 3 pixels around u, v.
+fn near3(rng: Array[Float], w: Int, h: Int, u: Int, v: Int) -> Float {
+  loop go(dv: -1, near: 1.0e30) {
+    if dv > 1 {
+      near
+    } else {
+      near = loop row(du: -1, near: near) {
+        if du > 1 {
+          near
+        } else {
+          uu = u + du
+          vv = v + dv
+          if uu >= 0 && uu < w && vv >= 0 && vv < h {
+            row(du + 1, Float.min(near, Flat.at(rng, vv * w + uu)))
+          } else {
+            row(du + 1, near)
+          }
+        }
+      }
+      go(dv + 1, near)
+    }
+  }
+}
+
+# Half the resolution in each direction: the smallest range of every 2 by 2 block.
+fn half_image(rng: Array[Float], w: Int, h: Int) -> (Array[Float], Int, Int) {
+  w2 = Int.max(1, w / 2)
+  h2 = Int.max(1, h / 2)
+  out = Flat.tabulate(w2 * h2, |k| {
+    u = k % w2
+    v = k / w2
+    Float.min(
+      Float.min(Flat.at(rng, (2 * v) * w + 2 * u), Flat.at(rng, (2 * v) * w + 2 * u + 1)),
+      Float.min(Flat.at(rng, (2 * v + 1) * w + 2 * u), Flat.at(rng, (2 * v + 1) * w + 2 * u + 1)),
+    )
+  })
+  (out, w2, h2)
+}
+
+## Removes points of an earlier cloud that a later scan from the same sensor sees through
+## (Kim and Kim 2020, Removert): a point is removed if the fine range image has no point near
+## its range, unless a coarser range image still keeps a point there.
+pub fn dynamic_points(
+  earlier: Array[Vec3[Float]],
+  later: Array[Vec3[Float]],
+  sensor: Vec3[Float],
+  margin: Float,
+) -> Array[Int] {
+  w = 1024
+  h = 512
+  (_, fine) = depth_image(later, sensor, w, h)
+  (mid, w1, h1) = half_image(fine, w, h)
+  (coarse, w0, h0) = half_image(mid, w1, h1)
+  n = Array.size(earlier)
+  (filled, kept) = loop pick(i: 0, out: Array.repeat(0, n), k: 0) {
+    if i >= n {
+      (out, k)
+    } else {
+      p = Flat.at(earlier, i)
+      qx = p.x - sensor.x
+      qy = p.y - sensor.y
+      qz = p.z - sensor.z
+      r = Math.sqrt(qx * qx + qy * qy + qz * qz)
+      az = Math.atan2(qy, qx)
+      el = Math.atan2(qz, Math.sqrt(qx * qx + qy * qy))
+      u = Int.min(Int.max(Float.floor((az + PI) / (2.0 * PI) * Float.from_int(w)), 0), w - 1)
+      v = Int.min(Int.max(Float.floor((el + PI * 0.5) / PI * Float.from_int(h)), 0), h - 1)
+      nf = near3(fine, w, h, u, v)
+      if nf <= r + margin {
+        # Seen at this range, or behind a nearer surface: it stays.
+        pick(i + 1, out, k)
+      } else {
+        n1 = Flat.at(mid, (v / 2) * w1 + u / 2)
+        n0 = Flat.at(coarse, (v / 4) * w0 + u / 4)
+        if Float.abs(n1 - r) <= margin || Float.abs(n0 - r) <= margin {
+          pick(i + 1, out, k)
+        } else {
+          pick(i + 1, Array.set(out, k, i), k + 1)
+        }
+      }
+    }
+  }
+  Array.slice(filled, 0, kept)
+}

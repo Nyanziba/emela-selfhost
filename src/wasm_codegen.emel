@@ -1,18 +1,26 @@
-# Core IR to standalone WASI preview1 WebAssembly binary (.wasm).
+# The program as a WebAssembly module for WASI preview 1.
 #
-# Value representation (every Emela value is an `i64`):
-# - Int (32-bit signed), Bool (0/1), (), zero-arity constructor tags:
-#     upper 32 bits = 0, lower 32 bits = unsigned 32-bit payload.
-# - Heap objects & static strings at 8-byte-aligned linear memory address `addr >= 0x10000`:
-#     upper 32 bits = 1 (`0x1_0000_0000 | addr`).
-#     `i32.wrap_i64(v)` extracts the exact linear memory pointer; `i64.shr_u(v, 32) != 0` tests
-#     whether a value is a pointer.
-# - Object layout in linear memory (identical to native AArch64/x86_64):
-#     [+0: i32 tag] [+4: i32 arity_or_len] [+8: fields (i64[]) or UTF-8 bytes]
-#     String/Bytes tag = -1, Array tag = 0, Closure tag = 0xFFFE (field 0 = funcref table index).
-# - Tail calls: native Wasm `return_call` / `return_call_indirect`.
-# - Non-tail self-recursion: lowered via `SelfRec` to a chunked shadow stack in linear memory.
+# - `WasmKinds` finds which values can be numbers of the machine, and `WasmFacts` which functions can
+#   collect or fail.
+# - Here the expressions of the program become instructions on a tape. An expression is asked for a
+#   value of a kind (`want`), so numbers stay on the stack of the machine from one operation to the
+#   next, and conditions become jumps.
+# - `WasmFrame` makes the bytes of a function from its tape, and stores the words that a collection
+#   has to see.
+# - `WasmRuntime` has the memory, texts, arrays and comparisons, and tells how a value is a word.
+#
+# A function that fails sets `G_FAILED` and `G_WHAT` and comes back with any value. The caller looks at
+# `G_FAILED` if the function can fail at all, and goes to the end of the function or to the handler.
+#
+# A call in the last place of a function takes no stack. A function that calls itself in another
+# place (`SelfRec`) exists in three forms, so that the depth of the calls has no limit:
+#
+#   the entry   which others call. It reserves half of the stack that is left (`G_DEPTH`), and starts
+#   the fast form with the depth that fits in there. This is a usual function with the depth as its
+#   last parameter. When it is used up, it goes on to
+#   the slow form, a loop that keeps what is needed after a call on the stack of words.
 
+import Core
 import Core.{
   Again,
   Any,
@@ -55,11 +63,9 @@ import Core.{
   TextIs,
   Ty,
   UIntIs,
-  head_of,
-  is_word_ty,
 }
 import Scope
-import Scope.{cons_shape}
+import SelfRec
 import SelfRec.{
   SmBranch,
   SmCall,
@@ -76,3801 +82,2637 @@ import SelfRec.{
 }
 import Std.Bytes.{Bytes}
 import Table.{Table}
+import WasmCode
+import WasmCode.{
+  F64,
+  FN_ALLOC,
+  FN_ARG_AT,
+  FN_ARG_COUNT,
+  FN_ARRAY,
+  FN_ARRAY_COPY,
+  FN_ARRAY_FILL,
+  FN_ARRAY_ZERO,
+  FN_ARRAY_SLICE,
+  FN_BOX,
+  FN_COMPARE,
+  FN_CONCAT,
+  FN_ARRAY_APPEND,
+  FN_CONCAT_PARTS,
+  FN_CONST_FAILED,
+  FN_CONST_OPEN,
+  FN_DIV_ZERO,
+  FN_EXIT,
+  FN_JOIN,
+  FN_OF_BYTES,
+  FN_OF_CHUNKS,
+  FN_OF_WORDS_REV,
+  FN_PROGRAM_PATH,
+  FN_REFILL,
+  FN_SAME_TEXT,
+  FN_SHARE,
+  FN_SLICE,
+  FN_START,
+  FN_WRITE,
+  G_DEPTH,
+  G_END,
+  G_FAILED,
+  G_NEXT,
+  G_TOP,
+  G_WHAT,
+  I32,
+  I64,
+  STACK_PART,
+  VOID,
+}
+import WasmFacts
+import WasmFacts.{Deeds, Facts, Polls}
+import WasmFrame
+import WasmFrame.{
+  Beside,
+  Block,
+  Br,
+  BrIf,
+  BrTable,
+  Call,
+  Code,
+  Else,
+  End,
+  Field,
+  Get,
+  Head,
+  If,
+  Ins,
+  Keep,
+  Leave,
+  Loop,
+  MovesBase,
+  Never,
+  OUTSIDE,
+  Plain,
+  Room,
+  Set,
+  Start,
+  Tape,
+  Tee,
+}
+import WasmKinds
+import WasmKinds.{Address, Found, Kind, Long, Nothing, Real, Signature, Small, ULong, Word}
+import WasmModule
+import WasmModule.{
+  Callee,
+  CLOSURE_TAG,
+  ConstAt,
+  INT64_TAG,
+  INVERTED,
+  Known,
+  Mod,
+  NAN_BITS,
+  UINT64_TAG,
+}
+import WasmRuntime
+import WasmRuntime.{TEXTS}
 
-# ---- Fixed indices ----
+# ---- The function that is made ----
 
-const CLOSURE_TAG = 0xFFFE
-const DATA_BASE = 0x10000
-
-# Value / block types
-const TY_VOID = 0x40
-const TY_I32 = 0x7F
-const TY_I64 = 0x7E
-const TY_F64 = 0x7C
-const TY_FUNCREF = 0x70
-
-# Function type indices (section 1)
-const SIG_VOID = 0          # () -> ()
-const SIG_FD_WRITE = 1      # (i32, i32, i32, i32) -> (i32)
-const SIG_ARGS = 2          # (i32, i32) -> (i32)
-const SIG_EXIT = 3          # (i32) -> ()
-const SIG_ALLOC = 4         # (i32) -> (i32)
-const SIG_COMPARE = 5       # (i64, i64) -> (i32)
-const SIG_FROM_CSTR = 6     # (i32) -> (i64)
-const SIG_ST_PUSH = 7       # (i64) -> ()
-const SIG_BOX64 = 8         # (i64, i32) -> (i64)
-const SIG_PANIC_I32 = 9     # (i32) -> ()
-const SIG_PANIC_STR = 10    # (i64) -> ()
-const SIG_EMELA_BASE = 11   # 11 + k: (k x i64) -> (i64), k = 0..9
-
-# Imported function indices
-const FN_WASI_FD_WRITE = 0
-const FN_WASI_ARGS_SIZES = 1
-const FN_WASI_ARGS_GET = 2
-const FN_WASI_PROC_EXIT = 3
-
-# Fixed runtime function indices
-const FN_START = 4
-const FN_ALLOC = 5
-const FN_COMPARE = 6
-const FN_CONCAT = 7
-const FN_SLICE = 8
-const FN_OF_BYTES = 9
-const FN_OF_U32_LE_REV = 10
-const FN_OF_BYTE_CHUNKS = 11
-const FN_ARRAY_FROM_LIST = 12
-const FN_WRITE = 13
-const FN_FROM_CSTR = 14
-const FN_ARG_COUNT = 15
-const FN_ARG_AT = 16
-const FN_PROGRAM_PATH = 17
-const FN_DIV = 18
-const FN_REM = 19
-const FN_SHL = 20
-const FN_SHR = 21
-const FN_SHRU = 22
-const FN_ST_PUSH = 23
-const FN_ST_POP = 24
-const FN_PANIC_OOM = 25
-const FN_PANIC_DIV0 = 26
-const FN_PANIC_SHIFT = 27
-const FN_BOX64 = 28
-const FN_UDIV = 29
-const FN_UREM = 30
-const FN_I64_DIV = 31
-const FN_I64_REM = 32
-const FN_U64_DIV = 33
-const FN_U64_REM = 34
-const FN_U8_SHL = 35
-const FN_U8_SHR = 36
-const FN_U32_SHL = 37
-const FN_U32_SHR = 38
-const FN_I64_SHL = 39
-const FN_I64_SHR = 40
-const FN_I64_SHRU = 41
-const FN_U64_SHL = 42
-const FN_U64_SHR = 43
-const FN_PANIC_CYCLE = 44
-const FN_CURRENT_CONST = 45
-const FN_USER_BASE = 46
-
-# Global indices
-const G_HP = 0
-const G_ERR_FLAG = 1
-const G_ERR_VAL = 2
-const G_ARGC = 3
-const G_ARGV = 4
-const G_CONSTS = 5
-const G_ST_PTR = 6
-const G_ST_BASE = 7
-const G_ST_END = 8
-const G_EVAL_CONST = 9
-
-# ---- LEB128 & byte helpers ----
-
-fn uleb(n: Int) -> List[Int] {
-  loop go(v: n, acc: []) {
-    b = Int.bit_and(v, 0x7F)
-    next = Int.shift_right_unsigned(v, 7)
-    if next == 0 {
-      List.reverse([b, ..acc])
-    } else {
-      go(next, [Int.bit_or(b, 0x80), ..acc])
-    }
-  }
+## Where the value of a local is.
+enum Place {
+  ## In the local `at` of the machine, and as a word in `word` too if that is not -1.
+  Held(kind: Kind, at: Int, word: Int)
+  ## A number, a text or a function that is the same each time.
+  Always(Core)
+  ## An object that never changes, at this address.
+  Object(Int)
 }
 
-fn sleb32(n: Int) -> List[Int] {
-  loop go(v: n, acc: []) {
-    b = Int.bit_and(v, 0x7F)
-    next = Int.shift_right(v, 7)
-    done = (next == 0 && Int.bit_and(b, 0x40) == 0) || (next == -1 && Int.bit_and(b, 0x40) != 0)
-    if done {
-      List.reverse([b, ..acc])
-    } else {
-      go(next, [Int.bit_or(b, 0x80), ..acc])
-    }
-  }
-}
+## `types` are the types of the locals after the parameters, the last one first. `next` is the number
+## of the next local, and `label` that of the next label. `jobs` are the closures to be made.
+## `depth` is the code for a second result, if there is one: the depth that the function got. A
+## function that calls itself gets it back in this way, and does not have to keep it.
+type Gen(
+  tape: Tape,
+  types: List[Int],
+  next: Int,
+  label: Int,
+  places: Table[Int, Place],
+  jobs: List[Job],
+  module: Mod,
+  depth: List[Int],
+)
 
-## Signed LEB128 for a non-negative 32-bit unsigned value (zero-extended to i64).
-fn sleb64_u32(n: Int) -> List[Int] {
-  loop go(v: n, acc: []) {
-    b = Int.bit_and(v, 0x7F)
-    next = Int.shift_right_unsigned(v, 7)
-    if next == 0 && Int.bit_and(b, 0x40) == 0 {
-      List.reverse([b, ..acc])
-    } else {
-      go(next, [Int.bit_or(b, 0x80), ..acc])
-    }
-  }
-}
+## What an expression is in. `caught` is the label for errors, `turn` the one of the loop that the
+## function itself is, or -1, and `loops` have the labels of the others and their parameters.
+## `known` are the closures whose function is known, by their locals. `hot` is whether to make the
+## code for objects longer and faster. `fast` is the number of the fast form of the function and the
+## local with the depth. `unchecked` is 0 if nobody has to look at the depth any more, and else how
+## many conditions may still come before that.
+type Env(
+  name: String,
+  found: Found,
+  result: Kind,
+  params: List[Int],
+  caught: Int,
+  turn: Int,
+  loops: Table[Int, (Int, List[Int])],
+  known: Table[Int, Int],
+  polls: Table[Int, Bool],
+  hot: Bool,
+  fast: Option[(Int, Int)],
+  unchecked: Int,
+)
 
-## Signed LEB128 for pointer value `0x1_0000_0000 | addr`.
-fn sleb64_ptr(addr: Int) -> List[Int] {
-  b0 = Int.bit_or(Int.bit_and(addr, 0x7F), 0x80)
-  b1 = Int.bit_or(Int.bit_and(Int.shift_right_unsigned(addr, 7), 0x7F), 0x80)
-  b2 = Int.bit_or(Int.bit_and(Int.shift_right_unsigned(addr, 14), 0x7F), 0x80)
-  b3 = Int.bit_or(Int.bit_and(Int.shift_right_unsigned(addr, 21), 0x7F), 0x80)
-  b4 = Int.bit_or(Int.bit_and(Int.shift_right_unsigned(addr, 28), 0x0F), 0x10)
-  [b0, b1, b2, b3, b4]
-}
-
-fn push_bytes(rev: List[Int], xs: List[Int]) -> List[Int] {
-  List.fold(xs, from: rev, f: |acc, x| [x, ..acc])
-}
-
-fn wasm_str(s: String) -> List[Int] {
-  b = Bytes.encode_utf8(s)
-  List.append(uleb(Bytes.size(b)), Bytes.to_list(b))
-}
-
-fn raw_bytes(xs: List[Int]) -> Bytes {
-  Bytes.of_byte_chunks([xs])
-}
-
-fn section(id: Int, payload: Bytes) -> Bytes {
-  hdr = raw_bytes([id, ..uleb(Bytes.size(payload))])
-  Bytes.append(hdr, payload)
-}
-
-fn vec_bytes(items: List[Bytes]) -> Bytes {
-  Bytes.concat([raw_bytes(uleb(List.length(items))), ..items])
-}
-
-fn u32_le(n: Int) -> List[Int] {
-  [
-    Int.bit_and(n, 0xFF),
-    Int.bit_and(Int.shift_right_unsigned(n, 8), 0xFF),
-    Int.bit_and(Int.shift_right_unsigned(n, 16), 0xFF),
-    Int.bit_and(Int.shift_right_unsigned(n, 24), 0xFF),
-  ]
-}
-
-# ---- Instruction emission helpers ----
-
-fn i32_const(n: Int) -> List[Int] {
-  [0x41, ..sleb32(n)]
-}
-
-fn i64_const_u32(n: Int) -> List[Int] {
-  [0x42, ..sleb64_u32(n)]
-}
-
-fn i64_const_ptr(addr: Int) -> List[Int] {
-  [0x42, ..sleb64_ptr(addr)]
-}
-
-fn i64_const_neg1() -> List[Int] {
-  [0x42, 0x7F]
-}
-
-fn i64_const_ptr_bit() -> List[Int] {
-  [0x42, 0x80, 0x80, 0x80, 0x80, 0x10]
-}
-
-fn local_get(idx: Int) -> List[Int] { [0x20, ..uleb(idx)] }
-fn local_set(idx: Int) -> List[Int] { [0x21, ..uleb(idx)] }
-fn local_tee(idx: Int) -> List[Int] { [0x22, ..uleb(idx)] }
-fn global_get(idx: Int) -> List[Int] { [0x23, ..uleb(idx)] }
-fn global_set(idx: Int) -> List[Int] { [0x24, ..uleb(idx)] }
-
-fn i32_load(off: Int) -> List[Int] { [0x28, 2, ..uleb(off)] }
-fn i64_load(off: Int) -> List[Int] { [0x29, 3, ..uleb(off)] }
-fn f64_load(off: Int) -> List[Int] { [0x2B, 3, ..uleb(off)] }
-fn i32_load8_u(off: Int) -> List[Int] { [0x2D, 0, ..uleb(off)] }
-fn i32_store(off: Int) -> List[Int] { [0x36, 2, ..uleb(off)] }
-fn i64_store(off: Int) -> List[Int] { [0x37, 3, ..uleb(off)] }
-fn i32_store8(off: Int) -> List[Int] { [0x3A, 0, ..uleb(off)] }
-
-fn call_fn(idx: Int) -> List[Int] { [0x10, ..uleb(idx)] }
-fn ret_call_fn(idx: Int) -> List[Int] { [0x12, ..uleb(idx)] }
-fn call_ind(sig: Int) -> List[Int] { List.append([0x11, ..uleb(sig)], [0]) }
-fn ret_call_ind(sig: Int) -> List[Int] { List.append([0x13, ..uleb(sig)], [0]) }
-fn br(depth: Int) -> List[Int] { [0x0C, ..uleb(depth)] }
-fn br_if(depth: Int) -> List[Int] { [0x0D, ..uleb(depth)] }
-
-## Converts an i32 linear memory address on stack to a tagged i64 Emela pointer.
-fn tag_ptr() -> List[Int] {
-  List.flatten([[0xAD], i64_const_ptr_bit(), [0x84]])
-}
-
-fn encode_body(extra_locals: List[(Int, Int)], code_rev: List[Int]) -> Bytes {
-  non_zero = List.filter(extra_locals, |(cnt, _)| cnt > 0)
-  loc_bytes = List.flat_map(non_zero, |(cnt, ty)| List.append(uleb(cnt), [ty]))
-  body = List.flatten([uleb(List.length(non_zero)), loc_bytes, List.reverse([0x0B, ..code_rev])])
-  b = raw_bytes(body)
-  Bytes.append(raw_bytes(uleb(Bytes.size(b))), b)
-}
-
-# ---- Module & function codegen state ----
-
-type ExtraFn(func_idx: Int, type_idx: Int, body: Bytes)
-
-type LiftedJob(
-  func_idx: Int,
+type Job(
+  index: Int,
   own: Int,
   params: List[Int],
-  captures: List[Int],
+  captured: List[Int],
+  places: Table[Int, Place],
   body: Core,
-  types: Table[Int, Ty],
+  env: Env,
 )
 
-type ModState(
-  fn_ids: Table[String, Int],
-  fn_arities: Table[String, Int],
-  const_ids: Table[String, Int],
-  const_fn_base: Int,
-  str_addrs: Table[String, Int],
-  const64_addrs: Table[String, Int],
-  data_chunks_rev: List[Bytes],
-  data_next: Int,
-  next_func_idx: Int,
-  table_fns_rev: List[Int],
-  fn_wrapper_table: Table[String, Int],
-  extra_fns_rev: List[ExtraFn],
-  lifted_jobs: List[LiftedJob],
-)
-
-type FnState(
-  out: List[Int],
-  local_map: Table[Int, Int],
-  next_i64: Int,
-  tmp32_0: Int,
-  tmp32_1: Int,
-  mod: ModState,
-)
-
-type WCtx(
-  types: Table[Int, Ty],
-  can_fail: Bool,
-  is_tail: Bool,
-  block_depth: Int,
-  catcher_depth: Int,
-  loops: Table[Int, (Int, List[Int])],
-)
-
-fn intern_str(m: ModState, s: String) -> (Int, ModState) {
-  Table.get(m.str_addrs, s) match {
-    Some(addr) -> (addr, m)
-    None -> {
-      addr = m.data_next
-      b = Bytes.encode_utf8(s)
-      len = Bytes.size(b)
-      pad_len = Int.bit_and(len + 7, Int.bit_not(7)) - len
-      pad = raw_bytes(List.map(List.range(0, pad_len), |_| 0))
-      hdr = raw_bytes(List.append(u32_le(-1), u32_le(len)))
-      chunk = Bytes.concat([hdr, b, pad])
-      m1 = ModState(
-        str_addrs: Table.insert(m.str_addrs, s, addr),
-        data_chunks_rev: [chunk, ..m.data_chunks_rev],
-        data_next: addr + 8 + len + pad_len,
-        ..m,
-      )
-      (addr, m1)
-    }
-  }
+fn ins(g: Gen, x: Ins) -> Gen {
+  Gen(tape: WasmFrame.put(g.tape, x), ..g)
 }
 
-fn intern_const64(m: ModState, tag: Int, lo: Int, hi: Int) -> (Int, ModState) {
-  k = "#{tag}:#{lo}:#{hi}"
-  Table.get(m.const64_addrs, k) match {
-    Some(addr) -> (addr, m)
-    None -> {
-      addr = m.data_next
-      chunk = Bytes.of_u32_le_rev([hi, lo, 8, tag])
-      m1 = ModState(
-        const64_addrs: Table.insert(m.const64_addrs, k, addr),
-        data_chunks_rev: [chunk, ..m.data_chunks_rev],
-        data_next: addr + 16,
-        ..m,
-      )
-      (addr, m1)
-    }
-  }
+fn code(g: Gen, xs: List[Int]) -> Gen {
+  Gen(tape: WasmFrame.put(g.tape, Code(xs)), ..g)
 }
 
-fn wemit(st: FnState, xs: List[Int]) -> FnState {
-  FnState(out: push_bytes(st.out, xs), ..st)
+fn codes(g: Gen, xs: List[List[Int]]) -> Gen {
+  code(g, List.flatten(xs))
 }
 
-fn alloc_i64(st: FnState) -> (Int, FnState) {
-  idx = st.next_i64
-  (idx, FnState(next_i64: idx + 1, ..st))
+fn new_local(g: Gen, ty: Int) -> (Int, Gen) {
+  (g.next, Gen(types: [ty, ..g.types], next: g.next + 1, ..g))
 }
 
-fn local_of(st: FnState, id: Int) -> (Int, FnState) {
-  Table.at(st.local_map, id) match {
-    Some(idx) -> (idx, st)
-    None -> {
-      idx = st.next_i64
-      (idx, FnState(local_map: Table.set(st.local_map, id, idx), next_i64: idx + 1, ..st))
-    }
-  }
+fn new_label(g: Gen) -> (Int, Gen) {
+  (g.label, Gen(label: g.label + 2, ..g))
 }
 
-# ---- Reachability ----
+## The label of an `If`.
+fn if_label(g: Gen) -> (Int, Gen) {
+  (g.label + 1, Gen(label: g.label + 2, ..g))
+}
 
-fn refs_in_core(types: Table[Int, Ty], e: Core, acc: List[String]) -> List[String] {
-  e match {
-    Global(name, _)           -> [name, ..acc]
-    FnValue(name:, ..)        -> [name, ..acc]
-    CallFn(name:, args:, ..)  -> List.fold(args, from: [name, ..acc], f: |a, x| refs_in_core(types, x, a))
-    Prim(_, args)             -> List.fold(args, from: acc, f: |a, x| refs_in_core(types, x, a))
-    Apply(f, args, _)         -> List.fold(args, from: refs_in_core(types, f, acc), f: |a, x| refs_in_core(types, x, a))
-    Make(_, args)             -> List.fold(args, from: acc, f: |a, x| refs_in_core(types, x, a))
-    Part(r, _)                -> refs_in_core(types, r, acc)
-    Let(_, a, b)              -> refs_in_core(types, b, refs_in_core(types, a, acc))
-    Seq(a, b)                 -> refs_in_core(types, b, refs_in_core(types, a, acc))
-    Branch(c, y, n)           -> refs_in_core(types, n, refs_in_core(types, y, refs_in_core(types, c, acc)))
-    Select(_, cases) -> List.fold(cases, from: acc, f: |a, c| {
-      a1 = c.guard match {
-        Some(g) -> refs_in_core(types, g, a)
-        None    -> a
+fn if_void(g: Gen) -> (Int, Gen) {
+  (label, g) = if_label(g)
+  (label, ins(g, If(label, VOID)))
+}
+
+fn end(g: Gen, label: Int) -> Gen {
+  ins(g, End(label, True))
+}
+
+fn with_mod[A](g: Gen, r: (A, Mod)) -> (A, Gen) {
+  (x, module) = r
+  (x, Gen(module:, ..g))
+}
+
+fn set_place(g: Gen, id: Int, p: Place) -> Gen {
+  Gen(places: Table.set(g.places, id, p), ..g)
+}
+
+## Takes the value of the kind `k` from the stack into a new local.
+fn hold(g: Gen, k: Kind) -> (Int, Gen) {
+  (at, g) = new_local(g, WasmModule.type_of(k))
+  (at, set_local(g, k, at))
+}
+
+fn set_local(g: Gen, k: Kind, at: Int) -> Gen {
+  if k == Word { ins(g, Set(at)) } else { code(g, WasmCode.local_set(at)) }
+}
+
+fn get_local(g: Gen, k: Kind, at: Int) -> Gen {
+  if k == Word { ins(g, Get(at)) } else { code(g, WasmCode.local_get(at)) }
+}
+
+# ---- Kinds of values ----
+
+const POINTER = [0x42, 0x80, 0x80, 0x80, 0x80, 0x10]
+
+## Makes a value of the kind `to` from the one of the kind `from` on the stack.
+fn convert(g: Gen, from: Kind, to: Kind) -> Gen {
+  if from == to {
+    g
+  } else {
+    (from, to) match {
+      (_, Nothing)     -> code(g, [0x1A])
+      (Word, _)        -> code(g, WasmModule.from_word(to))
+      (Small, Word)    -> code(g, [0xAD])
+      (Address, Word)  -> code(g, [0xAD, ..List.append(POINTER, [0x84])])
+      (Real, Word) -> {
+        g = real_bits(g)
+        code(g, List.append(WasmCode.i64_const(INVERTED, 0), [0x85]))
       }
-      refs_in_core(types, c.body, a1)
-    })
-    Closure(body:, ..)        -> refs_in_core(types, body, acc)
-    Repeat(inits:, body:, ..) -> {
-      a1 = List.fold(inits, from: acc, f: |a, (_, x)| refs_in_core(types, x, a))
-      refs_in_core(types, body, a1)
-    }
-    Again(args:, ..)           -> List.fold(args, from: acc, f: |a, x| refs_in_core(types, x, a))
-    Compare(left:, right:, ..) -> refs_in_core(types, right, refs_in_core(types, left, acc))
-    ShowOf(_, _, a)            -> refs_in_core(types, a, acc)
-    Join(parts)                -> List.fold(parts, from: acc, f: |a, x| refs_in_core(types, x, a))
-    Raise(a)                   -> refs_in_core(types, a, acc)
-    Rescue(body:, cases:, ..) -> {
-      a1 = refs_in_core(types, body, acc)
-      List.fold(cases, from: a1, f: |a, c| {
-        a2 = c.guard match {
-          Some(g) -> refs_in_core(types, g, a)
-          None    -> a
-        }
-        refs_in_core(types, c.body, a2)
-      })
-    }
-    RescueDefect(body:, on_defect:, ..) -> {
-      refs_in_core(types, on_defect, refs_in_core(types, body, acc))
-    }
-    _ -> acc
-  }
-}
-
-fn collect_reachable(program: Program, entry_name: String) -> (List[CoreFn], List[CoreFn]) {
-  base_seeds = [entry_name, "Prelude.panic", "Prelude.panic_neg_shift", "Prelude.panic_const_cycle"]
-  seeds = List.filter(base_seeds, |n| Option.is_some(Table.get(program.functions, n)))
-  loop go(pending: seeds, seen: Table.empty(), fns: [], consts: []) {
-    pending match {
-      [] -> (List.reverse(fns), List.reverse(consts))
-      [name, ..rest] -> {
-        if Table.contains(seen, name) {
-          go(rest, seen, fns, consts)
-        } else {
-          seen1 = Table.insert(seen, name, True)
-          Table.get(program.functions, name) match {
-            Some(f) -> {
-              more = refs_in_core(f.types, f.body, [])
-              go(List.append(List.reverse(more), rest), seen1, [f, ..fns], consts)
-            }
-            None -> Table.get(program.consts, name) match {
-              Some(c) -> {
-                more = refs_in_core(c.types, c.body, [])
-                go(List.append(List.reverse(more), rest), seen1, fns, [c, ..consts])
-              }
-              None -> go(rest, seen1, fns, consts)
-            }
-          }
-        }
-      }
+      (Long, Word)     -> boxed(g, INT64_TAG)
+      (ULong, Word)    -> boxed(g, UINT64_TAG)
+      (Small, Address) -> g
+      (Address, Small) -> g
+      (Long, ULong)    -> g
+      (ULong, Long)    -> g
+      (Nothing, _)     -> panic("wasm: a value of nothing")
+      _                -> convert(convert(g, from, Word), Word, to)
     }
   }
 }
 
-# ---- Uses of locals (for closure captures) ----
-
-fn uses_in_core(e: Core, acc: Table[Int, Bool]) -> Table[Int, Bool] {
-  e match {
-    Local(id)                  -> Table.set(acc, id, True)
-    CallFn(args:, ..)          -> List.fold(args, from: acc, f: |a, x| uses_in_core(x, a))
-    Prim(_, args)              -> List.fold(args, from: acc, f: |a, x| uses_in_core(x, a))
-    Apply(f, args, _)          -> List.fold(args, from: uses_in_core(f, acc), f: |a, x| uses_in_core(x, a))
-    Make(_, args)              -> List.fold(args, from: acc, f: |a, x| uses_in_core(x, a))
-    Part(r, _)                 -> uses_in_core(r, acc)
-    Let(_, a, b)               -> uses_in_core(b, uses_in_core(a, acc))
-    Seq(a, b)                  -> uses_in_core(b, uses_in_core(a, acc))
-    Branch(c, y, n)            -> uses_in_core(n, uses_in_core(y, uses_in_core(c, acc)))
-    Select(id, cases) -> List.fold(cases, from: Table.set(acc, id, True), f: |a, c| {
-      a1 = c.guard match {
-        Some(g) -> uses_in_core(g, a)
-        None    -> a
-      }
-      uses_in_core(c.body, a1)
-    })
-    Closure(body:, ..)         -> uses_in_core(body, acc)
-    Repeat(inits:, body:, ..) -> {
-      a1 = List.fold(inits, from: acc, f: |a, (_, x)| uses_in_core(x, a))
-      uses_in_core(body, a1)
-    }
-    Again(args:, ..)           -> List.fold(args, from: acc, f: |a, x| uses_in_core(x, a))
-    Compare(left:, right:, ..) -> uses_in_core(right, uses_in_core(left, acc))
-    ShowOf(_, _, a)            -> uses_in_core(a, acc)
-    Join(parts)                -> List.fold(parts, from: acc, f: |a, x| uses_in_core(x, a))
-    Raise(a)                   -> uses_in_core(a, acc)
-    Rescue(body:, cases:, ..) -> {
-      a1 = uses_in_core(body, acc)
-      List.fold(cases, from: a1, f: |a, c| {
-        a2 = c.guard match {
-          Some(g) -> uses_in_core(g, a)
-          None    -> a
-        }
-        uses_in_core(c.body, a2)
-      })
-    }
-    RescueDefect(body:, on_defect:, ..) -> {
-      uses_in_core(on_defect, uses_in_core(body, acc))
-    }
-    _ -> acc
-  }
+fn boxed(g: Gen, tag: Int) -> Gen {
+  codes(g, [WasmCode.i32_const(tag), WasmCode.call(FN_BOX)])
 }
 
-# ---- Entry point ----
-
-pub fn generate(program: Program, entry_name: String, returns_code: Bool) -> Bytes {
-  (fns, consts) = collect_reachable(program, entry_name)
-  fn_ids = List.fold(
-    List.enumerate(fns),
-    from: Table.empty(),
-    f: |m, (i, f)| Table.insert(m, f.name, FN_USER_BASE + i),
-  )
-  fn_arities = List.fold(
-    fns,
-    from: Table.empty(),
-    f: |m, f| Table.insert(m, f.name, List.length(f.params)),
-  )
-  const_fn_base = FN_USER_BASE + List.length(fns)
-  const_ids = List.fold(
-    List.enumerate(consts),
-    from: Table.empty(),
-    f: |m, (i, c)| Table.insert(m, c.name, i),
-  )
-
-  m0 = ModState(
-    fn_ids:,
-    fn_arities:,
-    const_ids:,
-    const_fn_base:,
-    str_addrs: Table.empty(),
-    const64_addrs: Table.empty(),
-    data_chunks_rev: [],
-    data_next: DATA_BASE,
-    next_func_idx: const_fn_base + List.length(consts),
-    table_fns_rev: [],
-    fn_wrapper_table: Table.empty(),
-    extra_fns_rev: [],
-    lifted_jobs: [],
-  )
-  (oom_addr, m0) = intern_str(m0, "defect: out of memory\n")
-  (div0_addr, m0) = intern_str(m0, "division by zero")
-  (shift_addr, m0) = intern_str(m0, "negative shift amount")
-  (empty_str_addr, m0) = intern_str(m0, "")
-  (sep_str_addr, m0) = intern_str(m0, ": while evaluating const ")
-  (defect_prefix_addr, m0) = intern_str(m0, "defect: ")
-  (nl_addr, m0) = intern_str(m0, "\n")
-
-  # Compile all user functions
-  (user_bodies_rev, m1) = List.fold(fns, from: ([], m0), f: |(acc, m), f| {
-    (body, m_next) = compile_user_fn(m, f)
-    ([body, ..acc], m_next)
-  })
-  # Compile all const getters
-  (const_bodies_rev, m2) = List.fold(
-    List.enumerate(consts),
-    from: ([], m1),
-    f: |(acc, m), (ci, c)| {
-      (body, m_next) = compile_const_getter(m, ci, c)
-      ([body, ..acc], m_next)
-    },
-  )
-  # Compile all lifted closures (and any nested closures they enqueue)
-  m3 = drain_lifted(m2)
-
-  # Build runtime functions
-  main_idx = Table.get(fn_ids, entry_name) |> Option.or(FN_USER_BASE)
-  panic_idx = Table.get(fn_ids, "Prelude.panic")
-  neg_shift_idx = Table.get(fn_ids, "Prelude.panic_neg_shift")
-  cycle_idx = Table.get(fn_ids, "Prelude.panic_const_cycle")
-  rt_fns = build_runtime_fns(
-    RtCfg(
-      main_idx:,
-      panic_idx:,
-      neg_shift_idx:,
-      cycle_idx:,
-      const_count: List.length(consts),
-      returns_code:,
-      oom_addr:,
-      div0_addr:,
-      shift_addr:,
-      empty_str_addr:,
-      sep_str_addr:,
-      defect_prefix_addr:,
-      nl_addr:,
-    ),
-  )
-
-  # Assemble sections
-  user_types = List.map(fns, |f| SIG_EMELA_BASE + List.length(f.params))
-  const_types = List.map(consts, |_| SIG_EMELA_BASE)
-  extra_ordered = List.sort_by(m3.extra_fns_rev, |a, b| Ord.compare(a.func_idx, b.func_idx))
-  extra_types = List.map(extra_ordered, |ef| ef.type_idx)
-  all_func_types = List.flatten([
-    List.map(rt_fns, |(t, _)| t),
-    user_types,
-    const_types,
-    extra_types,
-  ])
-  all_code_bodies = List.flatten([
-    List.map(rt_fns, |(_, b)| b),
-    List.reverse(user_bodies_rev),
-    List.reverse(const_bodies_rev),
-    List.map(extra_ordered, |ef| ef.body),
-  ])
-
-  data_blob = Bytes.concat(List.reverse(m3.data_chunks_rev))
-  data_end = m3.data_next
-  init_pages = Int.max(16, (data_end + 65535) / 65536 + 16)
-
-  table_fns = List.reverse(m3.table_fns_rev)
-  table_len = List.length(table_fns)
-
-  Bytes.concat([
-    raw_bytes([0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]),
-    build_type_section(),
-    build_import_section(),
-    build_func_section(all_func_types),
-    build_table_section(table_len),
-    build_memory_section(init_pages),
-    build_global_section(data_end),
-    build_export_section(),
-    if table_len > 0 { build_elem_section(table_fns) } else { Bytes.empty() },
-    section(10, vec_bytes(all_code_bodies)),
-    build_data_section(data_blob),
-  ])
-}
-
-# ---- Fixed Sections ----
-
-fn sig_bytes(params: List[Int], results: List[Int]) -> Bytes {
-  raw_bytes(
-    List.flatten([
-      [0x60],
-      uleb(List.length(params)),
-      params,
-      uleb(List.length(results)),
-      results,
-    ]),
-  )
-}
-
-fn build_type_section() -> Bytes {
-  emela_sigs = List.map(List.range(0, 10), |k| {
-    sig_bytes(List.map(List.range(0, k), |_| TY_I64), [TY_I64])
-  })
-  all_sigs = List.append(
+## The bits of the f64 on the stack, where every NaN has the same ones.
+fn real_bits(g: Gen) -> Gen {
+  (x, g) = new_local(g, F64)
+  codes(
+    g,
     [
-      sig_bytes([], []),                                   # 0: () -> ()
-      sig_bytes([TY_I32, TY_I32, TY_I32, TY_I32], [TY_I32]), # 1: fd_write
-      sig_bytes([TY_I32, TY_I32], [TY_I32]),               # 2: args_*
-      sig_bytes([TY_I32], []),                             # 3: proc_exit
-      sig_bytes([TY_I32], [TY_I32]),                       # 4: alloc
-      sig_bytes([TY_I64, TY_I64], [TY_I32]),               # 5: compare
-      sig_bytes([TY_I32], [TY_I64]),                       # 6: from_cstr
-      sig_bytes([TY_I64], []),                             # 7: st_push
-      sig_bytes([TY_I64, TY_I32], [TY_I64]),               # 8: box64
-      sig_bytes([TY_I32], []),                             # 9: panic_shift
-      sig_bytes([TY_I64], []),                             # 10: panic_cycle
+      WasmCode.local_tee(x),
+      [0xBD],
+      WasmCode.i64_const(NAN_BITS, 0),
+      WasmCode.local_get(x),
+      WasmCode.local_get(x),
+      [0x61, 0x1B],
     ],
-    emela_sigs,
-  )
-  section(1, vec_bytes(all_sigs))
-}
-
-fn import_fn_bytes(mod_name: String, fn_name: String, sig_idx: Int) -> Bytes {
-  raw_bytes(List.flatten([wasm_str(mod_name), wasm_str(fn_name), [0x00], uleb(sig_idx)]))
-}
-
-fn build_import_section() -> Bytes {
-  section(
-    2,
-    vec_bytes([
-      import_fn_bytes("wasi_snapshot_preview1", "fd_write", SIG_FD_WRITE),
-      import_fn_bytes("wasi_snapshot_preview1", "args_sizes_get", SIG_ARGS),
-      import_fn_bytes("wasi_snapshot_preview1", "args_get", SIG_ARGS),
-      import_fn_bytes("wasi_snapshot_preview1", "proc_exit", SIG_EXIT),
-    ]),
   )
 }
 
-fn build_func_section(type_indices: List[Int]) -> Bytes {
-  items = List.map(type_indices, |t| raw_bytes(uleb(t)))
-  section(3, vec_bytes(items))
-}
-
-fn build_table_section(table_len: Int) -> Bytes {
-  # 1 funcref table with min = table_len (no max)
-  payload = raw_bytes(List.flatten([[1, TY_FUNCREF, 0x00], uleb(table_len)]))
-  section(4, payload)
-}
-
-fn build_memory_section(init_pages: Int) -> Bytes {
-  payload = raw_bytes(List.flatten([[1, 0x00], uleb(init_pages)]))
-  section(5, payload)
-}
-
-fn global_i32(init: Int) -> Bytes {
-  raw_bytes(List.flatten([[TY_I32, 0x01], i32_const(init), [0x0B]]))
-}
-
-fn global_i64_zero() -> Bytes {
-  raw_bytes([TY_I64, 0x01, 0x42, 0x00, 0x0B])
-}
-
-fn build_global_section(data_end: Int) -> Bytes {
-  section(
-    6,
-    vec_bytes([
-      global_i32(data_end),  # 0: G_HP
-      global_i32(0),         # 1: G_ERR_FLAG
-      global_i64_zero(),     # 2: G_ERR_VAL
-      global_i32(0),         # 3: G_ARGC
-      global_i32(0),         # 4: G_ARGV
-      global_i32(0),         # 5: G_CONSTS
-      global_i32(0),         # 6: G_ST_PTR
-      global_i32(0),         # 7: G_ST_BASE
-      global_i32(0),         # 8: G_ST_END
-      global_i64_zero(),     # 9: G_EVAL_CONST
-    ]),
-  )
-}
-
-fn build_export_section() -> Bytes {
-  e_mem = raw_bytes(List.flatten([wasm_str("memory"), [0x02, 0x00]]))
-  e_start = raw_bytes(List.flatten([wasm_str("_start"), [0x00], uleb(FN_START)]))
-  section(7, vec_bytes([e_mem, e_start]))
-}
-
-fn build_elem_section(table_fns: List[Int]) -> Bytes {
-  # Active element segment: flags=0, offset=i32.const 0, end, vec(funcidx)
-  indices = List.flat_map(table_fns, uleb)
-  seg = raw_bytes(
-    List.flatten([[0x00, 0x41, 0x00, 0x0B], uleb(List.length(table_fns)), indices]),
-  )
-  section(9, vec_bytes([seg]))
-}
-
-fn build_data_section(data_blob: Bytes) -> Bytes {
-  # Active data segment: flags=0, offset=i32.const DATA_BASE, end, bytes
-  hdr = raw_bytes(List.flatten([[0x00], i32_const(DATA_BASE), [0x0B], uleb(Bytes.size(data_blob))]))
-  section(11, vec_bytes([Bytes.append(hdr, data_blob)]))
-}
-
-# ---- User Function, Const, Closure & Stackless SM Compilation ----
-
-fn compile_user_fn(m: ModState, f: CoreFn) -> (Bytes, ModState) {
-  if f.name == "Prelude.panic" {
-    code = List.flatten([
-      local_get(0),
-      global_set(G_ERR_VAL),
-      i32_const(2),
-      global_set(G_ERR_FLAG),
-      i64_const_u32(0),
-    ])
-    (encode_body([], push_bytes([], code)), m)
-  } else if f.name == "Prelude.panic_const_cycle" {
-    # param 0 = name (i64); extra locals: 1, 2, 3 (i32)
-    (c_pref, m1) = intern_str(m, "const ")
-    (c_suff, m2) = intern_str(m1, " refers to itself while being evaluated")
-    code = List.flatten([
-      # Cell 2: Cons(c_suff, 0)
-      i32_const(24),
-      call_fn(FN_ALLOC),
-      local_tee(3),
-      i32_const(1),
-      i32_store(0),
-      local_get(3),
-      i32_const(2),
-      i32_store(4),
-      local_get(3),
-      i64_const_ptr(c_suff),
-      i64_store(8),
-      local_get(3),
-      i64_const_u32(0),
-      i64_store(16),
-      # Cell 1: Cons(param0, cell2)
-      i32_const(24),
-      call_fn(FN_ALLOC),
-      local_tee(2),
-      i32_const(1),
-      i32_store(0),
-      local_get(2),
-      i32_const(2),
-      i32_store(4),
-      local_get(2),
-      local_get(0),
-      i64_store(8),
-      local_get(2),
-      local_get(3),
-      tag_ptr(),
-      i64_store(16),
-      # Cell 0: Cons(c_pref, cell1)
-      i32_const(24),
-      call_fn(FN_ALLOC),
-      local_tee(1),
-      i32_const(1),
-      i32_store(0),
-      local_get(1),
-      i32_const(2),
-      i32_store(4),
-      local_get(1),
-      i64_const_ptr(c_pref),
-      i64_store(8),
-      local_get(1),
-      local_get(2),
-      tag_ptr(),
-      i64_store(16),
-      local_get(1),
-      tag_ptr(),
-      call_fn(FN_CONCAT),
-      global_set(G_ERR_VAL),
-      i32_const(3),
-      global_set(G_ERR_FLAG),
-      i64_const_u32(0),
-    ])
-    (encode_body([(3, TY_I32)], push_bytes([], code)), m2)
-  } else if SelfRec.is_candidate(f) {
-    compile_sm_fn(m, f, SelfRec.compile_sm(f))
+## Puts a value that is the same each time on the stack.
+fn constant(g: Gen, e: Core, want: Kind) -> Gen {
+  if want == Nothing {
+    g
   } else {
-    arity = List.length(f.params)
-    local_map = List.fold(
-      List.enumerate(f.params),
-      from: Table.empty(),
-      f: |t, (i, id)| Table.set(t, id, i),
-    )
-    st0 = FnState([], local_map, arity + 2, arity, arity + 1, m)
-    ctx = WCtx(f.types, f.can_fail, True, 0, -1, Table.empty())
-    st1 = gen(ctx, st0, f.body)
-    extra_i64 = st1.next_i64 - (arity + 2)
-    (encode_body([(2, TY_I32), (extra_i64, TY_I64)], st1.out), st1.mod)
-  }
-}
-
-fn compile_const_getter(m: ModState, const_idx: Int, c: CoreFn) -> (Bytes, ModState) {
-  # local 0, 1: i32 scratch; local 2: i64 val
-  short = Scope.const_display_name(c.name)
-  (name_addr, m1) = intern_str(m, short)
-  (prefix_addr, m2) = intern_str(m1, "while evaluating const #{short}: ")
-  st0 = FnState([], Table.empty(), 3, 0, 1, m2)
-  off = const_idx * 16
-  # state = i32.load(G_CONSTS + off + 8): 0=uninit, 1=eval, 2=done, 3=defect
-  st = wemit(
-    st0,
-    List.flatten([
-      global_get(G_CONSTS),
-      i32_load(off + 8),
-      local_tee(0),
-      i32_const(2),
-      [0x46, 0x04, TY_VOID], # state == 2 -> return val
-      global_get(G_CONSTS),
-      i64_load(off),
-      [0x0F, 0x0B],
-      local_get(0),
-      i32_const(3),
-      [0x46, 0x04, TY_VOID], # state == 3 -> replay memoized defect
-      global_get(G_CONSTS),
-      i64_load(off),
-      global_set(G_ERR_VAL),
-      i32_const(2),
-      global_set(G_ERR_FLAG),
-      i64_const_u32(0),
-      [0x0F, 0x0B],
-      local_get(0),
-      i32_const(1),
-      [0x46, 0x04, TY_VOID], # state == 1 -> cycle!
-      i64_const_ptr(name_addr),
-      call_fn(FN_PANIC_CYCLE),
-      i64_const_u32(0),
-      [0x0F, 0x0B],
-      # state = 1; block $catch (depth 1)
-      global_get(G_CONSTS),
-      i32_const(1),
-      i32_store(off + 8),
-      [0x02, TY_VOID],
-    ]),
-  )
-  ctx = WCtx(c.types, False, False, 1, 1, Table.empty())
-  st = gen(ctx, st, c.body)
-  wrap_defect = List.flatten([
-    # Cell 1: Cons(G_ERR_VAL, 0)
-    i32_const(24),
-    call_fn(FN_ALLOC),
-    local_tee(1),
-    i32_const(1),
-    i32_store(0),
-    local_get(1),
-    i32_const(2),
-    i32_store(4),
-    local_get(1),
-    global_get(G_ERR_VAL),
-    i64_store(8),
-    local_get(1),
-    i64_const_u32(0),
-    i64_store(16),
-    # Cell 0: Cons(prefix_addr, cell1)
-    i32_const(24),
-    call_fn(FN_ALLOC),
-    local_tee(0),
-    i32_const(1),
-    i32_store(0),
-    local_get(0),
-    i32_const(2),
-    i32_store(4),
-    local_get(0),
-    i64_const_ptr(prefix_addr),
-    i64_store(8),
-    local_get(0),
-    local_get(1),
-    tag_ptr(),
-    i64_store(16),
-    local_get(0),
-    tag_ptr(),
-    call_fn(FN_CONCAT),
-    local_tee(2),
-    global_set(G_ERR_VAL),
-  ])
-  st = wemit(
-    st,
-    List.flatten([
-      local_set(2),
-      global_get(G_CONSTS),
-      local_get(2),
-      i64_store(off),
-      global_get(G_CONSTS),
-      i32_const(2),
-      i32_store(off + 8),
-      local_get(2),
-      [0x0F], # return val
-      [0x0B], # end $catch (defect caught!)
-      global_get(G_ERR_FLAG),
-      i32_const(3),
-      [0x46, 0x04, TY_VOID], # cycle defect: reset state=0, do NOT memoize or prepend
-      global_get(G_CONSTS),
-      i32_const(0),
-      i32_store(off + 8),
-      i64_const_u32(0),
-      [0x0F, 0x0B],
-      wrap_defect,
-      global_get(G_CONSTS),
-      local_get(2),
-      i64_store(off),
-      global_get(G_CONSTS),
-      i32_const(3),
-      i32_store(off + 8),
-      i64_const_u32(0),
-    ]),
-  )
-  extra_i64 = st.next_i64 - 2
-  (encode_body([(2, TY_I32), (extra_i64, TY_I64)], st.out), st.mod)
-}
-
-fn drain_lifted(m: ModState) -> ModState {
-  loop go(m: m) {
-    m.lifted_jobs match {
-      [] -> m
-      [job, ..rest] -> {
-        m1 = ModState(lifted_jobs: rest, ..m)
-        m2 = compile_lifted_job(m1, job)
-        go(m2)
+    (e, want) match {
+      (Num(n), _)               -> number(g, n, want)
+      (NumU32(n), _)            -> number(g, n, want)
+      (Make(shape, []), _)      -> number(g, shape.tag, want)
+      (FloatVal(hi, lo), Real)  -> code(g, WasmCode.f64_const(hi, lo))
+      (Num64(hi, lo, _), Long)  -> code(g, WasmCode.i64_const(hi, lo))
+      (Num64(hi, lo, _), ULong) -> code(g, WasmCode.i64_const(hi, lo))
+      _ -> {
+        (w, g) = with_mod(g, WasmModule.known_word(g.module, e))
+        known(g, w, want)
       }
     }
   }
 }
 
-fn compile_lifted_job(m: ModState, job: LiftedJob) -> ModState {
-  # local 0 = env, locals 1..arity = params
-  arity = List.length(job.params)
-  pcount = arity + 1
-  local_map0 = List.fold(
-    List.enumerate(job.params),
-    from: Table.set(Table.empty(), job.own, 0),
-    f: |t, (i, id)| Table.set(t, id, i + 1),
-  )
-  st0 = FnState([], local_map0, pcount + 2, pcount, pcount + 1, m)
-  # Load captures from env object: field (i + 1) at offset 16 + 8 * i
-  st1 = List.fold(List.enumerate(job.captures), from: st0, f: |st, (i, cid)| {
-    (loc, st) = local_of(st, cid)
-    wemit(st, List.flatten([local_get(0), [0xA7], i64_load(16 + i * 8), local_set(loc)]))
-  })
-  ctx = WCtx(job.types, True, True, 0, -1, Table.empty())
-  st2 = gen(ctx, st1, job.body)
-  extra_i64 = st2.next_i64 - (pcount + 2)
-  body = encode_body([(2, TY_I32), (extra_i64, TY_I64)], st2.out)
-  sig = SIG_EMELA_BASE + pcount
-  m_out = st2.mod
-  ModState(extra_fns_rev: [ExtraFn(job.func_idx, sig, body), ..m_out.extra_fns_rev], ..m_out)
+fn number(g: Gen, n: Int, want: Kind) -> Gen {
+  want match {
+    Word  -> code(g, WasmCode.i64_const(0, n))
+    Long  -> code(g, WasmCode.i64_const(0, n))
+    ULong -> code(g, WasmCode.i64_const(0, n))
+    Real  -> code(g, WasmCode.f64_const(0, 0))
+    _     -> code(g, WasmCode.i32_const(n))
+  }
 }
 
-# ---- Stackless State-Machine Compilation in Wasm ----
-
-type SmLocs(params: List[Int], pc: Int, depth: Int, ret: Int, ret_pc: Int)
-
-fn compile_sm_fn(m: ModState, f: CoreFn, sm: SmFn) -> (Bytes, ModState) {
-  arity = List.length(sm.params)
-  pc_loc = arity + 2
-  depth_loc = arity + 3
-  init_ptr_loc = arity + 4
-  init_base_loc = arity + 5
-  init_end_loc = arity + 6
-  ret_loc = arity + 7
-  local_map0 = List.fold(
-    List.enumerate(sm.params),
-    from: Table.empty(),
-    f: |t, (i, id)| Table.set(t, id, i),
-  )
-  st0 = FnState([], local_map0, arity + 8, arity, arity + 1, m)
-  st = List.fold(sm.all_locals, from: st0, f: |s, id| {
-    (_, s1) = local_of(s, id)
-    s1
-  })
-  n_states = List.length(sm.states)
-  locs = SmLocs(sm.params, pc_loc, depth_loc, ret_loc, n_states)
-  st = wemit(
-    st,
-    List.flatten([
-      i32_const(0),
-      local_set(pc_loc),
-      i32_const(0),
-      local_set(depth_loc),
-      global_get(G_ST_PTR),
-      local_set(init_ptr_loc),
-      global_get(G_ST_BASE),
-      local_set(init_base_loc),
-      global_get(G_ST_END),
-      local_set(init_end_loc),
-      [0x02, TY_I64],  # block $exit (depth 1)
-      [0x02, TY_VOID], # block $sm_err (depth 2)
-      [0x03, TY_VOID], # loop $dispatch (depth 3)
-    ]),
-  )
-  st = List.fold(List.range(0, n_states + 1), from: st, f: |s, _| wemit(s, [0x02, TY_VOID]))
-  tbl_targets = List.flat_map(List.range(0, n_states), uleb)
-  st = wemit(
-    st,
-    List.flatten([
-      local_get(pc_loc),
-      [0x0E],
-      uleb(n_states),
-      tbl_targets,
-      uleb(n_states),
-    ]),
-  )
-  st = List.fold(sm.states, from: st, f: |s, state| {
-    cur_depth = 3 + (n_states - state.id)
-    s = wemit(s, [0x0B]) # end block for state.id
-    s = List.fold(List.reverse(state.restore), from: s, f: |s1, lid| {
-      (loc, s2) = local_of(s1, lid)
-      wemit(s2, List.append(call_fn(FN_ST_POP), local_set(loc)))
-    })
-    s = if state.result_id >= 0 {
-      (rloc, s1) = local_of(s, state.result_id)
-      wemit(s1, List.append(local_get(ret_loc), local_set(rloc)))
-    } else {
-      s
-    }
-    ctx = WCtx(f.types, False, False, cur_depth, 2, Table.empty())
-    emit_sm_node(ctx, s, locs, state.body)
-  })
-  st = wemit(
-    st,
-    List.flatten([
-      [0x0B], # end $ret_blk (depth 3)
-      local_get(depth_loc),
-      [0x45], # i32.eqz
-      [0x04, TY_VOID], # depth 4
-      local_get(ret_loc),
-      br(3), # jump to $exit (depth 1)
-      [0x0B],
-      local_get(depth_loc),
-      i32_const(1),
-      [0x6B],
-      local_set(depth_loc),
-      call_fn(FN_ST_POP),
-      [0xA7],
-      local_set(pc_loc),
-      br(0), # jump to $dispatch (depth 3)
-      [0x0B], # end $dispatch (depth 2)
-      [0x00], # unreachable
-      [0x0B], # end $sm_err (depth 1): unwind SM stack & return 0 with G_ERR_FLAG set
-      local_get(init_ptr_loc),
-      global_set(G_ST_PTR),
-      local_get(init_base_loc),
-      global_set(G_ST_BASE),
-      local_get(init_end_loc),
-      global_set(G_ST_END),
-      i64_const_u32(0),
-      [0x0B], # end $exit
-    ]),
-  )
-  extra_i64 = st.next_i64 - (arity + 7)
-  (encode_body([(7, TY_I32), (extra_i64, TY_I64)], st.out), st.mod)
+fn known(g: Gen, w: Known, want: Kind) -> Gen {
+  if want == Address || want == Small {
+    code(g, WasmCode.i32_const(w.lo))
+  } else {
+    convert(code(g, WasmCode.i64_const(w.hi, w.lo)), Word, want)
+  }
 }
 
-fn emit_sm_node(ctx: WCtx, st: FnState, locs: SmLocs, node: SmNode) -> FnState {
-  dispatch_br = ctx.block_depth - 3
-  node match {
-    SmReturn(e) -> {
-      st = gen(ctx, st, e)
-      wemit(
-        st,
-        List.flatten([local_set(locs.ret), i32_const(locs.ret_pc), local_set(locs.pc), br(dispatch_br)]),
-      )
-    }
-    SmTailCall(args) -> {
-      st = List.fold(args, from: st, f: |s, a| gen(ctx, s, a))
-      st = List.fold(List.reverse(locs.params), from: st, f: |s, p| {
-        (loc, s1) = local_of(s, p)
-        wemit(s1, local_set(loc))
-      })
-      wemit(st, List.flatten([i32_const(0), local_set(locs.pc), br(dispatch_br)]))
-    }
-    SmCall(args:, save:, resume_state:) -> {
-      st = List.fold(args, from: st, f: |s, a| gen(ctx, s, a))
-      st = List.fold(save, from: st, f: |s, lid| {
-        (loc, s1) = local_of(s, lid)
-        wemit(s1, List.append(local_get(loc), call_fn(FN_ST_PUSH)))
-      })
-      st = wemit(
-        st,
-        List.flatten([
-          i64_const_u32(resume_state),
-          call_fn(FN_ST_PUSH),
-          local_get(locs.depth),
-          i32_const(1),
-          [0x6A],
-          local_set(locs.depth),
-        ]),
-      )
-      st = List.fold(List.reverse(locs.params), from: st, f: |s, p| {
-        (loc, s1) = local_of(s, p)
-        wemit(s1, local_set(loc))
-      })
-      wemit(st, List.flatten([i32_const(0), local_set(locs.pc), br(dispatch_br)]))
-    }
-    SmGoto(assign_id:, val:, target:) -> {
-      st = if assign_id >= 0 {
-        (loc, s1) = local_of(st, assign_id)
-        wemit(gen(ctx, s1, val), local_set(loc))
+fn place_of(g: Gen, id: Int) -> Place {
+  Table.at(g.places, id) match {
+    Some(p) -> p
+    None    -> panic("wasm: the local #{id} has no place")
+  }
+}
+
+fn get(g: Gen, p: Place, want: Kind) -> Gen {
+  p match {
+    Always(e)  -> constant(g, e, want)
+    Object(at) -> if want == Nothing { g } else { known(g, Known(1, at), want) }
+    Held(kind, at, word) -> {
+      if want == Nothing {
+        g
+      } else if word >= 0 && (want == Word || want == Address) {
+        convert(ins(g, Get(word)), Word, want)
       } else {
-        val match {
-          Num(0) -> st
-          _      -> wemit(gen(ctx, st, val), [0x1A])
-        }
+        convert(get_local(g, kind, at), kind, want)
       }
-      wemit(st, List.flatten([i32_const(target), local_set(locs.pc), br(dispatch_br)]))
-    }
-    SmLet(id:, rhs:, next:) -> {
-      (loc, st) = local_of(st, id)
-      st = wemit(gen(ctx, st, rhs), local_set(loc))
-      emit_sm_node(ctx, st, locs, next)
-    }
-    SmSeq(first:, next:) -> {
-      st = wemit(gen(ctx, st, first), [0x1A])
-      emit_sm_node(ctx, st, locs, next)
-    }
-    SmBranch(cond:, yes:, no:) -> {
-      st = gen_cond_i32(ctx, st, cond)
-      inner = WCtx(block_depth: ctx.block_depth + 1, ..ctx)
-      st = wemit(st, [0x04, TY_VOID])
-      st = emit_sm_node(inner, st, locs, yes)
-      st = wemit(st, [0x05])
-      st = emit_sm_node(inner, st, locs, no)
-      wemit(st, [0x0B])
-    }
-    SmSelect(scrut:, cases:) -> {
-      (sloc, st) = local_of(st, scrut)
-      emit_sm_cases(ctx, st, sloc, locs, cases)
     }
   }
 }
 
-fn emit_sm_cases(
-  ctx: WCtx,
-  st: FnState,
-  sloc: Int,
-  locs: SmLocs,
-  cases: List[SmCase],
-) -> FnState {
-  cases match {
-    [] -> wemit(st, [0x00])
-    [c, ..rest] -> {
-      is_sure = List.is_empty(rest) && Option.is_none(c.guard)
-      next_depth = ctx.block_depth + 1
-      inner = WCtx(block_depth: next_depth, ..ctx)
-      st = wemit(st, [0x02, TY_VOID])
-      st = gen_pat(inner, st, c.pattern, sloc, next_depth, is_sure, False)
-      st = c.guard match {
-        Some(g) -> wemit(gen_cond_i32(inner, st, g), [0x45, ..br_if(0)])
-        None    -> st
-      }
-      st = emit_sm_node(inner, st, locs, c.body)
-      st = wemit(st, [0x0B])
-      emit_sm_cases(ctx, st, sloc, locs, rest)
-    }
+## The local of the machine that has the value as a word, or -1.
+fn word_at(p: Place) -> Int {
+  p match {
+    Held(Word, at, _) -> at
+    Held(_, _, word)  -> word
+    _                 -> -1
   }
 }
 
-# ---- Core Expression Codegen ----
-
-fn non_tail(ctx: WCtx) -> WCtx {
-  WCtx(is_tail: False, ..ctx)
+fn load(g: Gen, offset: Int, want: Kind) -> Gen {
+  want match {
+    Nothing -> code(g, [0x1A])
+    Small   -> code(g, WasmCode.i32_load(offset))
+    Address -> code(g, WasmCode.i32_load(offset))
+    Long    -> codes(g, [WasmCode.i32_load(offset), WasmCode.i64_load(8)])
+    ULong   -> codes(g, [WasmCode.i32_load(offset), WasmCode.i64_load(8)])
+    _       -> convert(code(g, WasmCode.i64_load(offset)), Word, want)
+  }
 }
 
-fn emit_err_propagate(ctx: WCtx, st: FnState) -> FnState {
-  if ctx.catcher_depth >= 0 {
-    wemit(st, List.append(global_get(G_ERR_FLAG), br_if(ctx.block_depth - ctx.catcher_depth)))
+# ---- Expressions ----
+
+## The value of the kind `have` on the stack is that of an expression. `last` is whether the
+## function ends with it.
+fn give(g: Gen, have: Kind, want: Kind, last: Bool) -> Gen {
+  g = convert(g, have, want)
+  if last { leave(g) } else { g }
+}
+
+## Leaves the function with the value on the stack.
+fn leave(g: Gen) -> Gen {
+  ins(g, Leave(List.append(g.depth, [0x0F]), False, False))
+}
+
+fn give_unit(g: Gen, want: Kind, last: Bool) -> Gen {
+  give(constant(g, Num(0), want), want, want, last)
+}
+
+## A function ends in many places, so there are blocks for a value only where one is needed.
+fn result_type(want: Kind, last: Bool) -> Int {
+  if last { VOID } else { WasmModule.type_of(want) }
+}
+
+fn gen(env: Env, g: Gen, e: Core, want: Kind, last: Bool) -> Gen {
+  if g.tape.dead {
+    g
+  } else if env.unchecked > 0 {
+    gen_unchecked(env, g, e, want, last)
   } else {
-    # Function level: if G_ERR_FLAG != 0 { return 0 }
-    wemit(
-      st,
-      List.flatten([
-        global_get(G_ERR_FLAG),
-        [0x04, TY_VOID],
-        i64_const_u32(0),
-        [0x0F],
-        [0x0B],
-      ]),
-    )
+    gen_any(env, g, e, want, last)
   }
 }
 
-fn gen_cond_i32(ctx: WCtx, st: FnState, e: Core) -> FnState {
-  nt = non_tail(ctx)
+fn gen_any(env: Env, g: Gen, e: Core, want: Kind, last: Bool) -> Gen {
   e match {
-    Compare(op:, ty:, left:, right:) -> gen_cmp_i32(nt, st, op, ty, left, right)
-    Prim("not", [a])                 -> wemit(gen_cond_i32(nt, st, a), [0x45])
-    _                                -> wemit(gen(nt, st, e), [0xA7])
-  }
-}
-
-fn gen_cmp_i32(ctx: WCtx, st: FnState, op: String, ty: Ty, l: Core, r: Core) -> FnState {
-  cmp_op = op match {
-    "==" -> 0x46
-    "!=" -> 0x47
-    "<"  -> 0x48
-    "<=" -> 0x4C
-    ">"  -> 0x4A
-    _    -> 0x4E
-  }
-  if is_word_ty(ctx.types, ty) {
-    st = wemit(gen(ctx, st, l), [0xA7])
-    st = wemit(gen(ctx, st, r), [0xA7, cmp_op])
-    st
-  } else {
-    st = gen(ctx, st, l)
-    st = gen(ctx, st, r)
-    wemit(st, List.flatten([call_fn(FN_COMPARE), i32_const(0), [cmp_op]]))
-  }
-}
-
-fn emit_call_check(ctx: WCtx, st: FnState, call_ins: List[Int]) -> FnState {
-  (tmp, st) = alloc_i64(st)
-  st = wemit(st, List.append(call_ins, local_set(tmp)))
-  st = emit_err_propagate(ctx, st)
-  wemit(st, local_get(tmp))
-}
-
-fn gen(ctx: WCtx, st: FnState, e: Core) -> FnState {
-  nt = non_tail(ctx)
-  e match {
-    Num(n)          -> wemit(st, i64_const_u32(n))
-    NumU32(n)       -> wemit(st, i64_const_u32(n))
-    Num64(hi, lo, iu) -> {
-      (addr, m1) = intern_const64(st.mod, if iu { -4 } else { -3 }, lo, hi)
-      wemit(FnState(mod: m1, ..st), i64_const_ptr(addr))
-    }
-    FloatVal(hi, lo) -> {
-      (addr, m1) = intern_const64(st.mod, -2, lo, hi)
-      wemit(FnState(mod: m1, ..st), i64_const_ptr(addr))
-    }
-    Make(shape, []) -> wemit(st, i64_const_u32(shape.tag))
-    Str(s) -> {
-      (addr, m1) = intern_str(st.mod, s)
-      wemit(FnState(mod: m1, ..st), i64_const_ptr(addr))
-    }
-    Local(id) -> {
-      (loc, st) = local_of(st, id)
-      wemit(st, local_get(loc))
-    }
-    Global(name, _) -> {
-      ci = Table.get(st.mod.const_ids, name) |> Option.or(0)
-      fidx = st.mod.const_fn_base + ci
-      if ctx.is_tail && ctx.catcher_depth < 0 && !ctx.can_fail {
-        wemit(st, ret_call_fn(fidx))
-      } else {
-        emit_call_check(ctx, st, call_fn(fidx))
-      }
-    }
-    FnValue(name:, ..) -> gen_fn_value(st, name)
-    CallFn(name:, args:, can_fail:, ..) -> {
-      st = List.fold(args, from: st, f: |s, a| gen(nt, s, a))
-      fidx = Table.get(st.mod.fn_ids, name) |> Option.or(FN_USER_BASE)
-      if ctx.is_tail && ctx.catcher_depth < 0 && ctx.can_fail == can_fail {
-        wemit(st, ret_call_fn(fidx))
-      } else {
-        emit_call_check(ctx, st, call_fn(fidx))
-      }
-    }
-    Apply(f, args, can_fail) -> {
-      (floc, st) = alloc_i64(st)
-      st = wemit(gen(nt, st, f), local_tee(floc))
-      st = List.fold(args, from: st, f: |s, a| gen(nt, s, a))
-      # Load table index from field 0 (offset 8) of closure object
-      st = wemit(st, List.flatten([local_get(floc), [0xA7], i64_load(8), [0xA7]]))
-      sig = SIG_EMELA_BASE + 1 + List.length(args)
-      if ctx.is_tail && ctx.catcher_depth < 0 && (ctx.can_fail || !can_fail) {
-        wemit(st, ret_call_ind(sig))
-      } else {
-        emit_call_check(ctx, st, call_ind(sig))
-      }
-    }
-    Make(shape, [h, t]) -> {
-      # Iteratively flatten right-nested 2-arg Make chains (e.g. long list literals)
-      # so compiling large list literals uses O(1) JS/Wasm call stack depth.
-      (frames, tail_loc, st) = loop cons_eval(cur_sh: shape, cur_h: h, cur_t: t, fs: [], s: st) {
-        (hloc, s1) = alloc_i64(s)
-        s2 = wemit(gen(nt, s1, cur_h), local_set(hloc))
-        cur_t match {
-          Make(next_sh, [next_h, next_t]) -> cons_eval(next_sh, next_h, next_t, [(cur_sh, hloc), ..fs], s2)
-          _ -> {
-            (tloc, s3) = alloc_i64(s2)
-            s4 = wemit(gen(nt, s3, cur_t), local_set(tloc))
-            ([(cur_sh, hloc), ..fs], tloc, s4)
-          }
-        }
-      }
-      ptr = st.tmp32_0
-      (res_loc, st) = loop cons_build(fs: frames, tloc: tail_loc, s: st) {
-        fs match {
-          [] -> (tloc, s)
-          [(fsh, hloc), ..more] -> {
-            s1 = wemit(
-              s,
-              List.flatten([
-                i32_const(24),
-                call_fn(FN_ALLOC),
-                local_tee(ptr),
-                i32_const(fsh.tag),
-                i32_store(0),
-                local_get(ptr),
-                i32_const(2),
-                i32_store(4),
-                local_get(ptr),
-                local_get(hloc),
-                i64_store(8),
-                local_get(ptr),
-                local_get(tloc),
-                i64_store(16),
-                local_get(ptr),
-                tag_ptr(),
-              ]),
-            )
-            more match {
-              [] -> (-1, s1)
-              _ -> {
-                (nloc, s2) = alloc_i64(s1)
-                s3 = wemit(s2, local_set(nloc))
-                cons_build(more, nloc, s3)
-              }
-            }
-          }
-        }
-      }
-      if res_loc >= 0 {
-        wemit(st, local_get(res_loc))
-      } else {
-        st
-      }
-    }
-    Make(shape, args) -> {
-      # Evaluate all args into temporary i64 locals (safe across $alloc!)
-      (locs_rev, st) = loop arg_eval(rest: args, ls: [], s: st) {
-        rest match {
-          [] -> (ls, s)
-          [a, ..more] -> {
-            (loc, s1) = alloc_i64(s)
-            s2 = wemit(gen(nt, s1, a), local_set(loc))
-            arg_eval(more, [loc, ..ls], s2)
-          }
-        }
-      }
-      n = List.length(args)
-      ptr = st.tmp32_0
-      st = wemit(
-        st,
-        List.flatten([
-          i32_const(8 + n * 8),
-          call_fn(FN_ALLOC),
-          local_tee(ptr),
-          i32_const(shape.tag),
-          i32_store(0),
-          local_get(ptr),
-          i32_const(n),
-          i32_store(4),
-        ]),
-      )
-      st = List.fold(List.enumerate(List.reverse(locs_rev)), from: st, f: |s, (i, loc)| {
-        wemit(s, List.flatten([local_get(ptr), local_get(loc), i64_store(8 + i * 8)]))
-      })
-      wemit(st, List.append(local_get(ptr), tag_ptr()))
-    }
-    Part(rec, idx) -> {
-      st = gen(nt, st, rec)
-      wemit(st, [0xA7, ..i64_load(8 + idx * 8)])
+    Local(id)                  -> give(get(g, place_of(g, id), want), want, want, last)
+    Global(name, _)            -> give(gen_const(env, g, name, want), want, want, last)
+    CallFn(name, _, args, _)   -> gen_call(env, g, name, args, want, last)
+    Prim(name, args)           -> gen_prim(env, g, name, args, want, last)
+    Apply(callee, args, _)     -> gen_apply(env, g, callee, args, want, last)
+    Make(_, [])                -> give(constant(g, e, want), want, want, last)
+    Make(shape, args)          -> give(gen_make(env, g, shape, args, want), want, want, last)
+    Part(record, i) -> {
+      g = gen(env, g, record, Address, False)
+      give(load(g, 8 + i * 8, want), want, want, last)
     }
     Let(id, bound, body) -> {
-      st = gen(nt, st, bound)
-      (loc, st) = local_of(st, id)
-      st = wemit(st, local_set(loc))
-      gen(ctx, st, body)
+      env = bound match {
+        Closure(..) -> Env(known: Table.set(env.known, id, g.module.next), ..env)
+        _           -> env
+      }
+      gen(env, bind(env, g, id, bound), body, want, last)
     }
-    Seq(first, after) -> {
-      st = wemit(gen(nt, st, first), [0x1A])
-      gen(ctx, st, after)
+    Seq(first, after)          -> gen(env, gen(env, g, first, Nothing, False), after, want, last)
+    Branch(c, yes, no)         -> gen_branch(env, g, c, yes, no, want, last)
+    Select(id, cases)          -> gen_select(env, g, id, cases, want, last)
+    Closure(own, params, body, _) -> {
+      give(gen_closure(env, g, own, params, body, want), want, want, last)
     }
-    Branch(cond, yes, no) -> {
-      st = gen_cond_i32(nt, st, cond)
-      inner = WCtx(block_depth: ctx.block_depth + 1, ..ctx)
-      st = wemit(st, [0x04, TY_I64])
-      st = gen(inner, st, yes)
-      st = wemit(st, [0x05])
-      st = gen(inner, st, no)
-      wemit(st, [0x0B])
+    Repeat(label, inits, body) -> gen_loop(env, g, label, inits, body, want, last)
+    Again(label, args) -> {
+      (at, params) = Table.at(env.loops, label) match {
+        Some(l) -> l
+        None    -> panic("wasm: a jump to an unknown loop")
+      }
+      gen_again(env, g, at, params, args)
     }
-    Select(id, cases) -> {
-      (sloc, st) = local_of(st, id)
-      end_depth = ctx.block_depth + 1
-      st = wemit(st, [0x02, TY_I64])
-      inner = WCtx(block_depth: end_depth, ..ctx)
-      st = gen_cases(inner, st, sloc, cases, end_depth, True)
-      wemit(st, [0x00, 0x0B])
+    Compare(op, ty, left, right) -> {
+      give(gen_compare(env, g, op, ty, left, right), Small, want, last)
     }
-    Closure(own:, params:, body:, ..) -> gen_closure(st, ctx.types, own, params, body)
-    Repeat(label: lid, inits:, body:) -> {
-      # Evaluate inits into their parameter locals
-      (plocs_rev, st) = List.fold(inits, from: ([], st), f: |(ls, s), (pid, init_e)| {
-        (loc, s1) = local_of(s, pid)
-        s2 = wemit(gen(nt, s1, init_e), local_set(loc))
-        ([loc, ..ls], s2)
+    ShowOf(_, _, value)        -> gen(env, g, value, want, last)
+    Join(parts)                -> gen_join(env, g, parts, want, last)
+    Raise(value) -> {
+      g = gen(env, g, value, Word, False)
+      fail_with(env, g, 1)
+    }
+    Rescue(body, caught, cases) -> {
+      gen_rescue(env, g, body, want, last, [0x47], |g, done| {
+        g = bind_top(code(g, WasmCode.global_get(G_WHAT)), caught, Word)
+        g = gen_cases(env, g, place_of(g, caught), cases, done, want, last, True)
+        # No case is for this error.
+        fail_with(env, get(g, place_of(g, caught), Word), 1)
       })
-      plocs = List.reverse(plocs_rev)
-      end_depth = ctx.block_depth + 1
-      loop_depth = ctx.block_depth + 2
-      st = wemit(st, [0x02, TY_I64, 0x03, TY_VOID])
-      inner = WCtx(
-        block_depth: loop_depth,
-        loops: Table.set(ctx.loops, lid, (loop_depth, plocs)),
-        ..ctx,
-      )
-      st = gen(inner, st, body)
-      wemit(st, List.flatten([br(1), [0x0B, 0x00, 0x0B]]))
     }
-    Again(label: lid, args:) -> {
-      (loop_depth, plocs) = Table.at(ctx.loops, lid) |> Option.or((0, []))
-      st = List.fold(args, from: st, f: |s, a| gen(nt, s, a))
-      st = List.fold(List.reverse(plocs), from: st, f: |s, loc| wemit(s, local_set(loc)))
-      wemit(st, br(ctx.block_depth - loop_depth))
+    RescueDefect(body, caught, on_defect) -> {
+      gen_rescue(env, g, body, want, last, [0x46], |g, _| {
+        g = bind_top(code(g, WasmCode.global_get(G_WHAT)), caught, Word)
+        gen(env, g, on_defect, want, last)
+      })
     }
-    Compare(op:, ty:, left:, right:) -> {
-      st = gen_cmp_i32(nt, st, op, ty, left, right)
-      wemit(st, [0xAD]) # i64.extend_i32_u
+    _ -> if WasmFacts.is_fixed(e) {
+      give(constant(g, e, want), want, want, last)
+    } else {
+      panic("wasm: an expression that is not for a backend")
     }
-    ShowOf(_, _, a) -> gen(ctx, st, a)
-    Join(parts) -> {
-      list = List.fold(List.reverse(parts), from: Num(0), f: |acc, p| Make(cons_shape(), [p, acc]))
-      gen(ctx, st, Prim("String.concat", [list]))
-    }
-    Raise(err_val) -> {
-      st = gen(nt, st, err_val)
-      st = wemit(st, List.flatten([global_set(G_ERR_VAL), i32_const(1), global_set(G_ERR_FLAG)]))
-      if ctx.catcher_depth >= 0 {
-        wemit(st, br(ctx.block_depth - ctx.catcher_depth))
-      } else {
-        wemit(st, List.append(i64_const_u32(0), [0x0F]))
-      }
-    }
-    Rescue(body:, caught:, cases:) -> {
-      (cloc, st) = local_of(st, caught)
-      done_depth = ctx.block_depth + 1
-      catch_depth = ctx.block_depth + 2
-      st = wemit(st, [0x02, TY_I64, 0x02, TY_VOID])
-      body_ctx = WCtx(is_tail: False, block_depth: catch_depth, catcher_depth: catch_depth, ..ctx)
-      st = gen(body_ctx, st, body)
-      st = wemit(st, List.flatten([br(1), [0x0B]])) # br $done; end $catch
-      # Error handler at depth = done_depth: only catch G_ERR_FLAG == 1 (Fail); re-propagate defects!
-      outer_prop = if ctx.catcher_depth >= 0 {
-        br(done_depth + 1 - ctx.catcher_depth)
-      } else {
-        List.append(i64_const_u32(0), [0x0F])
-      }
-      st = wemit(
-        st,
-        List.flatten([
-          global_get(G_ERR_FLAG),
-          i32_const(1),
-          [0x47, 0x04, TY_VOID], # G_ERR_FLAG != 1 -> defect, pass through
-          outer_prop,
-          [0x0B],
-          i32_const(0),
-          global_set(G_ERR_FLAG),
-          global_get(G_ERR_VAL),
-          local_set(cloc),
-        ]),
-      )
-      case_ctx = WCtx(block_depth: done_depth, ..ctx)
-      st = gen_cases(case_ctx, st, cloc, cases, done_depth, False)
-      # Unmatched error: re-raise to outer catcher
-      st = wemit(
-        st,
-        List.flatten([
-          local_get(cloc),
-          global_set(G_ERR_VAL),
-          i32_const(1),
-          global_set(G_ERR_FLAG),
-        ]),
-      )
-      st = if ctx.catcher_depth >= 0 {
-        wemit(st, br(done_depth - ctx.catcher_depth))
-      } else {
-        wemit(st, List.append(i64_const_u32(0), [0x0F]))
-      }
-      wemit(st, [0x0B]) # end $done
-    }
-    RescueDefect(body:, caught:, on_defect:) -> {
-      (cloc, st) = local_of(st, caught)
-      done_depth = ctx.block_depth + 1
-      catch_depth = ctx.block_depth + 2
-      st = wemit(st, [0x02, TY_I64, 0x02, TY_VOID])
-      body_ctx = WCtx(is_tail: False, block_depth: catch_depth, catcher_depth: catch_depth, ..ctx)
-      st = gen(body_ctx, st, body)
-      st = wemit(st, List.flatten([br(1), [0x0B]])) # br $done; end $catch
-      # Defect handler at depth = done_depth: pass through normal Fail (G_ERR_FLAG == 1).
-      outer_prop = if ctx.catcher_depth >= 0 {
-        br(done_depth + 1 - ctx.catcher_depth)
-      } else {
-        List.append(i64_const_u32(0), [0x0F])
-      }
-      st = wemit(
-        st,
-        List.flatten([
-          global_get(G_ERR_FLAG),
-          i32_const(1),
-          [0x46, 0x04, TY_VOID], # G_ERR_FLAG == 1 -> Fail, pass through
-          outer_prop,
-          [0x0B],
-          i32_const(0),
-          global_set(G_ERR_FLAG),
-          global_get(G_ERR_VAL),
-          local_set(cloc),
-        ]),
-      )
-      defect_ctx = WCtx(block_depth: done_depth, ..ctx)
-      st = gen(defect_ctx, st, on_defect)
-      wemit(st, [0x0B]) # end $done
-    }
-    Prim(name, args) -> gen_prim(ctx, st, name, args)
-    _ -> panic("wasm_codegen: unexpected transient Core node")
   }
 }
 
-fn gen_fn_value(st: FnState, name: String) -> FnState {
-  m = st.mod
-  (tbl_idx, m1) = Table.get(m.fn_wrapper_table, name) match {
-    Some(ti) -> (ti, m)
-    None -> {
-      target_fidx = Table.get(m.fn_ids, name) |> Option.or(FN_USER_BASE)
-      arity = Table.get(m.fn_arities, name) |> Option.or(0)
-      wrapper_fidx = m.next_func_idx
-      ti = List.length(m.table_fns_rev)
-      # Wrapper takes (env, p0..p_{arity-1}), ignores env, tail-calls target_fidx(p0..p_{arity-1})
-      args_code = List.flat_map(List.range(0, arity), |i| local_get(i + 1))
-      code_rev = push_bytes([], List.append(args_code, ret_call_fn(target_fidx)))
-      body = encode_body([], code_rev)
-      sig = SIG_EMELA_BASE + 1 + arity
-      m_next = ModState(
-        next_func_idx: wrapper_fidx + 1,
-        table_fns_rev: [wrapper_fidx, ..m.table_fns_rev],
-        fn_wrapper_table: Table.insert(m.fn_wrapper_table, name, ti),
-        extra_fns_rev: [ExtraFn(wrapper_fidx, sig, body), ..m.extra_fns_rev],
-        ..m,
-      )
-      (ti, m_next)
+## In the fast form of a function that calls itself. The last calls, which do not call any more, do
+## not need to look at the depth. So this is done behind the conditions that come first.
+fn gen_unchecked(env: Env, g: Gen, e: Core, want: Kind, last: Bool) -> Gen {
+  checked = Env(unchecked: 0, ..env)
+  if !last || !goes_deeper(e, env.name) {
+    gen_any(checked, g, e, want, last)
+  } else {
+    is_after = env.unchecked > 1
+      && (e match {
+        Branch(c, _, _)  -> is_simple(c)
+        Let(_, bound, _) -> is_simple(bound)
+        Select(_, cases) -> {
+          List.all(cases, |c| {
+            c.guard match {
+              Some(x) -> is_simple(x)
+              None    -> True
+            }
+          })
+        }
+        _                -> False
+      })
+    if is_after {
+      gen_any(Env(unchecked: env.unchecked - 1, ..env), g, e, want, last)
+    } else {
+      gen_any(checked, check_depth(env, g), e, want, last)
     }
   }
-  st = FnState(mod: m1, ..st)
-  ptr = st.tmp32_0
-  wemit(
-    st,
-    List.flatten([
-      i32_const(16),
-      call_fn(FN_ALLOC),
-      local_tee(ptr),
-      i32_const(CLOSURE_TAG),
-      i32_store(0),
-      local_get(ptr),
-      i32_const(1),
-      i32_store(4),
-      local_get(ptr),
-      i64_const_u32(tbl_idx),
-      i64_store(8),
-      local_get(ptr),
-      tag_ptr(),
-    ]),
-  )
 }
 
-fn gen_closure(
-  st: FnState,
-  types: Table[Int, Ty],
-  own: Int,
-  params: List[Int],
-  body: Core,
-) -> FnState {
-  used = Table.keys(uses_in_core(body, Table.empty()))
-  captures = List.filter(used, |id| id != own && Option.is_some(Table.at(st.local_map, id)))
-  m = st.mod
-  fidx = m.next_func_idx
-  tbl_idx = List.length(m.table_fns_rev)
-  job = LiftedJob(fidx, own, params, captures, body, types)
-  m1 = ModState(
-    next_func_idx: fidx + 1,
-    table_fns_rev: [fidx, ..m.table_fns_rev],
-    lifted_jobs: [job, ..m.lifted_jobs],
-    ..m,
-  )
-  st = FnState(mod: m1, ..st)
-  n_cap = List.length(captures)
-  ptr = st.tmp32_0
-  st = wemit(
-    st,
-    List.flatten([
-      i32_const(16 + n_cap * 8),
-      call_fn(FN_ALLOC),
-      local_tee(ptr),
-      i32_const(CLOSURE_TAG),
-      i32_store(0),
-      local_get(ptr),
-      i32_const(1 + n_cap),
-      i32_store(4),
-      local_get(ptr),
-      i64_const_u32(tbl_idx),
-      i64_store(8),
-    ]),
-  )
-  st = List.fold(List.enumerate(captures), from: st, f: |s, (i, cid)| {
-    (loc, s1) = local_of(s, cid)
-    wemit(s1, List.flatten([local_get(ptr), local_get(loc), i64_store(16 + i * 8)]))
+## Goes on in the slow form if the stack of the machine may get too deep.
+fn check_depth(env: Env, g: Gen) -> Gen {
+  env.fast match {
+    None -> g
+    Some((fast, depth)) -> {
+      (label, g) = if_void(codes(g, [WasmCode.local_get(depth), [0x45]]))
+      g = List.fold(env.params, from: g, f: |g, id| {
+        get(g, place_of(g, id), WasmKinds.kind_of(env.found, id))
+      })
+      # The slow form has the number after the one of the fast form.
+      facts = callee_of(g, env.name).facts
+      end(ins(g, tail_call(fast + 1, facts)), label)
+    }
+  }
+}
+
+## True if `e`, at the end of the function `name`, calls it other than as the very last thing.
+fn goes_deeper(e: Core, name: String) -> Bool {
+  calls = |e: Core| Core.fold_all(e, from: False, f: |found, x| {
+    (
+      found
+        || (x match {
+          CallFn(name: other, ..) -> other == name
+          _                       -> False
+        })
+    )
   })
-  wemit(st, List.append(local_get(ptr), tag_ptr()))
+  loop go(work: [e]) {
+    work match {
+      [] -> False
+      [x, ..rest] -> x match {
+        Let(_, bound, body)                                -> calls(bound) || go([body, ..rest])
+        Seq(first, after)                                  -> calls(first) || go([after, ..rest])
+        Branch(c, yes, no)                                 -> calls(c) || go([yes, no, ..rest])
+        Select(_, cases) -> {
+          guarded = List.any(cases, |c| Option.map(c.guard, calls) |> Option.or(False))
+          guarded || go(List.append(List.map(cases, |c| c.body), rest))
+        }
+        CallFn(name: other, args:, ..) where other == name -> List.any(args, calls) || go(rest)
+        _                                                  -> calls(x) || go(rest)
+      }
+    }
+  }
+}
+
+## Leaves the word on the stack as an error or a defect, and goes to where it is caught.
+fn fail_with(env: Env, g: Gen, why: Int) -> Gen {
+  g = codes(
+    g,
+    [WasmCode.global_set(G_WHAT), WasmCode.i32_const(why), WasmCode.global_set(G_FAILED)],
+  )
+  ins(g, Br(env.caught))
+}
+
+## `passes` compares why the body failed with 1, and is true if that is not for `handle`, which gets
+## the label behind the value too.
+fn gen_rescue(
+  env: Env,
+  g: Gen,
+  body: Core,
+  want: Kind,
+  last: Bool,
+  passes: List[Int],
+  handle: fn(Gen, Int) -> Gen,
+) -> Gen {
+  (done, g) = new_label(g)
+  (caught, g) = new_label(g)
+  g = if last { g } else { ins(g, Block(done, result_type(want, last), False)) }
+  g = ins(g, Block(caught, VOID, True))
+  g = gen(Env(caught:, turn: -1, ..env), g, body, want, False)
+  g = if last { leave(g) } else { ins(g, Br(done)) }
+  g = end(g, caught)
+  g = codes(g, [WasmCode.global_get(G_FAILED), WasmCode.i32_const(1), passes])
+  g = ins(g, BrIf(env.caught))
+  g = codes(g, [WasmCode.i32_const(0), WasmCode.global_set(G_FAILED)])
+  g = if g.tape.dead { g } else { handle(g, done) }
+  if last { g } else { end(g, done) }
+}
+
+## Gives the local `id` the value of `bound`.
+fn bind(env: Env, g: Gen, id: Int, bound: Core) -> Gen {
+  bound match {
+    Local(other) -> set_place(g, id, place_of(g, other))
+    Make(_, [_, ..]) where WasmFacts.is_fixed(bound) -> {
+      (w, g) = with_mod(g, WasmModule.known_word(g.module, bound))
+      set_place(g, id, Object(w.lo))
+    }
+    _ -> if WasmFacts.is_fixed(bound) {
+      set_place(g, id, Always(bound))
+    } else {
+      k = WasmKinds.kind_of(env.found, id)
+      from_word = (k == Real || k == Long || k == ULong) && comes_as_word(g, bound)
+      g = gen(env, g, bound, if from_word { Word } else { k }, False)
+      if from_word { hold_both(g, id, k) } else { bind_top(g, id, k) }
+    }
+  }
+}
+
+## The value of the kind `k` on the stack is that of the local `id`.
+fn bind_top(g: Gen, id: Int, k: Kind) -> Gen {
+  (at, g) = hold(g, k)
+  set_place(g, id, Held(k, at, -1))
+}
+
+## The word on the stack is the value of the local `id`, which is needed as the kind `k` too.
+fn hold_both(g: Gen, id: Int, k: Kind) -> Gen {
+  (word, g) = hold(g, Word)
+  (at, g) = hold(convert(ins(g, Get(word)), Word, k), k)
+  set_place(g, id, Held(k, at, word))
+}
+
+## True if the value of `e` is a word before anything is done with it.
+fn comes_as_word(g: Gen, e: Core) -> Bool {
+  e match {
+    Local(id) -> place_of(g, id) match {
+      Held(Word, _, _) -> True
+      _                -> False
+    }
+    Global(..)         -> True
+    Part(..)           -> True
+    Apply(..)          -> True
+    Raise(_)           -> True
+    Again(..)          -> True
+    CallFn(name:, ..) -> {
+      f = callee_of(g, name)
+      f.signature.result == Word || f.facts.doomed
+    }
+    Prim(name, _)      -> WasmKinds.signature_of(name).result == Word
+    Branch(_, yes, no) -> comes_as_word(g, yes) && comes_as_word(g, no)
+    _                  -> False
+  }
+}
+
+fn callee_of(g: Gen, name: String) -> Callee {
+  Table.get(g.module.callees, name) match {
+    Some(f) -> f
+    None    -> panic("wasm: there is no function #{name}")
+  }
+}
+
+# ---- Calls ----
+
+## True if no collection can go on after which the function still needs a value: what waits on the
+## stack of the machine does not have to be shown.
+fn is_calm(g: Gen, e: Core) -> Bool {
+  e match {
+    CallFn(name, _, args, _) -> {
+      !WasmFacts.collects(callee_of(g, name).facts) && List.all(args, |a| is_calm(g, a))
+    }
+    Global(name, _)            -> !WasmFacts.collects(const_at(g, name).facts)
+    Prim(name, args) -> {
+      List.all(args, |a| is_calm(g, a))
+        && (Option.is_some(WasmKinds.op(name)) || !WasmFacts.collects_itself(name))
+    }
+    Make(_, args)              -> WasmFacts.is_fixed(e) || List.all(args, |a| is_calm(g, a))
+    Part(record, _)            -> is_calm(g, record)
+    Compare(_, _, left, right) -> is_calm(g, left) && is_calm(g, right)
+    Branch(c, yes, no)         -> is_calm(g, c) && is_calm(g, yes) && is_calm(g, no)
+    Local(_)                   -> True
+    _                          -> WasmFacts.is_fixed(e)
+  }
+}
+
+## Puts the values of `args` on the stack in their order. A word that waits there while a later one
+## is made is kept in a local too, so that a collection can see it.
+fn push(env: Env, g: Gen, args: List[(Core, Kind)]) -> Gen {
+  unsafe = List.fold(List.enumerate(args), from: -1, f: |n, (i, (e, _))| {
+    if is_calm(g, e) { n } else { i }
+  })
+  loop go(rest: List.enumerate(args), g: g, waiting: []) {
+    rest match {
+      [] -> g
+      [(i, (e, k)), ..more] -> {
+        (g, waiting) = if i < unsafe && (k == Word || k == Address) {
+          (word, g) = push_word(env, g, e)
+          (convert(g, Word, k), if word >= 0 { [word, ..waiting] } else { waiting })
+        } else {
+          (gen(env, g, e, k, False), waiting)
+        }
+        g = if i == unsafe { List.fold(waiting, from: g, f: |g, w| ins(g, Keep(w))) } else { g }
+        go(more, g, waiting)
+      }
+    }
+  }
+}
+
+## Puts the word of `e` on the stack, and gives the local that has it too, or -1 if it never changes.
+fn push_word(env: Env, g: Gen, e: Core) -> (Int, Gen) {
+  if WasmFacts.is_fixed(e) {
+    (-1, constant(g, e, Word))
+  } else {
+    at = e match {
+      Local(id) -> word_at(place_of(g, id))
+      _         -> -1
+    }
+    if at >= 0 {
+      (at, ins(g, Get(at)))
+    } else {
+      (word, g) = new_local(gen(env, g, e, Word, False), I64)
+      (word, ins(g, Tee(word)))
+    }
+  }
+}
+
+## Calls a function that has these facts. Its arguments are on the stack.
+fn call_with(env: Env, g: Gen, xs: List[Int], f: Facts) -> Gen {
+  g = if WasmFacts.may_collect(f) {
+    ins(g, Call(xs, [], [], WasmFacts.collects(f) && !f.doomed, env.caught))
+  } else if f.stacks {
+    ins(g, Beside(xs))
+  } else {
+    code(g, xs)
+  }
+  if f.doomed {
+    ins(g, Br(env.caught))
+  } else if f.fails {
+    ins(code(g, WasmCode.global_get(G_FAILED)), BrIf(env.caught))
+  } else {
+    g
+  }
+}
+
+## A function value can do anything.
+const UNKNOWN = Facts(Deeds(True, True), Deeds(True, True), True, False, True, True)
+
+fn runtime_call(env: Env, g: Gen, index: Int) -> Gen {
+  ins(g, Call(WasmCode.call(index), [], [], True, env.caught))
+}
+
+fn tail_call(index: Int, facts: Facts) -> Ins {
+  collects = if facts.doomed { WasmFacts.may_collect(facts) } else { WasmFacts.collects(facts) }
+  Leave(WasmCode.tail_call(index), collects, facts.doomed)
+}
+
+fn gen_call(env: Env, g: Gen, name: String, args: List[Core], want: Kind, last: Bool) -> Gen {
+  if name == "Prelude.panic" {
+    g = push(env, g, List.map(args, |a| (a, Word)))
+    fail_with(env, g, 2)
+  } else if last && name == env.name && env.turn >= 0 {
+    gen_again(env, g, env.turn, env.params, args)
+  } else {
+    f = callee_of(g, name)
+    g = push(env, g, List.zip(args, f.signature.params))
+    can_go_on = List.is_empty(g.depth) && f.signature.result == env.result
+    if last && env.caught == OUTSIDE && can_go_on {
+      ins(g, tail_call(f.index, f.facts))
+    } else {
+      (g, call) = env.fast match {
+        Some((fast, depth)) where name == env.name -> {
+          one = WasmCode.i32_const(1)
+          back = if List.is_empty(g.depth) {
+            []
+          } else {
+            List.flatten([one, [0x6A], WasmCode.local_set(depth)])
+          }
+          (
+            codes(g, [WasmCode.local_get(depth), one, [0x6B]]),
+            List.append(WasmCode.call(fast), back),
+          )
+        }
+        _ -> (g, WasmCode.call(f.index))
+      }
+      give(call_with(env, g, call, f.facts), f.signature.result, want, last)
+    }
+  }
+}
+
+fn gen_apply(env: Env, g: Gen, callee: Core, args: List[Core], want: Kind, last: Bool) -> Gen {
+  direct = callee match {
+    Local(id) -> Table.at(env.known, id)
+    _         -> None
+  }
+  # The function gets itself as its first argument.
+  is_ready = callee match {
+    Local(id) -> word_at(place_of(g, id)) >= 0
+    _         -> False
+  }
+  (own, g) = if is_ready || Option.is_some(direct) {
+    (callee, g)
+  } else {
+    id = -1 - g.next
+    (Local(id), bind_top(gen(env, g, callee, Word, False), id, Word))
+  }
+  g = push(env, g, [(own, Word), ..List.map(args, |a| (a, Word))])
+  (ty, g) = with_mod(g, WasmModule.value_type(g.module, List.length(args)))
+  (g, to_call, to_leave) = direct match {
+    Some(index) -> (g, WasmCode.call(index), WasmCode.tail_call(index))
+    None -> {
+      g = code(gen(env, g, own, Address, False), WasmCode.i32_load(8))
+      (g, WasmCode.call_value(ty), WasmCode.tail_call_value(ty))
+    }
+  }
+  if last && env.caught == OUTSIDE && env.result == Word && List.is_empty(g.depth) {
+    ins(g, Leave(to_leave, True, False))
+  } else {
+    give(call_with(env, g, to_call, UNKNOWN), Word, want, last)
+  }
+}
+
+fn const_at(g: Gen, name: String) -> ConstAt {
+  Table.get(g.module.consts, name) match {
+    Some(c) -> c
+    None    -> panic("wasm: there is no const #{name}")
+  }
+}
+
+fn gen_const(env: Env, g: Gen, name: String, want: Kind) -> Gen {
+  c = const_at(g, name)
+  c.fixed match {
+    Some(Make(shape, [a, ..more])) -> {
+      # One object for all uses.
+      (at, g) = with_mod(g, WasmModule.const_object(g.module, name, Make(shape, [a, ..more])))
+      get(g, Object(at), want)
+    }
+    Some(e) -> constant(g, e, want)
+    None -> if env.hot {
+      # Only state 2 holds a value. State 3 holds the nonzero word of a saved defect.
+      # The getter must replay that defect, and detect a cycle in state 1.
+      cell = WasmCode.i32_const(c.cell)
+      (ready, g) = if_label(codes(g, [cell, WasmCode.i32_load(8), WasmCode.i32_const(2), [0x46]]))
+      g = codes(ins(g, If(ready, I64)), [cell, WasmCode.i64_load(0)])
+      g = call_with(env, ins(g, Else), WasmCode.call(c.index), c.facts)
+      convert(end(g, ready), Word, want)
+    } else {
+      convert(call_with(env, g, WasmCode.call(c.index), c.facts), Word, want)
+    }
+  }
+}
+
+## Inspect the verified Cons literal before push would allocate its cells.
+fn short_concat(list: Core) -> Option[List[Core]] {
+  loop go(node: list, rev: [], count: 0) {
+    node match {
+      Num(0) -> Some(List.reverse(rev))
+      Make(shape, [part, rest]) where count < 4 && shape == Scope.cons_shape() -> {
+        go(rest, [part, ..rev], count + 1)
+      }
+      _ -> None
+    }
+  }
+}
+
+fn gen_join(env: Env, g: Gen, parts: List[Core], want: Kind, last: Bool) -> Gen {
+  count = List.length(parts)
+  if count > 4 {
+    list = List.fold(
+      List.reverse(parts),
+      from: Num(0),
+      f: |acc, p| Make(Scope.cons_shape(), [p, acc]),
+    )
+    gen(env, g, Prim("String.concat", [list]), want, last)
+  } else {
+    missing = List.map(List.range(count, 4), |_| (Str(""), Word))
+    g = push(env, g, List.append(List.map(parts, |p| (p, Word)), missing))
+    give(runtime_call(env, g, FN_JOIN), Word, want, last)
+  }
+}
+
+# ---- Objects ----
+
+## A field of a new object: an expression that has no effect and cannot fail, a local with a word,
+## a known word, or another new object at an offset of an address in a local.
+enum Filling {
+  Simple(Core)
+  Waiting(Int)
+  Fixed(Known)
+  Inside(at: Int, offset: Int)
+}
+
+type Level(shape: Shape, before: List[Core])
+
+## So many objects are taken from the memory at once.
+const AT_ONCE = 64
+
+## An object, together with the one in its last field, and so on. The end of a list literal is as deep
+## as the list is long.
+fn gen_make(env: Env, g: Gen, shape: Shape, args: List[Core], want: Kind) -> Gen {
+  (levels, end_of) = split_levels(shape, args)
+  # The levels at the end that never change.
+  (levels, last, g) = loop peel(levels: levels, last: end_of) {
+    if WasmFacts.is_fixed(last) {
+      levels match {
+        [l, ..outer] where List.all(l.before, WasmFacts.is_fixed) -> {
+          peel(outer, Make(l.shape, List.append(l.before, [last])))
+        }
+        _ -> {
+          (w, g) = with_mod(g, WasmModule.known_word(g.module, last))
+          (levels, Fixed(w), g)
+        }
+      }
+    } else {
+      (levels, Simple(last), g)
+    }
+  }
+  if List.is_empty(levels) {
+    last match {
+      Fixed(w) -> if want == Nothing { g } else { known(g, w, want) }
+      _        -> panic("wasm: an object without fields")
+    }
+  } else {
+    # The fields in their order, from the first one of the outermost object.
+    (rows, g) = List.fold(List.reverse(levels), from: ([], g), f: |(rows, g), l| {
+      (fields, g) = List.fold(l.before, from: ([], g), f: |(fields, g), e| {
+        (x, g) = prepare(env, g, e)
+        ([x, ..fields], g)
+      })
+      ([(l.shape, List.reverse(fields)), ..rows], g)
+    })
+    (last, g) = last match {
+      Simple(e) -> prepare(env, g, e)
+      _         -> (last, g)
+    }
+    build(env, g, rows, last, want)
+  }
+}
+
+## The objects from the innermost one, each without its last field, and the last field of all.
+fn split_levels(shape: Shape, args: List[Core]) -> (List[Level], Core) {
+  loop down(shape: shape, args: args, before: [], levels: []) {
+    args match {
+      [Make(inner, [a, ..more])] -> {
+        down(inner, [a, ..more], [], [Level(shape, List.reverse(before)), ..levels])
+      }
+      [a]         -> ([Level(shape, List.reverse(before)), ..levels], a)
+      [a, ..more] -> down(shape, more, [a, ..before], levels)
+      []          -> panic("wasm: an object without fields")
+    }
+  }
+}
+
+## What is not simple is done before there is memory for the object.
+fn prepare(env: Env, g: Gen, e: Core) -> (Filling, Gen) {
+  if is_simple(e) {
+    (Simple(e), g)
+  } else {
+    (at, g) = hold(gen(env, g, e, Word, False), Word)
+    (Waiting(at), g)
+  }
+}
+
+## True if `e` only looks at values, and cannot fail.
+fn is_simple(e: Core) -> Bool {
+  e match {
+    Num(_)                     -> True
+    NumU32(_)                  -> True
+    Num64(..)                  -> True
+    FloatVal(..)               -> True
+    Str(_)                     -> True
+    FnValue(..)                -> True
+    Make(_, [])                -> True
+    Local(_)                   -> True
+    Part(record, _)            -> is_simple(record)
+    Prim(name, args) -> {
+      (name == "Std.Array.item_at" || name == "$ir.float_min" || name == "$ir.float_max"
+        || Option.is_some(WasmKinds.op(name)))
+        && List.all(args, is_simple)
+    }
+    Compare(_, _, left, right) -> is_simple(left) && is_simple(right)
+    Branch(c, yes, no)         -> is_simple(c) && is_simple(yes) && is_simple(no)
+    _                          -> False
+  }
+}
+
+## Makes the objects of `rows`, the innermost one first.
+fn build(env: Env, g: Gen, rows: List[(Shape, List[Filling])], last: Filling, want: Kind) -> Gen {
+  now = List.take(rows, AT_ONCE)
+  size = List.fold(now, from: 0, f: |n, (_, fields)| n + 16 + List.length(fields) * 8)
+  (at, g) = allocate(env, g, size)
+  (last, g) = List.fold(now, from: (last, g, size), f: |(last, g, end_at), (shape, fields)| {
+    offset = end_at - 16 - List.length(fields) * 8
+    g = head_of(g, at, offset, shape.tag, List.length(fields) + 1)
+    g = fill(env, g, at, offset + 8, List.append(fields, [last]))
+    (Inside(at, offset), g, offset)
+  }) |> (|(last, g, _)| (last, g))
+  List.drop(rows, AT_ONCE) match {
+    []   -> filling(env, g, last, want)
+    more -> build(env, g, more, last, want)
+  }
+}
+
+fn head_of(g: Gen, at: Int, offset: Int, tag: Int, size: Int) -> Gen {
+  codes(g, [WasmCode.local_get(at), WasmCode.i64_const(size, tag), WasmCode.i64_store(offset)])
+}
+
+fn fill(env: Env, g: Gen, at: Int, offset: Int, fields: List[Filling]) -> Gen {
+  List.fold(List.enumerate(fields), from: g, f: |g, (i, x)| {
+    g = filling(env, code(g, WasmCode.local_get(at)), x, Word)
+    code(g, WasmCode.i64_store(offset + i * 8))
+  })
+}
+
+fn filling(env: Env, g: Gen, x: Filling, want: Kind) -> Gen {
+  x match {
+    Simple(e)   -> gen(env, g, e, want, False)
+    Waiting(at) -> convert(ins(g, Get(at)), Word, want)
+    Fixed(w)    -> known(g, w, want)
+    Inside(at, offset) -> if want == Nothing {
+      g
+    } else {
+      g = code(g, WasmCode.local_get(at))
+      g = if offset == 0 { g } else { codes(g, [WasmCode.i32_const(offset), [0x6A]]) }
+      convert(g, Address, want)
+    }
+  }
+}
+
+## Memory for `size` bytes. Its address is in a new local.
+fn allocate(env: Env, g: Gen, size: Int) -> (Int, Gen) {
+  (at, g) = new_local(g, I32)
+  size = WasmCode.i32_const(size)
+  g = if env.hot {
+    codes(
+      g,
+      [
+        WasmCode.global_get(G_NEXT),
+        WasmCode.local_tee(at),
+        size,
+        [0x6A],
+        WasmCode.global_get(G_END),
+        [0x4B, 0x04, VOID],
+        size,
+        WasmCode.call(FN_REFILL),
+        WasmCode.local_set(at),
+        [0x05],
+        WasmCode.local_get(at),
+        size,
+        [0x6A],
+        WasmCode.global_set(G_NEXT),
+        [0x0B],
+      ],
+    )
+  } else {
+    codes(g, [size, WasmCode.call(FN_ALLOC), WasmCode.local_set(at)])
+  }
+  (at, g)
+}
+
+fn gen_closure(env: Env, g: Gen, own: Int, params: List[Int], body: Core, want: Kind) -> Gen {
+  (captured, fixed) = List.partition(WasmFacts.captures(own, params, body), |id| {
+    place_of(g, id) match {
+      Held(..) -> True
+      _        -> False
+    }
+  })
+  places = List.fold(fixed, from: Table.empty(), f: |t, id| Table.set(t, id, place_of(g, id)))
+  (index, g) = with_mod(g, WasmModule.new_index(g.module))
+  env_inside = Env(known: Table.set(env.known, own, index), ..env)
+  g = Gen(jobs: [Job(index, own, params, captured, places, body, env_inside), ..g.jobs], ..g)
+  if List.is_empty(captured) {
+    (at, g) = with_mod(g, WasmModule.plain_closure(g.module, index))
+    get(g, Object(at), want)
+  } else {
+    (place, g) = with_mod(g, WasmModule.table_place(g.module, index))
+    count = List.length(captured) + 1
+    (at, g) = allocate(env, g, 8 + count * 8)
+    g = head_of(g, at, 0, CLOSURE_TAG, count)
+    fields = [Fixed(Known(0, place)), ..List.map(captured, |id| Simple(Local(id)))]
+    filling(env, fill(env, g, at, 8, fields), Inside(at, 0), want)
+  }
+}
+
+# ---- Conditions ----
+
+fn gen_branch(env: Env, g: Gen, c: Core, yes: Core, no: Core, want: Kind, last: Bool) -> Gen {
+  ty = result_type(want, last)
+  if is_chain(c) {
+    (done, g) = new_label(g)
+    (other, g) = new_label(g)
+    g = if last { g } else { ins(g, Block(done, ty, False)) }
+    g = jump(env, ins(g, Block(other, VOID, False)), c, other, False)
+    g = gen(env, g, yes, want, last)
+    g = if last { g } else { ins(g, Br(done)) }
+    g = gen(env, end(g, other), no, want, last)
+    if last { g } else { end(g, done) }
+  } else {
+    g = gen(env, g, c, Small, False)
+    (label, g) = if_label(g)
+    g = gen(env, ins(g, If(label, ty)), yes, want, last)
+    end(gen(env, ins(g, Else), no, want, last), label)
+  }
+}
+
+## True for `a && b` and `a || b`, also after `!`.
+fn is_chain(c: Core) -> Bool {
+  c match {
+    Branch(_, yes, no) -> truth(yes) >= 0 || truth(no) >= 0
+    Prim("not", [a])   -> is_chain(a)
+    _                  -> False
+  }
+}
+
+## 0 for False, 1 for True, and -1 if that is not known.
+fn truth(e: Core) -> Int {
+  e match {
+    Num(n)          -> n
+    Make(shape, []) -> shape.tag
+    _               -> -1
+  }
+}
+
+## Goes to `label` if the value of `c` is `when`, and on if not.
+fn jump(env: Env, g: Gen, c: Core, label: Int, when: Bool) -> Gen {
+  known = truth(c)
+  if g.tape.dead {
+    g
+  } else if known >= 0 {
+    if (known != 0) == when { ins(g, Br(label)) } else { g }
+  } else {
+    c match {
+      Prim("not", [a]) -> jump(env, g, a, label, !when)
+      Branch(a, b, no) where truth(no) == 0 -> in_range(a, b) match {
+        Some((i, size)) -> range_jump(env, g, i, size, label, if when { 0x49 } else { 0x4F })
+        None -> if when {
+          (skip, g) = new_label(g)
+          g = jump(env, ins(g, Block(skip, VOID, False)), a, skip, False)
+          end(jump(env, g, b, label, True), skip)
+        } else {
+          jump(env, jump(env, g, a, label, False), b, label, False)
+        }
+      }
+      Branch(a, yes, b) where truth(yes) == 1 -> out_of_range(a, b) match {
+        Some((i, size)) -> range_jump(env, g, i, size, label, if when { 0x4F } else { 0x49 })
+        None -> if when {
+          jump(env, jump(env, g, a, label, True), b, label, True)
+        } else {
+          (skip, g) = new_label(g)
+          g = jump(env, ins(g, Block(skip, VOID, False)), a, skip, True)
+          end(jump(env, g, b, label, False), skip)
+        }
+      }
+      Compare(op, ty, left, right) where !when && WasmKinds.kind_of_type(ty) != Real -> {
+        ins(gen_compare(env, g, opposite(op), ty, left, right), BrIf(label))
+      }
+      _ -> {
+        g = gen(env, g, c, Small, False)
+        ins(if when { g } else { code(g, [0x45]) }, BrIf(label))
+      }
+    }
+  }
+}
+
+fn opposite(op: String) -> String {
+  op match {
+    "==" -> "!="
+    "!=" -> "=="
+    "<"  -> ">="
+    ">=" -> "<"
+    ">"  -> "<="
+    _    -> ">"
+  }
+}
+
+## The index and the size of `i >= 0 && i < size(x)`. A size is never negative, so one comparison
+## without a sign is the same.
+fn in_range(a: Core, b: Core) -> Option[(Core, Core)] {
+  (a, b) match {
+    (Compare(">=", _, Local(i), Num(0)), Compare("<", _, Local(j), size)) where i == j -> {
+      if is_size(size) { Some((Local(i), size)) } else { None }
+    }
+    _ -> None
+  }
+}
+
+fn out_of_range(a: Core, b: Core) -> Option[(Core, Core)] {
+  (a, b) match {
+    (Compare("<", _, Local(i), Num(0)), Compare(">=", _, Local(j), size)) where i == j -> {
+      if is_size(size) { Some((Local(i), size)) } else { None }
+    }
+    _ -> None
+  }
+}
+
+fn is_size(e: Core) -> Bool {
+  e match {
+    Prim("Std.Array.size", [Local(_)])   -> True
+    Prim("Std.Bytes.size", [Local(_)])   -> True
+    Prim("String.byte_size", [Local(_)]) -> True
+    _                                    -> False
+  }
+}
+
+fn range_jump(env: Env, g: Gen, i: Core, size: Core, label: Int, op: Int) -> Gen {
+  g = push(env, g, [(i, Small), (size, Small)])
+  ins(code(g, [op]), BrIf(label))
+}
+
+## An i32 that is 1 if the comparison holds.
+fn gen_compare(env: Env, g: Gen, op: String, ty: Ty, left: Core, right: Core) -> Gen {
+  k = WasmKinds.kind_of_type(ty)
+  k match {
+    Word -> {
+      g = push(env, g, [(left, Word), (right, Word)])
+      is_text = ty match {
+        Con("String.String", _) -> True
+        _                       -> False
+      }
+      if is_text && op == "==" {
+        code(g, WasmCode.call(FN_SAME_TEXT))
+      } else if is_text && op == "!=" {
+        codes(g, [WasmCode.call(FN_SAME_TEXT), [0x45]])
+      } else {
+        codes(g, [WasmCode.call(FN_COMPARE), WasmCode.i32_const(0), [comparison(op, Small)]])
+      }
+    }
+    _ -> if k == Small && truth(right) == 0 && op == "==" {
+      code(gen(env, g, left, Small, False), [0x45])
+    } else {
+      code(push(env, g, [(left, k), (right, k)]), [comparison(op, k)])
+    }
+  }
+}
+
+fn comparison(op: String, k: Kind) -> Int {
+  (small, long, unsigned, real) = op match {
+    "==" -> (0x46, 0x51, 0x51, 0x61)
+    "!=" -> (0x47, 0x52, 0x52, 0x62)
+    "<"  -> (0x48, 0x53, 0x54, 0x63)
+    ">"  -> (0x4A, 0x55, 0x56, 0x64)
+    "<=" -> (0x4C, 0x57, 0x58, 0x65)
+    _    -> (0x4E, 0x59, 0x5A, 0x66)
+  }
+  k match {
+    Long  -> long
+    ULong -> unsigned
+    Real  -> real
+    _     -> small
+  }
 }
 
 # ---- Patterns ----
 
+fn gen_select(env: Env, g: Gen, id: Int, cases: List[Case], want: Kind, last: Bool) -> Gen {
+  (done, g) = new_label(g)
+  g = if last { g } else { ins(g, Block(done, result_type(want, last), False)) }
+  g = gen_cases(env, g, place_of(g, id), cases, done, want, last, False)
+  if last { g } else { end(g, done) }
+}
+
+## How a value is looked at: whether it is certain to fit, whether only its fields can differ, whether
+## it can be of any type of errors, and the local with its tag, or -1.
+type Look(is_sure: Bool, has_key: Bool, is_error: Bool, tag: Int)
+
+## The first case that fits the value at `p`. A value that is not wanted by the end of the function
+## goes on at `done`. If `is_error`, the cases may not be for all values, and one that none of them
+## fits goes on after them.
 fn gen_cases(
-  ctx: WCtx,
-  st: FnState,
-  sloc: Int,
+  env: Env,
+  g: Gen,
+  p: Place,
   cases: List[Case],
-  end_depth: Int,
-  is_total: Bool,
-) -> FnState {
-  cases match {
-    [] -> st
-    [c, ..rest] -> {
-      is_sure = is_total && List.is_empty(rest) && Option.is_none(c.guard)
-      next_depth = ctx.block_depth + 1
-      inner = WCtx(block_depth: next_depth, ..ctx)
-      st = wemit(st, [0x02, TY_VOID])
-      st = gen_pat(inner, st, c.pattern, sloc, next_depth, is_sure, !is_total)
-      st = c.guard match {
-        Some(g) -> wemit(gen_cond_i32(non_tail(inner), st, g), [0x45, ..br_if(0)])
-        None    -> st
+  done: Int,
+  want: Kind,
+  last: Bool,
+  is_error: Bool,
+) -> Gen {
+  (p, g) = in_local(g, p)
+  (tag, g) = if is_error { (-1, g) } else { tag_of(g, p, cases) }
+  # The label of each case is behind it, where the next one starts.
+  (rev, g) = List.fold(cases, from: ([], g), f: |(rev, g), c| {
+    (label, g) = new_label(g)
+    ([(c, label), ..rev], g)
+  })
+  cases = List.reverse(rev)
+  span = if is_error { None } else { span_of(cases) }
+  g = span match {
+    Some((least, size)) -> gen_table(g, p, tag, cases, least, size)
+    None                -> g
+  }
+  has_table = Option.is_some(span)
+  # `has_key` is whether only values with its key come to a case.
+  loop go(rest: cases, g: g, has_key: has_table) {
+    rest match {
+      [] -> g
+      [(c, next), ..more] -> {
+        is_sure = !is_error && List.is_empty(more) && Option.is_none(c.guard)
+        look = Look(is_sure, has_key, is_error, tag)
+        g = if is_sure {
+          gen(env, test(g, env, p, c.pattern, -1, look), c.body, want, last)
+        } else {
+          stays_exact = has_key && Option.is_some(key_of(c.pattern))
+          other = if stays_exact { next_with_key(c, next, more) } else { next }
+          g = if has_table { g } else { ins(g, Block(next, VOID, False)) }
+          g = test(g, env, p, c.pattern, other, look)
+          g = c.guard match {
+            Some(x) -> jump(env, g, x, other, False)
+            None    -> g
+          }
+          g = gen(env, g, c.body, want, last)
+          end(if last { g } else { ins(g, Br(done)) }, next)
+        }
+        go(more, g, has_key && Option.is_some(key_of(c.pattern)))
       }
-      st = gen(inner, st, c.body)
-      st = wemit(st, List.append(br(next_depth - end_depth), [0x0B]))
-      gen_cases(ctx, st, sloc, rest, end_depth, is_total)
     }
   }
 }
 
-fn gen_pat(
-  ctx: WCtx,
-  st: FnState,
-  pat: Pat,
-  vloc: Int,
-  fail_depth: Int,
-  is_sure: Bool,
-  is_error: Bool,
-) -> FnState {
-  fail_br = ctx.block_depth - fail_depth
-  pat match {
-    Any -> st
-    Bound(id) -> {
-      (loc, st) = local_of(st, id)
-      wemit(st, List.append(local_get(vloc), local_set(loc)))
-    }
-    IntIs(n) -> if is_sure {
-      st
-    } else {
-      wemit(
-        st,
-        List.flatten([local_get(vloc), [0xA7], i32_const(n), [0x47], br_if(fail_br)]),
-      )
-    }
-    UIntIs(n) -> if is_sure {
-      st
-    } else {
-      wemit(
-        st,
-        List.flatten([local_get(vloc), [0xA7], i32_const(n), [0x47], br_if(fail_br)]),
-      )
-    }
-    Int64Is(hi, lo, is_u) -> if is_sure {
-      st
-    } else {
-      (addr, m1) = intern_const64(st.mod, if is_u { -4 } else { -3 }, lo, hi)
-      st = FnState(mod: m1, ..st)
-      wemit(
-        st,
-        List.flatten([
-          local_get(vloc),
-          [0xA7],
-          i64_load(8),
-          i32_const(addr),
-          i64_load(8),
-          [0x52], # i64.ne
-          br_if(fail_br),
-        ]),
-      )
-    }
-    TextIs(s) -> if is_sure {
-      st
-    } else {
-      (addr, m1) = intern_str(st.mod, s)
-      st = FnState(mod: m1, ..st)
-      wemit(
-        st,
-        List.flatten([
-          local_get(vloc),
-          i64_const_ptr(addr),
-          call_fn(FN_COMPARE),
-          br_if(fail_br),
-        ]),
-      )
-    }
-    Tagged(shape, fields) -> {
-      st = if is_sure {
-        st
-      } else {
-        gen_tag_check(st, shape, vloc, fail_br, is_error)
+## The label of the first case in `rest` that can be for a value with the key of `c`. `next` is the
+## label of the first one. If there is no such case, all such values fit in `c`.
+fn next_with_key(c: Case, next: Int, rest: List[(Case, Int)]) -> Int {
+  loop go(rest: rest, start: next) {
+    rest match {
+      [] -> next
+      [(other, behind), ..more] -> {
+        key = key_of(other.pattern)
+        if Option.is_none(key) || key == key_of(c.pattern) { start } else { go(more, behind) }
       }
-      List.fold(List.enumerate(fields), from: st, f: |s, (i, fp)| {
-        fp match {
-          Any -> s
-          Bound(id) -> {
-            (loc, s1) = local_of(s, id)
-            wemit(
-              s1,
-              List.flatten([local_get(vloc), [0xA7], i64_load(8 + i * 8), local_set(loc)]),
-            )
-          }
-          _ -> {
-            (floc, s1) = alloc_i64(s)
-            s2 = wemit(
-              s1,
-              List.flatten([local_get(vloc), [0xA7], i64_load(8 + i * 8), local_set(floc)]),
-            )
-            gen_pat(ctx, s2, fp, floc, fail_depth, is_sure, False)
-          }
+    }
+  }
+}
+
+## The number that a value has to be, or its tag.
+fn key_of(p: Pat) -> Option[Int] {
+  p match {
+    IntIs(n)                                          -> Some(n)
+    UIntIs(n)                                         -> Some(n)
+    Tagged(shape, _) where List.length(shape.all) > 1 -> Some(shape.tag)
+    _                                                 -> None
+  }
+}
+
+## The least key and the number of keys up to the greatest one, if a table of them is worth it.
+fn span_of(cases: List[(Case, Int)]) -> Option[(Int, Int)] {
+  keys = List.filter_map(cases, |(c, _)| key_of(c.pattern))
+  keys match {
+    [first, _, _, _, ..] -> {
+      (least, greatest) = List.fold(
+        keys,
+        from: (first, first),
+        f: |(a, b), k| (Int.min(a, k), Int.max(b, k)),
+      )
+      is_near = least > -0x10000 && greatest < 0x10000
+      if is_near && greatest - least > 2 && greatest - least < List.length(keys) * 4 {
+        Some((least, greatest - least + 1))
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
+}
+
+## Goes to the first case that can be for the value. Opens the blocks of all cases but the certain one.
+fn gen_table(g: Gen, p: Place, tag: Int, cases: List[(Case, Int)], least: Int, size: Int) -> Gen {
+  (first, g) = new_label(g)
+  opened = List.reverse(cases) match {
+    [(Case(guard: None, ..), _), ..others] -> others
+    all                                    -> all
+  }
+  g = List.fold(opened, from: g, f: |g, (_, next)| ins(g, Block(next, VOID, False)))
+  (starts, other) = loop go(cases: cases, start: first, t: Table.empty()) {
+    cases match {
+      [] -> (t, first)
+      [(c, next), ..more] -> key_of(c.pattern) match {
+        None -> (t, start)
+        Some(k) -> {
+          t = if Option.is_some(Table.at(t, k)) { t } else { Table.set(t, k, start) }
+          # A value of the type that has no case of its own cannot be there.
+          if List.is_empty(more) { (t, start) } else { go(more, next, t) }
+        }
+      }
+    }
+  }
+  targets = List.map(List.range(least, least + size), |k| Table.at(starts, k) |> Option.or(other))
+  g = ins(g, Block(first, VOID, False))
+  g = if tag >= 0 { code(g, WasmCode.local_get(tag)) } else { get(g, p, Small) }
+  g = if least == 0 { g } else { codes(g, [WasmCode.i32_const(least), [0x6B]]) }
+  end(ins(g, BrTable(List.append(targets, [other]))), first)
+}
+
+## The same value in a local, if it is one that never changes.
+fn in_local(g: Gen, p: Place) -> (Place, Gen) {
+  p match {
+    Held(..) -> (p, g)
+    _ -> {
+      (at, g) = hold(get(g, p, Word), Word)
+      (Held(Word, at, -1), g)
+    }
+  }
+}
+
+## Puts the tag of the value in a local, if at least three cases need it.
+fn tag_of(g: Gen, p: Place, cases: List[Case]) -> (Int, Gen) {
+  shapes = List.filter_map(cases, |c| {
+    c.pattern match {
+      Tagged(shape, _) where List.length(shape.all) > 1 -> Some(shape)
+      _                                                 -> None
+    }
+  })
+  (p, shapes) match {
+    (Held(Word, at, _), [shape, _, _, ..]) where !WasmKinds.is_enum(shape) -> {
+      g = if List.any(shape.all, |(_, arity)| arity == 0) {
+        g = codes(ins(g, Get(at)), [POINTER, [0x54]])
+        (label, g) = if_label(g)
+        g = code(ins(ins(g, If(label, I32)), Get(at)), [0xA7])
+        end(load_tag(ins(g, Else), at), label)
+      } else {
+        load_tag(g, at)
+      }
+      hold(g, Small)
+    }
+    _ -> (-1, g)
+  }
+}
+
+fn load_tag(g: Gen, at: Int) -> Gen {
+  code(ins(g, Get(at)), [0xA7, 0x2E, 1, 0])
+}
+
+## Goes to `next` if the value at `p` does not fit, and gives the locals of the pattern their values.
+fn test(g: Gen, env: Env, p: Place, pattern: Pat, next: Int, look: Look) -> Gen {
+  differs = |g: Gen, n: Int| {
+    if look.is_sure || look.has_key {
+      g
+    } else {
+      g = codes(get(g, p, Small), [WasmCode.i32_const(n), [0x47]])
+      ins(g, BrIf(next))
+    }
+  }
+  pattern match {
+    Any       -> g
+    Bound(id) -> set_place(g, id, p)
+    IntIs(n)  -> differs(g, n)
+    UIntIs(n) -> differs(g, n)
+    Int64Is(hi, lo, _) -> if look.is_sure {
+      g
+    } else {
+      ins(codes(get(g, p, Long), [WasmCode.i64_const(hi, lo), [0x52]]), BrIf(next))
+    }
+    TextIs(s) -> if look.is_sure {
+      g
+    } else {
+      g = constant(get(g, p, Word), Str(s), Word)
+      ins(codes(g, [WasmCode.call(FN_SAME_TEXT), [0x45]]), BrIf(next))
+    }
+    Tagged(shape, parts) -> {
+      g = if look.is_sure || look.has_key { g } else { test_tag(g, p, shape, next, look) }
+      from = word_at(p)
+      # A value that is known to be a number has no fields.
+      g = if from < 0 && !List.is_empty(parts) { ins(g, Never) } else { g }
+      List.fold(List.enumerate(parts), from: g, f: |g, (i, part)| {
+        k = part match {
+          Bound(id)                                       -> WasmKinds.kind_of(env.found, id)
+          IntIs(_)                                        -> Small
+          UIntIs(_)                                       -> Small
+          Int64Is(..)                                     -> Long
+          Tagged(inner, _) where WasmKinds.is_enum(inner) -> Small
+          _                                               -> Word
+        }
+        if part == Any || g.tape.dead {
+          g
+        } else {
+          (p, g) = field(g, from, 8 + i * 8, k)
+          test(g, env, p, part, next, Look(look.is_sure, False, False, -1))
         }
       })
     }
-    _ -> st
+    _         -> panic("wasm: a pattern that is not for a backend")
   }
 }
 
-fn gen_tag_check(
-  st: FnState,
-  shape: Shape,
-  vloc: Int,
-  fail_br: Int,
-  is_error: Bool,
-) -> FnState {
-  objects = List.length(List.filter(shape.all, |(_, arity)| arity > 0))
-  has_words = is_error || objects < List.length(shape.all)
-  if List.length(shape.all) == 1 && !is_error {
-    st
-  } else if shape.arity == 0 {
-    # Check i64 equality with scalar tag (also rejects any pointer since high 32 bits != 0!)
-    wemit(
-      st,
-      List.flatten([local_get(vloc), i64_const_u32(shape.tag), [0x52], br_if(fail_br)]),
-    )
+## The field at an offset of the object whose word is in the local `from`.
+fn field(g: Gen, from: Int, offset: Int, k: Kind) -> (Place, Gen) {
+  if from < 0 {
+    panic("wasm: a field of a value that is no word")
   } else {
-    st = if has_words {
-      # Pointer check: (v >>> 32) == 0 => not an object => fail
-      wemit(
-        st,
-        List.flatten([
-          local_get(vloc),
-          [0x42, 32, 0x88, 0x50], # i64.shr_u 32; i64.eqz
-          br_if(fail_br),
-        ]),
-      )
+    ()
+  }
+  if k == Small {
+    (at, g) = hold(codes(ins(g, Get(from)), [[0xA7], WasmCode.i32_load(offset)]), Small)
+    (Held(Small, at, -1), g)
+  } else {
+    (word, g) = new_local(g, I64)
+    g = ins(g, Field(word, from, offset))
+    if k == Word {
+      (Held(Word, word, -1), g)
     } else {
-      st
-    }
-    if is_error || objects > 1 {
-      wemit(
-        st,
-        List.flatten([
-          local_get(vloc),
-          [0xA7],
-          i32_load(0),
-          i32_const(shape.tag),
-          [0x47], # i32.ne
-          br_if(fail_br),
-        ]),
-      )
-    } else {
-      st
+      (at, g) = hold(convert(ins(g, Get(word)), Word, k), k)
+      (Held(k, at, word), g)
     }
   }
 }
 
-# ---- Primitives ----
-
-fn gen_prim(ctx: WCtx, st: FnState, name: String, args: List[Core]) -> FnState {
-  nt = non_tail(ctx)
-  args match {
-    [] -> name match {
-      "Prelude.current_const"    -> wemit(st, call_fn(FN_CURRENT_CONST))
-      "Prelude.clear_const"      -> wemit(st, List.flatten([i64_const_u32(0), global_set(G_EVAL_CONST), i64_const_u32(0)]))
-      "Std.Process.arg_count"    -> wemit(st, call_fn(FN_ARG_COUNT))
-      "Std.Process.program_path" -> wemit(st, call_fn(FN_PROGRAM_PATH))
-      "Std.Fs.is_linux"          -> wemit(st, i64_const_u32(0))
-      _                          -> panic("wasm_codegen: unknown 0-arg intrinsic #{name}")
+## Goes to `next` if the value is of another constructor.
+fn test_tag(g: Gen, p: Place, shape: Shape, next: Int, look: Look) -> Gen {
+  objects = List.length(List.filter(shape.all, |(_, arity)| arity > 0))
+  has_words = look.is_error || objects < List.length(shape.all)
+  at = word_at(p)
+  if List.length(shape.all) == 1 && !look.is_error {
+    g
+  } else if look.tag >= 0 {
+    g = codes(g, [WasmCode.local_get(look.tag), WasmCode.i32_const(shape.tag), [0x47]])
+    ins(g, BrIf(next))
+  } else if at < 0 {
+    # It is known to be a number.
+    if shape.arity > 0 {
+      ins(g, Br(next))
+    } else {
+      ins(codes(get(g, p, Small), [WasmCode.i32_const(shape.tag), [0x47]]), BrIf(next))
     }
-    [a] -> {
-      st = gen(nt, st, a)
-      name match {
-        "neg" -> wemit(st, List.flatten([[0xA7], local_set(st.tmp32_0), i32_const(0), local_get(st.tmp32_0), [0x6B, 0xAD]]))
-        "not" -> wemit(st, List.flatten([[0xA7], i32_const(1), [0x73, 0xAD]]))
-        "Int.bit_not" -> wemit(st, List.flatten([[0xA7], i32_const(-1), [0x73, 0xAD]]))
-        "Int64.neg" -> wemit(st, List.flatten([[0xA7], local_set(st.tmp32_0), i64_const_u32(0), local_get(st.tmp32_0), i64_load(8), [0x7D], i32_const(-3), call_fn(FN_BOX64)]))
-        "Int64.from_int" -> wemit(st, List.flatten([[0xA7, 0xAC], i32_const(-3), call_fn(FN_BOX64)]))
-        "Int64.to_int" -> wemit(st, List.flatten([[0xA7], i32_load(8), [0xAD]]))
-        "Int64.bit_not" -> wemit(st, List.flatten([[0xA7], i64_load(8), i64_const_neg1(), [0x85], i32_const(-3), call_fn(FN_BOX64)]))
-        "UInt.to_int64" -> wemit(st, List.flatten([[0xA7, 0xAD], i32_const(-3), call_fn(FN_BOX64)]))
-        "UInt.from_int_bits" -> st
-        "UInt.to_int_bits" -> st
-        "UInt.bit_not" -> wemit(st, List.flatten([[0xA7], i32_const(-1), [0x73, 0xAD]]))
-        "UInt64.from_uint" -> wemit(st, List.flatten([[0xA7, 0xAD], i32_const(-4), call_fn(FN_BOX64)]))
-        "UInt64.from_int64_bits" -> wemit(st, List.flatten([[0xA7], i64_load(8), i32_const(-4), call_fn(FN_BOX64)]))
-        "UInt64.to_int64_bits" -> wemit(st, List.flatten([[0xA7], i64_load(8), i32_const(-3), call_fn(FN_BOX64)]))
-        "UInt64.bit_not" -> wemit(st, List.flatten([[0xA7], i64_load(8), i64_const_neg1(), [0x85], i32_const(-4), call_fn(FN_BOX64)]))
-        "UInt8.to_int" -> st
-        "UInt8.from_int_bits" -> wemit(st, List.flatten([[0xA7], i32_const(255), [0x71, 0xAD]]))
-        "UInt8.bit_not" -> wemit(st, List.flatten([[0xA7], i32_const(255), [0x73, 0xAD]]))
-        "Float.neg" -> wemit(st, List.flatten([[0xA7], f64_load(8), [0x9A, 0xBD], i32_const(-2), call_fn(FN_BOX64)]))
-        "Float.from_int" -> wemit(st, List.flatten([[0xA7, 0xB7, 0xBD], i32_const(-2), call_fn(FN_BOX64)]))
-        "Float.to_bits" -> wemit(st, List.flatten([[0xA7], i64_load(8), i32_const(-4), call_fn(FN_BOX64)]))
-        "Float.from_bits" -> wemit(st, List.flatten([[0xA7], i64_load(8), i32_const(-2), call_fn(FN_BOX64)]))
-        "Prelude.exit" -> wemit(st, List.flatten([[0xA7], call_fn(FN_WASI_PROC_EXIT), [0x00]]))
-        "String.byte_size" -> wemit(st, List.flatten([[0xA7], i32_load(4), [0xAD]]))
-        "String.concat" -> wemit(st, call_fn(FN_CONCAT))
-        "Std.Bytes.size" -> wemit(st, List.flatten([[0xA7], i32_load(4), [0xAD]]))
-        "Std.Bytes.concat" -> wemit(st, call_fn(FN_CONCAT))
-        "Std.Bytes.of_bytes" -> wemit(st, call_fn(FN_OF_BYTES))
-        "Std.Bytes.of_u32_le_rev" -> wemit(st, call_fn(FN_OF_U32_LE_REV))
-        "Std.Bytes.of_byte_chunks" -> wemit(st, call_fn(FN_OF_BYTE_CHUNKS))
-        "Std.Bytes.encode_utf8" -> st
-        "Std.Bytes.decode_valid_utf8" -> st
-        "Std.Array.from_list" -> wemit(st, call_fn(FN_ARRAY_FROM_LIST))
-        "Std.Array.size" -> wemit(st, List.flatten([[0xA7], i32_load(4), [0xAD]]))
-        "Std.Process.arg_at" -> wemit(st, call_fn(FN_ARG_AT))
-        # WASI preview1 Fs stubs (return None / False)
-        "Std.Fs.read_chunks" -> wemit(st, [0x1A, ..i64_const_u32(0)])
-        "Std.Fs.read_dir_chunks" -> wemit(st, [0x1A, ..i64_const_u32(0)])
-        "Std.Fs.exists" -> wemit(st, [0x1A, ..i64_const_u32(0)])
-        "Std.Fs.is_dir" -> wemit(st, [0x1A, ..i64_const_u32(0)])
-        "Std.Fs.mkdir" -> wemit(st, [0x1A, ..i64_const_u32(0)])
-        "Std.Fs.remove" -> wemit(st, [0x1A, ..i64_const_u32(0)])
-        _ -> panic("wasm_codegen: unknown 1-arg intrinsic #{name}")
-      }
+  } else if shape.arity == 0 {
+    ins(codes(ins(g, Get(at)), [WasmCode.i64_const(0, shape.tag), [0x52]]), BrIf(next))
+  } else {
+    g = if has_words { ins(codes(ins(g, Get(at)), [POINTER, [0x54]]), BrIf(next)) } else { g }
+    if look.is_error || objects > 1 {
+      ins(codes(load_tag(g, at), [WasmCode.i32_const(shape.tag), [0x47]]), BrIf(next))
+    } else {
+      g
     }
-    [a, b] -> {
-      st = gen(nt, st, a)
-      st = gen(nt, st, b)
-      gen_prim_pair(ctx, st, name)
-    }
-    [a, b, c] -> {
-      st = gen(nt, st, a)
-      st = gen(nt, st, b)
-      st = gen(nt, st, c)
-      name match {
-        "Std.Bytes.slice_between" -> wemit(st, call_fn(FN_SLICE))
-        "Std.Fs.write_file"       -> wemit(st, [0x1A, 0x1A, 0x1A, ..i64_const_u32(0)])
-        _                         -> panic("wasm_codegen: unknown 3-arg intrinsic #{name}")
-      }
-    }
-    _ -> panic("wasm_codegen: unknown intrinsic #{name}")
   }
 }
 
-fn gen_prim_pair(ctx: WCtx, st: FnState, name: String) -> FnState {
-  # Stack has [a: i64, b: i64]
-  bin_i32 = |op| {
-    wemit(
-      st,
-      List.flatten([
-        [0xA7],
-        local_set(st.tmp32_1),
-        [0xA7],
-        local_get(st.tmp32_1),
-        [op, 0xAD],
-      ]),
-    )
+# ---- Loops ----
+
+fn changes(env: Env, id: Int) -> Bool {
+  Option.is_some(Table.at(env.found.steps, id))
+}
+
+fn gen_loop(
+  env: Env,
+  g: Gen,
+  label: Int,
+  inits: List[(Int, Core)],
+  body: Core,
+  want: Kind,
+  last: Bool,
+) -> Gen {
+  # A parameter that stays the same is a local like any other.
+  g = List.fold(inits, from: g, f: |g, (id, x)| {
+    if changes(env, id) {
+      k = WasmKinds.kind_of(env.found, id)
+      bind_top(gen(env, g, x, k, False), id, k)
+    } else {
+      bind(env, g, id, x)
+    }
+  })
+  if g.tape.dead {
+    g
+  } else {
+    params = List.map(inits, |(id, _)| id)
+    (done, g) = new_label(g)
+    (start, g) = new_label(g)
+    g = if last { g } else { ins(g, Block(done, result_type(want, last), False)) }
+    g = begin_loop(g, start)
+    env = Env(loops: Table.set(env.loops, label, (start, params)), hot: True, ..env)
+    g = gen(env, g, body, want, last)
+    g = if last { g } else { ins(g, Br(done)) }
+    g = end_loop(env, g, start, params, Option.is_some(Table.at(env.polls, label)))
+    if last { g } else { end(g, done) }
   }
-  bin_u8 = |op| {
-    wemit(
-      st,
-      List.flatten([
-        [0xA7],
-        local_set(st.tmp32_1),
-        [0xA7],
-        local_get(st.tmp32_1),
-        [op],
-        i32_const(255),
-        [0x71, 0xAD],
-      ]),
-    )
+}
+
+fn begin_loop(g: Gen, label: Int) -> Gen {
+  ins(g, Loop(Head(label, [], [], [], False, False)))
+}
+
+fn end_loop(env: Env, g: Gen, label: Int, params: List[Int], polls: Bool) -> Gen {
+  words = List.filter_map(params, |id| {
+    place_of(g, id) match {
+      Held(Word, at, _) where changes(env, id) -> Some(at)
+      _                                        -> None
+    }
+  })
+  Gen(tape: WasmFrame.end_loop(g.tape, label, words, polls), ..g)
+}
+
+## Goes to the start of a loop with new values of its parameters.
+fn gen_again(env: Env, g: Gen, label: Int, params: List[Int], args: List[Core]) -> Gen {
+  moves = List.filter(List.zip(params, args), |(id, x)| changes(env, id) && x != Local(id))
+  g = push(env, g, List.map(moves, |(id, x)| (x, WasmKinds.kind_of(env.found, id))))
+  ins(put_params(g, List.map(moves, |(id, _)| id)), Br(label))
+}
+
+## The values on the stack are the new ones of the parameters.
+fn put_params(g: Gen, params: List[Int]) -> Gen {
+  List.fold(List.reverse(params), from: g, f: |g, id| {
+    place_of(g, id) match {
+      Held(k, at, _) -> set_local(g, k, at)
+      _              -> panic("wasm: a parameter without a local")
+    }
+  })
+}
+
+# ---- Intrinsics ----
+
+fn gen_prim(env: Env, g: Gen, name: String, args: List[Core], want: Kind, last: Bool) -> Gen {
+  WasmKinds.op(name) match {
+    Some(o) -> if want == Nothing {
+      g = List.fold(args, from: g, f: |g, a| gen(env, g, a, Nothing, False))
+      give_unit(g, want, last)
+    } else {
+      g = if List.is_empty(o.before) { g } else { code(g, o.before) }
+      g = push(env, g, List.zip(args, o.args))
+      give(if List.is_empty(o.after) { g } else { code(g, o.after) }, o.result, want, last)
+    }
+    None -> args match {
+      [a, b] -> division(name) match {
+        Some(d) -> give(gen_division(env, g, d, a, b), d.kind, want, last)
+        None -> shift(name) match {
+          Some(s) -> give(gen_shift(env, g, s, a, b), s.kind, want, last)
+          None    -> gen_special(env, g, name, args, want, last)
+        }
+      }
+      _ -> gen_special(env, g, name, args, want, last)
+    }
   }
-  bin_box64 = |op, tag| {
-    wemit(
-      st,
-      List.flatten([
-        [0xA7],
-        local_set(st.tmp32_1),
-        [0xA7],
-        i64_load(8),
-        local_get(st.tmp32_1),
-        i64_load(8),
-        [op],
-        i32_const(tag),
-        call_fn(FN_BOX64),
-      ]),
-    )
+}
+
+fn gen_special(env: Env, g: Gen, name: String, args: List[Core], want: Kind, last: Bool) -> Gen {
+  s = WasmKinds.special(name)
+  by_runtime = |index: Int| {
+    g = push(env, g, List.zip(args, s.params))
+    give(runtime_call(env, g, index), s.result, want, last)
   }
-  bin_f64 = |op| {
-    wemit(
-      st,
-      List.flatten([
-        [0xA7],
-        local_set(st.tmp32_1),
-        [0xA7],
-        f64_load(8),
-        local_get(st.tmp32_1),
-        f64_load(8),
-        [op, 0xBD],
-        i32_const(-2),
-        call_fn(FN_BOX64),
-      ]),
+  (name, args) match {
+    ("Std.Array.item_at", [_, _]) -> {
+      g = push(env, g, List.zip(args, s.params))
+      give(load(code(g, INDEXED), 8, want), want, want, last)
+    }
+    ("$ir.array_put", [a, i, x]) -> give_unit(gen_put(env, g, a, i, x), want, last)
+    ("$ir.array_set", [_, _, _]) -> {
+      g = push(env, g, List.zip(args, s.params))
+      (x, g) = hold(g, Word)
+      (i, g) = hold(g, Small)
+      (at, g) = hold(g, Word)
+      # Others can see the array: write in a copy.
+      g = copied_if_marked(env, g, at)
+      g = codes(ins(g, Get(at)), [[0xA7], WasmCode.local_get(i), INDEXED])
+      g = code(ins(g, Get(x)), WasmCode.i64_store(8))
+      give(ins(g, Get(at)), Word, want, last)
+    }
+    ("$ir.array_unique", [_]) -> {
+      (at, g) = hold(push(env, g, List.zip(args, s.params)), Word)
+      give(ins(copied_if_marked(env, g, at), Get(at)), Word, want, last)
+    }
+    ("$ir.share", [_]) -> {
+      g = push(env, g, List.zip(args, s.params))
+      give(code(g, WasmCode.call(FN_SHARE)), Word, want, last)
+    }
+    ("$ir.share_if", [_, _]) -> {
+      g = push(
+        env,
+        g,
+        [
+          (List.head(args) |> Option.or(Num(0)), Word),
+          (List.last(args) |> Option.or(Num(0)), Word),
+        ],
+      )
+      (x, g) = hold(g, Word)
+      (label, g) = if_label(code(g, HAS_MARK))
+      g = ins(ins(g, If(label, I64)), Get(x))
+      g = ins(ins(code(g, WasmCode.call(FN_SHARE)), Else), Get(x))
+      give(end(g, label), Word, want, last)
+    }
+    ("Ord.compare", [a, b]) -> give(gen_order(env, g, a, b), Small, want, last)
+    ("Eq.eq", [a, b]) -> {
+      k = shared_kind(env, g, a, b)
+      g = push(env, g, [(a, k), (b, k)])
+      g = if k == Word {
+        codes(g, [WasmCode.call(FN_COMPARE), [0x45]])
+      } else {
+        code(g, [comparison("==", k)])
+      }
+      give(g, Small, want, last)
+    }
+    ("UInt.ord", [_, _]) -> give(
+      order(push(env, g, List.zip(args, s.params)), Small, 0x4B, 0x49),
+      Small,
+      want,
+      last,
     )
+    ("Float.to_bits", [a]) -> give(real_bits(gen(env, g, a, Real, False)), ULong, want, last)
+    ("$ir.float_min", [a, b]) -> give(float_extreme(env, g, a, b, False), Real, want, last)
+    ("$ir.float_max", [a, b]) -> give(float_extreme(env, g, a, b, True), Real, want, last)
+    ("$ir.array_fill", _) -> by_runtime(FN_ARRAY_FILL)
+    ("$ir.array_zero", [_]) -> by_runtime(FN_ARRAY_ZERO)
+    ("$ir.array_slice", [_, _, _]) -> by_runtime(FN_ARRAY_SLICE)
+    ("$ir.array_append", [_, _]) -> by_runtime(FN_ARRAY_APPEND)
+    ("$ir.concat_parts", [list]) -> short_concat(list) match {
+      Some(parts) -> gen_join(env, g, parts, want, last)
+      None        -> by_runtime(FN_CONCAT_PARTS)
+    }
+    ("$ir.array_copy", _) -> by_runtime(FN_ARRAY_COPY)
+    ("String.concat", _) -> by_runtime(FN_CONCAT)
+    ("Std.Bytes.concat", _) -> by_runtime(FN_CONCAT)
+    ("Std.Bytes.of_bytes", _) -> by_runtime(FN_OF_BYTES)
+    ("Std.Bytes.of_u32_le_rev", _) -> by_runtime(FN_OF_WORDS_REV)
+    ("Std.Bytes.of_byte_chunks", _) -> by_runtime(FN_OF_CHUNKS)
+    ("Std.Bytes.slice_between", _) -> by_runtime(FN_SLICE)
+    ("Std.Array.from_list", _) -> by_runtime(FN_ARRAY)
+    ("Std.Process.arg_at", _) -> by_runtime(FN_ARG_AT)
+    ("Std.Process.program_path", _) -> by_runtime(FN_PROGRAM_PATH)
+    ("Std.Process.arg_count", _) -> {
+      give(code(g, WasmCode.call(FN_ARG_COUNT)), Small, want, last)
+    }
+    ("Prelude.write", _) -> gen_write(env, g, args, want, last)
+    ("Std.Process.write", _) -> gen_write(env, g, args, want, last)
+    ("Prelude.exit", [a]) -> {
+      ins(gen(env, g, a, Small, False), Leave([0x10, FN_EXIT, 0], False, False))
+    }
+    # The consts put their own names before a defect.
+    ("Prelude.current_const", _) -> give(constant(g, Str(""), want), want, want, last)
+    ("Prelude.clear_const", _) -> give_unit(g, want, last)
+    # Of `Std.Fs`: there are no files.
+    _ -> give_unit(push(env, g, List.zip(args, s.params)), want, last)
   }
-  cmp_f64 = |op| {
-    wemit(
-      st,
-      List.flatten([
-        [0xA7],
-        local_set(st.tmp32_1),
-        [0xA7],
-        f64_load(8),
-        local_get(st.tmp32_1),
-        f64_load(8),
-        [op, 0xAD],
-      ]),
-    )
+}
+
+## Evaluate once, in order. The first select handles NaN, the second uses a strict comparison.
+fn float_extreme(env: Env, g: Gen, a: Core, b: Core, maximum: Bool) -> Gen {
+  (left, g) = hold(gen(env, g, a, Real, False), Real)
+  (right, g) = hold(gen(env, g, b, Real, False), Real)
+  x = WasmCode.local_get(left)
+  y = WasmCode.local_get(right)
+  test = if maximum { y } else { x }
+  compare = if maximum { 0x63 } else { 0x64 }
+  codes(g, [y, y, x, test, test, [0x62, 0x1B], x, y, [compare, 0x1B]])
+}
+
+## Puts a copy in the place of the array in the local `at`, if that has the mark.
+fn copied_if_marked(env: Env, g: Gen, at: Int) -> Gen {
+  (label, g) = if_void(code(ins(g, Get(at)), HAS_MARK))
+  g = runtime_call(env, ins(g, Get(at)), FN_ARRAY_COPY)
+  end(ins(g, Set(at)), label)
+}
+
+## The address of an element, but for the 8 bytes before the first one.
+const INDEXED = [0x41, 3, 0x74, 0x6A]
+
+## Whether the object whose word is on the stack has the mark of `$ir.share`.
+const HAS_MARK = [0xA7, 0x2D, 0, 2]
+
+fn gen_write(env: Env, g: Gen, args: List[Core], want: Kind, last: Bool) -> Gen {
+  g = push(env, g, List.zip(args, [Small, Word]))
+  give_unit(code(g, WasmCode.call(FN_WRITE)), want, last)
+}
+
+fn gen_put(env: Env, g: Gen, a: Core, i: Core, x: Core) -> Gen {
+  if is_calm(g, x) {
+    g = code(push(env, g, [(a, Address), (i, Small)]), INDEXED)
+    code(gen(env, g, x, Word, False), WasmCode.i64_store(8))
+  } else {
+    (at, g) = hold(push(env, g, [(a, Address), (i, Small), (x, Word)]), Word)
+    code(ins(code(g, INDEXED), Get(at)), WasmCode.i64_store(8))
   }
+}
+
+## The kind of both operands of a comparison of any type, if there is one that needs no call.
+fn shared_kind(env: Env, g: Gen, a: Core, b: Core) -> Kind {
+  (kind_known(env, g, a), kind_known(env, g, b)) match {
+    (Small, Small) -> Small
+    (Long, Long)   -> Long
+    (ULong, ULong) -> ULong
+    _              -> Word
+  }
+}
+
+fn kind_known(env: Env, g: Gen, e: Core) -> Kind {
+  e match {
+    Num(_)                   -> Small
+    NumU32(_)                -> Small
+    Make(_, [])              -> Small
+    Num64(_, _, is_unsigned) -> if is_unsigned { ULong } else { Long }
+    Local(id) -> place_of(g, id) match {
+      Held(k, _, _)                -> k
+      Always(x) where !is_local(x) -> kind_known(env, g, x)
+      _                            -> Word
+    }
+    CallFn(name:, ..)        -> callee_of(g, name).signature.result
+    Prim(name, _)            -> WasmKinds.signature_of(name).result
+    Compare(..)              -> Small
+    _                        -> Word
+  }
+}
+
+fn is_local(e: Core) -> Bool {
+  e match {
+    Local(_) -> True
+    _        -> False
+  }
+}
+
+## 0, 1 or 2 for less, equal and greater.
+fn gen_order(env: Env, g: Gen, a: Core, b: Core) -> Gen {
+  k = shared_kind(env, g, a, b)
+  g = push(env, g, [(a, k), (b, k)])
+  k match {
+    Small -> order(g, k, 0x4A, 0x48)
+    Long  -> order(g, k, 0x55, 0x53)
+    ULong -> order(g, k, 0x56, 0x54)
+    _     -> codes(g, [WasmCode.call(FN_COMPARE), WasmCode.i32_const(1), [0x6A]])
+  }
+}
+
+fn order(g: Gen, k: Kind, greater: Int, less: Int) -> Gen {
+  (b, g) = hold(g, k)
+  (a, g) = hold(g, k)
+  both = List.append(WasmCode.local_get(a), WasmCode.local_get(b))
+  codes(g, [both, [greater], both, [less, 0x6B], WasmCode.i32_const(1), [0x6A]])
+}
+
+## A division that fails if the divisor is 0. `overflows` is whether the smallest number divided by
+## -1 is too large.
+type Division(kind: Kind, op: Int, overflows: Bool)
+
+fn division(name: String) -> Option[Division] {
   name match {
-    "+"                          -> bin_i32(0x6A)
-    "-"                          -> bin_i32(0x6B)
-    "*"                          -> bin_i32(0x6C)
-    "/"                          -> emit_call_check(ctx, st, call_fn(FN_DIV))
-    "%"                          -> emit_call_check(ctx, st, call_fn(FN_REM))
-    "Int.bit_and"                -> bin_i32(0x71)
-    "Int.bit_or"                 -> bin_i32(0x72)
-    "Int.bit_xor"                -> bin_i32(0x73)
-    "Int.shift_left"             -> emit_call_check(ctx, st, call_fn(FN_SHL))
-    "Int.shift_right"            -> emit_call_check(ctx, st, call_fn(FN_SHR))
-    "Int.shift_right_unsigned"   -> emit_call_check(ctx, st, call_fn(FN_SHRU))
-    # UInt8
-    "UInt8.+"                    -> bin_u8(0x6A)
-    "UInt8.-"                    -> bin_u8(0x6B)
-    "UInt8.*"                    -> bin_u8(0x6C)
-    "UInt8./"                    -> emit_call_check(ctx, st, call_fn(FN_UDIV))
-    "UInt8.%"                    -> emit_call_check(ctx, st, call_fn(FN_UREM))
-    "UInt8.bit_and"              -> bin_i32(0x71)
-    "UInt8.bit_or"               -> bin_i32(0x72)
-    "UInt8.bit_xor"              -> bin_i32(0x73)
-    "UInt8.shift_left"           -> emit_call_check(ctx, st, call_fn(FN_U8_SHL))
-    "UInt8.shift_right"          -> emit_call_check(ctx, st, call_fn(FN_U8_SHR))
-    # UInt
-    "UInt.+"                     -> bin_i32(0x6A)
-    "UInt.-"                     -> bin_i32(0x6B)
-    "UInt.*"                     -> bin_i32(0x6C)
-    "UInt./"                     -> emit_call_check(ctx, st, call_fn(FN_UDIV))
-    "UInt.%"                     -> emit_call_check(ctx, st, call_fn(FN_UREM))
-    "UInt.bit_and"               -> bin_i32(0x71)
-    "UInt.bit_or"                -> bin_i32(0x72)
-    "UInt.bit_xor"               -> bin_i32(0x73)
-    "UInt.shift_left"            -> emit_call_check(ctx, st, call_fn(FN_U32_SHL))
-    "UInt.shift_right"           -> emit_call_check(ctx, st, call_fn(FN_U32_SHR))
-    "UInt.<"                     -> bin_i32(0x49)
-    "UInt.<="                    -> bin_i32(0x4D)
-    "UInt.>"                     -> bin_i32(0x4B)
-    "UInt.>="                    -> bin_i32(0x4F)
-    "UInt.ord" -> wemit(
-      st,
-      List.flatten([
-        [0xA7],
-        local_set(st.tmp32_1),
-        [0xA7],
-        local_tee(st.tmp32_0),
-        local_get(st.tmp32_1),
-        [0x4B], # a > b (unsigned)
-        local_get(st.tmp32_0),
-        local_get(st.tmp32_1),
-        [0x49, 0x6B], # (a > b) - (a < b)
-        i32_const(1),
-        [0x6A, 0xAD],
-      ]),
-    )
-    # Int64
-    "Int64.+"                    -> bin_box64(0x7C, -3)
-    "Int64.-"                    -> bin_box64(0x7D, -3)
-    "Int64.*"                    -> bin_box64(0x7E, -3)
-    "Int64./"                    -> emit_call_check(ctx, st, call_fn(FN_I64_DIV))
-    "Int64.%"                    -> emit_call_check(ctx, st, call_fn(FN_I64_REM))
-    "Int64.bit_and"              -> bin_box64(0x83, -3)
-    "Int64.bit_or"               -> bin_box64(0x84, -3)
-    "Int64.bit_xor"              -> bin_box64(0x85, -3)
-    "Int64.shift_left"           -> emit_call_check(ctx, st, call_fn(FN_I64_SHL))
-    "Int64.shift_right"          -> emit_call_check(ctx, st, call_fn(FN_I64_SHR))
-    "Int64.shift_right_unsigned" -> emit_call_check(ctx, st, call_fn(FN_I64_SHRU))
-    # UInt64
-    "UInt64.+"                   -> bin_box64(0x7C, -4)
-    "UInt64.-"                   -> bin_box64(0x7D, -4)
-    "UInt64.*"                   -> bin_box64(0x7E, -4)
-    "UInt64./"                   -> emit_call_check(ctx, st, call_fn(FN_U64_DIV))
-    "UInt64.%"                   -> emit_call_check(ctx, st, call_fn(FN_U64_REM))
-    "UInt64.bit_and"             -> bin_box64(0x83, -4)
-    "UInt64.bit_or"              -> bin_box64(0x84, -4)
-    "UInt64.bit_xor"             -> bin_box64(0x85, -4)
-    "UInt64.shift_left"          -> emit_call_check(ctx, st, call_fn(FN_U64_SHL))
-    "UInt64.shift_right"         -> emit_call_check(ctx, st, call_fn(FN_U64_SHR))
-    # Float
-    "Float.+"                    -> bin_f64(0xA0)
-    "Float.-"                    -> bin_f64(0xA1)
-    "Float.*"                    -> bin_f64(0xA2)
-    "Float./"                    -> bin_f64(0xA3)
-    "Float.=="                   -> cmp_f64(0x61)
-    "Float.!="                   -> cmp_f64(0x62)
-    "Float.<"                    -> cmp_f64(0x63)
-    "Float.<="                   -> cmp_f64(0x65)
-    "Float.>"                    -> cmp_f64(0x64)
-    "Float.>="                   -> cmp_f64(0x66)
-    "Ord.compare"                -> wemit(st, List.flatten([call_fn(FN_COMPARE), i32_const(1), [0x6A, 0xAD]]))
-    "Eq.eq"                      -> wemit(st, List.flatten([call_fn(FN_COMPARE), [0x45, 0xAD]]))
-    "Prelude.write"              -> wemit(st, call_fn(FN_WRITE))
-    "Std.Process.write"          -> wemit(st, call_fn(FN_WRITE))
-    "Std.Bytes.byte_at" -> wemit(
-      st,
-      List.flatten([
-        [0xA7],
-        local_set(st.tmp32_1),
-        [0xA7],
-        local_get(st.tmp32_1),
-        [0x6A],
-        i32_load8_u(8),
-        [0xAD],
-      ]),
-    )
-    "Std.Array.item_at" -> wemit(
-      st,
-      List.flatten([
-        [0xA7],
-        i32_const(3),
-        [0x74], # idx << 3
-        local_set(st.tmp32_1),
-        [0xA7],
-        local_get(st.tmp32_1),
-        [0x6A],
-        i64_load(8),
-      ]),
-    )
-    _ -> panic("wasm_codegen: unknown 2-arg intrinsic #{name}")
+    "/"        -> Some(Division(Small, 0x6D, True))
+    "%"        -> Some(Division(Small, 0x6F, False))
+    "UInt./"   -> Some(Division(Small, 0x6E, False))
+    "UInt.%"   -> Some(Division(Small, 0x70, False))
+    "UInt8./"  -> Some(Division(Small, 0x6E, False))
+    "UInt8.%"  -> Some(Division(Small, 0x70, False))
+    "Int64./"  -> Some(Division(Long, 0x7F, True))
+    "Int64.%"  -> Some(Division(Long, 0x81, False))
+    "UInt64./" -> Some(Division(ULong, 0x80, False))
+    "UInt64.%" -> Some(Division(ULong, 0x82, False))
+    _          -> None
   }
 }
 
-# ---- Runtime Helper Functions ----
+fn gen_division(env: Env, g: Gen, d: Division, a: Core, b: Core) -> Gen {
+  g = push(env, g, [(a, d.kind), (b, d.kind)])
+  if is_usual_divisor(b) {
+    code(g, [d.op])
+  } else {
+    is_small = d.kind == Small
+    (by, g) = new_local(g, WasmModule.type_of(d.kind))
+    (label, g) = if_void(codes(g, [WasmCode.local_tee(by), [if is_small { 0x45 } else { 0x50 }]]))
+    g = ins(code(g, WasmCode.call(FN_DIV_ZERO)), Br(env.caught))
+    g = end(g, label)
+    if d.overflows {
+      # The machine traps where the result is the smallest number again.
+      (x, g) = hold(g, d.kind)
+      (zero, minus_one, equal, minus) = if is_small {
+        ([0x41, 0], [0x41, 0x7F], 0x46, 0x6B)
+      } else {
+        ([0x42, 0], [0x42, 0x7F], 0x51, 0x7D)
+      }
+      (label, g) = if_label(codes(g, [WasmCode.local_get(by), minus_one, [equal]]))
+      g = ins(g, If(label, WasmModule.type_of(d.kind)))
+      g = codes(g, [zero, WasmCode.local_get(x), [minus]])
+      g = codes(ins(g, Else), [WasmCode.local_get(x), WasmCode.local_get(by), [d.op]])
+      end(g, label)
+    } else {
+      codes(g, [WasmCode.local_get(by), [d.op]])
+    }
+  }
+}
 
-type RtCfg(
-  main_idx: Int,
-  panic_idx: Option[Int],
-  neg_shift_idx: Option[Int],
-  cycle_idx: Option[Int],
-  const_count: Int,
-  returns_code: Bool,
-  oom_addr: Int,
-  div0_addr: Int,
-  shift_addr: Int,
-  empty_str_addr: Int,
-  sep_str_addr: Int,
-  defect_prefix_addr: Int,
-  nl_addr: Int,
+fn is_usual_divisor(e: Core) -> Bool {
+  e match {
+    Num(n)           -> n != 0 && n != -1
+    NumU32(n)        -> n != 0 && n != -1
+    Num64(hi, lo, _) -> (hi != 0 || lo != 0) && (hi != -1 || lo != -1)
+    _                -> False
+  }
+}
+
+## A shift that fails below zero, and has all bits shifted out from `width` on. `mask` cuts the result
+## of a UInt8. `is_signed` is whether the sign comes in from the left.
+type Shift(kind: Kind, op: Int, width: Int, is_signed: Bool, mask: Bool)
+
+fn shift(name: String) -> Option[Shift] {
+  name match {
+    "Int.shift_left"             -> Some(Shift(Small, 0x74, 32, False, False))
+    "Int.shift_right"            -> Some(Shift(Small, 0x75, 32, True, False))
+    "Int.shift_right_unsigned"   -> Some(Shift(Small, 0x76, 32, False, False))
+    "UInt.shift_left"            -> Some(Shift(Small, 0x74, 32, False, False))
+    "UInt.shift_right"           -> Some(Shift(Small, 0x76, 32, False, False))
+    "UInt8.shift_left"           -> Some(Shift(Small, 0x74, 8, False, True))
+    "UInt8.shift_right"          -> Some(Shift(Small, 0x76, 8, False, False))
+    "Int64.shift_left"           -> Some(Shift(Long, 0x86, 64, False, False))
+    "Int64.shift_right"          -> Some(Shift(Long, 0x87, 64, True, False))
+    "Int64.shift_right_unsigned" -> Some(Shift(Long, 0x88, 64, False, False))
+    "UInt64.shift_left"          -> Some(Shift(ULong, 0x86, 64, False, False))
+    "UInt64.shift_right"         -> Some(Shift(ULong, 0x88, 64, False, False))
+    _                            -> None
+  }
+}
+
+fn gen_shift(env: Env, g: Gen, s: Shift, a: Core, b: Core) -> Gen {
+  is_small = s.kind == Small
+  constant_of = |n: Int| if is_small { WasmCode.i32_const(n) } else { WasmCode.i64_const(0, n) }
+  widened = if is_small { [] } else { [0xAD] }
+  masked = if s.mask { [0x41, 0xFF, 1, 0x71] } else { [] }
+  by = b match {
+    Num(n) -> n
+    _      -> -1
+  }
+  if by >= 0 && by < s.width {
+    codes(gen(env, g, a, s.kind, False), [constant_of(by), [s.op], masked])
+  } else {
+    g = push(env, g, [(a, s.kind), (b, Small)])
+    (by, g) = hold(g, Small)
+    (x, g) = hold(g, s.kind)
+    get_by = WasmCode.local_get(by)
+    (label, g) = if_label(codes(g, [get_by, WasmCode.i32_const(s.width), [0x49]]))
+    g = ins(g, If(label, WasmModule.type_of(s.kind)))
+    g = codes(g, [WasmCode.local_get(x), get_by, widened, [s.op], masked])
+    (below, g) = if_void(codes(ins(g, Else), [get_by, WasmCode.i32_const(0), [0x48]]))
+    g = end(gen_negative_shift(env, g, by), below)
+    g = if s.is_signed {
+      codes(g, [WasmCode.local_get(x), constant_of(s.width - 1), [s.op]])
+    } else {
+      code(g, constant_of(0))
+    }
+    end(g, label)
+  }
+}
+
+fn gen_negative_shift(env: Env, g: Gen, by: Int) -> Gen {
+  Table.get(g.module.callees, "Prelude.panic_neg_shift") match {
+    Some(f) -> {
+      k = List.head(f.signature.params) |> Option.or(Small)
+      g = convert(code(g, WasmCode.local_get(by)), Small, k)
+      ins(call_with(env, g, WasmCode.call(f.index), f.facts), Br(env.caught))
+    }
+    None -> fail_with(env, constant(g, Str("negative shift amount"), Word), 2)
+  }
+}
+
+# ---- Functions ----
+
+fn empty_gen(module: Mod, params: Int) -> Gen {
+  Gen(WasmFrame.blank(), [], params, 2, Table.empty(), [], module, [])
+}
+
+fn with_params(g: Gen, params: List[Int], kinds: List[Kind]) -> Gen {
+  List.fold(List.enumerate(List.zip(params, kinds)), from: g, f: |g, (i, (id, k))| {
+    set_place(g, id, Held(k, i, -1))
+  })
+}
+
+fn zero_of(k: Kind) -> List[Int] {
+  WasmModule.type_of(k) match {
+    I64 -> [0x42, 0]
+    I32 -> [0x41, 0]
+    _   -> WasmCode.f64_const(0, 0)
+  }
+}
+
+## Makes the bytes of the function with this number. `base` is the local for the base of its frame,
+## or -1 if it has none yet. Gives the number of its locals too.
+fn finish(
+  g: Gen,
+  index: Int,
+  params: List[Int],
+  result: Kind,
+  start: Start,
+  base: Int,
+  facts: Facts,
+) -> (Int, Gen) {
+  notes = WasmFrame.annotate(g.tape)
+  if (
+    (notes.collects && !WasmFacts.collects(facts))
+      || (notes.may_collect && !WasmFacts.may_collect(facts))
+  ) {
+    panic("wasm: the function #{index} collects, which its callers do not know")
+  }
+  if notes.fails && !facts.fails {
+    panic("wasm: the function #{index} fails, which its callers do not know")
+  }
+  own = if base >= 0 { base } else { g.next }
+  (bytes, begins) = WasmFrame.layout(notes, start, own, List.append(zero_of(result), g.depth))
+  types = List.reverse(if begins && base < 0 { [I32, ..g.types] } else { g.types })
+  made = WasmCode.function(types, bytes)
+  results = [WasmModule.type_of(result), ..if List.is_empty(g.depth) { [] } else { [I32] }]
+  module = WasmModule.with_function(g.module, index, params, results, made)
+  (List.length(params) + List.length(types), Gen(module:, ..g))
+}
+
+fn found_of(m: Mod, name: String) -> Found {
+  Table.get(m.found, name) match {
+    Some(f) -> f
+    None    -> panic("wasm: nothing is known of #{name}")
+  }
+}
+
+fn polls_of(m: Mod, name: String) -> Polls {
+  Table.get(m.plan.polls, name) match {
+    Some(p) -> p
+    None    -> panic("wasm: no polls of #{name}")
+  }
+}
+
+fn env_of(m: Mod, name: String, params: List[Int], result: Kind, hot: Bool) -> Env {
+  polls = polls_of(m, name)
+  Env(
+    name,
+    found_of(m, name),
+    result,
+    params,
+    OUTSIDE,
+    -1,
+    Table.empty(),
+    Table.empty(),
+    polls.loops,
+    hot,
+    None,
+    0,
+  )
+}
+
+## The closures of a function that was just made, and theirs.
+fn gen_jobs(g: Gen) -> Mod {
+  loop go(jobs: g.jobs, m: g.module) {
+    jobs match {
+      [] -> m
+      [job, ..rest] -> {
+        inner = gen_job(m, job)
+        go(List.append(inner.jobs, rest), inner.module)
+      }
+    }
+  }
+}
+
+## A closure gets itself and its arguments as words.
+fn gen_job(m: Mod, job: Job) -> Gen {
+  polls = polls_of(m, WasmFacts.closure_name(job.env.name, job.own))
+  arity = List.length(job.params)
+  g = Gen(places: job.places, ..empty_gen(m, arity + 1))
+  g = set_place(g, job.own, Held(Word, 0, -1))
+  found = job.env.found
+  g = List.fold(List.enumerate(job.params), from: g, f: |g, (i, id)| {
+    k = WasmKinds.kind_of(found, id)
+    if k == Word {
+      set_place(g, id, Held(Word, i + 1, -1))
+    } else {
+      (at, g) = hold(convert(ins(g, Get(i + 1)), Word, k), k)
+      set_place(g, id, Held(k, at, i + 1))
+    }
+  })
+  g = List.fold(List.enumerate(job.captured), from: g, f: |g, (i, id)| {
+    (p, g) = field(g, 0, 16 + i * 8, WasmKinds.kind_of(found, id))
+    set_place(g, id, p)
+  })
+  env = Env(
+    name: "",
+    result: Word,
+    params: [],
+    caught: OUTSIDE,
+    turn: -1,
+    loops: Table.empty(),
+    polls: polls.loops,
+    hot: True,
+    fast: None,
+    unchecked: 0,
+    ..job.env,
+  )
+  env = Env(name: job.env.name, ..env)
+  g = gen(env, g, job.body, Word, True)
+  start = if polls.polls { WasmFrame.Polls } else { Plain }
+  (_, g) = finish(g, job.index, WasmModule.words(arity + 1), Word, start, -1, UNKNOWN)
+  g
+}
+
+fn gen_function(m: Mod, f: CoreFn, circles: Table[String, Bool]) -> Mod {
+  callee = Table.get(m.callees, f.name) match {
+    Some(c) -> c
+    None    -> panic("wasm: there is no function #{f.name}")
+  }
+  if f.name == "Prelude.panic" {
+    g = with_params(empty_gen(m, 1), f.params, [Word])
+    g = codes(
+      ins(g, Get(0)),
+      [
+        WasmCode.global_set(G_WHAT),
+        WasmCode.i32_const(2),
+        WasmCode.global_set(G_FAILED),
+        zero_of(callee.signature.result),
+      ],
+    )
+    kinds = List.map(callee.signature.params, WasmModule.type_of)
+    (_, g) = finish(g, callee.index, kinds, callee.signature.result, Plain, -1, callee.facts)
+    g.module
+  } else if Table.contains(m.plan.recursive, f.name) {
+    gen_recursive(m, f, callee)
+  } else {
+    env = env_of(m, f.name, f.params, callee.signature.result, Table.contains(circles, f.name))
+    (_, g) = gen_body(m, f, callee, env, callee.index)
+    gen_jobs(g)
+  }
+}
+
+## The function as it is written. Gives the number of its locals too.
+fn gen_body(m: Mod, f: CoreFn, callee: Callee, env: Env, index: Int) -> (Int, Gen) {
+  s = callee.signature
+  types = List.map(s.params, WasmModule.type_of)
+  (types, g) = env.fast match {
+    Some((_, depth)) -> {
+      g = empty_gen(m, depth + 1)
+      # A second result would be in the way of a last call of another function.
+      result = if goes_elsewhere(f.body, f.name) { [] } else { WasmCode.local_get(depth) }
+      (List.append(types, [I32]), Gen(depth: result, ..g))
+    }
+    None -> (types, empty_gen(m, List.length(types)))
+  }
+  g = with_params(g, f.params, s.params)
+  polls = polls_of(m, f.name)
+  if env.found.turns {
+    (turn, g) = new_label(g)
+    env = Env(turn:, hot: True, ..env)
+    g = gen(env, begin_loop(g, turn), f.body, s.result, True)
+    g = end_loop(env, g, turn, f.params, polls.polls)
+    finish(g, index, types, s.result, Plain, -1, callee.facts)
+  } else {
+    g = gen(env, g, f.body, s.result, True)
+    start = if polls.polls { WasmFrame.Polls } else { Plain }
+    finish(g, index, types, s.result, start, -1, callee.facts)
+  }
+}
+
+# ---- Functions that call themselves ----
+
+fn gen_recursive(m: Mod, f: CoreFn, callee: Callee) -> Mod {
+  s = callee.signature
+  arity = List.length(f.params)
+  (fast, m) = WasmModule.new_index(m)
+  (slow, m) = WasmModule.new_index(m)
+  env = Env(fast: Some((fast, arity)), unchecked: 16, ..env_of(m, f.name, f.params, s.result, True))
+  (locals, g) = gen_body(m, f, callee, env, fast)
+  has_depth = !List.is_empty(g.depth)
+  m = gen_jobs(g)
+  types = List.map(s.params, WasmModule.type_of)
+  # Each local can have a place on the stack of the machine, and so do some registers.
+  frame = 64 + locals * 8
+  before = arity
+  left = arity + 1
+  arguments = List.map(List.range(0, arity), WasmCode.local_get)
+  # If even the first fast frame would not fit, enter the slow loop by a tail call.
+  # Saving G_DEPTH here would leave one wrapper on the machine stack per mutual tail call.
+  too_deep = if has_depth {
+    []
+  } else {
+    List.flatten(
+      [
+        [WasmCode.local_get(left), WasmCode.i32_const(frame), [0x49, 0x04, VOID]],
+        arguments,
+        [WasmCode.tail_call(slow), [0x0B]],
+      ],
+    )
+  }
+  entry = WasmCode.function(
+    [I32, I32],
+    List.flatten(
+      [
+        [
+          WasmCode.global_get(G_DEPTH),
+          WasmCode.local_tee(before),
+          WasmCode.i32_const(1),
+          [0x76],
+          WasmCode.local_set(left),
+        ],
+        too_deep,
+        [WasmCode.local_get(left), WasmCode.global_set(G_DEPTH)],
+        arguments,
+        [
+          WasmCode.local_get(left),
+          WasmCode.i32_const(frame),
+          [0x6E],
+          WasmCode.call(fast),
+          if has_depth { [0x1A] } else { [] },
+          WasmCode.local_get(before),
+          WasmCode.global_set(G_DEPTH),
+        ],
+      ],
+    ),
+  )
+  m = WasmModule.with_function(m, callee.index, types, [WasmModule.type_of(s.result)], entry)
+  env = env_of(m, f.name, f.params, s.result, True)
+  gen_slow(m, SelfRec.compile_sm(f), callee, env, slow, if has_depth { [0x41, 0] } else { [] })
+}
+
+## True if `e`, at the end of the function `name`, may go on to another function.
+fn goes_elsewhere(e: Core, name: String) -> Bool {
+  loop go(work: [e]) {
+    work match {
+      [] -> False
+      [x, ..rest] -> x match {
+        CallFn(name: other, ..) where other != name && other != "Prelude.panic" -> True
+        Apply(..)             -> True
+        Let(_, _, body)       -> go([body, ..rest])
+        Seq(_, after)         -> go([after, ..rest])
+        Branch(_, yes, no)    -> go([yes, no, ..rest])
+        Select(_, cases)      -> go(List.append(List.map(cases, |c| c.body), rest))
+        Repeat(_, _, body)    -> go([body, ..rest])
+        ShowOf(_, _, value)   -> go([value, ..rest])
+        Rescue(_, _, cases)   -> go(List.append(List.map(cases, |c| c.body), rest))
+        RescueDefect(_, _, x) -> go([x, ..rest])
+        _                     -> go(rest)
+      }
+    }
+  }
+}
+
+## The slow form. `base` is the first free word of the stack of words, which starts at `bottom`, and
+## `state` is the number of the state to go on with. The value of a call is in `result`. `labels` are
+## those of the states, `start` is the label of the loop over the states and `back` the one for the
+## end of a call. `ranks` are the places of the states in the code, and `now` that of the one that is
+## made.
+type Slow(
+  base: Int,
+  bottom: Int,
+  state: Int,
+  result: Int,
+  start: Int,
+  back: Int,
+  labels: Table[Int, Int],
+  own: Table[Int, Place],
+  ranks: Table[Int, Int],
+  now: Int,
 )
 
-fn build_runtime_fns(cfg: RtCfg) -> List[(Int, Bytes)] {
-  [
-    (SIG_VOID, rt_start(cfg)),
-    (SIG_ALLOC, rt_alloc()),
-    (SIG_COMPARE, rt_compare()),
-    (SIG_EMELA_BASE + 1, rt_concat()),
-    (SIG_EMELA_BASE + 3, rt_slice()),
-    (SIG_EMELA_BASE + 1, rt_of_bytes()),
-    (SIG_EMELA_BASE + 1, rt_of_u32_le_rev()),
-    (SIG_EMELA_BASE + 1, rt_of_byte_chunks()),
-    (SIG_EMELA_BASE + 1, rt_array_from_list()),
-    (SIG_EMELA_BASE + 2, rt_write()),
-    (SIG_FROM_CSTR, rt_from_cstr()),
-    (SIG_EMELA_BASE, rt_arg_count()),
-    (SIG_EMELA_BASE + 1, rt_arg_at(cfg.empty_str_addr)),
-    (SIG_EMELA_BASE, rt_program_path(cfg.empty_str_addr)),
-    (SIG_EMELA_BASE + 2, rt_div()),
-    (SIG_EMELA_BASE + 2, rt_rem()),
-    (SIG_EMELA_BASE + 2, rt_shl()),
-    (SIG_EMELA_BASE + 2, rt_shr()),
-    (SIG_EMELA_BASE + 2, rt_shru()),
-    (SIG_ST_PUSH, rt_st_push()),
-    (SIG_EMELA_BASE, rt_st_pop()),
-    (SIG_VOID, rt_panic_oom(cfg.oom_addr)),
-    (SIG_VOID, rt_panic_div0(cfg.div0_addr)),
-    (SIG_PANIC_I32, rt_panic_shift(cfg.neg_shift_idx, cfg.shift_addr)),
-    (SIG_BOX64, rt_box64()),
-    (SIG_EMELA_BASE + 2, rt_udiv()),
-    (SIG_EMELA_BASE + 2, rt_urem()),
-    (SIG_EMELA_BASE + 2, rt_i64_div()),
-    (SIG_EMELA_BASE + 2, rt_i64_rem()),
-    (SIG_EMELA_BASE + 2, rt_u64_div()),
-    (SIG_EMELA_BASE + 2, rt_u64_rem()),
-    (SIG_EMELA_BASE + 2, rt_u8_shl()),
-    (SIG_EMELA_BASE + 2, rt_u8_shr()),
-    (SIG_EMELA_BASE + 2, rt_u32_shl()),
-    (SIG_EMELA_BASE + 2, rt_u32_shr()),
-    (SIG_EMELA_BASE + 2, rt_i64_shl()),
-    (SIG_EMELA_BASE + 2, rt_i64_shr()),
-    (SIG_EMELA_BASE + 2, rt_i64_shru()),
-    (SIG_EMELA_BASE + 2, rt_u64_shl()),
-    (SIG_EMELA_BASE + 2, rt_u64_shr()),
-    (SIG_PANIC_STR, rt_panic_cycle(cfg.cycle_idx)),
-    (SIG_EMELA_BASE, rt_current_const(cfg.empty_str_addr, cfg.sep_str_addr)),
-  ]
+fn gen_slow(m: Mod, f: SmFn, callee: Callee, env: Env, index: Int, depth: List[Int]) -> Mod {
+  s = callee.signature
+  g = Gen(depth:, ..empty_gen(m, List.length(f.params)))
+  g = with_params(g, f.params, s.params)
+  (base, g) = new_local(g, I32)
+  (bottom, g) = new_local(g, I32)
+  (state, g) = new_local(g, I32)
+  (result, g) = new_local(g, WasmModule.type_of(s.result))
+  # A value that is needed in more than one state always has the same local.
+  g = List.fold(f.all_locals, from: g, f: |g, id| {
+    if Option.is_some(Table.at(g.places, id)) {
+      g
+    } else {
+      k = WasmKinds.kind_of(env.found, id)
+      (at, g) = new_local(g, WasmModule.type_of(k))
+      set_place(g, id, Held(k, at, -1))
+    }
+  })
+  own = g.places
+  (failed, g) = new_label(g)
+  (start, g) = new_label(g)
+  (back, g) = new_label(g)
+  order = in_order(f.states)
+  ranks = List.fold(
+    List.enumerate(order),
+    from: Table.empty(),
+    f: |t, (i, x)| Table.set(t, x.id, i),
+  )
+  (labels, g) = List.fold(order, from: (Table.empty(), g), f: |(t, g), x| {
+    (label, g) = new_label(g)
+    (Table.set(t, x.id, label), g)
+  })
+  slow = Slow(base, bottom, state, result, start, back, labels, own, ranks, 0)
+  g = codes(g, [WasmCode.global_get(G_TOP), WasmCode.local_set(base)])
+  g = codes(ins(g, Room(0)), [WasmCode.local_get(base), WasmCode.local_set(bottom)])
+  g = ins(g, Block(failed, VOID, False))
+  g = begin_loop(g, start)
+  g = ins(g, Block(back, VOID, False))
+  g = List.fold(
+    List.reverse(order),
+    from: g,
+    f: |g, x| ins(g, Block(label_of(slow, x.id), VOID, False)),
+  )
+  resumed = List.flat_map(order, |x| called_in(x.body))
+  again = List.flat_map(order, |x| {
+    here = Slow(now: rank_of(slow, x.id), ..slow)
+    List.filter(goes_to(x.body), |id| !is_ahead(here, id))
+  })
+  entered = List.fold(
+    List.append(resumed, again),
+    from: Table.empty(),
+    f: |t, id| Table.set(t, id, True),
+  )
+  first = label_of(slow, 0)
+  targets = List.map(f.states, |x| {
+    if Option.is_some(Table.at(entered, x.id)) { label_of(slow, x.id) } else { first }
+  })
+  g = ins(code(g, WasmCode.local_get(state)), BrTable(List.append(targets, [first])))
+  env = Env(caught: failed, ..env)
+  g = List.fold(order, from: g, f: |g, x| gen_state(env, end(g, label_of(slow, x.id)), slow, x))
+  g = gen_back(end(g, back), slow, s.result)
+  # What a state needs that comes from one behind it goes through the start of the loop.
+  kept = if List.is_empty(again) { f.params } else { Table.keys(own) }
+  words = List.filter_map(kept, |id| {
+    Table.at(own, id) match {
+      Some(Held(Word, at, _)) -> Some(at)
+      _                       -> None
+    }
+  })
+  words = if s.result == Word { [result, ..words] } else { words }
+  polls = polls_of(m, f.name).polls
+  g = Gen(tape: WasmFrame.end_loop(g.tape, start, words, polls), ..g)
+  g = codes(end(g, failed), [WasmCode.local_get(bottom), WasmCode.local_set(base)])
+  g = ins(g, Br(OUTSIDE))
+  types = List.map(s.params, WasmModule.type_of)
+  facts = callee.facts
+  (_, g) = finish(g, index, types, s.result, MovesBase, base, facts)
+  gen_jobs(g)
 }
 
-fn rt_current_const(empty_str_addr: Int, sep_str_addr: Int) -> Bytes {
-  # locals: 0 = cur (i64), 1 = out (i64), 2 = ptr (i32)
-  code = List.flatten([
-    global_get(G_EVAL_CONST),
-    local_tee(0),
-    [0x50, 0x04, TY_VOID], # if cur == 0 -> return ""
-    i64_const_ptr(empty_str_addr),
-    [0x0F, 0x0B],
-    i64_const_u32(0),
-    local_set(1),
-    [0x03, TY_VOID], # loop
-    local_get(0),
-    [0x50, 0x04, TY_VOID], # if cur == 0 -> return concat(out)
-    local_get(1),
-    call_fn(FN_CONCAT),
-    [0x0F, 0x0B],
-    # if out != 0: out = Cons(sep, out)
-    local_get(1),
-    i64_const_u32(0),
-    [0x52, 0x04, TY_VOID], # out != 0
-    i32_const(24),
-    call_fn(FN_ALLOC),
-    local_tee(2),
-    i32_const(1),
-    i32_store(0),
-    local_get(2),
-    i32_const(2),
-    i32_store(4),
-    local_get(2),
-    i64_const_ptr(sep_str_addr),
-    i64_store(8),
-    local_get(2),
-    local_get(1),
-    i64_store(16),
-    local_get(2),
-    tag_ptr(),
-    local_set(1),
-    [0x0B],
-    # out = Cons(cur.f0, out); cur = cur.f1
-    i32_const(24),
-    call_fn(FN_ALLOC),
-    local_tee(2),
-    i32_const(1),
-    i32_store(0),
-    local_get(2),
-    i32_const(2),
-    i32_store(4),
-    local_get(2),
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    i64_store(8),
-    local_get(2),
-    local_get(1),
-    i64_store(16),
-    local_get(2),
-    tag_ptr(),
-    local_set(1),
-    local_get(0),
-    [0xA7],
-    i64_load(16),
-    local_set(0),
-    br(0),
-    [0x0B],
-    i64_const_ptr(empty_str_addr),
-  ])
-  encode_body([(2, TY_I64), (1, TY_I32)], push_bytes([], code))
+fn label_of(s: Slow, id: Int) -> Int {
+  Table.at(s.labels, id) match {
+    Some(l) -> l
+    None    -> panic("wasm: there is no state #{id}")
+  }
 }
 
-fn rt_start(cfg: RtCfg) -> Bytes {
-  # locals: 0 = i (i32), 1 = ptr (i32), 2 = buf (i32), 3 = main_res (i64)
-  init_args = List.flatten([
-    i32_const(0),
-    i32_const(4),
-    call_fn(FN_WASI_ARGS_SIZES),
-    [0x45], # errno == 0
-    [0x04, TY_VOID],
-    i32_const(0),
-    i32_load(0),
-    global_set(G_ARGC),
-    global_get(G_ARGC),
-    i32_const(0),
-    [0x4A], # argc > 0
-    [0x04, TY_VOID],
-    global_get(G_ARGC),
-    i32_const(2),
-    [0x74], # argc * 4
-    call_fn(FN_ALLOC),
-    local_tee(1),
-    global_set(G_ARGV),
-    i32_const(4),
-    i32_load(0),
-    call_fn(FN_ALLOC),
-    local_set(2),
-    local_get(1),
-    local_get(2),
-    call_fn(FN_WASI_ARGS_GET),
-    [0x1A],
-    [0x0B],
-    [0x0B],
-  ])
-  init_consts = if cfg.const_count > 0 {
-    # 16 bytes per const ([+0: i64 val, +8: i32 state]); fresh linear memory is already zeroed!
-    List.flatten([i32_const(cfg.const_count * 16), call_fn(FN_ALLOC), global_set(G_CONSTS)])
+fn rank_of(s: Slow, id: Int) -> Int {
+  Table.at(s.ranks, id) |> Option.or(-1)
+}
+
+## True if the state `id` comes behind the one that is made.
+fn is_ahead(s: Slow, id: Int) -> Bool {
+  rank_of(s, id) > s.now
+}
+
+## The states that can be reached. Each one comes before those that it goes on to, as long as they do
+## not go round.
+fn in_order(states: List[SmState]) -> List[SmState] {
+  all = List.fold(states, from: Table.empty(), f: |t, x| Table.set(t, x.id, x))
+  (_, order) = visit(all, 0, (Table.empty(), []))
+  order
+}
+
+fn visit(
+  all: Table[Int, SmState],
+  id: Int,
+  done: (Table[Int, Bool], List[SmState]),
+) -> (Table[Int, Bool], List[SmState]) {
+  (seen, order) = done
+  Table.at(all, id) match {
+    Some(x) where Option.is_none(Table.at(seen, id)) -> {
+      after = List.append(called_in(x.body), goes_to(x.body))
+      (seen, order) = List.fold(
+        after,
+        from: (Table.set(seen, id, True), order),
+        f: |d, to| visit(all, to, d),
+      )
+      (seen, [x, ..order])
+    }
+    _ -> done
+  }
+}
+
+## The states that go on after a call in `n`.
+fn called_in(n: SmNode) -> List[Int] {
+  List.filter_map(ends_of(n), |x| {
+    x match {
+      SmCall(_, _, id) -> Some(id)
+      _                -> None
+    }
+  })
+}
+
+## The states that `n` goes on to by itself.
+fn goes_to(n: SmNode) -> List[Int] {
+  List.filter_map(ends_of(n), |x| {
+    x match {
+      SmGoto(_, _, id) -> Some(id)
+      _                -> None
+    }
+  })
+}
+
+fn ends_of(n: SmNode) -> List[SmNode] {
+  loop go(work: [n], ends: []) {
+    work match {
+      [] -> ends
+      [x, ..rest] -> x match {
+        SmLet(_, _, next)    -> go([next, ..rest], ends)
+        SmSeq(_, next)       -> go([next, ..rest], ends)
+        SmBranch(_, yes, no) -> go([yes, no, ..rest], ends)
+        SmSelect(_, cases)   -> go(List.append(List.map(cases, |c| c.body), rest), ends)
+        _                    -> go(rest, [x, ..ends])
+      }
+    }
+  }
+}
+
+## The kinds of the words that a local takes on the stack of words: an i64 takes two, since no
+## number may look like a word that it is not.
+fn words_for(k: Kind) -> Int {
+  if k == Long || k == ULong { 2 } else { 1 }
+}
+
+fn kind_at(g: Gen, id: Int) -> (Kind, Int) {
+  place_of(g, id) match {
+    Held(k, at, _) -> (k, at)
+    _              -> panic("wasm: a saved value without a local")
+  }
+}
+
+fn gen_state(env: Env, g: Gen, s: Slow, x: SmState) -> Gen {
+  s = Slow(now: rank_of(s, x.id), ..s)
+  g = Gen(places: s.own, ..g)
+  size = List.fold(x.restore, from: 0, f: |n, id| n + words_for(kind_at(g, id) |> (|(k, _)| k))) * 8
+  g = if size == 0 {
+    g
   } else {
-    []
+    codes(
+      g,
+      [WasmCode.local_get(s.base), WasmCode.i32_const(size), [0x6B], WasmCode.local_set(s.base)],
+    )
   }
-  check_defect = List.flatten([
-    call_fn(cfg.main_idx),
-    local_set(3),
-    global_get(G_ERR_FLAG),
-    i32_const(2),
-    [0x4F, 0x04, TY_VOID], # G_ERR_FLAG >= 2 (uncaught defect!)
-    i64_const_u32(2),
-    i64_const_ptr(cfg.defect_prefix_addr),
-    call_fn(FN_WRITE),
-    [0x1A],
-    i64_const_u32(2),
-    global_get(G_ERR_VAL),
-    call_fn(FN_WRITE),
-    [0x1A],
-    i64_const_u32(2),
-    i64_const_ptr(cfg.nl_addr),
-    call_fn(FN_WRITE),
-    [0x1A],
-    i32_const(101),
-    call_fn(FN_WASI_PROC_EXIT),
-    [0x0B],
-  ])
-  finish = if cfg.returns_code {
-    List.flatten([
-      local_get(3),
-      [0xA7],
-      i64_load(8),
-      [0xA7],
-      call_fn(FN_WASI_PROC_EXIT),
-    ])
+  (g, _) = List.fold(x.restore, from: (g, 0), f: |(g, offset), id| {
+    (k, at) = kind_at(g, id)
+    from = |o: Int| List.append(WasmCode.local_get(s.base), WasmCode.i64_load(o))
+    g = if words_for(k) == 2 {
+      codes(g, [from(offset), from(offset + 8), [0x42, 32, 0x86, 0x84]])
+    } else {
+      convert(code(g, from(offset)), Word, k)
+    }
+    (set_local(g, k, at), offset + words_for(k) * 8)
+  })
+  g = if x.result_id < 0 {
+    g
   } else {
-    []
+    (k, at) = kind_at(g, x.result_id)
+    set_local(convert(get_local(g, env.result, s.result), env.result, k), k, at)
   }
-  encode_body([(3, TY_I32), (1, TY_I64)], push_bytes([], List.flatten([init_args, init_consts, check_defect, finish])))
+  gen_node(env, g, s, x.body)
 }
 
-fn rt_alloc() -> Bytes {
-  # param 0 = size (i32)
-  # locals: 1 = sz, 2 = ptr, 3 = next, 4 = cur_bytes, 5 = need_pages
-  code = List.flatten([
-    local_get(0),
-    i32_const(7),
-    [0x6A],
-    i32_const(-8),
-    [0x71],
-    local_set(1),
-    global_get(G_HP),
-    local_tee(2),
-    local_get(1),
-    [0x6A],
-    local_tee(3),
-    local_get(2),
-    [0x49], # next < ptr (unsigned wrap!)
-    [0x04, TY_VOID],
-    call_fn(FN_PANIC_OOM),
-    [0x00],
-    [0x0B],
-    [0x3F, 0x00], # memory.size
-    i32_const(16),
-    [0x74], # cur_bytes = pages << 16
-    local_tee(4),
-    local_get(3),
-    [0x49], # cur_bytes < next (unsigned)
-    [0x04, TY_VOID],
-    local_get(3),
-    local_get(4),
-    [0x6B], # diff = next - cur_bytes
-    i32_const(65535),
-    [0x6A],
-    i32_const(16),
-    [0x76], # need = (diff + 65535) >>> 16
-    local_tee(5),
-    i32_const(64),
-    [0x49], # need < 64
-    [0x04, TY_VOID],
-    i32_const(64),
-    local_set(5),
-    [0x0B],
-    local_get(5),
-    [0x40, 0x00], # memory.grow
-    i32_const(-1),
-    [0x46],
-    [0x04, TY_VOID],
-    call_fn(FN_PANIC_OOM),
-    [0x00],
-    [0x0B],
-    [0x0B],
-    local_get(3),
-    global_set(G_HP),
-    local_get(2),
-  ])
-  encode_body([(5, TY_I32)], push_bytes([], code))
+## Puts the values of the locals in the places that all states know.
+fn settle(g: Gen, s: Slow, ids: List[Int]) -> Gen {
+  List.fold(ids, from: g, f: |g, id| {
+    Table.at(s.own, id) match {
+      Some(Held(k, at, _)) -> place_of(g, id) match {
+        Held(_, now, _) where now == at -> g
+        p -> set_place(set_local(get(g, p, k), k, at), id, Held(k, at, -1))
+      }
+      _ -> g
+    }
+  })
 }
 
-fn rt_compare() -> Bytes {
-  # params: 0 = a (i64), 1 = b (i64)
-  # locals (i32): 2=pa, 3=pb, 4=ta, 5=tb, 6=an, 7=bn, 8=i, 9=min_n, 10=ba, 11=bb, 12=c
-  code = List.flatten([
-    [0x03, TY_VOID], # loop $start (depth 1)
-    # if a == b return 0
-    local_get(0),
-    local_get(1),
-    [0x51, 0x04, TY_VOID],
-    i32_const(0),
-    [0x0F, 0x0B],
-    # pa = i32(a >>> 32), pb = i32(b >>> 32)
-    local_get(0),
-    [0x42, 32, 0x88, 0xA7],
-    local_set(2),
-    local_get(1),
-    [0x42, 32, 0x88, 0xA7],
-    local_set(3),
-    # if pa == 0 || pb == 0 -> compare scalars/tags
-    local_get(2),
-    [0x45],
-    [0x04, TY_VOID],
-    # a is scalar -> ta = i32(a); tb = pb ? i32.load(i32(b)) : i32(b)
-    local_get(0),
-    [0xA7],
-    local_set(4),
-    local_get(3),
-    [0x04, TY_I32],
-    local_get(1),
-    [0xA7],
-    i32_load(0),
-    [0x05],
-    local_get(1),
-    [0xA7],
-    [0x0B],
-    local_set(5),
-    local_get(4),
-    local_get(5),
-    [0x48, 0x04, TY_VOID],
-    i32_const(-1),
-    [0x0F, 0x0B],
-    local_get(4),
-    local_get(5),
-    [0x4A, 0x04, TY_VOID],
-    i32_const(1),
-    [0x0F, 0x0B],
-    i32_const(0),
-    [0x0F, 0x0B],
-    # if pb == 0 (and pa != 0)
-    local_get(3),
-    [0x45],
-    [0x04, TY_VOID],
-    local_get(0),
-    [0xA7],
-    i32_load(0),
-    local_set(4),
-    local_get(1),
-    [0xA7],
-    local_set(5),
-    local_get(4),
-    local_get(5),
-    [0x48, 0x04, TY_VOID],
-    i32_const(-1),
-    [0x0F, 0x0B],
-    local_get(4),
-    local_get(5),
-    [0x4A, 0x04, TY_VOID],
-    i32_const(1),
-    [0x0F, 0x0B],
-    i32_const(0),
-    [0x0F, 0x0B],
-    # Both are objects! Load tags ta, tb
-    local_get(0),
-    [0xA7],
-    i32_load(0),
-    local_set(4),
-    local_get(1),
-    [0xA7],
-    i32_load(0),
-    local_set(5),
-    # If ta != tb
-    local_get(4),
-    local_get(5),
-    [0x47, 0x04, TY_VOID],
-    local_get(4),
-    local_get(5),
-    [0x48, 0x04, TY_VOID],
-    i32_const(-1),
-    [0x0F, 0x0B],
-    i32_const(1),
-    [0x0F, 0x0B],
-    # Load lengths an, bn
-    local_get(0),
-    [0xA7],
-    i32_load(4),
-    local_set(6),
-    local_get(1),
-    [0xA7],
-    i32_load(4),
-    local_set(7),
-    # min_n = an < bn ? an : bn
-    local_get(6),
-    local_get(7),
-    local_get(6),
-    local_get(7),
-    [0x48, 0x1B],
-    local_set(9),
-    # If ta == -2: Float total-order compare (NaN == NaN, NaN > all, -0.0 == 0.0)
-    local_get(4),
-    i32_const(-2),
-    [0x46, 0x04, TY_VOID],
-    local_get(0),
-    [0xA7],
-    f64_load(8),
-    local_set(13),
-    local_get(1),
-    [0xA7],
-    f64_load(8),
-    local_set(14),
-    local_get(13),
-    local_get(14),
-    [0x63, 0x04, TY_VOID], # f0 < f1
-    i32_const(-1),
-    [0x0F, 0x0B],
-    local_get(13),
-    local_get(14),
-    [0x64, 0x04, TY_VOID], # f0 > f1
-    i32_const(1),
-    [0x0F, 0x0B],
-    local_get(13),
-    local_get(14),
-    [0x61, 0x04, TY_VOID], # f0 == f1
-    i32_const(0),
-    [0x0F, 0x0B],
-    # At least one is NaN
-    local_get(13),
-    local_get(13),
-    [0x62, 0x04, TY_VOID], # f0 is NaN
-    local_get(14),
-    local_get(14),
-    [0x62, 0x04, TY_VOID], # f1 is also NaN
-    i32_const(0),
-    [0x0F, 0x0B],
-    i32_const(1),
-    [0x0F, 0x0B],
-    i32_const(-1),
-    [0x0F, 0x0B],
-    # If ta == -3: Int64 signed compare
-    local_get(4),
-    i32_const(-3),
-    [0x46, 0x04, TY_VOID],
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    local_set(15),
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    local_set(16),
-    local_get(15),
-    local_get(16),
-    [0x53, 0x04, TY_VOID], # lt_s
-    i32_const(-1),
-    [0x0F, 0x0B],
-    local_get(15),
-    local_get(16),
-    [0x55, 0x04, TY_VOID], # gt_s
-    i32_const(1),
-    [0x0F, 0x0B],
-    i32_const(0),
-    [0x0F, 0x0B],
-    # If ta == -4: UInt64 unsigned compare
-    local_get(4),
-    i32_const(-4),
-    [0x46, 0x04, TY_VOID],
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    local_set(15),
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    local_set(16),
-    local_get(15),
-    local_get(16),
-    [0x54, 0x04, TY_VOID], # lt_u
-    i32_const(-1),
-    [0x0F, 0x0B],
-    local_get(15),
-    local_get(16),
-    [0x56, 0x04, TY_VOID], # gt_u
-    i32_const(1),
-    [0x0F, 0x0B],
-    i32_const(0),
-    [0x0F, 0x0B],
-    # If ta == -1: compare strings/bytes
-    local_get(4),
-    i32_const(-1),
-    [0x46, 0x04, TY_VOID],
-    i32_const(0),
-    local_set(8),
-    [0x03, TY_VOID], # byte loop
-    local_get(8),
-    local_get(9),
-    [0x48, 0x04, TY_VOID],
-    local_get(0),
-    [0xA7],
-    local_get(8),
-    [0x6A],
-    i32_load8_u(8),
-    local_set(10),
-    local_get(1),
-    [0xA7],
-    local_get(8),
-    [0x6A],
-    i32_load8_u(8),
-    local_set(11),
-    local_get(10),
-    local_get(11),
-    [0x47, 0x04, TY_VOID],
-    local_get(10),
-    local_get(11),
-    [0x48, 0x04, TY_VOID],
-    i32_const(-1),
-    [0x0F, 0x0B],
-    i32_const(1),
-    [0x0F, 0x0B],
-    local_get(8),
-    i32_const(1),
-    [0x6A],
-    local_set(8),
-    br(1),
-    [0x0B, 0x0B],
-    # Compare lengths an vs bn
-    local_get(6),
-    local_get(7),
-    [0x48, 0x04, TY_VOID],
-    i32_const(-1),
-    [0x0F, 0x0B],
-    local_get(6),
-    local_get(7),
-    [0x4A, 0x04, TY_VOID],
-    i32_const(1),
-    [0x0F, 0x0B],
-    i32_const(0),
-    [0x0F, 0x0B],
-    # Constructor / array fields comparison (tail-loop on last field when an == bn)
-    i32_const(0),
-    local_set(8),
-    [0x03, TY_VOID], # field loop (depth 2)
-    local_get(8),
-    local_get(9),
-    [0x48, 0x04, TY_VOID], # if i < min_n (depth 3)
-    # If i + 1 == min_n && an == bn: tail-loop!
-    local_get(8),
-    i32_const(1),
-    [0x6A],
-    local_get(9),
-    [0x46],
-    local_get(6),
-    local_get(7),
-    [0x46],
-    [0x71], # &&
-    [0x04, TY_VOID], # depth 4
-    local_get(0),
-    [0xA7],
-    local_get(8),
-    i32_const(3),
-    [0x74, 0x6A],
-    i64_load(8),
-    local_set(0),
-    local_get(1),
-    [0xA7],
-    local_get(8),
-    i32_const(3),
-    [0x74, 0x6A],
-    i64_load(8),
-    local_set(1),
-    br(3), # jump to outer $start loop (depth 4 -> 1: 4-1=3)
-    [0x0B],
-    # Recursive compare on field i
-    local_get(0),
-    [0xA7],
-    local_get(8),
-    i32_const(3),
-    [0x74, 0x6A],
-    i64_load(8),
-    local_get(1),
-    [0xA7],
-    local_get(8),
-    i32_const(3),
-    [0x74, 0x6A],
-    i64_load(8),
-    call_fn(FN_COMPARE),
-    local_tee(12),
-    [0x04, TY_VOID],
-    local_get(12),
-    [0x0F, 0x0B],
-    local_get(8),
-    i32_const(1),
-    [0x6A],
-    local_set(8),
-    br(1),
-    [0x0B, 0x0B],
-    # Compare lengths an vs bn
-    local_get(6),
-    local_get(7),
-    [0x48, 0x04, TY_VOID],
-    i32_const(-1),
-    [0x0F, 0x0B],
-    local_get(6),
-    local_get(7),
-    [0x4A, 0x04, TY_VOID],
-    i32_const(1),
-    [0x0F, 0x0B],
-    i32_const(0),
-    [0x0F],
-    [0x0B], # end outer loop
-    i32_const(0),
-  ])
-  encode_body([(11, TY_I32), (2, TY_F64), (2, TY_I64)], push_bytes([], code))
-}
-
-fn rt_concat() -> Bytes {
-  # param 0 = list (i64)
-  # locals: 1=cur(i64), 2=total(i32), 3=dst(i32), 4=off(i32), 5=part_ptr(i32), 6=plen(i32)
-  code = List.flatten([
-    local_get(0),
-    local_set(1),
-    i32_const(0),
-    local_set(2),
-    [0x03, TY_VOID],
-    local_get(1),
-    [0x50, 0x45, 0x04, TY_VOID], # cur != 0
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    [0xA7],
-    i32_load(4),
-    local_get(2),
-    [0x6A],
-    local_set(2),
-    local_get(1),
-    [0xA7],
-    i64_load(16),
-    local_set(1),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(2),
-    i32_const(8),
-    [0x6A],
-    call_fn(FN_ALLOC),
-    local_tee(3),
-    i32_const(-1),
-    i32_store(0),
-    local_get(3),
-    local_get(2),
-    i32_store(4),
-    local_get(3),
-    i32_const(8),
-    [0x6A],
-    local_set(4),
-    local_get(0),
-    local_set(1),
-    [0x03, TY_VOID],
-    local_get(1),
-    [0x50, 0x45, 0x04, TY_VOID],
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    [0xA7],
-    local_tee(5),
-    i32_load(4),
-    local_set(6),
-    local_get(4),
-    local_get(5),
-    i32_const(8),
-    [0x6A],
-    local_get(6),
-    [0xFC, 0x0A, 0x00, 0x00], # memory.copy
-    local_get(4),
-    local_get(6),
-    [0x6A],
-    local_set(4),
-    local_get(1),
-    [0xA7],
-    i64_load(16),
-    local_set(1),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(3),
-    tag_ptr(),
-  ])
-  encode_body([(1, TY_I64), (5, TY_I32)], push_bytes([], code))
-}
-
-fn rt_slice() -> Bytes {
-  # params: 0=b(i64), 1=from(i64), 2=to(i64)
-  # locals (i32): 3=len, 4=dst
-  code = List.flatten([
-    local_get(2),
-    [0xA7],
-    local_get(1),
-    [0xA7],
-    [0x6B],
-    local_tee(3),
-    i32_const(8),
-    [0x6A],
-    call_fn(FN_ALLOC),
-    local_tee(4),
-    i32_const(-1),
-    i32_store(0),
-    local_get(4),
-    local_get(3),
-    i32_store(4),
-    local_get(4),
-    i32_const(8),
-    [0x6A],
-    local_get(0),
-    [0xA7],
-    local_get(1),
-    [0xA7],
-    [0x6A],
-    i32_const(8),
-    [0x6A],
-    local_get(3),
-    [0xFC, 0x0A, 0x00, 0x00], # memory.copy
-    local_get(4),
-    tag_ptr(),
-  ])
-  encode_body([(2, TY_I32)], push_bytes([], code))
-}
-
-fn rt_of_bytes() -> Bytes {
-  # param 0=xs(i64); locals: 1=cur(i64), 2=n(i32), 3=dst(i32), 4=off(i32)
-  code = List.flatten([
-    local_get(0),
-    local_set(1),
-    i32_const(0),
-    local_set(2),
-    [0x03, TY_VOID],
-    local_get(1),
-    [0x50, 0x45, 0x04, TY_VOID],
-    local_get(2),
-    i32_const(1),
-    [0x6A],
-    local_set(2),
-    local_get(1),
-    [0xA7],
-    i64_load(16),
-    local_set(1),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(2),
-    i32_const(8),
-    [0x6A],
-    call_fn(FN_ALLOC),
-    local_tee(3),
-    i32_const(-1),
-    i32_store(0),
-    local_get(3),
-    local_get(2),
-    i32_store(4),
-    local_get(3),
-    i32_const(8),
-    [0x6A],
-    local_set(4),
-    local_get(0),
-    local_set(1),
-    [0x03, TY_VOID],
-    local_get(1),
-    [0x50, 0x45, 0x04, TY_VOID],
-    local_get(4),
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    [0xA7],
-    i32_store8(0),
-    local_get(4),
-    i32_const(1),
-    [0x6A],
-    local_set(4),
-    local_get(1),
-    [0xA7],
-    i64_load(16),
-    local_set(1),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(3),
-    tag_ptr(),
-  ])
-  encode_body([(1, TY_I64), (3, TY_I32)], push_bytes([], code))
-}
-
-fn rt_of_u32_le_rev() -> Bytes {
-  # param 0=xs(i64); locals: 1=cur(i64), 2=nbytes(i32), 3=dst(i32), 4=pos(i32)
-  code = List.flatten([
-    local_get(0),
-    local_set(1),
-    i32_const(0),
-    local_set(2),
-    [0x03, TY_VOID],
-    local_get(1),
-    [0x50, 0x45, 0x04, TY_VOID],
-    local_get(2),
-    i32_const(4),
-    [0x6A],
-    local_set(2),
-    local_get(1),
-    [0xA7],
-    i64_load(16),
-    local_set(1),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(2),
-    i32_const(8),
-    [0x6A],
-    call_fn(FN_ALLOC),
-    local_tee(3),
-    i32_const(-1),
-    i32_store(0),
-    local_get(3),
-    local_get(2),
-    i32_store(4),
-    local_get(3),
-    i32_const(8),
-    [0x6A],
-    local_get(2),
-    [0x6A],
-    local_set(4),
-    local_get(0),
-    local_set(1),
-    [0x03, TY_VOID],
-    local_get(1),
-    [0x50, 0x45, 0x04, TY_VOID],
-    local_get(4),
-    i32_const(4),
-    [0x6B],
-    local_tee(4),
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    [0xA7],
-    i32_store(0),
-    local_get(1),
-    [0xA7],
-    i64_load(16),
-    local_set(1),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(3),
-    tag_ptr(),
-  ])
-  encode_body([(1, TY_I64), (3, TY_I32)], push_bytes([], code))
-}
-
-fn rt_of_byte_chunks() -> Bytes {
-  # param 0=xss(i64); locals: 1=c1(i64), 2=c2(i64), 3=total(i32), 4=dst(i32), 5=off(i32)
-  code = List.flatten([
-    local_get(0),
-    local_set(1),
-    i32_const(0),
-    local_set(3),
-    [0x03, TY_VOID],
-    local_get(1),
-    [0x50, 0x45, 0x04, TY_VOID],
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    local_set(2),
-    [0x03, TY_VOID],
-    local_get(2),
-    [0x50, 0x45, 0x04, TY_VOID],
-    local_get(3),
-    i32_const(1),
-    [0x6A],
-    local_set(3),
-    local_get(2),
-    [0xA7],
-    i64_load(16),
-    local_set(2),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(1),
-    [0xA7],
-    i64_load(16),
-    local_set(1),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(3),
-    i32_const(8),
-    [0x6A],
-    call_fn(FN_ALLOC),
-    local_tee(4),
-    i32_const(-1),
-    i32_store(0),
-    local_get(4),
-    local_get(3),
-    i32_store(4),
-    local_get(4),
-    i32_const(8),
-    [0x6A],
-    local_set(5),
-    local_get(0),
-    local_set(1),
-    [0x03, TY_VOID],
-    local_get(1),
-    [0x50, 0x45, 0x04, TY_VOID],
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    local_set(2),
-    [0x03, TY_VOID],
-    local_get(2),
-    [0x50, 0x45, 0x04, TY_VOID],
-    local_get(5),
-    local_get(2),
-    [0xA7],
-    i64_load(8),
-    [0xA7],
-    i32_store8(0),
-    local_get(5),
-    i32_const(1),
-    [0x6A],
-    local_set(5),
-    local_get(2),
-    [0xA7],
-    i64_load(16),
-    local_set(2),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(1),
-    [0xA7],
-    i64_load(16),
-    local_set(1),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(4),
-    tag_ptr(),
-  ])
-  encode_body([(2, TY_I64), (3, TY_I32)], push_bytes([], code))
-}
-
-fn rt_array_from_list() -> Bytes {
-  # param 0=xs(i64); locals: 1=cur(i64), 2=n(i32), 3=dst(i32), 4=off(i32)
-  code = List.flatten([
-    local_get(0),
-    local_set(1),
-    i32_const(0),
-    local_set(2),
-    [0x03, TY_VOID],
-    local_get(1),
-    [0x50, 0x45, 0x04, TY_VOID],
-    local_get(2),
-    i32_const(1),
-    [0x6A],
-    local_set(2),
-    local_get(1),
-    [0xA7],
-    i64_load(16),
-    local_set(1),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(2),
-    i32_const(3),
-    [0x74],
-    i32_const(8),
-    [0x6A],
-    call_fn(FN_ALLOC),
-    local_tee(3),
-    i32_const(0),
-    i32_store(0),
-    local_get(3),
-    local_get(2),
-    i32_store(4),
-    local_get(3),
-    i32_const(8),
-    [0x6A],
-    local_set(4),
-    local_get(0),
-    local_set(1),
-    [0x03, TY_VOID],
-    local_get(1),
-    [0x50, 0x45, 0x04, TY_VOID],
-    local_get(4),
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    i64_store(0),
-    local_get(4),
-    i32_const(8),
-    [0x6A],
-    local_set(4),
-    local_get(1),
-    [0xA7],
-    i64_load(16),
-    local_set(1),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(3),
-    tag_ptr(),
-  ])
-  encode_body([(1, TY_I64), (3, TY_I32)], push_bytes([], code))
-}
-
-fn rt_write() -> Bytes {
-  # params: 0=fd(i64), 1=text(i64)
-  # locals (i32): 2=ptr, 3=total, 4=written, 5=n
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    i32_load(4),
-    local_set(3),
-    i32_const(0),
-    local_set(4),
-    [0x03, TY_VOID],
-    local_get(4),
-    local_get(3),
-    [0x48, 0x04, TY_VOID],
-    # iov[0].buf at addr 0, iov[0].len at addr 4
-    i32_const(0),
-    local_get(2),
-    i32_const(8),
-    [0x6A],
-    local_get(4),
-    [0x6A],
-    i32_store(0),
-    i32_const(4),
-    local_get(3),
-    local_get(4),
-    [0x6B],
-    i32_store(0),
-    local_get(0),
-    [0xA7],
-    i32_const(0),
-    i32_const(1),
-    i32_const(8),
-    call_fn(FN_WASI_FD_WRITE),
-    [0x45, 0x04, TY_VOID], # errno == 0
-    i32_const(8),
-    i32_load(0),
-    local_tee(5),
-    i32_const(0),
-    [0x4A, 0x04, TY_VOID], # n > 0
-    local_get(4),
-    local_get(5),
-    [0x6A],
-    local_set(4),
-    br(3), # continue write loop
-    [0x0B, 0x0B, 0x0B, 0x0B],
-    i64_const_u32(0),
-  ])
-  encode_body([(4, TY_I32)], push_bytes([], code))
-}
-
-fn rt_from_cstr() -> Bytes {
-  # param 0=cstr_ptr(i32); locals (i32): 1=len, 2=dst
-  code = List.flatten([
-    i32_const(0),
-    local_set(1),
-    [0x03, TY_VOID],
-    local_get(0),
-    local_get(1),
-    [0x6A],
-    i32_load8_u(0),
-    [0x04, TY_VOID],
-    local_get(1),
-    i32_const(1),
-    [0x6A],
-    local_set(1),
-    br(1),
-    [0x0B, 0x0B],
-    local_get(1),
-    i32_const(8),
-    [0x6A],
-    call_fn(FN_ALLOC),
-    local_tee(2),
-    i32_const(-1),
-    i32_store(0),
-    local_get(2),
-    local_get(1),
-    i32_store(4),
-    local_get(2),
-    i32_const(8),
-    [0x6A],
-    local_get(0),
-    local_get(1),
-    [0xFC, 0x0A, 0x00, 0x00],
-    local_get(2),
-    tag_ptr(),
-  ])
-  encode_body([(2, TY_I32)], push_bytes([], code))
-}
-
-fn rt_arg_count() -> Bytes {
-  code = List.flatten([
-    global_get(G_ARGC),
-    i32_const(1),
-    [0x4A, 0x04, TY_I32],
-    global_get(G_ARGC),
-    i32_const(1),
-    [0x6B],
-    [0x05],
-    i32_const(0),
-    [0x0B, 0xAD],
-  ])
-  encode_body([], push_bytes([], code))
-}
-
-fn rt_arg_at(empty_addr: Int) -> Bytes {
-  # param 0=idx(i64)
-  code = List.flatten([
-    local_get(0),
-    [0xA7],
-    i32_const(1),
-    [0x6A],
-    global_get(G_ARGC),
-    [0x49, 0x04, TY_I64], # idx + 1 < argc (unsigned)
-    global_get(G_ARGV),
-    local_get(0),
-    [0xA7],
-    i32_const(1),
-    [0x6A],
-    i32_const(2),
-    [0x74, 0x6A],
-    i32_load(0),
-    call_fn(FN_FROM_CSTR),
-    [0x05],
-    i64_const_ptr(empty_addr),
-    [0x0B],
-  ])
-  encode_body([], push_bytes([], code))
-}
-
-fn rt_program_path(empty_addr: Int) -> Bytes {
-  code = List.flatten([
-    global_get(G_ARGC),
-    i32_const(0),
-    [0x4A, 0x04, TY_I64],
-    global_get(G_ARGV),
-    i32_load(0),
-    call_fn(FN_FROM_CSTR),
-    [0x05],
-    i64_const_ptr(empty_addr),
-    [0x0B],
-  ])
-  encode_body([], push_bytes([], code))
-}
-
-fn rt_div() -> Bytes {
-  # params: 0=a(i64), 1=b(i64); locals (i32): 2=ai, 3=bi
-  code = List.flatten([
-    local_get(0),
-    [0xA7],
-    local_set(2),
-    local_get(1),
-    [0xA7],
-    local_tee(3),
-    [0x45, 0x04, TY_VOID],
-    call_fn(FN_PANIC_DIV0),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    i32_const(-2147483647 - 1),
-    [0x46],
-    local_get(3),
-    i32_const(-1),
-    [0x46, 0x71, 0x04, TY_VOID],
-    local_get(2),
-    [0xAD, 0x0F, 0x0B],
-    local_get(2),
-    local_get(3),
-    [0x6D, 0xAD],
-  ])
-  encode_body([(2, TY_I32)], push_bytes([], code))
-}
-
-fn rt_rem() -> Bytes {
-  # params: 0=a(i64), 1=b(i64); locals (i32): 2=ai, 3=bi
-  code = List.flatten([
-    local_get(0),
-    [0xA7],
-    local_set(2),
-    local_get(1),
-    [0xA7],
-    local_tee(3),
-    [0x45, 0x04, TY_VOID],
-    call_fn(FN_PANIC_DIV0),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    i32_const(-2147483647 - 1),
-    [0x46],
-    local_get(3),
-    i32_const(-1),
-    [0x46, 0x71, 0x04, TY_VOID],
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    local_get(3),
-    [0x6F, 0xAD],
-  ])
-  encode_body([(2, TY_I32)], push_bytes([], code))
-}
-
-fn rt_shl() -> Bytes {
-  # params: 0=a(i64), 1=b(i64); local 2=bi(i32)
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    i32_const(0),
-    [0x48, 0x04, TY_VOID],
-    local_get(2),
-    call_fn(FN_PANIC_SHIFT),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    i32_const(32),
-    [0x4E, 0x04, TY_VOID],
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(0),
-    [0xA7],
-    local_get(2),
-    [0x74, 0xAD],
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
-}
-
-fn rt_shr() -> Bytes {
-  # params: 0=a(i64), 1=b(i64); locals (i32): 2=ai, 3=bi
-  code = List.flatten([
-    local_get(0),
-    [0xA7],
-    local_set(2),
-    local_get(1),
-    [0xA7],
-    local_tee(3),
-    i32_const(0),
-    [0x48, 0x04, TY_VOID],
-    local_get(3),
-    call_fn(FN_PANIC_SHIFT),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(3),
-    i32_const(32),
-    [0x4E, 0x04, TY_VOID],
-    local_get(2),
-    i32_const(31),
-    [0x75, 0xAD, 0x0F, 0x0B],
-    local_get(2),
-    local_get(3),
-    [0x75, 0xAD],
-  ])
-  encode_body([(2, TY_I32)], push_bytes([], code))
-}
-
-fn rt_shru() -> Bytes {
-  # params: 0=a(i64), 1=b(i64); local 2=bi(i32)
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    i32_const(0),
-    [0x48, 0x04, TY_VOID],
-    local_get(2),
-    call_fn(FN_PANIC_SHIFT),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    i32_const(32),
-    [0x4E, 0x04, TY_VOID],
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(0),
-    [0xA7],
-    local_get(2),
-    [0x76, 0xAD],
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
-}
-
-fn rt_st_push() -> Bytes {
-  # param 0=v(i64); local 1=buf(i32)
-  code = List.flatten([
-    global_get(G_ST_PTR),
-    global_get(G_ST_END),
-    [0x4F, 0x04, TY_VOID], # st_ptr >= st_end (unsigned)
-    i32_const(65536),
-    call_fn(FN_ALLOC),
-    local_tee(1),
-    global_get(G_ST_BASE),
-    i32_store(0),
-    local_get(1),
-    global_get(G_ST_END),
-    i32_store(4),
-    local_get(1),
-    global_get(G_ST_PTR),
-    i32_store(8),
-    local_get(1),
-    i32_const(16),
-    [0x6A],
-    global_set(G_ST_BASE),
-    local_get(1),
-    i32_const(16),
-    [0x6A],
-    global_set(G_ST_PTR),
-    local_get(1),
-    i32_const(65536),
-    [0x6A],
-    global_set(G_ST_END),
-    [0x0B],
-    global_get(G_ST_PTR),
-    local_get(0),
-    i64_store(0),
-    global_get(G_ST_PTR),
-    i32_const(8),
-    [0x6A],
-    global_set(G_ST_PTR),
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
-}
-
-fn rt_st_pop() -> Bytes {
-  # local 0=hdr(i32)
-  code = List.flatten([
-    global_get(G_ST_PTR),
-    global_get(G_ST_BASE),
-    [0x4D, 0x04, TY_VOID], # st_ptr <= st_base (unsigned)
-    global_get(G_ST_BASE),
-    i32_const(16),
-    [0x6B],
-    local_tee(0),
-    i32_load(0),
-    global_set(G_ST_BASE),
-    local_get(0),
-    i32_load(4),
-    global_set(G_ST_END),
-    local_get(0),
-    i32_load(8),
-    global_set(G_ST_PTR),
-    [0x0B],
-    global_get(G_ST_PTR),
-    i32_const(8),
-    [0x6B],
-    global_set(G_ST_PTR),
-    global_get(G_ST_PTR),
-    i64_load(0),
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
-}
-
-fn rt_panic_oom(oom_addr: Int) -> Bytes {
-  code = List.flatten([
-    i64_const_u32(2),
-    i64_const_ptr(oom_addr),
-    call_fn(FN_WRITE),
-    [0x1A],
-    i32_const(101),
-    call_fn(FN_WASI_PROC_EXIT),
-  ])
-  encode_body([], push_bytes([], code))
-}
-
-fn rt_panic_div0(div0_addr: Int) -> Bytes {
-  code = List.flatten([
-    i64_const_ptr(div0_addr),
-    global_set(G_ERR_VAL),
-    i32_const(2),
-    global_set(G_ERR_FLAG),
-  ])
-  encode_body([], push_bytes([], code))
-}
-
-fn rt_panic_shift(neg_shift_idx: Option[Int], shift_addr: Int) -> Bytes {
-  # param 0: by (i32)
-  code = neg_shift_idx match {
-    Some(nidx) -> List.flatten([local_get(0), [0xAD], call_fn(nidx), [0x1A]])
-    None -> List.flatten([
-      i64_const_ptr(shift_addr),
-      global_set(G_ERR_VAL),
-      i32_const(2),
-      global_set(G_ERR_FLAG),
-    ])
+fn gen_node(env: Env, g: Gen, s: Slow, n: SmNode) -> Gen {
+  if g.tape.dead {
+    g
+  } else {
+    n match {
+      SmReturn(e) -> {
+        # With no saved continuation, the callee can return straight to our caller. Otherwise
+        # its result belongs to the saved state. Only one path evaluates the arguments.
+        may_leave = e match {
+          CallFn(..) -> True
+          Apply(..)  -> True
+          _          -> False
+        }
+        g = if may_leave {
+          (label, g) = if_void(
+            codes(g, [WasmCode.local_get(s.base), WasmCode.local_get(s.bottom), [0x46]]),
+          )
+          g = gen(Env(caught: OUTSIDE, ..env), g, e, env.result, True)
+          end(g, label)
+        } else {
+          g
+        }
+        ins(set_local(gen(env, g, e, env.result, False), env.result, s.result), Br(s.back))
+      }
+      SmTailCall(args) -> {
+        go_to_start(put_params(push(env, g, params_with(env, args)), env.params), s)
+      }
+      SmCall(args, save, resume) -> {
+        g = push(env, g, params_with(env, args))
+        size = List.fold(save, from: 1, f: |n, id| n + words_for(kind_at(g, id) |> (|(k, _)| k)))
+        g = ins(g, Room(size))
+        (g, offset) = List.fold(save, from: (g, 0), f: |(g, offset), id| {
+          (save_local(g, s, id, offset), offset + words_for(kind_at(g, id) |> (|(k, _)| k)) * 8)
+        })
+        g = codes(
+          g,
+          [
+            WasmCode.local_get(s.base),
+            WasmCode.i64_const(0, resume),
+            WasmCode.i64_store(offset),
+            WasmCode.local_get(s.base),
+            WasmCode.i32_const(size * 8),
+            [0x6A],
+            WasmCode.local_set(s.base),
+          ],
+        )
+        go_to_start(put_params(g, env.params), s)
+      }
+      SmGoto(id, val, target) -> {
+        g = if id < 0 {
+          gen(env, g, val, Nothing, False)
+        } else {
+          settle(bind(env, g, id, val), s, [id])
+        }
+        if is_ahead(s, target) {
+          ins(g, Br(label_of(s, target)))
+        } else {
+          go_to_state(g, s, target)
+        }
+      }
+      SmLet(id, val, next) -> gen_node(env, settle(bind(env, g, id, val), s, [id]), s, next)
+      SmSeq(first, next)   -> gen_node(env, gen(env, g, first, Nothing, False), s, next)
+      SmBranch(c, yes, no) -> {
+        (label, g) = if_void(gen(env, g, c, Small, False))
+        g = ins(gen_node(env, g, s, yes), Else)
+        # The other way may have given locals of its own a value.
+        end(gen_node(env, Gen(places: s.own, ..g), s, no), label)
+      }
+      SmSelect(id, cases) -> {
+        (p, g) = in_local(g, place_of(g, id))
+        List.fold(List.enumerate(cases), from: g, f: |g, (i, c)| {
+          is_sure = i == List.length(cases) - 1 && Option.is_none(c.guard)
+          (next, g) = new_label(g)
+          g = ins(g, Block(next, VOID, False))
+          g = settle(
+            test(g, env, p, c.pattern, next, Look(is_sure, False, False, -1)),
+            s,
+            WasmFacts.bound_in(c.pattern),
+          )
+          g = c.guard match {
+            Some(x) -> jump(env, g, x, next, False)
+            None    -> g
+          }
+          end(gen_node(env, g, s, c.body), next)
+        })
+      }
+    }
   }
-  encode_body([], push_bytes([], code))
 }
 
-fn rt_panic_cycle(cycle_idx: Option[Int]) -> Bytes {
-  # param 0: name (i64)
-  code = cycle_idx match {
-    Some(cidx) -> List.flatten([local_get(0), call_fn(cidx), [0x1A]])
-    None -> List.flatten([
-      local_get(0),
-      global_set(G_ERR_VAL),
-      i32_const(3),
-      global_set(G_ERR_FLAG),
-    ])
+fn params_with(env: Env, args: List[Core]) -> List[(Core, Kind)] {
+  List.map(List.zip(args, env.params), |(a, id)| (a, WasmKinds.kind_of(env.found, id)))
+}
+
+fn go_to_start(g: Gen, s: Slow) -> Gen {
+  go_to_state(g, s, 0)
+}
+
+fn go_to_state(g: Gen, s: Slow, id: Int) -> Gen {
+  ins(codes(g, [WasmCode.i32_const(id), WasmCode.local_set(s.state)]), Br(s.start))
+}
+
+fn save_local(g: Gen, s: Slow, id: Int, offset: Int) -> Gen {
+  (k, at) = kind_at(g, id)
+  g = code(g, WasmCode.local_get(s.base))
+  if words_for(k) == 2 {
+    codes(
+      g,
+      [
+        WasmCode.local_get(at),
+        [0xA7, 0xAD],
+        WasmCode.i64_store(offset),
+        WasmCode.local_get(s.base),
+        WasmCode.local_get(at),
+        [0x42, 32, 0x88],
+        WasmCode.i64_store(offset + 8),
+      ],
+    )
+  } else {
+    code(convert(get_local(g, k, at), k, Word), WasmCode.i64_store(offset))
   }
-  encode_body([], push_bytes([], code))
 }
 
-fn rt_box64() -> Bytes {
-  # params: 0=payload(i64), 1=tag(i32); local 2=ptr(i32)
-  code = List.flatten([
-    i32_const(16),
-    call_fn(FN_ALLOC),
-    local_tee(2),
-    local_get(1),
-    i32_store(0),
-    local_get(2),
-    i32_const(8),
-    i32_store(4),
-    local_get(2),
-    local_get(0),
-    i64_store(8),
-    local_get(2),
-    tag_ptr(),
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
+## The end of a call: leaves the function if it was the first one, or goes on with the state on top of
+## the stack of words. The words of one call are in one part of the stack.
+fn gen_back(g: Gen, s: Slow, result: Kind) -> Gen {
+  (label, g) = if_void(codes(g, [WasmCode.local_get(s.base), WasmCode.local_get(s.bottom), [0x46]]))
+  g = end(leave(get_local(g, result, s.result)), label)
+  (label, g) = if_void(
+    codes(
+      g,
+      [
+        WasmCode.local_get(s.base),
+        WasmCode.i32_const(STACK_PART - 1),
+        [0x71],
+        WasmCode.i32_const(8),
+        [0x46],
+      ],
+    ),
+  )
+  g = codes(
+    g,
+    [
+      WasmCode.local_get(s.base),
+      WasmCode.i32_const(8),
+      [0x6B],
+      WasmCode.i32_load(0),
+      WasmCode.local_set(s.base),
+    ],
+  )
+  g = codes(
+    end(g, label),
+    [
+      WasmCode.local_get(s.base),
+      WasmCode.i32_const(8),
+      [0x6B],
+      WasmCode.local_tee(s.base),
+      WasmCode.i32_load(0),
+      WasmCode.local_set(s.state),
+    ],
+  )
+  ins(g, Br(s.start))
 }
 
-fn rt_udiv() -> Bytes {
-  # params: 0=a(i64), 1=b(i64); local 2=bi(i32)
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    [0x45, 0x04, TY_VOID],
-    call_fn(FN_PANIC_DIV0),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(0),
-    [0xA7],
-    local_get(2),
-    [0x6E, 0xAD], # i32.div_u; extend_u
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
+# ---- Consts ----
+
+## The function that gives the value of a const, and evaluates it the first time.
+fn gen_getter(m: Mod, c: CoreFn) -> Mod {
+  at = Table.get(m.consts, c.name) match {
+    Some(x) -> x
+    None    -> panic("wasm: there is no const #{c.name}")
+  }
+  if Option.is_some(at.fixed) {
+    # Nothing calls it.
+    g = code(empty_gen(m, 0), [0x42, 0])
+    (_, g) = finish(g, at.index, [], Word, Plain, -1, at.facts)
+    g.module
+  } else {
+    cell = WasmCode.i32_const(at.cell)
+    load = List.append(cell, WasmCode.i64_load(0))
+    name = Scope.const_display_name(c.name)
+    g = empty_gen(m, 0)
+    (label, g) = if_void(codes(g, [cell, WasmCode.i32_load(8), WasmCode.i32_const(2), [0x46]]))
+    g = end(ins(code(g, load), Leave([0x0F], False, False)), label)
+    (label, g) = if_void(
+      code(constant(code(g, cell), Str(name), Word), WasmCode.call(FN_CONST_OPEN)),
+    )
+    g = end(ins(code(g, load), Leave([0x0F], False, False)), label)
+    (failed, g) = new_label(g)
+    g = ins(g, Block(failed, VOID, False))
+    env = Env(caught: failed, ..env_of(m, c.name, [], Word, False))
+    (value, g) = hold(gen(env, g, c.body, Word, False), Word)
+    g = code(ins(code(g, cell), Get(value)), WasmCode.i64_store(0))
+    g = codes(g, [cell, WasmCode.i32_const(2), WasmCode.i32_store(8)])
+    g = end(ins(ins(g, Get(value)), Leave([0x0F], False, False)), failed)
+    g = constant(code(g, cell), Str("while evaluating const #{name}: "), Word)
+    g = ins(code(g, WasmCode.call(FN_CONST_FAILED)), Br(OUTSIDE))
+    (_, g) = finish(g, at.index, [], Word, Plain, -1, at.facts)
+    gen_jobs(g)
+  }
 }
 
-fn rt_urem() -> Bytes {
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    [0x45, 0x04, TY_VOID],
-    call_fn(FN_PANIC_DIV0),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(0),
-    [0xA7],
-    local_get(2),
-    [0x70, 0xAD], # i32.rem_u; extend_u
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
-}
+# ---- The module ----
 
-fn rt_i64_div() -> Bytes {
-  # params: 0=a(i64 ptr), 1=b(i64 ptr); locals (i64): 2=va, 3=vb
-  code = List.flatten([
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    local_set(2),
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    local_tee(3),
-    [0x50, 0x04, TY_VOID], # vb == 0
-    call_fn(FN_PANIC_DIV0),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    # INT64_MIN / -1 wraps to INT64_MIN
-    local_get(2),
-    [0x42, 1, 0x42, 63, 0x86, 0x51], # va == (1 << 63)
-    local_get(3),
-    i64_const_neg1(),
-    [0x51, 0x71, 0x04, TY_VOID],
-    local_get(2),
-    i32_const(-3),
-    call_fn(FN_BOX64),
-    [0x0F, 0x0B],
-    local_get(2),
-    local_get(3),
-    [0x7F], # i64.div_s
-    i32_const(-3),
-    call_fn(FN_BOX64),
-  ])
-  encode_body([(2, TY_I64)], push_bytes([], code))
-}
-
-fn rt_i64_rem() -> Bytes {
-  code = List.flatten([
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    local_set(2),
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    local_tee(3),
-    [0x50, 0x04, TY_VOID],
-    call_fn(FN_PANIC_DIV0),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    [0x42, 1, 0x42, 63, 0x86, 0x51],
-    local_get(3),
-    i64_const_neg1(),
-    [0x51, 0x71, 0x04, TY_VOID],
-    i64_const_u32(0),
-    i32_const(-3),
-    call_fn(FN_BOX64),
-    [0x0F, 0x0B],
-    local_get(2),
-    local_get(3),
-    [0x81], # i64.rem_s
-    i32_const(-3),
-    call_fn(FN_BOX64),
-  ])
-  encode_body([(2, TY_I64)], push_bytes([], code))
-}
-
-fn rt_u64_div() -> Bytes {
-  code = List.flatten([
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    local_set(2),
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    local_tee(3),
-    [0x50, 0x04, TY_VOID],
-    call_fn(FN_PANIC_DIV0),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    local_get(3),
-    [0x80], # i64.div_u
-    i32_const(-4),
-    call_fn(FN_BOX64),
-  ])
-  encode_body([(2, TY_I64)], push_bytes([], code))
-}
-
-fn rt_u64_rem() -> Bytes {
-  code = List.flatten([
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    local_set(2),
-    local_get(1),
-    [0xA7],
-    i64_load(8),
-    local_tee(3),
-    [0x50, 0x04, TY_VOID],
-    call_fn(FN_PANIC_DIV0),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    local_get(3),
-    [0x82], # i64.rem_u
-    i32_const(-4),
-    call_fn(FN_BOX64),
-  ])
-  encode_body([(2, TY_I64)], push_bytes([], code))
-}
-
-fn rt_u8_shl() -> Bytes {
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    i32_const(0),
-    [0x48, 0x04, TY_VOID],
-    local_get(2),
-    call_fn(FN_PANIC_SHIFT),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    i32_const(8),
-    [0x4E, 0x04, TY_VOID],
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(0),
-    [0xA7],
-    local_get(2),
-    [0x74],
-    i32_const(255),
-    [0x71, 0xAD],
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
-}
-
-fn rt_u8_shr() -> Bytes {
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    i32_const(0),
-    [0x48, 0x04, TY_VOID],
-    local_get(2),
-    call_fn(FN_PANIC_SHIFT),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    i32_const(8),
-    [0x4E, 0x04, TY_VOID],
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(0),
-    [0xA7],
-    local_get(2),
-    [0x76, 0xAD],
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
-}
-
-fn rt_u32_shl() -> Bytes {
-  rt_shl()
-}
-
-fn rt_u32_shr() -> Bytes {
-  rt_shru()
-}
-
-fn rt_i64_shl() -> Bytes {
-  # params: 0=a(i64 ptr), 1=by(i64); local 2=bi(i32)
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    i32_const(0),
-    [0x48, 0x04, TY_VOID],
-    local_get(2),
-    call_fn(FN_PANIC_SHIFT),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    i32_const(64),
-    [0x4E, 0x04, TY_VOID],
-    i64_const_u32(0),
-    i32_const(-3),
-    call_fn(FN_BOX64),
-    [0x0F, 0x0B],
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    local_get(2),
-    [0xAD, 0x86], # i64.shl
-    i32_const(-3),
-    call_fn(FN_BOX64),
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
-}
-
-fn rt_i64_shr() -> Bytes {
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    i32_const(0),
-    [0x48, 0x04, TY_VOID],
-    local_get(2),
-    call_fn(FN_PANIC_SHIFT),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    i32_const(64),
-    [0x4E, 0x04, TY_VOID],
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    [0x42, 63, 0x87], # i64.shr_s 63
-    i32_const(-3),
-    call_fn(FN_BOX64),
-    [0x0F, 0x0B],
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    local_get(2),
-    [0xAD, 0x87], # i64.shr_s
-    i32_const(-3),
-    call_fn(FN_BOX64),
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
-}
-
-fn rt_i64_shru() -> Bytes {
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    i32_const(0),
-    [0x48, 0x04, TY_VOID],
-    local_get(2),
-    call_fn(FN_PANIC_SHIFT),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    i32_const(64),
-    [0x4E, 0x04, TY_VOID],
-    i64_const_u32(0),
-    i32_const(-3),
-    call_fn(FN_BOX64),
-    [0x0F, 0x0B],
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    local_get(2),
-    [0xAD, 0x88], # i64.shr_u
-    i32_const(-3),
-    call_fn(FN_BOX64),
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
-}
-
-fn rt_u64_shl() -> Bytes {
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    i32_const(0),
-    [0x48, 0x04, TY_VOID],
-    local_get(2),
-    call_fn(FN_PANIC_SHIFT),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    i32_const(64),
-    [0x4E, 0x04, TY_VOID],
-    i64_const_u32(0),
-    i32_const(-4),
-    call_fn(FN_BOX64),
-    [0x0F, 0x0B],
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    local_get(2),
-    [0xAD, 0x86],
-    i32_const(-4),
-    call_fn(FN_BOX64),
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
-}
-
-fn rt_u64_shr() -> Bytes {
-  code = List.flatten([
-    local_get(1),
-    [0xA7],
-    local_tee(2),
-    i32_const(0),
-    [0x48, 0x04, TY_VOID],
-    local_get(2),
-    call_fn(FN_PANIC_SHIFT),
-    i64_const_u32(0),
-    [0x0F, 0x0B],
-    local_get(2),
-    i32_const(64),
-    [0x4E, 0x04, TY_VOID],
-    i64_const_u32(0),
-    i32_const(-4),
-    call_fn(FN_BOX64),
-    [0x0F, 0x0B],
-    local_get(0),
-    [0xA7],
-    i64_load(8),
-    local_get(2),
-    [0xAD, 0x88],
-    i32_const(-4),
-    call_fn(FN_BOX64),
-  ])
-  encode_body([(1, TY_I32)], push_bytes([], code))
+## The module for the program. `returns_code` is whether the main function gives an `ExitCode`.
+pub fn generate(program: Program, entry_name: String, returns_code: Bool) -> Bytes {
+  roots = List.filter(["Prelude.panic", "Prelude.panic_neg_shift", entry_name], |name| {
+    Table.contains(program.functions, name)
+  })
+  needed = WasmFacts.needed(program, roots)
+  found = WasmKinds.find(needed.functions, needed.consts, needed.values)
+  plan = WasmFacts.plan(needed, found)
+  first = FN_START + WasmRuntime.count()
+  m = WasmModule.start(needed, found, plan, first)
+  m = List.fold(needed.functions, from: m, f: |m, f| gen_function(m, f, needed.circles))
+  m = List.fold(needed.consts, from: m, f: gen_getter)
+  main = callee_of(empty_gen(m, 0), entry_name)
+  finish_code = if returns_code {
+    List.flatten([[0xA7], WasmCode.i32_load(8), [0x10, FN_EXIT]])
+  } else {
+    [0x1A]
+  }
+  (rev, m) = List.fold(TEXTS, from: ([], m), f: |(acc, m), s| {
+    (at, m) = WasmModule.text(m, s)
+    ([at, ..acc], m)
+  })
+  p = WasmRuntime.Program(
+    List.length(needed.consts),
+    List.reverse(rev),
+    WasmCode.call(main.index),
+    finish_code,
+  )
+  (rev, m) = List.fold(WasmRuntime.routines(p), from: ([], m), f: |(acc, m), r| {
+    (ty, m) = WasmModule.type_index(m, r.params, r.results)
+    ([(ty, r.code), ..acc], m)
+  })
+  (four, m) = WasmModule.type_index(m, [I32, I32, I32, I32], [I32])
+  (two, m) = WasmModule.type_index(m, [I32, I32], [I32])
+  (one, m) = WasmModule.type_index(m, [I32], [])
+  imports = [("fd_write", four), ("args_sizes_get", two), ("args_get", two), ("proc_exit", one)]
+  WasmModule.bytes(m, imports, List.reverse(rev), WasmRuntime.globals(m.statics.end))
 }

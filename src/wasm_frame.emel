@@ -1,0 +1,788 @@
+# The code of one function on its way to bytes, and the words that it has to show to the collector.
+#
+# WebAssembly cannot look at the locals of a function that is running. So every word that is needed
+# after a call that may collect is in the linear memory at that moment, on a stack of words of its
+# own. The collector (`WasmRuntime`) marks what is alive and never moves it. This has two good sides:
+#
+# - A word that was written to the stack stays valid in its local. Nothing is loaded again.
+# - What is written is only what is still needed after the call, right before the call, and only if
+#   it is not there yet from an earlier one. Functions and loops that cannot reach a collection do
+#   nothing at all.
+#
+# A collection only begins in two kinds of places (`WasmFacts`): in routines of the runtime that make
+# objects of any size, and in polls at the start of functions that call themselves and of loops. A
+# poll looks at one global. The words for it are written on the path where there is work to do.
+#
+# This happens in three steps:
+#
+# 1. The generator writes instructions onto a `Tape`. It names the locals that hold words with `Get`
+#    and `Set`, and the targets of jumps with labels. What can never run is not written.
+# 2. `annotate` goes backwards over them and finds which words are needed after each call.
+# 3. `layout` goes forwards and makes the bytes. It keeps track of which word is in which slot.
+#
+# The frame of a function begins at the top of the stack when the function first needs a slot. Before
+# a call the top is set right behind the last slot in use, so the collector sees no slot that was not
+# written since the frame began, and no word that is not needed: a word that it is shown has been
+# shown to every collection since it was made. A function that comes back leaves the top as it was.
+#
+# The stack is made of parts of 64 KiB at multiples of 64 KiB, so the lower half of an address tells
+# how much room is left. A part refers to the one before it and the one after it.
+
+import Table.{Table}
+import WasmCode
+import WasmCode.{FN_COLLECT, FN_MORE, FN_OPEN, G_DUE, G_TOP, STACK_PART, VOID}
+
+pub enum Ins {
+  ## Bytes that use no word that has to be known here, and no label.
+  Code(List[Int])
+  Get(Int)
+  Set(Int)
+  Tee(Int)
+  ## Puts the field of an object at an offset in a local.
+  Field(to: Int, from: Int, offset: Int)
+  ## The word waits on the stack of the machine until here.
+  Keep(Int)
+  ## `holds` is True for the start of a handler, where the stack of words has to be put right.
+  Block(label: Int, ty: Int, holds: Bool)
+  If(label: Int, ty: Int)
+  Else
+  ## `falls` is whether anything goes on after it.
+  End(label: Int, falls: Bool)
+  Loop(Head)
+  EndLoop(Head)
+  Br(Int)
+  BrIf(Int)
+  ## A call that may collect. `returns` is False if it never collects and then comes back with a
+  ## value. An error in it goes on to the label `caught`. `annotate` fills in `live`, the words that
+  ## are needed after a collection in it, and `after`, those that are needed if it comes back.
+  Call(code: List[Int], live: List[Int], after: List[Int], returns: Bool, caught: Int)
+  ## A call that uses the stack of words, but never collects.
+  Beside(List[Int])
+  ## A return or a tail call. A tail call which always fails has no normal continuation.
+  ## In that case `collects` counts collections on the way to failure.
+  Leave(code: List[Int], collects: Bool, doomed: Bool)
+  ## Nobody comes here, for a reason that the machine does not know. This is no failure.
+  Never
+  ## Makes room for so many words above the base, and for the frame above them.
+  Room(Int)
+  ## Jumps to one of the labels, by the number on the stack of the machine. The last one is for all
+  ## other numbers.
+  BrTable(List[Int])
+}
+
+## A loop. `live`, `made` and `exits` are filled in at its end by the generator: the words from
+## outside that are used in it, the locals that get other words in it, among them its parameters, and
+## the labels outside that it jumps to.
+## `annotate` puts all words that are needed at its start in `live`, and sets `stays` if it goes
+## round after a call that may collect.
+pub type Head(
+  label: Int,
+  live: List[Int],
+  made: List[Int],
+  exits: List[Int],
+  polls: Bool,
+  stays: Bool,
+)
+
+## The label of errors that leave the function.
+pub const OUTSIDE = 0
+
+# ---- 1. The tape ----
+
+## `code` is reversed. `dead` is whether the end of it can never be reached, and `skip` how many
+## constructs began since then. `ifs` has for each open `If` whether its first arm falls through, or
+## None before the `Else`.
+pub type Tape(
+  code: List[Ins],
+  dead: Bool,
+  skip: Int,
+  ifs: List[Option[Bool]],
+  reached: Table[Int, Bool],
+)
+
+pub fn blank() -> Tape {
+  Tape([], False, 0, [], Table.empty())
+}
+
+pub fn put(t: Tape, x: Ins) -> Tape {
+  if t.dead {
+    x match {
+      Block(..)     -> Tape(skip: t.skip + 1, ..t)
+      If(..)        -> Tape(skip: t.skip + 1, ..t)
+      Loop(_)       -> Tape(skip: t.skip + 1, ..t)
+      Else where t.skip == 0 -> or_else(t)
+      End(label, _) -> if t.skip == 0 { finish(t, label) } else { Tape(skip: t.skip - 1, ..t) }
+      EndLoop(_)    -> if t.skip == 0 { add(t, x) } else { Tape(skip: t.skip - 1, ..t) }
+      _             -> t
+    }
+  } else {
+    x match {
+      If(..)        -> add(Tape(ifs: [None, ..t.ifs], ..t), x)
+      Else          -> or_else(t)
+      End(label, _) -> finish(t, label)
+      Br(label)     -> Tape(dead: True, ..add(reach(t, label), x))
+      BrIf(label)   -> add(reach(t, label), x)
+      BrTable(ls)   -> Tape(dead: True, ..add(List.fold(ls, from: t, f: reach), x))
+      Leave(..)     -> Tape(dead: True, ..add(t, x))
+      Never         -> Tape(dead: True, ..add(t, x))
+      EndLoop(_)    -> Tape(dead: True, ..add(t, x))
+      _             -> add(t, x)
+    }
+  }
+}
+
+fn add(t: Tape, x: Ins) -> Tape {
+  Tape(code: [x, ..t.code], ..t)
+}
+
+fn reach(t: Tape, label: Int) -> Tape {
+  Tape(reached: Table.set(t.reached, label, True), ..t)
+}
+
+fn or_else(t: Tape) -> Tape {
+  ifs = t.ifs match {
+    [_, ..rest] -> [Some(!t.dead), ..rest]
+    []          -> []
+  }
+  add(Tape(ifs:, dead: False, ..t), Else)
+}
+
+## The end of a `Block` or an `If`. Both kinds are told apart by the start of the label on the tape,
+## which is not looked for: an `If` has an odd label.
+fn finish(t: Tape, label: Int) -> Tape {
+  (other, ifs) = if is_if(label) {
+    t.ifs match {
+      [Some(first), ..rest] -> (first, rest)
+      [None, ..rest]        -> (True, rest)
+      []                    -> (False, [])
+    }
+  } else {
+    (False, t.ifs)
+  }
+  falls = !t.dead || other || Option.is_some(Table.at(t.reached, label))
+  Tape(dead: !falls, ..add(Tape(ifs:, ..t), End(label, falls)))
+}
+
+## The end of the loop `label`. `params` are its parameters that are words.
+pub fn end_loop(t: Tape, label: Int, params: List[Int], polls: Bool) -> Tape {
+  (live, made, exits) = if t.dead && t.skip > 0 {
+    ([], [], [])
+  } else {
+    from_outside(t.code, label, params)
+  }
+  put(t, EndLoop(Head(label, live, made, exits, polls, False)))
+}
+
+type Outside(used: List[Int], made: List[Int], targets: List[Int], own: List[Int])
+
+## The words that the loop `label` at the end of the tape uses and does not make, or gets anew for
+## each round, then all that it makes or gets, and the labels outside of it that it goes to.
+fn from_outside(
+  code: List[Ins],
+  label: Int,
+  params: List[Int],
+) -> (List[Int], List[Int], List[Int]) {
+  loop go(rest: code, o: Outside(params, params, [], [label])) {
+    rest match {
+      [] -> panic("a loop without a start")
+      [Loop(h), ..more] -> {
+        if h.label == label {
+          used = List.filter(
+            sorted(o.used),
+            |i| List.any(params, |p| p == i) || !List.any(o.made, |m| m == i),
+          )
+          exits = List.filter(sorted(o.targets), |l| !List.any(o.own, |x| x == l))
+          (used, sorted(o.made), exits)
+        } else {
+          go(more, o)
+        }
+      }
+      [x, ..more] -> go(
+        more,
+        x match {
+          Get(i)             -> Outside(used: [i, ..o.used], ..o)
+          Keep(i)            -> Outside(used: [i, ..o.used], ..o)
+          Set(i)             -> Outside(made: [i, ..o.made], ..o)
+          Tee(i)             -> Outside(made: [i, ..o.made], ..o)
+          Field(to, from, _) -> Outside(used: [from, ..o.used], made: [to, ..o.made], ..o)
+          Br(l)              -> Outside(targets: [l, ..o.targets], ..o)
+          BrIf(l)            -> Outside(targets: [l, ..o.targets], ..o)
+          BrTable(ls)        -> Outside(targets: List.append(ls, o.targets), ..o)
+          End(l, _)          -> Outside(own: [l, ..o.own], ..o)
+          EndLoop(h)         -> Outside(own: [h.label, ..o.own], ..o)
+          _                  -> o
+        },
+      )
+    }
+  }
+}
+
+## The numbers of `xs`, the greatest first, and each once.
+fn sorted(xs: List[Int]) -> List[Int] {
+  loop go(rest: List.sort(xs), acc: []) {
+    (rest, acc) match {
+      ([], _)                             -> acc
+      ([x, ..more], [y, ..]) where x == y -> go(more, acc)
+      ([x, ..more], _)                    -> go(more, [x, ..acc])
+    }
+  }
+}
+
+## True for the labels of an `If`.
+pub fn is_if(label: Int) -> Bool {
+  Int.bit_and(label, 1) == 1
+}
+
+# ---- 2. Which words are needed ----
+
+## What is needed at a point: the words, the greatest first, and what can still come from there: the
+## starts of loops by their labels, and `RETURNS`.
+type Need(live: List[Int], next: List[Int])
+
+const RETURNS = -1
+
+## A construct whose end was passed. `other` is what its second arm needs.
+type Passed(head: Head, after: Need, other: Option[Need], calls: Int)
+
+type Back(
+  need: Need,
+  labels: Table[Int, Need],
+  passed: List[Passed],
+  out: List[Ins],
+  most: Int,
+  calls: Int,
+  stays: Table[Int, Bool],
+  collects: Bool,
+  fails_after: Bool,
+  fails: Bool,
+)
+
+## `code` in its order, with all that `layout` needs. `at_start` are the words that are needed at the
+## start of the function, and `most` is the greatest number of words at one call.
+##
+## `collects` is whether the function may come back with a value after a collection, `may_collect`
+## whether there can be one at all, and `fails` whether an error or a defect can leave it.
+pub type Notes(
+  code: List[Ins],
+  at_start: List[Int],
+  most: Int,
+  collects: Bool,
+  may_collect: Bool,
+  fails: Bool,
+)
+
+pub fn annotate(tape: Tape) -> Notes {
+  labels = Table.set(Table.empty(), OUTSIDE, Need([], []))
+  start = Back(Need([], []), labels, [], [], 0, 0, Table.empty(), False, False, False)
+  end = List.fold(tape.code, from: start, f: back)
+  live = end.need.live
+  most = Int.max(end.most, List.length(live))
+  Notes(end.out, live, most, end.collects, end.collects || end.fails_after, end.fails)
+}
+
+fn back(b: Back, x: Ins) -> Back {
+  x match {
+    Code(_)   -> keep(b, x)
+    Beside(_) -> keep(b, x)
+    Get(i)    -> keep(needing(b, i), x)
+    Keep(i)   -> needing(b, i)
+    Set(i)    -> if has(b.need.live, i) { keep(without(b, i), x) } else { keep(b, Code([0x1A])) }
+    Tee(i)    -> if has(b.need.live, i) { keep(without(b, i), x) } else { b }
+    Field(to, from, _) -> {
+      if has(b.need.live, to) { keep(needing(without(b, to), from), x) } else { b }
+    }
+    End(label, _) -> {
+      head = Head(label, [], [], [], False, False)
+      passed = [Passed(head, b.need, None, b.calls), ..b.passed]
+      keep(Back(labels: Table.set(b.labels, label, b.need), passed:, ..b), x)
+    }
+    Else -> b.passed match {
+      [p, ..rest] -> {
+        passed = [Passed(other: Some(b.need), ..p), ..rest]
+        keep(Back(need: p.after, passed:, ..b), x)
+      }
+      [] -> b
+    }
+    If(..) -> b.passed match {
+      [p, ..rest] -> keep(
+        Back(need: both(b.need, p.other |> Option.or(p.after)), passed: rest, ..b),
+        x,
+      )
+      [] -> b
+    }
+    Block(label, ty, holds) -> b.passed match {
+      [p, ..rest] -> keep(Back(passed: rest, ..b), Block(label, ty, holds && b.calls > p.calls))
+      []          -> b
+    }
+    EndLoop(head) -> {
+      from_outside = Need(head.live, [head.label])
+      need = List.fold(head.exits, from: from_outside, f: |n, l| both(n, need_at(b, l)))
+      passed = [Passed(head, need, None, b.calls), ..b.passed]
+      labels = Table.set(b.labels, head.label, need)
+      keep(Back(need: Need([], []), labels:, passed:, ..b), x)
+    }
+    Loop(_) -> b.passed match {
+      [p, ..rest] -> {
+        need = Need(p.after.live, merged(b.need.next, p.after.next))
+        List.any(b.need.live, |i| !has(need.live, i)) match {
+          True  -> panic("wasm: a loop needs a word that is not known to be needed")
+          False -> ()
+        }
+        stays = Option.is_some(Table.at(b.stays, p.head.label))
+        b = Back(need:, passed: rest, most: Int.max(b.most, List.length(need.live)), ..b)
+        b = if p.head.polls { collecting(b) } else { b }
+        keep(b, Loop(Head(live: need.live, stays:, ..p.head)))
+      }
+      [] -> b
+    }
+    Br(label) -> {
+      fails = b.fails || label == OUTSIDE
+      keep(Back(need: need_at(b, label), fails:, ..b), x)
+    }
+    BrIf(label) -> {
+      fails = b.fails || label == OUTSIDE
+      keep(Back(need: both(b.need, need_at(b, label)), fails:, ..b), x)
+    }
+    BrTable(ls) -> {
+      need = List.fold(ls, from: Need([], []), f: |n, l| both(n, need_at(b, l)))
+      keep(Back(need:, ..b), x)
+    }
+    Call(code, _, _, returns, caught) -> {
+      if !returns && caught == OUTSIDE {
+        # Nothing here is needed after a collection in it.
+        keep(Back(fails_after: True, ..b), Code(code))
+      } else {
+        need = if returns { b.need } else { need_at(b, caught) }
+        stays = List.fold(need.next, from: b.stays, f: |t, l| Table.set(t, l, True))
+        after = b.need.live
+        most = Int.max(b.most, List.length(merged(need.live, after)))
+        b = Back(stays:, most:, calls: b.calls + 1, ..b)
+        b = collecting_with(b, need)
+        keep(b, Call(code, need.live, after, returns, caught))
+      }
+    }
+    Leave(_, collects, doomed) -> {
+      # Earlier calls must not appear to return a value after a certain failure.
+      next = if doomed { [] } else { [RETURNS] }
+      b = Back(need: Need([], next), fails: b.fails || doomed, ..b)
+      keep(if collects { collecting(b) } else { b }, x)
+    }
+    Never     -> keep(Back(need: Need([], []), ..b), x)
+    Room(_)   -> keep(b, x)
+  }
+}
+
+fn keep(b: Back, x: Ins) -> Back {
+  Back(out: [x, ..b.out], ..b)
+}
+
+fn collecting(b: Back) -> Back {
+  collecting_with(b, b.need)
+}
+
+fn collecting_with(b: Back, need: Need) -> Back {
+  if List.any(need.next, |l| l == RETURNS) {
+    Back(collects: True, ..b)
+  } else {
+    Back(fails_after: True, ..b)
+  }
+}
+
+fn need_at(b: Back, label: Int) -> Need {
+  Table.at(b.labels, label) match {
+    Some(n) -> n
+    None    -> panic("a jump to the label #{label}, which has no end")
+  }
+}
+
+fn needing(b: Back, i: Int) -> Back {
+  Back(need: Need(live: merged([i], b.need.live), ..b.need), ..b)
+}
+
+fn without(b: Back, i: Int) -> Back {
+  Back(need: Need(live: List.filter(b.need.live, |x| x != i), ..b.need), ..b)
+}
+
+fn both(a: Need, b: Need) -> Need {
+  Need(merged(a.live, b.live), merged(a.next, b.next))
+}
+
+fn has(xs: List[Int], x: Int) -> Bool {
+  loop go(rest: xs) {
+    rest match {
+      []            -> False
+      [y, ..others] -> if y > x { go(others) } else { y == x }
+    }
+  }
+}
+
+## The numbers that are in one of both. All have the greatest first, and each number once.
+fn merged(xs: List[Int], ys: List[Int]) -> List[Int] {
+  loop go(xs: xs, ys: ys, acc: []) {
+    (xs, ys) match {
+      ([], _) -> onto(acc, ys)
+      (_, []) -> onto(acc, xs)
+      ([x, ..more_x], [y, ..more_y]) -> {
+        if x > y {
+          go(more_x, ys, [x, ..acc])
+        } else if y > x {
+          go(xs, more_y, [y, ..acc])
+        } else {
+          go(more_x, more_y, [x, ..acc])
+        }
+      }
+    }
+  }
+}
+
+fn onto[A](rev: List[A], xs: List[A]) -> List[A] {
+  List.fold(rev, from: xs, f: |acc, x| [x, ..acc])
+}
+
+# ---- 3. Bytes ----
+
+## What is known of the frame at a point. `begun` is whether the local with the base is set. `room` is
+## the number of slots below the top, or -1 if that is not the same on all ways here. `kept` are the
+## words that are in slots, and `clean` the other slots that hold no old word.
+type Spot(begun: Bool, room: Int, kept: List[(Int, Int)], clean: List[Int])
+
+## `spot` is the one at the start of the construct. `same` is whether its room is right for all ways to
+## the label so far, and `kept` are the words that are in slots on all of them, or None if there was
+## no way yet. `skips` is whether there is a way from the start to the end, past an `If`.
+type Target(spot: Spot, same: Bool, is_loop: Bool, kept: Option[List[(Int, Int)]], skips: Bool)
+
+## `base` is the local for the base of the frame, and `most` the greatest number of slots.
+type Env(base: Int, most: Int, by_call: Bool)
+
+type Lay(
+  env: Env,
+  now: Spot,
+  dead: Bool,
+  labels: List[Int],
+  targets: Table[Int, Target],
+  out: List[List[Int]],
+  begins: Bool,
+)
+
+## How a function begins.
+pub enum Start {
+  Plain
+  ## With a poll.
+  Polls
+  ## The base is set by the code of the function itself, and moves.
+  MovesBase
+} derive Eq
+
+## The bytes of the code in pieces, and whether the local `base` is used. An error that leaves the
+## function gives `zero`, the bytes of any value of its result type.
+pub fn layout(notes: Notes, start: Start, base: Int, zero: List[Int]) -> (List[List[Int]], Bool) {
+  most = notes.most
+  if (most + 1) * 8 >= STACK_PART / 2 {
+    panic("a function needs #{most} values at the same time, which is too many")
+  }
+  many = List.fold(notes.code, from: 0, f: |n, x| {
+    x match {
+      Call(_, [_, ..], _, _, _) -> n + 1
+      _                         -> n
+    }
+  })
+  moves = start == MovesBase
+  spot = Spot(moves, if moves { -1 } else { 0 }, [], [])
+  targets = Table.set(Table.empty(), OUTSIDE, Target(spot, True, False, None, False))
+  l = Lay(Env(base, most, many > 6), spot, False, [OUTSIDE], targets, [], moves)
+  l = if notes.fails { bytes(l, [0x02, VOID]) } else { l }
+  l = if start == Polls { poll(l, notes.at_start) } else { l }
+  l = List.fold(notes.code, from: l, f: lay)
+  l = if notes.fails {
+    l = bytes(l, [0x0B])
+    l = if l.begins {
+      # The base is 0 if the frame has not begun.
+      l = List.fold(
+        [WasmCode.local_get(base), [0x04, VOID], WasmCode.local_get(base)],
+        from: l,
+        f: bytes,
+      )
+      bytes(bytes(l, WasmCode.global_set(G_TOP)), [0x0B])
+    } else {
+      l
+    }
+    bytes(l, zero)
+  } else {
+    l
+  }
+  (List.reverse(l.out), l.begins)
+}
+
+fn bytes(l: Lay, xs: List[Int]) -> Lay {
+  Lay(out: [xs, ..l.out], ..l)
+}
+
+fn lay(l: Lay, x: Ins) -> Lay {
+  x match {
+    Code(xs)      -> bytes(l, xs)
+    Beside(xs) -> {
+      room = room_of(l.now.kept)
+      bytes(if room > l.now.room && room > 0 { set_top(l, room) } else { l }, xs)
+    }
+    Get(i)        -> bytes(l, WasmCode.local_get(i))
+    Set(i)        -> bytes(changed(l, i), WasmCode.local_set(i))
+    Tee(i)        -> bytes(changed(l, i), WasmCode.local_tee(i))
+    Field(to, from, offset) -> {
+      l = bytes(bytes(l, WasmCode.local_get(from)), [0xA7, ..WasmCode.i64_load(offset)])
+      bytes(changed(l, to), WasmCode.local_set(to))
+    }
+    Keep(_)       -> l
+    Block(label, ty, holds) -> {
+      l = if holds { begin(l) } else { l }
+      opened(bytes(l, [0x02, ty]), label, False)
+    }
+    If(label, ty) -> opened(bytes(l, [0x04, ty]), label, False)
+    Else -> {
+      label = List.head(l.labels) |> Option.or(OUTSIDE)
+      l = if l.dead { l } else { conform(l, label) }
+      l = bytes(l, [0x05])
+      t = target(l, label)
+      targets = Table.set(l.targets, label, Target(skips: False, ..t))
+      Lay(now: Spot(clean: [], ..t.spot), dead: False, targets:, ..l)
+    }
+    End(label, falls) -> {
+      l = if l.dead { l } else { conform(l, label) }
+      l = bytes(l, if falls { [0x0B] } else { [0x0B, 0x00] })
+      t = target(l, label)
+      kept = if t.skips { on_both(t.kept, t.spot.kept) } else { Option.or(t.kept, []) }
+      room = if t.same { t.spot.room } else { -1 }
+      now = Spot(t.spot.begun, room, if t.spot.begun { kept } else { [] }, [])
+      Lay(now:, dead: !falls, labels: List.tail(l.labels), ..l)
+    }
+    Loop(head) -> {
+      # The locals of `made` have other words in later rounds than those that are in slots now.
+      kept = List.filter(l.now.kept, |(i, _)| has(head.live, i) && !has(head.made, i))
+      l = Lay(now: Spot(kept:, clean: [], ..l.now), ..l)
+      l = if head.stays {
+        l = begin(l)
+        l = write(l, List.filter(head.live, |i| !has(head.made, i)), [])
+        Lay(now: Spot(room: -1, clean: [], ..l.now), ..l)
+      } else {
+        l
+      }
+      l = opened(bytes(l, [0x03, VOID]), head.label, True)
+      if head.polls { poll(l, head.live) } else { l }
+    }
+    EndLoop(_)    -> Lay(dead: True, labels: List.tail(l.labels), ..bytes(l, [0x0B, 0x00]))
+    Br(label) -> {
+      l = conform(l, label)
+      Lay(dead: True, ..bytes(l, [0x0C, ..WasmCode.uleb(depth(l, label))]))
+    }
+    BrIf(label) -> {
+      l = conform(l, label)
+      bytes(l, [0x0D, ..WasmCode.uleb(depth(l, label))])
+    }
+    BrTable(ls) -> {
+      l = List.fold(ls, from: l, f: conform)
+      l = bytes(bytes(l, [0x0E]), WasmCode.uleb(List.length(ls) - 1))
+      l = List.fold(ls, from: l, f: |l, label| bytes(l, WasmCode.uleb(depth(l, label))))
+      Lay(dead: True, ..l)
+    }
+    Call(code, live, after, _, _) -> bytes(show(l, live, after), code)
+    Leave(code, _, _) -> {
+      l = if l.now.room == 0 { l } else { set_top(l, 0) }
+      Lay(dead: True, ..bytes(l, code))
+    }
+    Never         -> Lay(dead: True, ..bytes(l, [0x00]))
+    Room(words)   -> check_room(l, words)
+  }
+}
+
+fn opened(l: Lay, label: Int, is_loop: Bool) -> Lay {
+  targets = Table.set(l.targets, label, Target(l.now, True, is_loop, None, is_if(label)))
+  Lay(targets:, labels: [label, ..l.labels], ..l)
+}
+
+fn target(l: Lay, label: Int) -> Target {
+  Table.at(l.targets, label) |> Option.or(Target(l.now, True, False, None, False))
+}
+
+fn depth(l: Lay, label: Int) -> Int {
+  loop go(rest: l.labels, n: 0) {
+    rest match {
+      [x, ..others] -> if x == label { n } else { go(others, n + 1) }
+      []            -> panic("a jump to the label #{label} from outside")
+    }
+  }
+}
+
+## The word in the local is another one from here on.
+fn changed(l: Lay, i: Int) -> Lay {
+  if List.any(l.now.kept, |(x, _)| x == i) {
+    Lay(now: Spot(kept: List.filter(l.now.kept, |(x, _)| x != i), ..l.now), ..l)
+  } else {
+    l
+  }
+}
+
+## Puts the top where the code after the label expects it, and notes which words are in slots on this
+## way there.
+fn conform(l: Lay, label: Int) -> Lay {
+  t = target(l, label)
+  room = t.spot.room
+  if label == OUTSIDE {
+    l
+  } else if t.is_loop {
+    if List.any(t.spot.kept, |k| !is_in(l.now.kept, k)) {
+      panic("wasm: a loop loses a word that the code at its start takes for stored")
+    }
+    if room < 0 || room == l.now.room { l } else { set_top(l, room) }
+  } else {
+    moves = room >= 0 && room != l.now.room
+    kept = Some(on_both(t.kept, l.now.kept))
+    same = t.same && (!moves || !t.spot.begun)
+    l = if moves && !t.spot.begun { set_top(l, room) } else { l }
+    Lay(targets: Table.set(l.targets, label, Target(kept:, same:, ..t)), ..l)
+  }
+}
+
+fn on_both(before: Option[List[(Int, Int)]], kept: List[(Int, Int)]) -> List[(Int, Int)] {
+  before match {
+    None     -> kept
+    Some(ks) -> List.filter(ks, |k| is_in(kept, k))
+  }
+}
+
+fn is_in(kept: List[(Int, Int)], k: (Int, Int)) -> Bool {
+  List.any(kept, |x| x == k)
+}
+
+fn set_top(l: Lay, room: Int) -> Lay {
+  l = bytes(l, WasmCode.local_get(l.env.base))
+  l = if room == 0 { l } else { bytes(l, List.append(WasmCode.i32_const(room * 8), [0x6A])) }
+  Lay(now: Spot(room:, ..l.now), ..bytes(l, WasmCode.global_set(G_TOP)))
+}
+
+## Routines of the runtime put up to 8 words above the top without a look at the room.
+pub const SLACK = 64
+
+## Begins the frame, if it has not begun: the base is the top, or the start of the next part of the
+## stack if the frame does not fit in this one.
+fn begin(l: Lay) -> Lay {
+  if l.now.begun {
+    l
+  } else {
+    l = if l.env.by_call {
+      l = bytes(l, WasmCode.i32_const(STACK_PART - SLACK - l.env.most * 8))
+      bytes(bytes(l, WasmCode.call(FN_OPEN)), WasmCode.local_set(l.env.base))
+    } else {
+      l = bytes(l, WasmCode.global_get(G_TOP))
+      check_room(bytes(l, WasmCode.local_set(l.env.base)), 0)
+    }
+    Lay(now: Spot(begun: True, ..l.now), begins: True, ..l)
+  }
+}
+
+fn check_room(l: Lay, words: Int) -> Lay {
+  last = STACK_PART - SLACK - (l.env.most + words) * 8
+  List.fold(
+    [
+      WasmCode.local_get(l.env.base),
+      WasmCode.i32_const(STACK_PART - 1),
+      [0x71],
+      WasmCode.i32_const(last),
+      [0x4F, 0x04, VOID],
+      WasmCode.local_get(l.env.base),
+      WasmCode.global_set(G_TOP),
+      WasmCode.call(FN_MORE),
+      WasmCode.local_set(l.env.base),
+      [0x0B],
+    ],
+    from: l,
+    f: bytes,
+  )
+}
+
+## Writes the words of `live` that are in no slot yet. The words of `after` stay if they are in slots,
+## since a loop may count on them in its next round. All others are forgotten.
+fn write(l: Lay, live: List[Int], after: List[Int]) -> Lay {
+  kept = List.filter(l.now.kept, |(i, _)| has(live, i) || has(after, i))
+  missing = List.filter(live, |i| !List.any(kept, |(x, _)| x == i))
+  l = if List.is_empty(missing) { l } else { begin(l) }
+  l = Lay(now: Spot(kept:, ..l.now), ..l)
+  List.fold(missing, from: l, f: |l, i| {
+    slot = free_slot(l.now.kept, 0)
+    l = List.fold(
+      [WasmCode.local_get(l.env.base), WasmCode.local_get(i), WasmCode.i64_store(slot * 8)],
+      from: l,
+      f: bytes,
+    )
+    clean = List.filter(l.now.clean, |s| s != slot)
+    Lay(now: Spot(kept: [(i, slot), ..l.now.kept], clean:, ..l.now), ..l)
+  })
+}
+
+fn free_slot(kept: List[(Int, Int)], from: Int) -> Int {
+  loop go(slot: from) {
+    if List.any(kept, |(_, s)| s == slot) { go(slot + 1) } else { slot }
+  }
+}
+
+## Shows the words of `live` to a collection that begins right after this, and nothing else but the
+## words of `after` that are in slots already.
+fn show(l: Lay, live: List[Int], after: List[Int]) -> Lay {
+  l = write(l, live, after)
+  room = room_of(l.now.kept)
+  l = clean_below(l, room)
+  if room == l.now.room { l } else { set_top(l, room) }
+}
+
+## How many slots there are up to the last one in use.
+fn room_of(kept: List[(Int, Int)]) -> Int {
+  List.fold(kept, from: 0, f: |n, (_, s)| Int.max(n, s + 1))
+}
+
+## Slots below `room` that hold a word that is not needed are set to 0.
+fn clean_below(l: Lay, room: Int) -> Lay {
+  loop go(l: l, slot: free_slot(l.now.kept, 0), clean: []) {
+    if slot >= room {
+      Lay(now: Spot(clean:, ..l.now), ..l)
+    } else {
+      l = if List.any(l.now.clean, |s| s == slot) {
+        l
+      } else {
+        List.fold(
+          [WasmCode.local_get(l.env.base), [0x42, 0], WasmCode.i64_store(slot * 8)],
+          from: l,
+          f: bytes,
+        )
+      }
+      go(l, free_slot(l.now.kept, slot + 1), [slot, ..clean])
+    }
+  }
+}
+
+## Collects if that is due. Afterwards all is as before, except that slots may have been written
+## that were not in use.
+fn poll(l: Lay, live: List[Int]) -> Lay {
+  before = l.now
+  l = bytes(bytes(l, WasmCode.global_get(G_DUE)), [0x04, VOID])
+  l = bytes(show(l, live, []), WasmCode.call(FN_COLLECT))
+  l = if before.room < 0 || before.room == l.now.room { l } else { set_top(l, before.room) }
+  Lay(now: Spot(clean: [], ..before), ..bytes(l, [0x0B]))
+}
+
+@test
+fn a_tail_call_that_always_fails_keeps_earlier_collections_cold() {
+  prefix = put(blank(), Call([], [], [], True, OUTSIDE))
+  cold = annotate(put(prefix, Leave([], False, True)))
+  assert cold.may_collect && cold.fails && !cold.collects
+  hot = annotate(put(prefix, Leave([], False, False)))
+  assert hot.may_collect && hot.collects
+  tail = annotate(put(blank(), Leave([], True, True)))
+  assert tail.may_collect && tail.fails && !tail.collects
+}
+
+@test
+fn a_place_where_nobody_comes_is_neither_a_failure_nor_a_return() {
+  prefix = put(blank(), Call([], [], [], True, OUTSIDE))
+  tape = put(put(prefix, Never), Get(0))
+  assert tape.dead && List.length(tape.code) == 2
+  notes = annotate(tape)
+  assert notes.may_collect && !notes.collects && !notes.fails
+}

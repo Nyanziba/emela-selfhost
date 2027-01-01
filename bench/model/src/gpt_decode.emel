@@ -1,0 +1,342 @@
+# Ways to write a text with a GPT: sampling with temperature, top-k and top-p (Holtzman et al.,
+# 2020), beam search, and speculative decoding with a small draft model (Leviathan, Kalman and
+# Matias, 2023; Chen et al., 2023).
+
+import Common.Flat
+import Common.Rng
+import GptRun
+import GptRun.{Cache, Model, Reader}
+import GptText
+import GptText.{SENTENCES}
+import Math
+import Std.Array
+import Std.Array.{Array}
+import TapeLayers
+import TapeNets
+
+## How to choose the next token: the scores are divided by `temperature`, then only the `top_k` best
+## tokens stay (all with 0), and of these the fewest that have together at least the chance `top_p`.
+## With the temperature 0, the best token is always taken.
+pub type Choice(temperature: Float, top_k: Int, top_p: Float)
+
+pub const GREEDY: Choice = Choice(temperature: 0.0, top_k: 0, top_p: 1.0)
+
+## The tokens with the highest scores first, and equal ones in order.
+fn ranking(scores: Array[Float]) -> Array[Int] {
+  Array.sort_by(
+    Flat.tabulate(Array.size(scores), |i| i),
+    |i, j| Float.compare(Flat.at(scores, j), Flat.at(scores, i)),
+  )
+}
+
+## The chance of every token.
+pub fn distribution(scores: Array[Float], c: Choice) -> Array[Float] {
+  n = Array.size(scores)
+  if c.temperature == 0.0 {
+    Array.set(Array.repeat(0.0, n), TapeNets.largest(scores, 0, n), 1.0)
+  } else {
+    order = ranking(scores)
+    k = if c.top_k == 0 { n } else { Int.min(c.top_k, n) }
+    best = Flat.tabulate(k, |i| Flat.at(scores, Flat.at(order, i)) / c.temperature)
+    best = TapeLayers.softmax_at(best, 0, 0, k)
+    (kept, mass) = loop go(i: 0, sum: 0.0) {
+      if i == k || (i > 0 && sum >= c.top_p) {
+        (i, sum)
+      } else {
+        go(i + 1, sum + Flat.at(best, i))
+      }
+    }
+    loop go(i: 0, chance: Array.repeat(0.0, n)) {
+      if i == kept {
+        chance
+      } else {
+        go(i + 1, Array.set(chance, Flat.at(order, i), Flat.at(best, i) / mass))
+      }
+    }
+  }
+}
+
+## The token at which the sum of the chances gets above `u`, which is from 0 up to 1.
+pub fn pick(chance: Array[Float], u: Float) -> Int {
+  n = Array.size(chance)
+  loop go(i: 0, sum: 0.0, last: 0) {
+    if i == n {
+      # The sum can end a little below 1.
+      last
+    } else {
+      p = Flat.at(chance, i)
+      if p > 0.0 && u < sum + p { i } else { go(i + 1, sum + p, if p > 0.0 { i } else { last }) }
+    }
+  }
+}
+
+## Writes until there are `total` tokens, with the state of the random numbers after them.
+pub fn sample(m: Model, prompt: Array[Int], total: Int, c: Choice, s: Int) -> (Int, Array[Int]) {
+  size = Array.size(prompt)
+  text = Array.append(prompt, Array.repeat(0, total - size))
+  (cache, found) = GptRun.read(m, GptRun.empty(m), prompt)
+  loop go(n: size, cache: cache, found: found, text: text, s: s) {
+    if n == total {
+      (s, text)
+    } else {
+      s = Rng.step(s)
+      next = pick(distribution(GptRun.last_scores(m, found), c), Rng.unit(s))
+      text = Array.set(text, n, next)
+      if n + 1 == total {
+        (s, text)
+      } else {
+        (cache, found) = GptRun.read(m, cache, Array.repeat(next, 1))
+        go(n + 1, cache, found, text, s)
+      }
+    }
+  }
+}
+
+## The logarithms of the chances of all tokens.
+fn log_chances(scores: Array[Float]) -> Array[Float] {
+  n = Array.size(scores)
+  top = Array.fold(scores, from: -1.0e300, f: Float.max)
+  sum = Array.fold(scores, from: 0.0, f: |sum, x| sum + Math.exp(x - top))
+  rest = top + Math.log(sum)
+  Flat.tabulate(n, |i| Flat.at(scores, i) - rest)
+}
+
+## A text with the logarithm of its chance after the prompt. `next` has those of the next token.
+type Beam(score: Float, text: Array[Int], cache: Cache, next: Array[Float])
+
+## The `width` most likely texts of `total` tokens that a search finds which keeps only as many
+## beginnings after each token, with the logarithms of their chances, the best one first.
+pub fn beam_search(
+  m: Model,
+  prompt: Array[Int],
+  total: Int,
+  width: Int,
+) -> List[(Float, Array[Int])] {
+  (cache, found) = GptRun.read(m, GptRun.empty(m), prompt)
+  first = Beam(score: 0.0, text: prompt, cache:, next: log_chances(GptRun.last_scores(m, found)))
+  loop go(n: Array.size(prompt), beams: [first]) {
+    if n == total {
+      beams.map(|b| (b.score, b.text))
+    } else {
+      # Each beam can only give `width` of the best ones.
+      ways = beams.flat_map(|b| {
+        order = ranking(b.next)
+        List.range(0, Int.min(width, Array.size(order))).map(|i| {
+          token = Flat.at(order, i)
+          (b.score + Flat.at(b.next, token), b, token)
+        })
+      })
+      best = List.sort_by(ways, |(a, _, _), (b, _, _)| Float.compare(b, a)).take(width)
+      go(
+        n + 1,
+        best.map(|(score, b, token)| {
+          one = Array.repeat(token, 1)
+          text = Array.append(b.text, one)
+          if n + 1 == total {
+            Beam(score:, text:, ..b)
+          } else {
+            (cache, found) = GptRun.read(m, b.cache, one)
+            Beam(score:, text:, cache:, next: log_chances(GptRun.last_scores(m, found)))
+          }
+        }),
+      )
+    }
+  }
+}
+
+## The logarithm of the chance of a text after its first `size` tokens, read at once.
+pub fn text_score(m: Model, text: Array[Int], size: Int) -> Float {
+  (_, found) = GptRun.read(m, GptRun.empty(m), text)
+  all = GptRun.scores(m, found)
+  words = m.sizes.vocabulary
+  List.range(size, Array.size(text)).fold(0.0, |sum, i| {
+    row = log_chances(Array.slice(all, (i - 1) * words, i * words))
+    sum + Flat.at(row, Flat.at(text, i))
+  })
+}
+
+## A text, how often the large model ran for it, and how many tokens of the draft it took.
+pub type Guided(text: Array[Int], runs: Int, taken: Int)
+
+## The tokens that the small model proposes from place `n` on, and the chances of each.
+fn propose(
+  draft: Model,
+  cache: Cache,
+  text: Array[Int],
+  n: Int,
+  ahead: Int,
+  c: Choice,
+  s: Int,
+) -> (Cache, Array[Int], List[Array[Float]], Int) {
+  loop go(i: 0, cache: cache, text: text, chances: [], s: s) {
+    if i == ahead {
+      (cache, text, List.reverse(chances), s)
+    } else {
+      (cache, found) = GptRun.read(draft, cache, Array.slice(text, cache.length, n + i))
+      chance = distribution(GptRun.last_scores(draft, found), c)
+      s = Rng.step(s)
+      go(i + 1, cache, Array.set(text, n + i, pick(chance, Rng.unit(s))), [chance, ..chances], s)
+    }
+  }
+}
+
+## What is left of the chances `p` after those of `q` are taken off, brought to the sum 1.
+fn beyond(p: Array[Float], q: Array[Float]) -> Array[Float] {
+  rest = Flat.tabulate(Array.size(p), |i| Float.max(0.0, Flat.at(p, i) - Flat.at(q, i)))
+  sum = Array.fold(rest, from: 0.0, f: |a, b| a + b)
+  if sum > 0.0 { Array.map(rest, |x| x / sum) } else { p }
+}
+
+## Writes until there are `total` tokens. The draft proposes up to `ahead` tokens, and the large
+## model reads them all in one run. Token `x` is taken with the chance `p(x) / q(x)`, where `p` is
+## the distribution of the large model and `q` the one of the draft. The first one that is not taken
+## is chosen again from `p - q`, so the text has the distribution of the large model alone.
+pub fn speculate(
+  m: Model,
+  draft: Model,
+  prompt: Array[Int],
+  total: Int,
+  ahead: Int,
+  c: Choice,
+  s: Int,
+) -> Guided {
+  size = Array.size(prompt)
+  words = m.sizes.vocabulary
+  text = Array.append(prompt, Array.repeat(0, total - size))
+  loop go(
+    n: size,
+    text: text,
+    large: GptRun.empty(m),
+    small: GptRun.empty(draft),
+    s: s,
+    runs: 0,
+    taken: 0,
+  ) {
+    if n == total {
+      Guided(text:, runs:, taken:)
+    } else {
+      k = Int.min(ahead, total - n - 1)
+      (small, text, chances, s) = propose(draft, small, text, n, k, c, s)
+      known = large.length
+      (large, found) = GptRun.read(m, large, Array.slice(text, known, n + k))
+      # The last `k + 1` rows are for the places from `n` on.
+      scores = GptRun.scores(
+        m,
+        Array.slice(found, (n - 1 - known) * m.sizes.width, Array.size(found)),
+      )
+      row = |i: Int| distribution(Array.slice(scores, i * words, (i + 1) * words), c)
+      (text, right, s) = loop check(i: 0, rest: chances, text: text, s: Rng.step(s)) {
+        rest match {
+          [] -> (Array.set(text, n + i, pick(row(i), Rng.unit(s))), i, s)
+          [q, ..rest] -> {
+            (p, x) = (row(i), Flat.at(text, n + i))
+            if Rng.unit(s) * Flat.at(q, x) < Flat.at(p, x) {
+              check(i + 1, rest, text, Rng.step(s))
+            } else {
+              s = Rng.step(s)
+              (Array.set(text, n + i, pick(beyond(p, q), Rng.unit(s))), i, s)
+            }
+          }
+        }
+      }
+      end = n + right + 1
+      # The last token is not read yet, and what was read after it is wrong.
+      large = GptRun.cut(large, end - 1)
+      small = GptRun.cut(small, Int.min(small.length, end - 1))
+      go(end, text, large, small, s, runs + 1, taken + right)
+    }
+  }
+}
+
+## How many of the sentences that are whole in `text` are right, and how many there are.
+fn right_sentences(all: List[String], text: String) -> (Int, Int) {
+  parts = String.split(text, ".")
+  whole = List.take(List.tail(parts), List.length(parts) - 2).map(|p| "#{String.trim(p)}.")
+  (List.length(whole.filter(|p| all.any(|q| q == p))), List.length(whole))
+}
+
+pub fn bench_sample(texts: Int) -> List[String] {
+  small = texts < 5
+  r = if small { GptRun.reader(4, 1, 6, 1) } else { GptRun.reader(16, 1, 32, 240) }
+  c = Choice(temperature: 0.8, top_k: 8, top_p: 0.95)
+  all = List.range(0, SENTENCES).map(GptText.sentence)
+  (_, right, count, sum) = List.range(0, texts).fold(
+    (Rng.seed(1), 0, 0, 0),
+    |(s, right, count, sum), i| {
+      (s, text) = sample(r.model, GptRun.prompt(r, 4, i), r.model.room, c, s)
+      (good, whole) = right_sentences(all, GptText.decode(r.coding, text))
+      (s, right + good, count + whole, sum * 31 + GptText.hash(text))
+    },
+  )
+  # How often each token is drawn against its chance.
+  (_, found) = GptRun.read(r.model, GptRun.empty(r.model), GptRun.prompt(r, 4, 0))
+  chance = distribution(GptRun.last_scores(r.model, found), c)
+  draws = 400
+  (_, counts) = List.range(0, draws).fold(
+    (Rng.seed(2), Array.repeat(0, Array.size(chance))),
+    |(s, counts), _| {
+      s = Rng.step(s)
+      token = pick(chance, Rng.unit(s))
+      (s, Array.set(counts, token, Flat.at(counts, token) + 1))
+    },
+  )
+  off = List.range(0, Array.size(chance)).fold(0.0, |worst, i| {
+    often = Float.from_int(Flat.at(counts, i)) / Float.from_int(draws)
+    Float.max(worst, Float.abs(often - Flat.at(chance, i)))
+  })
+  [
+    "right: #{off < 0.1 && (small || right * 2 > count)}",
+    "right sentences: #{right} of #{count}",
+    "tokens: #{sum}",
+  ]
+}
+
+pub fn bench_beam(texts: Int) -> List[String] {
+  small = texts < 5
+  r = if small { GptRun.reader(4, 1, 6, 1) } else { GptRun.reader(16, 1, 32, 240) }
+  m = r.model
+  (width, size) = (if small { 2 } else { 4 }, 4)
+  (right, gain, sum) = List.range(0, texts).fold((True, 0.0, 0), |(right, gain, sum), i| {
+    p = GptRun.prompt(r, size, i)
+    beam_search(m, p, m.room, width) match {
+      [(score, text), ..] -> {
+        same = Float.abs(score - text_score(m, text, size)) < 1.0e-9
+        plain = text_score(m, GptRun.greedy(m, p, m.room), size)
+        (right && same, gain + score - plain, sum * 31 + GptText.hash(text))
+      }
+      [] -> (False, gain, sum)
+    }
+  })
+  [
+    "right: #{right && gain >= 0.0}",
+    "better than greedy by: #{gain / Float.from_int(texts)}",
+    "tokens: #{sum}",
+  ]
+}
+
+## A small model after the same lesson as the large one.
+pub fn drafter(small: Bool) -> Reader {
+  if small { GptRun.reader(4, 1, 6, 2) } else { GptRun.reader(8, 1, 32, 240) }
+}
+
+pub fn bench_speculate(texts: Int) -> List[String] {
+  small = texts < 5
+  r = if small { GptRun.reader(4, 1, 6, 1) } else { GptRun.reader(16, 2, 32, 240) }
+  draft = drafter(small).model
+  m = r.model
+  (right, runs, taken, sum) = List.range(0, texts).fold(
+    (True, 0, 0, 0),
+    |(right, runs, taken, sum), i| {
+      p = GptRun.prompt(r, 4, i)
+      g = speculate(m, draft, p, m.room, 4, GREEDY, 1)
+      same = i >= 20 || g.text == GptRun.greedy(m, p, m.room)
+      (right && same, runs + g.runs, taken + g.taken, sum * 31 + GptText.hash(g.text))
+    },
+  )
+  tokens = texts * (m.room - 4)
+  [
+    "right: #{right}",
+    "runs of the large model: #{runs} for #{tokens} tokens, #{taken} from the draft",
+    "tokens: #{sum}",
+  ]
+}

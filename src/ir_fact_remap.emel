@@ -1,0 +1,694 @@
+# The finish passes supply proof bindings. Only the finished bodies define ordinals.
+import Core
+import Core.{Core, CoreFn, Local, Num, Prim, Program, Seq}
+import IrBuffer
+import IrBuffer.{AppendRange, BufferRange, CopyRange, PendingAppendRange, PendingBufferRange, PendingCopyRange}
+import IrContract
+import IrFacts
+import IrFacts.{CompareClaim, FactTable, Proved}
+import IrFastPath
+import IrFastPath.{FastPathOpKind}
+import IrProof
+import IrVerify.{VerifyError}
+import IrMeta.{Adopted, FastPathPlan, ProgramMeta}
+import Scope
+import Table.{Table}
+import Target.{Target}
+
+pub enum Owner {
+  Function(String)
+  Constant(String)
+}
+  derive Eq
+
+pub type Site(generation: Int, id: Int)
+  derive Eq
+
+pub enum Payload {
+  Dense(IrFacts.DenseKind, IrFacts.DenseClaim)
+  Fill(BufferRange)
+  Copy(PendingCopyRange, CopyRange)
+  Append(PendingAppendRange, AppendRange)
+  Scan(IrFacts.ScanClaim)
+  Same(CompareClaim)
+  Concat(IrBuffer.PendingConcatRange, IrBuffer.ConcatRange)
+}
+  derive Eq
+
+pub type Occurrence(op_kind: FastPathOpKind, owner: Owner, occurrence_ord: Int, actual_operands: List[Core])
+  derive Eq
+
+pub type Entry(at_op: Occurrence, old_site: Site, new_site: Site, payload: Payload)
+  derive Eq
+
+pub opaque type Remap(
+  before: Int, after: Int, by_position: Table[String, Entry],
+  by_site: Table[String, Occurrence], by_origin: Table[String, List[Entry]],
+)
+
+pub fn empty(before: Int, after: Int) -> Remap {
+  Remap(before, after, Table.empty(), Table.empty(), Table.empty())
+}
+
+fn key(op: FastPathOpKind, id: Int) -> String {
+  op match {
+    IrFastPath.BulkFill -> IrFacts.fill_site(id)
+    IrFastPath.BulkCopy -> IrFacts.copy_site(id)
+    IrFastPath.BulkAppend -> IrFacts.append_site(id)
+    IrFastPath.StringConcatN -> IrFacts.concat_site(id)
+    IrFastPath.BytesConcatN -> IrFacts.concat_site(id)
+    IrFastPath.BulkScan -> IrFacts.scan_site(id)
+    IrFastPath.BulkByteCompare -> IrFacts.compare_site(id)
+    IrFastPath.DenseLoopKernel(_) -> IrFacts.dense_site(id)
+  }
+}
+
+fn ordinal_key(op: FastPathOpKind, id: Int) -> String {
+  if op == IrFastPath.BytesConcatN { "$bytes:#{id}" } else { key(op, id) }
+}
+
+fn position(o: Occurrence) -> String {
+  owner = o.owner match {
+    Function(name) -> "fn:#{name}"
+    Constant(name) -> "const:#{name}"
+  }
+  "#{ordinal_key(o.op_kind, o.occurrence_ord)}:#{owner}"
+}
+
+fn operation(e: Core) -> Option[(FastPathOpKind, List[Core])] {
+  e match {
+    Prim("$ir.array_zero", args) -> Some((IrFastPath.BulkFill, args))
+    Prim("$ir.array_slice", args) -> Some((IrFastPath.BulkCopy, args))
+    Prim("$ir.array_append", args) -> Some((IrFastPath.BulkAppend, args))
+    Prim("$ir.string_concat", args) -> Some((IrFastPath.StringConcatN, args))
+    Prim("$ir.bytes_concat", args) -> Some((IrFastPath.BytesConcatN, args))
+    Prim("$ir.array_scan", args) -> Some((IrFastPath.BulkScan, args))
+    Prim("$ir.array_same", args) -> Some((IrFastPath.BulkByteCompare, args))
+    Prim(name, args) -> Option.map(IrFacts.dense_kind(name), |k| (IrFacts.dense_op(k), args))
+    _ -> None
+  }
+}
+
+pub fn occurrences(owner: Owner, body: Core) -> List[Occurrence] {
+  (_, rev) = Core.fold_all(body, from: (Table.empty(), []), f: |state, e| {
+    operation(e) match {
+      None -> state
+      Some((op, args)) -> {
+        (counts, acc) = state
+        k = ordinal_key(op, 0)
+        n = Table.get(counts, k) |> Option.or(0)
+        (Table.insert(counts, k, n + 1), [Occurrence(op, owner, n, args), ..acc])
+      }
+    }
+  })
+  List.reverse(rev)
+}
+
+pub fn survivors(m: Remap, op: FastPathOpKind, old: Site) -> Option[List[Entry]] {
+  if old.generation != m.before || old.id < 0 || key(op, old.id) == "" { None } else {
+    Some(List.filter(Table.get(m.by_origin, key(op, old.id)) |> Option.or([]), |e| e.at_op.op_kind == op))
+  }
+}
+
+fn valid_ids(m: Remap, e: Entry) -> Bool {
+  m.before >= 0 && m.after > m.before && e.old_site.generation == m.before
+    && e.new_site.generation == m.after && e.old_site.id >= 0 && e.new_site.id >= 0
+    && e.at_op.occurrence_ord >= 0 && key(e.at_op.op_kind, e.new_site.id) != ""
+}
+
+# Register once at successful reproof, before handing the program to another pass.
+pub fn record(m: Remap, e: Entry) -> Option[Remap] {
+  p = position(e.at_op)
+  site = key(e.at_op.op_kind, e.new_site.id)
+  origin = key(e.at_op.op_kind, e.old_site.id)
+  if !valid_ids(m, e) || Table.contains(m.by_position, p) || Table.contains(m.by_site, site) {
+    None
+  } else {
+    others = Table.get(m.by_origin, origin) |> Option.or([])
+    Some(Remap(
+      by_position: Table.insert(m.by_position, p, e),
+      by_site: Table.insert(m.by_site, site, e.at_op),
+      by_origin: Table.insert(m.by_origin, origin, [e, ..others]),
+      ..m
+    ))
+  }
+}
+
+fn bound_matches(bound: Option[Int], actual: Core) -> Bool {
+  bound match {
+    None -> True
+    Some(n) -> actual == Num(n)
+  }
+}
+
+fn piece_length(x: Core) -> Option[Int] {
+  x match {
+    Core.Str(s) -> Some(String.byte_size(s))
+    _ -> None
+  }
+}
+
+fn proved_join(kind: FastPathOpKind, id: Int, p: IrBuffer.PendingConcatRange, r: IrBuffer.ConcatRange,
+  args: List[Core], facts: FactTable, target: Target,
+) -> Bool {
+  p.kind == kind && p.logical_alloc_origin == id && r.target == target
+    && p.guard_token == Some(id) && List.map(args, piece_length) == p.lengths
+    && Option.is_some(IrProof.concat_parts(List.append(args, [Num(id)])))
+    && IrFacts.concat_verdict(facts, id, p, r) == Proved
+}
+
+fn proved_scan(facts: FactTable, id: Int, target: Target, c: IrFacts.ScanClaim) -> Bool {
+  c.site == id && c.target == target && IrFacts.scan_verdict(facts, c) == Proved
+}
+
+fn proved(e: Entry, facts: FactTable, target: Target) -> Bool {
+  id = e.new_site.id
+  (e.at_op.op_kind, e.payload, e.at_op.actual_operands) match {
+    (op, Dense(k, c), [a, b]) -> proved_dense(e, facts, target, op, k, c, a, b)
+    (IrFastPath.BulkFill, Fill(r), [Num(n)]) -> r.allocation_identity == id
+      && r.element_count == n && r.target == target && IrFacts.fill_verdict(facts, id, r) == Proved
+    (IrFastPath.BulkCopy, Copy(p, r), [_, lo, hi]) -> p.logical_alloc_origin == id
+      && r.target == target && bound_matches(p.bounds.lo, lo) && bound_matches(p.bounds.hi, hi)
+      && IrFacts.copy_verdict(facts, id, p, r) == Proved
+    (IrFastPath.BulkAppend, Append(p, r), [_, _]) -> p.logical_alloc_origin == id
+      && r.target == target && IrFacts.append_verdict(facts, id, p, r) == Proved
+    (kind, Concat(p, r), args) -> proved_join(kind, id, p, r, args, facts, target)
+    (IrFastPath.BulkScan, Scan(c), [_, _]) -> proved_scan(facts, id, target, c)
+    (IrFastPath.BulkByteCompare, Same(c), [_, _]) -> proved_same(facts, id, target, c)
+    _ -> False
+  }
+}
+
+fn proved_same(facts: FactTable, id: Int, target: Target, c: CompareClaim) -> Bool {
+  c.site == id && c.target == target && IrFacts.compare_verdict(facts, id, c) == Proved
+}
+
+fn proved_dense(
+  e: Entry, facts: FactTable, target: Target, op: FastPathOpKind,
+  k: IrFacts.DenseKind, c: IrFacts.DenseClaim, a: Core, b: Core,
+) -> Bool {
+  id = e.new_site.id
+  (k == c.kind
+    && op == IrFacts.dense_op(k) && id == c.new && e.old_site.id == c.old && c.target == target
+    && identity(e.at_op.owner) == (c.is_const, c.owner) && IrFacts.dense_args(c) == Some([a, b])
+    && IrFacts.dense_verdict(facts, c) == Proved)
+}
+
+pub type Origin(op_kind: FastPathOpKind, owner: Owner, occurrence_ord: Int, old_site: Site)
+  derive Eq
+
+fn operations(program: Program) -> List[Occurrence] {
+  fs = List.flat_map(Table.values(program.functions), |f| occurrences(Function(f.name), f.body))
+  cs = List.flat_map(Table.values(program.consts), |f| occurrences(Constant(f.name), f.body))
+  List.append(fs, cs)
+}
+
+## Snapshot the numbered Inline + Share output independently of record.
+pub fn old_sites(before: Int, program: Program) -> List[Origin] {
+  List.map(operations(program), |o| {
+    id = (o.op_kind, o.actual_operands) match {
+      (IrFastPath.BulkFill, [_, Num(i)]) -> i
+      (IrFastPath.BulkCopy, [_, _, _, Num(i)]) -> i
+      (IrFastPath.BulkAppend, [_, _, Num(i)]) -> i
+      (IrFastPath.BulkScan, [_, _, Num(i)]) -> i
+      (kind, args) where is_join(kind) -> IrProof.concat_parts(args) |> Option.map(|(_, id)| id) |> Option.or(-1)
+      (IrFastPath.BulkByteCompare, [_, _, Num(i)]) -> i
+      _ -> -1
+    }
+    Origin(o.op_kind, o.owner, o.occurrence_ord, Site(before, id))
+  })
+}
+
+fn identity(owner: Owner) -> (Bool, String) {
+  owner match {
+    Function(name) -> (False, name)
+    Constant(name) -> (True, name)
+  }
+}
+
+fn matches(m: Remap, o: Occurrence, expected: Origin, facts: FactTable, target: Target,
+  owner_of: fn(FactTable, String) -> Option[(Bool, String)],
+  has_owner_dep: fn(FactTable, String, String) -> Bool,
+) -> Bool {
+  (is_const, name) = identity(o.owner)
+  dep = IrFacts.owner_dep_key(is_const, name)
+  Table.get(m.by_position, position(o)) match {
+    None -> False
+    Some(e) -> valid_ids(m, e) && e.at_op == o
+      && Table.get(m.by_site, key(o.op_kind, e.new_site.id)) == Some(o)
+      && expected == Origin(o.op_kind, o.owner, o.occurrence_ord, e.old_site)
+      && owner_of(facts, key(o.op_kind, e.new_site.id)) == Some((is_const, name))
+      && has_owner_dep(facts, key(o.op_kind, e.new_site.id), dep)
+      && proved(e, facts, target)
+  }
+}
+
+fn origins_agree(m: Remap, n: Int) -> Bool {
+  entries = List.flatten(Table.values(m.by_origin))
+  List.length(entries) == n && IrFastPath.are_distinct(List.map(entries, |e| position(e.at_op)))
+    && List.all(Table.keys(m.by_origin), |origin| {
+      group = Table.get(m.by_origin, origin) |> Option.or([])
+      !List.is_empty(group) && List.all(group, |e| {
+        origin == key(e.at_op.op_kind, e.old_site.id)
+          && Table.get(m.by_position, position(e.at_op)) == Some(e)
+      })
+    })
+}
+
+## Call once after all finishes. Both generations and the snapshot come from the caller.
+pub fn verify(m: Remap, before: Int, generation: Int, expected: List[Origin],
+  program: Program, facts: FactTable, target: Target,
+) -> Bool {
+  verify_with(m, before, generation, expected, [], program, facts, target, IrFacts.site_owner, IrFacts.has_owner_dep)
+}
+
+fn is_join(kind: FastPathOpKind) -> Bool {
+  kind == IrFastPath.StringConcatN || kind == IrFastPath.BytesConcatN
+}
+
+# A clone has the same old number. Its original position identifies which copy was withdrawn.
+pub type Withdrawal(kind: FastPathOpKind, owner: Owner, ord: Int, id: Int)
+  derive Eq
+
+fn location(kind: FastPathOpKind, owner: Owner, ord: Int) -> String {
+  position(Occurrence(kind, owner, ord, []))
+}
+
+fn remaining(expected: List[Origin], withdrawn: List[Withdrawal], before: Int) -> Option[List[Origin]] {
+  if List.is_empty(withdrawn) { Some(expected) } else {
+    removed = List.fold(withdrawn, from: Table.empty(), f: |t, w| Table.insert(t, location(w.kind, w.owner, w.ord), w))
+    if List.length(Table.keys(removed)) != List.length(withdrawn) { None } else {
+      reconcile(expected, before, removed)
+    }
+  }
+}
+
+fn reconcile(expected: List[Origin], before: Int, removed: Table[String, Withdrawal]) -> Option[List[Origin]] {
+  loop go(rest: expected, left: List.length(Table.keys(removed)), counts: Table.empty(), rev: []) {
+    rest match {
+      [] -> if left == 0 { Some(List.reverse(rev)) } else { None }
+      [o, ..tail] -> {
+        key = location(o.op_kind, o.owner, 0)
+        (orig, next) = Table.get(counts, key) |> Option.or((0, 0))
+        at = location(o.op_kind, o.owner, orig)
+        if orig != o.occurrence_ord { None } else {
+          Table.get(removed, at) match {
+            Some(w) where is_join(w.kind) && w.id >= 0 && Site(before, w.id) == o.old_site -> {
+              go(tail, left - 1, Table.insert(counts, key, (orig + 1, next)), rev)
+            }
+            Some(_) -> None
+            None -> go(tail, left, Table.insert(counts, key, (orig + 1, next + 1)), [Origin(occurrence_ord: next, ..o), ..rev])
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn require_verified(m: Remap, before: Int, generation: Int, expected: List[Origin], withdrawn: List[Withdrawal],
+  program: Program, facts: FactTable, target: Target,
+) -> () fails VerifyError {
+  if !verify_with(m, before, generation, expected, withdrawn, program, facts, target, IrFacts.site_owner, IrFacts.has_owner_dep) {
+    fail VerifyError("proof remap or withdrawals disagree with the final IR")
+  }
+}
+
+fn same_generations(m: Remap, before: Int, generation: Int) -> Bool {
+  m.before == before && before >= 0 && m.after > before && m.after == generation
+}
+
+pub fn attach(m: Remap, c: IrFacts.DenseClaim) -> Option[Remap] {
+  owner = if c.is_const { Constant(c.owner) } else { Function(c.owner) }
+  occurrences(owner, c.replacement) match {
+    [o] -> record(m, Entry(o, Site(m.before, c.old), Site(m.after, c.new), Dense(c.kind, c)))
+    _ -> None
+  }
+}
+
+pub fn kept(snapshot: List[Origin], withdrawn: List[Withdrawal], before: Int) -> Option[List[Origin]] {
+  remaining(snapshot, withdrawn, before)
+}
+
+fn dense(op: FastPathOpKind) -> Bool {
+  op match {
+    IrFastPath.DenseLoopKernel(_) -> True
+    _ -> False
+  }
+}
+
+fn ordered_ops(program: Program) -> List[Occurrence] {
+  ops = operations(program)
+  List.append(List.filter(ops, |o| !dense(o.op_kind)), List.filter(ops, |o| dense(o.op_kind)))
+}
+
+pub fn with_dense(program: Program, bulk: List[Origin], rows: List[IrFacts.DenseClaim], before: Int) -> List[Origin] {
+  by_owner = List.fold(rows, from: Table.empty(), f: |t, c| {
+    Table.insert(t, IrFacts.owner_dep_key(c.is_const, c.owner), c)
+  })
+  List.append(bulk, List.filter_map(ordered_ops(program), |o| {
+    (constant, name) = identity(o.owner)
+    if dense(o.op_kind) {
+      Option.map(Table.get(by_owner, IrFacts.owner_dep_key(constant, name)), |c| {
+        Origin(IrFacts.dense_op(c.kind), o.owner, 0, Site(before, c.old))
+      })
+    } else { None }
+  }))
+}
+
+fn intact(m: Remap, program: Program, o: Occurrence) -> Bool {
+  if !dense(o.op_kind) { True } else {
+    (constant, name) = identity(o.owner)
+    owner = Table.get(if constant { program.consts } else { program.functions }, name)
+    (Table.get(m.by_position, position(o)), owner) match {
+      (Some(Entry(payload: Dense(_, c), ..)), Some(f)) -> f.body == c.replacement
+      _ -> False
+    }
+  }
+}
+
+fn verify_with(m: Remap, before: Int, generation: Int, snapshot: List[Origin], withdrawn: List[Withdrawal],
+  program: Program, facts: FactTable, target: Target,
+  owner_of: fn(FactTable, String) -> Option[(Bool, String)],
+  has_owner_dep: fn(FactTable, String, String) -> Bool,
+) -> Bool {
+  survivors = remaining(snapshot, withdrawn, before)
+  expected = survivors |> Option.or([])
+  ops = ordered_ops(program)
+  n = List.length(ops)
+  Option.is_some(survivors) && same_generations(m, before, generation)
+    && n == List.length(expected)
+    && n == List.length(Table.keys(m.by_position)) && n == List.length(Table.keys(m.by_site))
+    && origins_agree(m, n) && IrFastPath.are_distinct(List.map(ops, position))
+    && List.all(List.zip(ops, expected), |(o, old)| intact(m, program, o) && matches(m, o, old, facts, target, owner_of, has_owner_dep))
+    && valid_remapped_facts(program, facts, target)
+}
+
+fn valid_remapped_facts(program: Program, facts: FactTable, target: Target) -> Bool {
+  IrFacts.empty_table_problems(facts) == [] && IrFacts.post_repr_problems(facts) == []
+  && IrFacts.consumed_plan_problems(facts, target) == [] && IrFacts.count_problems(program, facts) == []
+}
+
+fn native() -> Target {
+  Target.from_name("linux-x86_64") match {
+    Some(t) -> t
+    None -> panic("linux-x86_64")
+  }
+}
+
+fn program(body: Core) -> Program {
+  f = CoreFn("Main.f", [], [], body, False, Table.empty())
+  Program(Table.insert(Table.empty(), f.name, f), Table.empty())
+}
+
+fn zero(n: Int) -> Core {
+  Prim("$ir.array_zero", [Num(n)])
+}
+
+fn fill(i: Int, n: Int) -> Entry {
+  o = Occurrence(IrFastPath.BulkFill, Function("Main.f"), i, [Num(n)])
+  r = BufferRange(i, n * 8, 0, n * 8, n, 8, 8, 0, "Int.Int", native(), IrBuffer.Write)
+  Entry(o, Site(4, i), Site(5, i), Fill(r))
+}
+
+fn add(m: Remap, e: Entry) -> Remap {
+  record(m, e) match {
+    Some(next) -> next
+    None -> panic("invalid fixture")
+  }
+}
+
+fn contracts(cs: List[IrContract.Contract]) -> FactTable {
+  fs = List.fold(List.flat_map(cs, IrContract.known_bodies), from: Table.empty(), f: |t, f| {
+    Table.insert(t, f.name, f)
+  })
+  plans = List.map(cs, |c| FastPathPlan(c, Adopted))
+  meta = ProgramMeta(Table.insert(Table.empty(), "Main.f", plans))
+  IrFacts.harvest(Program(fs, Table.empty()), meta)
+}
+
+fn fills(base: FactTable, entries: List[Entry]) -> FactTable {
+  List.fold(entries, from: base, f: |t, e| {
+    id = e.new_site.id
+    site = IrFacts.fill_site(id)
+    r = e.payload match {
+      Fill(r) -> r
+      _ -> panic("expected fill")
+    }
+    p = PendingBufferRange(id, r.element_count, None, None)
+    (is_const, name) = identity(e.at_op.owner)
+    t = IrFacts.record_pending_range_with_owner(t, is_const, name, p)
+    t = IrFacts.materialize_range(t, id, Some(r))
+    t = IrFacts.adopt_plan(t, site, IrFastPath.BulkFill, native())
+    IrFacts.record_lowered_op(t, site, native())
+  })
+}
+
+fn fixture() -> (Remap, FactTable) {
+  entries = [fill(0, 2), fill(1, 3)]
+  facts = fills(contracts([IrContract.ArrayRepeat]), entries)
+  (List.fold(entries, from: empty(4, 5), f: add), facts)
+}
+
+fn main_dep(t: FactTable, site: String, dep: String) -> Bool {
+  dep == "$owner:fn:Main.f"
+}
+
+fn numbered(n: Int, id: Int) -> Core {
+  Prim("$ir.array_zero", [Num(n), Num(id)])
+}
+
+fn check(m: Remap, after: Int, p: Program, facts: FactTable, target: Target) -> Bool {
+  expected = old_sites(4, program(Seq(numbered(2, 0), numbered(3, 1))))
+  verify(m, 4, after, expected, p, facts, target)
+}
+
+@test
+fn first_to_last_per_kind() {
+  owner = Constant("Main.c")
+  slice = Prim("$ir.array_slice", [Local(1), Num(0), Num(2)])
+  same = Prim("$ir.array_same", [slice, Local(2)])
+  body = Seq(zero(2), Seq(same, zero(3)))
+  assert occurrences(owner, body) == [
+    Occurrence(IrFastPath.BulkFill, owner, 0, [Num(2)]),
+    Occurrence(IrFastPath.BulkByteCompare, owner, 0, [slice, Local(2)]),
+    Occurrence(IrFastPath.BulkCopy, owner, 0, [Local(1), Num(0), Num(2)]),
+    Occurrence(IrFastPath.BulkFill, owner, 1, [Num(3)]),
+  ]
+}
+
+@test
+fn two_fills_in_one_function_cannot_swap() {
+  (m, facts) = fixture()
+  assert check(m, 5, program(Seq(zero(2), zero(3))), facts, native())
+  swapped = program(Seq(zero(3), zero(2)))
+  assert IrFacts.count_problems(swapped, facts) == []
+  assert !check(m, 5, swapped, facts, native())
+}
+
+@test
+fn wrong_operand_or_missing_site() {
+  (m, facts) = fixture()
+  assert !check(m, 5, program(Seq(zero(2), zero(4))), facts, native())
+  assert !check(m, 5, program(zero(2)), facts, native())
+  assert !check(m, 5, program(Seq(zero(2), Seq(zero(3), zero(3)))), facts, native())
+  assert !check(add(empty(4, 5), fill(0, 2)), 5, program(Seq(zero(2), zero(3))), facts, native())
+}
+
+@test
+fn duplicate_site_or_position() {
+  m = add(empty(4, 5), fill(0, 2))
+  e = fill(1, 3)
+  assert Option.is_none(record(m, Entry(new_site: Site(5, 0), ..e)))
+  assert Option.is_none(record(m, Entry(at_op: fill(0, 2).at_op, ..e)))
+}
+
+@test
+fn stale_generations_do_not_alias_reused_numbers() {
+  (m, facts) = fixture()
+  e = fill(0, 2)
+  assert Option.is_none(record(empty(4, 5), Entry(old_site: Site(3, 0), ..e)))
+  assert Option.is_none(record(empty(4, 5), Entry(new_site: Site(4, 0), ..e)))
+  assert Option.is_none(survivors(m, IrFastPath.BulkFill, Site(5, 0)))
+  assert !check(m, 6, program(Seq(zero(2), zero(3))), facts, native())
+}
+
+@test
+fn copies_move_and_disappear() {
+  a = fill(0, 2)
+  moved = Occurrence(owner: Constant("Main.f"), ..a.at_op)
+  b = Entry(at_op: moved, new_site: Site(5, 1), payload: fill(1, 2).payload, ..a)
+  m = add(add(empty(4, 5), a), b)
+  assert survivors(m, IrFastPath.BulkFill, a.old_site) == Some([b, a])
+  assert survivors(m, IrFastPath.BulkFill, Site(4, 1)) == Some([])
+}
+
+@test
+fn swapped_proof_bindings_are_rejected() {
+  (m, facts) = fixture()
+  a = fill(0, 2)
+  b = fill(1, 3)
+  swapped = Entry(new_site: b.new_site, payload: b.payload, ..a)
+  bad = Remap(by_position: Table.insert(m.by_position, position(a.at_op), swapped), ..m)
+  assert !check(bad, 5, program(Seq(zero(2), zero(3))), facts, native())
+}
+
+@test
+fn empty_boundary_and_unproved_ops() {
+  m = empty(4, 5)
+  accepts = |body| verify(m, 4, 5, [], program(body), IrFacts.empty(), native())
+  assert accepts(Num(0))
+  assert !accepts(Prim("$ir.array_same", []))
+  assert !accepts(Prim("$ir.array_slice", []))
+}
+
+@test
+fn missing_origin_and_stale_payload() {
+  (m, facts) = fixture()
+  p = program(Seq(zero(2), zero(3)))
+  assert !check(Remap(by_origin: Table.empty(), ..m), 5, p, facts, native())
+  a = fill(0, 2)
+  stale = Entry(payload: fill(0, 3).payload, ..a)
+  bad = add(add(empty(4, 5), stale), fill(1, 3))
+  assert !check(bad, 5, p, facts, native())
+  assert !check(m, 5, p, facts, Target.Wasm)
+  assert !check(m, 5, p, IrFacts.empty(), native())
+}
+
+@test
+fn copy_checks_actual_source_even_with_unknown_bounds() {
+  t = contracts([IrContract.ArraySlice])
+  pending = PendingCopyRange(0, Scope.INT, IrBuffer.CopyBounds(None, None, True))
+  r = IrBuffer.materialize_copy(pending, native()) match {
+    Some(r) -> r
+    None -> panic("expected copy")
+  }
+  t = IrFacts.resolve_copy(IrFacts.pending_copy_with_owner(t, False, "Main.f", pending), 0, Some(r))
+  site = IrFacts.copy_site(0)
+  op = IrFastPath.BulkCopy
+  facts = IrFacts.record_lowered_op(IrFacts.adopt_plan(t, site, op, native()), site, native())
+  args = [Local(0), Local(1), Local(2)]
+  o = Occurrence(op, Function("Main.f"), 0, args)
+  m = add(empty(4, 5), Entry(o, Site(4, 9), Site(5, 0), Copy(pending, r)))
+  old = old_sites(4, program(Prim("$ir.array_slice", [Local(0), Local(1), Local(2), Num(9)])))
+  accepts = |xs| verify(m, 4, 5, old, program(Prim("$ir.array_slice", xs)), facts, native())
+  assert accepts(args)
+  assert !accepts([Local(3), Local(1), Local(2)])
+  assert !accepts([Local(0), Local(2), Local(1)])
+  assert !accepts([Local(0), Local(1), Local(2), Num(9)])
+}
+
+@test
+fn comparison_requires_its_own_consumed_claim() {
+  args = [Local(0), Local(1)]
+  o = Occurrence(IrFastPath.BulkByteCompare, Function("Main.f"), 0, args)
+  c = CompareClaim(0, "Int.Int", native(), 8, 8, 0)
+  m = add(empty(4, 5), Entry(o, Site(4, 0), Site(5, 0), Same(c)))
+  old = old_sites(4, program(Prim("$ir.array_same", [Local(0), Local(1), Num(0)])))
+  assert !verify(m, 4, 5, old, program(Prim("$ir.array_same", args)), IrFacts.empty(), native())
+}
+
+fn pair(second: Owner, body_a: Core, body_b: Core) -> Program {
+  a = program(body_a)
+  (is_const, name) = identity(second)
+  b = CoreFn(name, [], [], body_b, False, Table.empty())
+  if is_const {
+    Program(a.functions, Table.insert(a.consts, name, b))
+  } else {
+    Program(Table.insert(a.functions, name, b), a.consts)
+  }
+}
+
+fn check_pair(second: Owner, second_dep: String) -> Bool {
+  a = fill(0, 2)
+  b = Entry(at_op: Occurrence(owner: second, occurrence_ord: 0, ..a.at_op), ..fill(1, 2))
+  facts = fills(contracts([IrContract.ArrayRepeat]), [a, b])
+  old = old_sites(4, pair(second, numbered(2, 0), numbered(2, 1)))
+  p = pair(second, zero(2), zero(2))
+  lookup = |t, site| if site == IrFacts.fill_site(0) { Some((False, "Main.f")) } else { Some(identity(second)) }
+  deps = |t, site, dep| if site == IrFacts.fill_site(0) { dep == "$owner:fn:Main.f" } else { dep == second_dep }
+  good = add(add(empty(4, 5), a), b)
+  swapped = add(add(empty(4, 5), Entry(new_site: b.new_site, payload: b.payload, ..a)),
+    Entry(new_site: a.new_site, payload: a.payload, ..b))
+  IrFacts.count_problems(p, facts) == []
+    && verify(good, 4, 5, old, p, facts, native())
+    && !verify(swapped, 4, 5, old, p, facts, native())
+    && !verify_with(swapped, 4, 5, old, [], p, facts, native(), lookup, deps)
+    && !verify_with(swapped, 4, 5, old, [], p, facts, native(), lookup, |t, site, dep| True)
+    && !verify_with(good, 4, 5, old, [], p, facts, native(), lookup, main_dep)
+}
+
+@test
+fn cross_function_swap() {
+  assert check_pair(Function("Main.g"), "$owner:fn:Main.g")
+}
+
+@test
+fn same_name_function_constant_swap() {
+  assert check_pair(Constant("Main.f"), "$owner:const:Main.f")
+}
+
+@test
+fn constant_proof() {
+  a = fill(0, 2)
+  e = Entry(at_op: Occurrence(owner: Constant("Main.f"), ..a.at_op), ..a)
+  facts = fills(contracts([IrContract.ArrayRepeat]), [e])
+  as_const = |body| Program(Table.empty(), program(body).functions)
+  old = old_sites(4, as_const(numbered(2, 0)))
+  assert verify(add(empty(4, 5), e), 4, 5, old, as_const(zero(2)), facts, native())
+}
+
+fn changed_origins(before: Int, first: Int, second: Int) -> Remap {
+  a = Entry(old_site: Site(before, first), ..fill(0, 2))
+  b = Entry(old_site: Site(before, second), ..fill(1, 3))
+  add(add(empty(before, 5), a), b)
+}
+
+@test
+fn wrong_before_generation() {
+  (_, facts) = fixture()
+  p = program(Seq(zero(2), zero(3)))
+  assert !check(changed_origins(3, 0, 1), 5, p, facts, native())
+  assert !verify(empty(3, 5), 4, 5, [], program(Num(0)), IrFacts.empty(), native())
+}
+
+@test
+fn nonexistent_origin() {
+  (_, facts) = fixture()
+  assert !check(changed_origins(4, 99, 1), 5, program(Seq(zero(2), zero(3))), facts, native())
+}
+
+@test
+fn exchanged_origins() {
+  (_, facts) = fixture()
+  assert !check(changed_origins(4, 1, 0), 5, program(Seq(zero(2), zero(3))), facts, native())
+}
+
+@test
+fn mixed_fill_and_copy() {
+  a = fill(0, 2)
+  base = fills(contracts([IrContract.ArrayRepeat, IrContract.ArraySlice]), [a])
+  pending = PendingCopyRange(0, Scope.INT, IrBuffer.CopyBounds(None, None, True))
+  r = IrBuffer.materialize_copy(pending, native()) match {
+    Some(r) -> r
+    None -> panic("expected copy")
+  }
+  t = IrFacts.resolve_copy(IrFacts.pending_copy_with_owner(base, False, "Main.f", pending), 0, Some(r))
+  site = IrFacts.copy_site(0)
+  op = IrFastPath.BulkCopy
+  facts = IrFacts.record_lowered_op(IrFacts.adopt_plan(t, site, op, native()), site, native())
+  args = [Local(0), Local(1), Local(2)]
+  b = Entry(Occurrence(op, Function("Main.f"), 0, args), Site(4, 0), Site(5, 0), Copy(pending, r))
+  old = old_sites(4, program(Seq(numbered(2, 0), Prim("$ir.array_slice", List.append(args, [Num(0)])))))
+  p = program(Seq(zero(2), Prim("$ir.array_slice", args)))
+  assert verify(add(add(empty(4, 5), a), b), 4, 5, old, p, facts, native())
+}
+
+@test
+fn cloned_occurrences_have_independent_consumed_proofs() {
+  a = fill(0, 2)
+  b = Entry(old_site: a.old_site, ..fill(1, 2))
+  m = add(add(empty(4, 5), a), b)
+  facts = fills(contracts([IrContract.ArrayRepeat]), [a, b])
+  old = old_sites(4, program(Seq(numbered(2, 0), numbered(2, 0))))
+  assert verify(m, 4, 5, old, program(Seq(zero(2), zero(2))), facts, native())
+}

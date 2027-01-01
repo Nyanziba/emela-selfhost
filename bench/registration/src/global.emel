@@ -1,0 +1,309 @@
+# Global registration from local features:
+#   fgr             Zhou, Park and Koltun 2016, fast global registration with Geman-McClure
+#                   weights annealed by graduated non-convexity
+#   ransac_global   three pairs, closed-form pose, counted by distance, then point to plane
+
+import Common.Flat
+import Common.KdTree
+import Common.KdTree.{KdTree}
+import Common.Rng
+import Features
+import Features.{DIMENSIONS, Match}
+import Geom
+import Geom.{NO_PAIRS}
+import Icp
+import Lie.Se3
+import Lie.Se3.{Se3}
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Math
+import Scene
+import Scene.{Problem}
+import Solve
+import Solve.{Fit, NOTHING}
+import Std.Array
+import Std.Array.{Array}
+import Voxel
+
+pub const VOXEL = 0.5
+pub const RADIUS = 2.5
+pub const NORMAL_NEIGHBOURS = 20
+pub const MAX_POINTS = 2000
+
+## Voxel means, their normals and their 33-dimensional FPFH descriptors.
+pub type Featured(points: Array[Vec3[Float]], normals: Array[Vec3[Float]], features: Array[Float])
+
+pub fn featured(cloud: Array[Vec3[Float]]) -> Featured {
+  all = Voxel.means(cloud, VOXEL)
+  tree = KdTree.build(all)
+  normals = Geom.normals(tree, NORMAL_NEIGHBOURS)
+  Featured(all, normals, Features.describe(all, normals, RADIUS))
+}
+
+## Every `stride`-th point of an extracted cloud, to keep the 33-dimensional search small.
+pub fn thin(f: Featured, stride: Int) -> Featured {
+  n = Array.size(f.points)
+  count = (n + stride - 1) / stride
+  points = Flat.tabulate(count, |k| Flat.at(f.points, k * stride))
+  normals = Flat.tabulate(count, |k| Flat.at(f.normals, k * stride))
+  features = Flat.tabulate(count * DIMENSIONS, |k| {
+    Flat.at(f.features, k / DIMENSIONS * stride * DIMENSIONS + k % DIMENSIONS)
+  })
+  Featured(points, normals, features)
+}
+
+fn diameter(points: Array[Vec3[Float]]) -> Float {
+  n = Array.size(points)
+  if n == 0 {
+    0.0
+  } else {
+    best = loop go(i: 0, best: 0.0) {
+      if i >= n {
+        best
+      } else {
+        p = Flat.at(points, i)
+        s = loop go2(j: i + 1, best: best) {
+          if j >= n {
+            best
+          } else {
+            d = Flat.at(points, j).sub(p)
+            go2(j + 1, Float.max(best, d.norm_squared()))
+          }
+        }
+        go(i + 1, s)
+      }
+    }
+    Math.sqrt(best)
+  }
+}
+
+## Fast global registration of Zhou, Park and Koltun 2016. The weight of a pair at squared residual
+## `r2` is `(mu / (mu + r2))^2`; `mu` starts at the square of the cloud diameter, is divided by
+## 1.4 every four rounds, and stops at `voxel^2` or after `max_rounds` one-step Gauss-Newton steps.
+pub fn fgr(
+  target: Array[Vec3[Float]],
+  source: Array[Vec3[Float]],
+  pairs: Array[Match],
+  initial: Se3[Float],
+  voxel: Float,
+  max_rounds: Int,
+) -> (Se3[Float], Int) {
+  pcount = Array.size(pairs)
+  d = diameter(target)
+  mu0 = Float.max(d * d, 1.0e-12)
+  floor = voxel * voxel
+  loop go(round: 0, pose: initial, mu: mu0) {
+    if round >= max_rounds || mu < floor || pcount == 0 {
+      (pose, round)
+    } else {
+      r = pose.rotation().to_matrix()
+      t = pose.translation()
+      sums = loop add(i: 0, s: NOTHING) {
+        if i >= pcount {
+          s
+        } else {
+          m = Flat.at(pairs, i)
+          q = Flat.at(source, m.si)
+          p = r.mul_vec(q)
+          e = p.add(t).sub(Flat.at(target, m.ti))
+          r2 = e.norm_squared()
+          v = mu / (mu + r2)
+          l = v * v
+          o = Geom.scalar(l)
+          add(i + 1, Solve.with_point(s, p, o, e.scale(l), l * r2))
+        }
+      }
+      Solve.step(pose, sums, 0.0) match {
+        None -> (pose, round + 1)
+        Some(step) -> {
+          next = pose.retract(step)
+          next_mu = if (round + 1) % 4 == 0 { mu / 1.4 } else { mu }
+          go(round + 1, next, next_mu)
+        }
+      }
+    }
+  }
+}
+
+fn inliers(
+  pose: Se3[Float],
+  target: Array[Vec3[Float]],
+  source: Array[Vec3[Float]],
+  pairs: Array[Match],
+  threshold: Float,
+) -> Array[Match] {
+  th2 = threshold * threshold
+  r = pose.rotation().to_matrix()
+  t = pose.translation()
+  found = List.range(0, Array.size(pairs)).flat_map(|i| {
+    m = Flat.at(pairs, i)
+    e = r.mul_vec(Flat.at(source, m.si)).add(t).sub(Flat.at(target, m.ti))
+    if e.norm_squared() < th2 { [m] } else { [] }
+  })
+  Array.from_list(found)
+}
+
+## Point to plane on fixed pairs, with the normals of the target points.
+pub fn refine_pairs(
+  target: Array[Vec3[Float]],
+  normals: Array[Vec3[Float]],
+  source: Array[Vec3[Float]],
+  pairs: Array[Match],
+  start: Se3[Float],
+  rounds: Int,
+) -> Fit {
+  Solve.gauss_newton(start, rounds, |pose| {
+    r = pose.rotation().to_matrix()
+    t = pose.translation()
+    loop add(i: 0, s: NOTHING) {
+      if i >= Array.size(pairs) {
+        s
+      } else {
+        m = Flat.at(pairs, i)
+        p = r.mul_vec(Flat.at(source, m.si))
+        q = p.add(t)
+        o = Flat.at(target, m.ti)
+        n = Flat.at(normals, m.ti)
+        add(i + 1, Icp.with_plane(s, p, q, o, n, 1.0))
+      }
+    }
+  })
+}
+
+## RANSAC on pairs of points: three pairs with agreeing edge lengths give a closed-form pose, and
+## the count is the number of pairs within `threshold`. Stops when the count `w` needs more than
+## `log(1 - 0.999) / log(1 - w^3)` trials, then refines by point to plane on the inliers.
+pub fn ransac_global(
+  target: Array[Vec3[Float]],
+  normals: Array[Vec3[Float]],
+  source: Array[Vec3[Float]],
+  pairs: Array[Match],
+  start: Se3[Float],
+  threshold: Float,
+  max_iterations: Int,
+  seed: Int,
+) -> (Se3[Float], Int, Int) {
+  pcount = Array.size(pairs)
+  th2 = threshold * threshold
+  (best, iters) = loop go(
+    iter: 0,
+    s: seed,
+    best: start,
+    best_count: -1,
+    needed: Float.from_int(max_iterations),
+  ) {
+    if iter >= max_iterations || Float.from_int(iter) >= needed || pcount < 3 {
+      (best, iter)
+    } else {
+      s1 = Rng.step(s)
+      i0 = Rng.below(s1, pcount)
+      s2 = Rng.step(s1)
+      i1 = Rng.below(s2, pcount)
+      s3 = Rng.step(s2)
+      i2 = Rng.below(s3, pcount)
+      s4 = Rng.step(s3)
+      if i0 == i1 || i0 == i2 || i1 == i2 {
+        go(iter + 1, s4, best, best_count, needed)
+      } else {
+        m0 = Flat.at(pairs, i0)
+        m1 = Flat.at(pairs, i1)
+        m2 = Flat.at(pairs, i2)
+        (s0, s1p, s2p) = (Flat.at(source, m0.si), Flat.at(source, m1.si), Flat.at(source, m2.si))
+        (t0, t1p, t2p) = (Flat.at(target, m0.ti), Flat.at(target, m1.ti), Flat.at(target, m2.ti))
+        ds0 = s0.sub(s1p).norm()
+        ds1 = s1p.sub(s2p).norm()
+        ds2 = s2p.sub(s0).norm()
+        dt0 = t0.sub(t1p).norm()
+        dt1 = t1p.sub(t2p).norm()
+        dt2 = t2p.sub(t0).norm()
+        scale = 0.9
+        if ds0 * scale < dt0
+          && dt0 < ds0 / scale
+          && ds1 * scale < dt1
+          && dt1 < ds1 / scale
+          && ds2 * scale < dt2
+          && dt2 < ds2 / scale {
+          sum = Geom.with_pair(NO_PAIRS, s0, t0, 1.0)
+          sum = Geom.with_pair(sum, s1p, t1p, 1.0)
+          sum = Geom.with_pair(sum, s2p, t2p, 1.0)
+          Geom.best_motion(sum) match {
+            None -> go(iter + 1, s4, best, best_count, needed)
+            Some((candidate, _)) -> {
+              r = candidate.rotation().to_matrix()
+              t = candidate.translation()
+              count = List.range(0, pcount).fold(0, |acc, k| {
+                m = Flat.at(pairs, k)
+                e = r.mul_vec(Flat.at(source, m.si)).add(t).sub(Flat.at(target, m.ti))
+                if e.norm_squared() < th2 { acc + 1 } else { acc }
+              })
+              if count > best_count {
+                w = Float.from_int(count) / Float.from_int(pcount)
+                w3 = w * w * w
+                end = if w3 >= 1.0 {
+                  0.0
+                } else if w3 <= 0.0 {
+                  Float.from_int(max_iterations)
+                } else {
+                  Float.max(1.0, Math.log(1.0 - 0.999) / Math.log(1.0 - w3))
+                }
+                go(iter + 1, s4, candidate, count, Float.min(Float.from_int(max_iterations), end))
+              } else {
+                go(iter + 1, s4, best, best_count, needed)
+              }
+            }
+          }
+        } else {
+          go(iter + 1, s4, best, best_count, needed)
+        }
+      }
+    }
+  }
+  inside = inliers(best, target, source, pairs, threshold)
+  (pose, count) = if Array.size(inside) >= 3 {
+    fit = refine_pairs(target, normals, source, inside, best, 20)
+    (fit.pose, Array.size(inside))
+  } else {
+    (best, Array.size(inside))
+  }
+  (pose, iters, count)
+}
+
+# Benchmarks.
+
+fn problem(columns: Int) -> Problem {
+  Scene.map_problem(columns, 3.0, 1.0)
+}
+
+pub fn fgr_bench(size: Int) -> List[String] {
+  p = problem(size)
+  tf = featured(p.target)
+  sbase = featured(p.source)
+  sf = thin(sbase, 2)
+  raw = Features.mutual_pairs(tf.features, sf.features)
+  pairs = Features.tuple_test(tf.points, sf.points, raw, 0.9, 1000, Rng.seed(17))
+  (start, rounds) = fgr(tf.points, sf.points, pairs, Se3.identity(), VOXEL, 64)
+  fit = Icp.point_to_plane(KdTree.build(tf.points), tf.normals, sbase.points, start, 1.5, 30)
+  Scene.pose_lines(fit.pose, p.motion, 0.1, 0.01).append(
+    ["rounds: #{rounds}", "pairs: #{Array.size(raw)} #{Array.size(pairs)}"],
+  )
+}
+
+pub fn ransac_global_bench(size: Int) -> List[String] {
+  p = problem(size)
+  tf = featured(p.target)
+  sf = thin(featured(p.source), 2)
+  pairs = Features.mutual_pairs(tf.features, sf.features)
+  (pose, iterations, count) = ransac_global(
+    tf.points,
+    tf.normals,
+    sf.points,
+    pairs,
+    Se3.identity(),
+    1.5 * VOXEL,
+    Int.max(300000, size * 600),
+    Rng.seed(27),
+  )
+  Scene.pose_lines(pose, p.motion, 0.1, 0.01).append(
+    ["rounds: #{iterations}", "pairs: #{Array.size(pairs)} #{count}"],
+  )
+}

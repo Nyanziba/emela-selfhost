@@ -1,0 +1,2081 @@
+# What `X64Codegen` makes machine code from.
+#
+# `function` makes it from the `Core` of a function, in one walk from the end of the function to its
+# start. So the walk knows at every local whether the code after it needs that local again. Operations
+# get the kind of the values that they work on, names of the same value become one, and a function that
+# calls itself at its end becomes a loop.
+#
+# A value has one of these kinds. Whatever is in an object, in an argument or in a result is a word.
+
+import Core.{
+  Again,
+  Any,
+  Apply,
+  Bound,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Compare,
+  Con,
+  Core,
+  CoreFn,
+  FloatVal,
+  FnValue,
+  Global,
+  Int64Is,
+  IntIs,
+  Join,
+  Let,
+  Local,
+  MOST_SLOTS,
+  Make,
+  Num,
+  Num64,
+  NumU32,
+  Open,
+  Part,
+  Pat,
+  Prim,
+  Program,
+  Raise,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  Shape,
+  ShowOf,
+  Str,
+  Tagged,
+  TextIs,
+  Ty,
+  UIntIs,
+  head_of,
+}
+import Amd64.{
+  CC_A,
+  CC_AE,
+  CC_B,
+  CC_BE,
+  CC_E,
+  CC_G,
+  CC_GE,
+  CC_L,
+  CC_LE,
+  CC_NE,
+  swapped,
+}
+import Scope.{cons_shape}
+import Table.{Table}
+import X64Assembler.{CLOSURE}
+
+## A word: a number of 32 bits, a Float in the form for words, or the address of an object.
+pub const WORD = 0
+## A Float in an SSE register.
+pub const REAL = 1
+## The 64 bits of an Int64 or a UInt64, without their object.
+pub const SIGNED = 2
+pub const UNSIGNED = 3
+
+## For a comparison only: whole words, and the bytes of texts.
+pub const WHOLE = 4
+pub const TEXT = 5
+
+pub enum Op {
+  Add
+  Sub
+  Mul
+  And
+  Or
+  Xor
+  ## Signed for a word and an Int64, and unsigned. A 0 on the right is a defect.
+  Div
+  Rem
+  UDiv
+  URem
+  ## The number of bits is a word. One below 0 is a defect, and one that is too high shifts all out.
+  Shl
+  Sar
+  Shr
+  ## The same for a number of bits that is less than the width.
+  ShlIn
+  SarIn
+  ShrIn
+  Neg
+  Inv
+  ## From 64 bits to the lowest 32, and from an Int or a UInt to 64 bits.
+  Narrow
+  Widen
+  Extend
+  ## The same 64 bits as the other kind.
+  Recast
+  FromInt
+  ToBits
+  FromBits
+  FloatMin
+  FloatMax
+  FloatAbs
+  FloatSqrt
+  ## Less 0, equal 1, greater 2, of two UInt.
+  Order
+  ## Of a text or an Array.
+  Size
+  ByteAt
+  ItemAt
+  ## An Array, an index and an element. It is changed in place.
+  Put
+  ## The same, but a copy is changed if the Array has the mark (`IrShare`).
+  Set
+  ## The Array, or a copy without the mark if it has the mark.
+  Unique
+  ## Gives the value with the mark. The second one is for a value from an object, which has to have
+  ## the mark for this.
+  Share
+  ShareIf
+  ArgCount
+  NoHandler
+}
+  derive Eq
+
+## `Get.next` is one of these: the code after does not need the local, needs it before the next call,
+## or only later.
+pub const LAST = 0
+pub const NEAR = 1
+pub const FAR = 2
+
+pub enum Low {
+  Word(Int)
+  Real(hi: Int, lo: Int)
+  Wide(kind: Int, hi: Int, lo: Int)
+  Text(String)
+  ## The object of a function without captured variables, and the address of its code.
+  Func(String)
+  Code(String)
+  Get(id: Int, next: Int)
+  Const(String)
+  Do(op: Op, kind: Int, args: List[Low])
+  ## 1 or 0. `cc` is a condition of `Amd64`, for a Float as if it were unsigned.
+  Test(cc: Int, kind: Int, left: Low, right: Low)
+  Both(Low, Low)
+  Either(Low, Low)
+  Not(Low)
+  ## A call of a routine with words. One that does not return ends the path.
+  Call(name: String, args: List[Low], fails: Bool, returns: Bool)
+  ## A call of the first argument.
+  Invoke(args: List[Low], fails: Bool)
+  New(tag: Int, fields: List[Low])
+  Field(record: Low, index: Int)
+  Bind(id: Int, value: Low, body: Low)
+  Then(first: Low, after: Low)
+  If(test: Low, yes: Arm, no: Arm, after: After)
+  ## The first way whose steps all succeed. If there is none, `lost` is what comes then.
+  Cases(ways: List[Way], lost: Option[Arm], after: After)
+  ## `params` have the start values. `weights` has the locals that the loop uses often, the most
+  ## used first. `calls` is 0 if no way round has a call, 1 if some have one, and 2 if all have.
+  Loop(
+    label: Int,
+    params: List[(Int, Low)],
+    body: Arm,
+    weights: List[(Int, Int)],
+    calls: Int,
+    after: After,
+  )
+  ## Back to the start of a loop, with values for parameters in the order of their evaluation.
+  Round(label: Int, args: List[(Int, Low)])
+  Throw(Low)
+  Catch(body: Low, caught: Int, on_catch: Arm, after: After)
+  CatchDefect(body: Low, caught: Int, on_catch: Arm, after: After)
+}
+
+## What is needed at a place in the code: the locals in `uses`, and all those from outside of the loop
+## that the code can go back to, which are those with a number below `floor`. The next use of one that
+## is needed before the next call is above `called`.
+pub type After(uses: Table[Int, Int], floor: Int, called: Int)
+
+## One of several ways on. `ends` is whether it gets to what comes after all of them.
+pub type Arm(body: Low, at: After, ends: Bool)
+
+pub type Way(steps: List[Step], guard: Option[Low], arm: Arm, at: After)
+
+pub enum Step {
+  ## A word of 32 bits, and any word.
+  IsInt(Low, Int)
+  IsNum(Low, Int)
+  IsObject(Low)
+  ## Of an object.
+  IsTag(Low, Int)
+  IsWide(Low, kind: Int, hi: Int, lo: Int)
+  IsText(Low, String)
+  Take(id: Int, of: Low, index: Int)
+}
+
+pub type Fn(
+  name: String,
+  ## The local with the function itself, or -1.
+  own: Int,
+  params: List[Int],
+  body: Low,
+  at: After,
+  kinds: Table[Int, Int],
+  ## The first number and the first place that no local has.
+  next: Int,
+  places: Int,
+  can_fail: Bool,
+)
+
+## True if a local had to share its place or its number with another one, or if an object has more
+## fields than the frame has slots.
+pub fn is_too_large(f: Fn) -> Bool {
+  f.next > PLACE || f.places > MOST_PLACES + 1
+}
+
+## A closure on its way to a function of its own. `known` has the captured variables that are the
+## same in every call.
+pub type Lifted(
+  name: String,
+  own: Int,
+  params: List[Int],
+  captured: List[Int],
+  known: Table[Int, Low],
+  body: Core,
+)
+
+# ---- Locals ----
+
+## A local is its place in the frame times this, plus a number of its own. Two locals with the same
+## place are never needed at the same time. A local has a higher number than those around it.
+pub const PLACE = 0x20000
+
+## The last place that a local can have.
+pub const MOST_PLACES = 0x3FFF
+
+pub fn number(id: Int) -> Int {
+  Int.bit_and(id, 0x1FFFF)
+}
+
+pub fn place(id: Int) -> Int {
+  Int.shift_right_unsigned(id, 17)
+}
+
+pub fn is_needed(at: After, id: Int) -> Bool {
+  number(id) < at.floor || Option.is_some(Table.at(at.uses, id))
+}
+
+pub fn is_near(at: After, id: Int) -> Bool {
+  Table.at(at.uses, id) match {
+    Some(n) -> Int.shift_right_unsigned(n, 2) > at.called
+    None      -> False
+  }
+}
+
+# ---- What is known of the program ----
+
+pub type Known(
+  functions: Table[String, CoreFn],
+  ## The consts that are written as a number or a text.
+  literals: Table[String, Low],
+  ## The functions that never return.
+  endless: Table[String, Bool],
+)
+
+pub fn known(program: Program) -> Known {
+  literals = List.fold(Table.values(program.consts), from: Table.empty(), f: |t, c| {
+    literal(c.body) match {
+      Some(value) -> Table.insert(t, c.name, value)
+      None        -> t
+    }
+  })
+  start = List.fold(["Prelude.panic", "Prelude.panic_const_cycle"], from: Table.empty(), f: |t, name| {
+    Table.insert(t, name, True)
+  })
+  # A function that can fail comes back with an error.
+  only_calls = List.filter_map(Table.values(program.functions), |f| {
+    if f.can_fail { None } else { last_calls(f.body, []) |> Option.map(|names| (f.name, names)) }
+  })
+  endless = loop go(found: start, rest: only_calls) {
+    (more, others) = List.partition(rest, |(_, names)| {
+      List.all(names, |n| Table.contains(found, n))
+    })
+    if List.is_empty(more) {
+      found
+    } else {
+      go(List.fold(more, from: found, f: |t, (name, _)| Table.insert(t, name, True)), others)
+    }
+  }
+  Known(program.functions, literals, endless)
+}
+
+fn literal(e: Core) -> Option[Low] {
+  e match {
+    Num(n)                   -> Some(Word(n))
+    NumU32(n)                -> Some(Word(n))
+    Num64(hi, lo, is_unsigned) -> Some(Wide(if is_unsigned { UNSIGNED } else { SIGNED }, hi, lo))
+    FloatVal(hi, lo)         -> Some(real(hi, lo))
+    Str(s)                   -> Some(Text(s))
+    Make(shape, [])          -> Some(Word(shape.tag))
+    _                        -> None
+  }
+}
+
+## A Float. All that are not a number have the same bits.
+fn real(hi: Int, lo: Int) -> Low {
+  size = Int.bit_and(hi, 0x7FFFFFFF)
+  if size > 0x7FF00000 || size == 0x7FF00000 && lo != 0 { Real(0x7FF80000, 0) } else { Real(hi, lo) }
+}
+
+## The functions that `e` can end with a call of, or None if it can end in another way.
+fn last_calls(e: Core, acc: List[String]) -> Option[List[String]] {
+  e match {
+    CallFn(name:, ..)     -> Some([name, ..acc])
+    Prim("Prelude.exit", _) -> Some(acc)
+    Let(_, _, body)       -> last_calls(body, acc)
+    Seq(_, after)         -> last_calls(after, acc)
+    Branch(_, yes, no)    -> last_calls(yes, acc) |> Option.and_then(|acc| last_calls(no, acc))
+    Select(_, cases)      -> {
+      List.fold(cases, from: Some(acc), f: |acc, c| {
+        acc |> Option.and_then(|acc| last_calls(c.body, acc))
+      })
+    }
+    _ -> None
+  }
+}
+
+# ---- The walk ----
+
+## What the value of an expression is for: the number of a local that gets it, or one of these.
+const A_WORD = -1
+const A_REAL = -2
+const A_SIGNED = -3
+const A_UNSIGNED = -4
+## To be put in an object, where a Float needs no general register.
+const STORED = -5
+const NOTHING = -6
+const CONDITION = -7
+## The result of the function: in the body of a `Rescue`, and where a call can take its place.
+const RESULT = -8
+const TAIL = -9
+
+fn wanted(kind: Int) -> Int {
+  -1 - kind
+}
+
+## What the code after a place needs. The walk counts the uses of locals: `uses` has the count at the
+## next use, times 4, plus how often the local is needed as a word on one path (2 is also more).
+type Live(
+  uses: Table[Int, Int],
+  ## The locals with a use since the count `start`.
+  log: List[Int],
+  start: Int,
+  ## The count at the next call.
+  called: Int,
+  ## The loops that the code can go back to, each with one bit. `calm` has those that it can go back
+  ## to without a call, and `noisy` those with a call on the way.
+  back: Int,
+  calm: Int,
+  noisy: Int,
+  floor: Int,
+  ## How much a use counts for the choice of registers.
+  rate: Int,
+  ends: Bool,
+)
+
+type Facts(
+  next: Int,
+  count: Int,
+  places: Int,
+  ## Locals that are used (4) or made (8) as another kind than a word, plus that kind.
+  marks: Table[Int, Int],
+  ## Pairs of locals where the second one can get the value of the first.
+  flows: List[(Int, Int)],
+  ## How often a local is needed as a word.
+  words: Table[Int, Int],
+  weights: Table[Int, Int],
+  lifted: List[Lifted],
+)
+
+type Got(e: Low, live: Live, facts: Facts)
+
+type Around(label: Int, bit: Int, first: Int, rate: Int, params: List[(Int, Int)])
+
+type Ctx(
+  known: Known,
+  name: String,
+  types: Table[Int, Ty],
+  ## What a local of `Core` stands for.
+  names: Table[Int, Low],
+  ## The locals with a number that is not below 0.
+  sizes: Table[Int, Bool],
+  place: Int,
+  ## The loops around, by their label, and from the innermost one on.
+  loops: Table[Int, Around],
+  around: List[Around],
+  ## The arguments of every way back to the start of a loop, by its label.
+  rounds: Table[Int, List[List[Core]]],
+)
+
+fn nothing_after(facts: Facts) -> Live {
+  Live(Table.empty(), [], facts.count, facts.count, 0, 0, 0, 0, 0, False)
+}
+
+fn after_of(live: Live) -> After {
+  After(live.uses, live.floor, live.called)
+}
+
+## All registers are lost.
+fn before_call(live: Live, facts: Facts) -> Live {
+  Live(called: facts.count, calm: 0, noisy: Int.bit_or(live.noisy, live.back), ..live)
+}
+
+fn start_arm(live: Live, facts: Facts) -> Live {
+  Live(log: [], start: facts.count, ends: True, ..live)
+}
+
+fn use_of(uses: Table[Int, Int], id: Int) -> Int {
+  Table.at(uses, id) |> Option.or(0)
+}
+
+fn time_of(n: Int) -> Int {
+  Int.shift_right_unsigned(n, 2)
+}
+
+## What is needed before a place with two ways on, which both started at the same place.
+fn joined(a: Live, b: Live) -> Live {
+  # Only one that ends has what is needed after both.
+  (whole, other) = if a.ends || !b.ends { (a, b) } else { (b, a) }
+  (uses, log) = List.fold(other.log, from: (whole.uses, whole.log), f: |(uses, log), id| {
+    ours = use_of(whole.uses, id)
+    theirs = use_of(other.uses, id)
+    words = Int.max(Int.bit_and(ours, 3), Int.bit_and(theirs, 3))
+    both = Int.max(time_of(ours), time_of(theirs)) * 4 + words
+    log = if time_of(ours) > whole.start { log } else { [id, ..log] }
+    (Table.set(uses, id, both), log)
+  })
+  Live(
+    uses,
+    log,
+    Int.min(a.start, b.start),
+    Int.max(a.called, b.called),
+    Int.bit_or(a.back, b.back),
+    Int.bit_or(a.calm, b.calm),
+    Int.bit_or(a.noisy, b.noisy),
+    Int.max(a.floor, b.floor),
+    Int.max(a.rate, b.rate),
+    a.ends || b.ends,
+  )
+}
+
+## What is needed before the ways on that need `arms`, where `after` is what the code after them needs.
+fn settled(arms: Live, after: Live) -> Live {
+  log = List.fold(arms.log, from: after.log, f: |log, id| {
+    if time_of(use_of(after.uses, id)) > after.start { log } else { [id, ..log] }
+  })
+  Live(log:, start: after.start, ends: arms.ends && after.ends, ..arms)
+}
+
+## Without the locals that only live inside, which have a number from `first` on.
+fn outside(live: Live, first: Int) -> Live {
+  Live(log: List.filter(live.log, |id| number(id) < first), ..live)
+}
+
+## Past the last place or number, all locals share one: the function `is_too_large` then.
+fn new_local(ctx: Ctx, facts: Facts) -> (Int, Ctx, Facts) {
+  id = Int.min(ctx.place, MOST_PLACES) * PLACE + Int.min(facts.next, PLACE - 1)
+  next = Ctx(place: ctx.place + 1, ..ctx)
+  (id, next, Facts(next: facts.next + 1, places: Int.max(facts.places, ctx.place + 1), ..facts))
+}
+
+fn with_name(ctx: Ctx, id: Int, value: Low) -> Ctx {
+  Ctx(names: Table.set(ctx.names, id, value), ..ctx)
+}
+
+fn named(ctx: Ctx, id: Int) -> Low {
+  Table.at(ctx.names, id) match {
+    Some(value) -> value
+    None        -> panic("a local of #{ctx.name} has no value")
+  }
+}
+
+fn same_value(ctx: Ctx, e: Core) -> Option[Low] {
+  e match {
+    Local(id)       -> Some(named(ctx, id))
+    Global(name, _) -> Table.get(ctx.known.literals, name)
+    FnValue(name, _) -> Some(Func(as_closure(ctx, name)))
+    ShowOf(_, _, x) -> same_value(ctx, x)
+    Prim(name, [x]) -> Table.get(PLANS, name) match {
+      Some(Same) -> same_value(ctx, x)
+      _          -> None
+    }
+    _ -> literal(e)
+  }
+}
+
+## The routine that has the function `name` in the form for closures.
+fn as_closure(ctx: Ctx, name: String) -> String {
+  Table.get(ctx.known.functions, name) match {
+    Some(f) where f.can_fail -> name
+    _                        -> "$thunk$#{name}"
+  }
+}
+
+## The local `id` as a part of an expression, for `want`.
+fn read(id: Int, want: Int, live: Live, facts: Facts) -> Got {
+  before = use_of(live.uses, id)
+  is_outside = number(id) < live.floor
+  words = if want == A_WORD || want == STORED || want <= RESULT {
+    if is_outside { 2 } else { Int.min(2, Int.bit_and(before, 3) + 1) }
+  } else {
+    Int.bit_and(before, 3)
+  }
+  count = facts.count + 1
+  uses = Table.set(live.uses, id, count * 4 + words)
+  log = if time_of(before) > live.start { live.log } else { [id, ..live.log] }
+  next = if before == 0 {
+    if is_outside { FAR } else { LAST }
+  } else if time_of(before) > live.called {
+    NEAR
+  } else {
+    FAR
+  }
+  marks = if want <= A_REAL && want >= A_UNSIGNED {
+    marked(facts.marks, id, 4, -1 - want)
+  } else {
+    facts.marks
+  }
+  weights = if live.rate > 0 {
+    weight = Table.at(facts.weights, id) |> Option.or(0)
+    Table.set(facts.weights, id, Int.min(weight + live.rate, 0x10000000))
+  } else {
+    facts.weights
+  }
+  flows = if want >= 0 { [(id, want), ..facts.flows] } else { facts.flows }
+  Got(Get(id, next), Live(uses:, log:, ..live), Facts(count:, marks:, weights:, flows:, ..facts))
+}
+
+fn marked(marks: Table[Int, Int], id: Int, how: Int, kind: Int) -> Table[Int, Int] {
+  old = Table.at(marks, id) |> Option.or(0)
+  Table.set(marks, id, Int.bit_or(Int.bit_or(old, how), kind))
+}
+
+## The value for `want` has this kind when it is made.
+fn made(want: Int, kind: Int, facts: Facts) -> Facts {
+  if want >= 0 && kind != WORD {
+    Facts(marks: marked(facts.marks, want, 8, kind), ..facts)
+  } else {
+    facts
+  }
+}
+
+## Keeps how often the local `id` is needed as a word, at the start of its life.
+fn defined(id: Int, live: Live, facts: Facts) -> Facts {
+  if Table.is_empty(facts.marks) && List.is_empty(facts.flows) {
+    facts
+  } else {
+    words = Int.bit_and(use_of(live.uses, id), 3)
+    if words == 0 { facts } else { Facts(words: Table.set(facts.words, id, words), ..facts) }
+  }
+}
+
+fn low(ctx: Ctx, e: Core, want: Int, live: Live, facts: Facts) -> Got {
+  e match {
+    Let(_, _, _)                 -> block(ctx, e, want, live, facts)
+    Seq(_, _)                    -> block(ctx, e, want, live, facts)
+    CallFn(name, _, args, fails) -> call(ctx, name, args, fails, want, live, facts)
+    Prim(name, args)             -> Table.get(PLANS, name) match {
+      Some(plan) -> primitive(ctx, plan, args, want, live, facts)
+      None       -> panic("there is no intrinsic function #{name}")
+    }
+    Branch(test, yes, no)        -> branch(ctx, test, yes, no, want, live, facts)
+    Select(id, cases)            -> select(ctx, id, cases, want, live, facts)
+    Compare(op, ty, left, right) -> comparison(ctx, op, ty, left, right, live, facts)
+    Apply(FnValue(name, _), args, fails) -> call(ctx, name, args, fails, want, live, facts)
+    Apply(f, args, fails) -> {
+      got = operands(ctx, all_for(A_WORD, [f, ..args]), before_call(live, facts), facts)
+      Got(Invoke(got.es, fails), got.live, got.facts)
+    }
+    Part(record, index) -> {
+      got = operand(ctx, record, A_WORD, live, facts)
+      Got(Field(got.e, index), got.live, got.facts)
+    }
+    Closure(own, params, body, _) -> closure(ctx, own, params, body, live, facts)
+    Repeat(label, inits, body)   -> repeat(ctx, label, inits, body, want, live, facts)
+    Again(label, args) -> Table.at(ctx.loops, label) match {
+      Some(around) -> round(ctx, around, args, facts)
+      None         -> panic("a loop of #{ctx.name} is not known")
+    }
+    Join(parts) -> {
+      list = List.fold(List.reverse(parts), from: Num(0), f: |acc, p| Make(cons_shape(), [p, acc]))
+      low(ctx, Prim("String.concat", [list]), want, live, facts)
+    }
+    Raise(value) -> {
+      got = operand(ctx, value, A_WORD, nothing_after(facts), facts)
+      Got(Throw(got.e), got.live, got.facts)
+    }
+    Rescue(body, caught, cases)  -> rescue(ctx, body, caught, cases, want, live, facts)
+    RescueDefect(body, caught, on_defect) -> {
+      rescue_defect(ctx, body, caught, on_defect, want, live, facts)
+    }
+    Make(shape, [_, ..]) -> {
+      args = e match {
+        Make(_, args) -> args
+        _             -> []
+      }
+      got = operands(ctx, all_for(STORED, args), live, facts)
+      object(shape.tag, got.es, got)
+    }
+    Global(name, _) where !Table.contains(ctx.known.literals, name) -> Got(Const(name), live, facts)
+    _ -> same_value(ctx, e) match {
+      Some(Get(id, _)) -> read(id, want, live, facts)
+      Some(value)      -> Got(value, live, facts)
+      None             -> panic("this expression of #{ctx.name} should not be here")
+    }
+  }
+}
+
+## An object with these fields. One with as many as there are slots makes the function too large.
+fn object(tag: Int, fields: List[Low], got: Many) -> Got {
+  facts = if List.length(fields) < MOST_SLOTS {
+    got.facts
+  } else {
+    Facts(places: MOST_PLACES + 2, ..got.facts)
+  }
+  Got(New(tag, fields), got.live, facts)
+}
+
+# ---- The parts of an expression ----
+
+type Arg(e: Core, want: Int)
+
+type Many(es: List[Low], live: Live, facts: Facts)
+
+enum Waiting {
+  Ready(Low)
+  Late(Arg)
+}
+
+fn all_for(want: Int, args: List[Core]) -> List[Arg] {
+  List.map(args, |e| Arg(e, want))
+}
+
+fn operand(ctx: Ctx, e: Core, want: Int, live: Live, facts: Facts) -> Got {
+  low(ctx, e, want, live, facts)
+}
+
+## The operands of an instruction or a call. Those that are only a local or a number are read there,
+## when all others have their values, so the walk comes to them first.
+fn operands(ctx: Ctx, args: List[Arg], live: Live, facts: Facts) -> Many {
+  start = Many([], live, facts)
+  (waiting, are_ready, got) = List.fold(List.reverse(args), from: ([], True, start), f: |acc, a| {
+    (waiting, are_ready, got) = acc
+    same_value(ctx, a.e) match {
+      Some(Get(id, _)) -> {
+        one = read(id, a.want, got.live, got.facts)
+        ([Ready(one.e), ..waiting], are_ready, Many([one.e, ..got.es], one.live, one.facts))
+      }
+      Some(value) -> {
+        ([Ready(value), ..waiting], are_ready, Many([value, ..got.es], got.live, got.facts))
+      }
+      None -> ([Late(a), ..waiting], False, got)
+    }
+  })
+  if are_ready {
+    got
+  } else {
+    List.fold(List.reverse(waiting), from: Many([], got.live, got.facts), f: |got, w| {
+      w match {
+        Ready(e) -> Many([e, ..got.es], got.live, got.facts)
+        Late(a) -> {
+          one = low(ctx, a.e, a.want, got.live, got.facts)
+          Many([at_its_turn(one.e), ..got.es], one.live, one.facts)
+        }
+      }
+    })
+  }
+}
+
+## Something that has to be read when it is its turn, and not with the last operand.
+fn at_its_turn(e: Low) -> Low {
+  e match {
+    Get(_, _) -> Then(Word(0), e)
+    _         -> e
+  }
+}
+
+fn call(
+  ctx: Ctx,
+  name: String,
+  args: List[Core],
+  fails: Bool,
+  want: Int,
+  live: Live,
+  facts: Facts,
+) -> Got {
+  around = if want == TAIL && name == ctx.name { Table.at(ctx.loops, SELF) } else { None }
+  around match {
+    Some(around) -> round(ctx, around, args, facts)
+    None -> {
+      returns = !Table.contains(ctx.known.endless, name)
+      live = if returns { before_call(live, facts) } else { nothing_after(facts) }
+      got = operands(ctx, all_for(A_WORD, args), live, facts)
+      Got(Call(name, got.es, fails, returns), got.live, got.facts)
+    }
+  }
+}
+
+## Bindings and what is done for its effect, one after the other, and the value of the last one.
+fn block(ctx: Ctx, e: Core, want: Int, live: Live, facts: Facts) -> Got {
+  (ctx, last, steps, facts) = loop go(ctx: ctx, e: e, steps: [], facts: facts) {
+    e match {
+      Let(id, bound, body) -> same_value(ctx, bound) match {
+        Some(value) -> go(with_name(ctx, id, value), body, steps, facts)
+        None -> {
+          (new, inside, facts) = new_local(ctx, facts)
+          inside = with_name(inside, id, Get(new, FAR))
+          inside = if is_size(ctx, bound) {
+            Ctx(sizes: Table.set(inside.sizes, new, True), ..inside)
+          } else {
+            inside
+          }
+          go(inside, body, [Binding(ctx, new, bound), ..steps], facts)
+        }
+      }
+      Seq(first, after) -> go(ctx, after, [Effect(ctx, first), ..steps], facts)
+      _                 -> (ctx, e, steps, facts)
+    }
+  }
+  List.fold(steps, from: low(ctx, last, want, live, facts), f: |got, step| {
+    step match {
+      Binding(ctx, id, bound) -> {
+        if use_of(got.live.uses, id) == 0 {
+          alone(ctx, bound, got)
+        } else {
+          one = low(ctx, bound, id, got.live, got.facts)
+          facts = defined(id, got.live, one.facts)
+          Got(Bind(id, one.e, got.e), one.live, facts)
+        }
+      }
+      Effect(ctx, first) -> alone(ctx, first, got)
+    }
+  })
+}
+
+## `e` before `after`, where nobody needs the value of `e`.
+fn alone(ctx: Ctx, e: Core, after: Got) -> Got {
+  if is_quiet(e) {
+    after
+  } else {
+    one = low(ctx, e, NOTHING, after.live, after.facts)
+    Got(Then(one.e, after.e), one.live, one.facts)
+  }
+}
+
+enum BlockStep {
+  Binding(Ctx, Int, Core)
+  Effect(Ctx, Core)
+}
+
+fn is_size(ctx: Ctx, e: Core) -> Bool {
+  e match {
+    Prim("Std.Array.size", _)   -> True
+    Prim("Std.Bytes.size", _)   -> True
+    Prim("String.byte_size", _) -> True
+    Num(n)                      -> n >= 0
+    Local(id) -> named(ctx, id) match {
+      Get(low, _) -> Option.is_some(Table.at(ctx.sizes, low))
+      Word(n)     -> n >= 0
+      _           -> False
+    }
+    _ -> False
+  }
+}
+
+## True if `e` does nothing but give a value: it has no effect and no defect, and always ends.
+fn is_quiet(e: Core) -> Bool {
+  Core.all_in(e, |x| {
+    x match {
+      CallFn(_, _, _, _)    -> False
+      Apply(_, _, _)        -> False
+      Global(_, _)          -> False
+      Repeat(_, _, _)       -> False
+      Again(_, _)           -> False
+      Raise(_)              -> False
+      Rescue(_, _, _)       -> False
+      RescueDefect(_, _, _) -> False
+      Prim(name, _) -> Table.get(PLANS, name) match {
+        Some(plan) -> plan_is_quiet(plan)
+        None       -> False
+      }
+      _ -> True
+    }
+  })
+}
+
+# ---- Operators and intrinsic functions ----
+
+enum Plan {
+  ## The same value for another type.
+  Same
+  ## Two operands of one kind, and a result of that kind.
+  Two(Op, Int)
+  ## The same on words, and only the low 8 bits of the result.
+  Two8(Op)
+  ## A shift of a value of this kind.
+  Shift(Op, Int)
+  ## A value of the first kind becomes one of the second one.
+  One(Op, Int, Int)
+  ## Words, and a result that is a word.
+  Words(Op)
+  Tests(Int, Int)
+  Opposite
+  Equality
+  Ordered
+  ## A routine of the runtime.
+  Routine(String)
+  Exit
+}
+
+const PLANS: Table[String, Plan] = List.fold(
+  [
+    ("+", Two(Add, WORD)),
+    ("-", Two(Sub, WORD)),
+    ("*", Two(Mul, WORD)),
+    ("/", Two(Div, WORD)),
+    ("%", Two(Rem, WORD)),
+    ("neg", One(Neg, WORD, WORD)),
+    ("not", Opposite),
+    ("Int.bit_and", Two(And, WORD)),
+    ("Int.bit_or", Two(Or, WORD)),
+    ("Int.bit_xor", Two(Xor, WORD)),
+    ("Int.bit_not", One(Inv, WORD, WORD)),
+    ("Int.shift_left", Shift(Shl, WORD)),
+    ("Int.shift_right", Shift(Sar, WORD)),
+    ("Int.shift_right_unsigned", Shift(Shr, WORD)),
+    # These are made by the optimizer, for operands that need no check.
+    ("$ir.div_unchecked", Two(Div, WORD)),
+    ("$ir.rem_unchecked", Two(Rem, WORD)),
+    ("$ir.udiv_unchecked", Two(UDiv, WORD)),
+    ("$ir.urem_unchecked", Two(URem, WORD)),
+    ("$ir.shl_in_range", Shift(ShlIn, WORD)),
+    ("$ir.shr_arith_in_range", Shift(SarIn, WORD)),
+    ("$ir.shr_logical_in_range", Shift(ShrIn, WORD)),
+    ("$ir.ushl_in_range", Shift(ShlIn, WORD)),
+    ("$ir.ushr_in_range", Shift(ShrIn, WORD)),
+    ("$ir.item_at", Words(ItemAt)),
+    ("$ir.array_put", Words(Put)),
+    ("$ir.array_set", Words(Set)),
+    ("$ir.array_unique", Words(Unique)),
+    ("$ir.share", Words(Share)),
+    ("$ir.share_if", Words(ShareIf)),
+    ("$ir.array_zero", Routine("array_zero")),
+    ("$ir.array_slice", Routine("array_slice")),
+    ("$ir.array_append", Routine("array_append")),
+    ("$ir.array_same", Routine("array_same")),
+    ("$ir.array_scan", Routine("array_scan")),
+    ("$ir.dense_sum32", Routine("dense_sum32")),
+    ("$ir.dense_and32", Routine("dense_and32")),
+    ("$ir.dense_or32", Routine("dense_or32")),
+    ("$ir.dense_xor32", Routine("dense_xor32")),
+    ("$ir.dense_copy_words", Routine("dense_copy_words")),
+    ("$ir.dense_inc32", Routine("dense_inc32")),
+    ("$ir.dense_not_bool", Routine("dense_not_bool")),
+    ("$ir.concat_parts", Routine("concat_parts")),
+    ("$ir.array_fill", Routine("array_fill")),
+    ("$ir.array_copy", Routine("array_copy")),
+    ("UInt.+", Two(Add, WORD)),
+    ("UInt.-", Two(Sub, WORD)),
+    ("UInt.*", Two(Mul, WORD)),
+    ("UInt./", Two(UDiv, WORD)),
+    ("UInt.%", Two(URem, WORD)),
+    ("UInt.bit_and", Two(And, WORD)),
+    ("UInt.bit_or", Two(Or, WORD)),
+    ("UInt.bit_xor", Two(Xor, WORD)),
+    ("UInt.bit_not", One(Inv, WORD, WORD)),
+    ("UInt.shift_left", Shift(Shl, WORD)),
+    ("UInt.shift_right", Shift(Shr, WORD)),
+    ("UInt.<", Tests(CC_B, WORD)),
+    ("UInt.<=", Tests(CC_BE, WORD)),
+    ("UInt.>", Tests(CC_A, WORD)),
+    ("UInt.>=", Tests(CC_AE, WORD)),
+    ("UInt.ord", Words(Order)),
+    ("UInt.from_int_bits", Same),
+    ("UInt.to_int_bits", Same),
+    ("UInt.to_int64", One(Extend, WORD, SIGNED)),
+    ("UInt8.+", Two8(Add)),
+    ("UInt8.-", Two8(Sub)),
+    ("UInt8.*", Two8(Mul)),
+    ("UInt8./", Two(UDiv, WORD)),
+    ("UInt8.%", Two(URem, WORD)),
+    ("UInt8.bit_and", Two(And, WORD)),
+    ("UInt8.bit_or", Two(Or, WORD)),
+    ("UInt8.bit_xor", Two(Xor, WORD)),
+    ("UInt8.bit_not", Two8(Inv)),
+    ("UInt8.shift_left", Two8(Shl)),
+    ("UInt8.shift_right", Shift(Shr, WORD)),
+    ("UInt8.to_int", Same),
+    ("UInt8.from_int_bits", Two8(Narrow)),
+    ("Int64.+", Two(Add, SIGNED)),
+    ("Int64.-", Two(Sub, SIGNED)),
+    ("Int64.*", Two(Mul, SIGNED)),
+    ("Int64./", Two(Div, SIGNED)),
+    ("Int64.%", Two(Rem, SIGNED)),
+    ("Int64.neg", One(Neg, SIGNED, SIGNED)),
+    ("Int64.bit_and", Two(And, SIGNED)),
+    ("Int64.bit_or", Two(Or, SIGNED)),
+    ("Int64.bit_xor", Two(Xor, SIGNED)),
+    ("Int64.bit_not", One(Inv, SIGNED, SIGNED)),
+    ("Int64.shift_left", Shift(Shl, SIGNED)),
+    ("Int64.shift_right", Shift(Sar, SIGNED)),
+    ("Int64.shift_right_unsigned", Shift(Shr, SIGNED)),
+    ("Int64.from_int", One(Widen, WORD, SIGNED)),
+    ("Int64.to_int", One(Narrow, SIGNED, WORD)),
+    ("UInt64.+", Two(Add, UNSIGNED)),
+    ("UInt64.-", Two(Sub, UNSIGNED)),
+    ("UInt64.*", Two(Mul, UNSIGNED)),
+    ("UInt64./", Two(UDiv, UNSIGNED)),
+    ("UInt64.%", Two(URem, UNSIGNED)),
+    ("UInt64.bit_and", Two(And, UNSIGNED)),
+    ("UInt64.bit_or", Two(Or, UNSIGNED)),
+    ("UInt64.bit_xor", Two(Xor, UNSIGNED)),
+    ("UInt64.bit_not", One(Inv, UNSIGNED, UNSIGNED)),
+    ("UInt64.shift_left", Shift(Shl, UNSIGNED)),
+    ("UInt64.shift_right", Shift(Shr, UNSIGNED)),
+    ("UInt64.from_uint", One(Extend, WORD, UNSIGNED)),
+    ("UInt64.from_int64_bits", One(Recast, SIGNED, UNSIGNED)),
+    ("UInt64.to_int64_bits", One(Recast, UNSIGNED, SIGNED)),
+    ("Float.+", Two(Add, REAL)),
+    ("Float.-", Two(Sub, REAL)),
+    ("Float.*", Two(Mul, REAL)),
+    ("Float./", Two(Div, REAL)),
+    ("Float.neg", One(Neg, REAL, REAL)),
+    ("$ir.float_min", Two(FloatMin, REAL)),
+    ("$ir.float_max", Two(FloatMax, REAL)),
+    ("$ir.float_abs", One(FloatAbs, REAL, REAL)),
+    ("$ir.float_sqrt", One(FloatSqrt, REAL, REAL)),
+    ("Float.from_int", One(FromInt, WORD, REAL)),
+    ("Float.to_bits", One(ToBits, REAL, UNSIGNED)),
+    ("Float.from_bits", One(FromBits, UNSIGNED, REAL)),
+    ("Float.==", Tests(CC_E, REAL)),
+    ("Float.!=", Tests(CC_NE, REAL)),
+    ("Float.<", Tests(CC_B, REAL)),
+    ("Float.<=", Tests(CC_BE, REAL)),
+    ("Float.>", Tests(CC_A, REAL)),
+    ("Float.>=", Tests(CC_AE, REAL)),
+    ("Ord.compare", Ordered),
+    ("Eq.eq", Equality),
+    ("Prelude.write", Routine("write")),
+    ("Prelude.exit", Exit),
+    ("Prelude.clear_const", Words(NoHandler)),
+    ("String.byte_size", Words(Size)),
+    ("String.concat", Routine("concat")),
+    ("Std.Bytes.size", Words(Size)),
+    ("Std.Bytes.byte_at", Words(ByteAt)),
+    ("Std.Bytes.concat", Routine("concat")),
+    ("Std.Bytes.of_bytes", Routine("bytes")),
+    ("Std.Bytes.of_u32_le_rev", Routine("words_le_rev")),
+    ("Std.Bytes.of_byte_chunks", Routine("byte_chunks")),
+    ("Std.Bytes.slice_between", Routine("slice")),
+    ("Std.Bytes.encode_utf8", Same),
+    ("Std.Bytes.decode_valid_utf8", Same),
+    ("Std.Array.from_list", Routine("array")),
+    ("Std.Array.size", Words(Size)),
+    ("Std.Array.item_at", Words(ItemAt)),
+    ("Std.Process.arg_count", Words(ArgCount)),
+    ("Std.Process.arg_at", Routine("argument")),
+    ("Std.Process.program_path", Routine("program_path")),
+    ("Std.Process.write", Routine("write")),
+    ("Std.Fs.read_chunks", Routine("fs_read_chunks")),
+    ("Std.Fs.read_dir_chunks", Routine("fs_read_dir_chunks")),
+    ("Std.Fs.write_file", Routine("fs_write_file")),
+    ("Std.Fs.exists", Routine("fs_exists")),
+    ("Std.Fs.is_dir", Routine("fs_is_dir")),
+    ("Std.Fs.is_linux", Routine("sys_is_linux")),
+    ("Std.Fs.mkdir", Routine("fs_mkdir")),
+    ("Std.Fs.remove", Routine("fs_unlink")),
+  ],
+  from: Table.empty(),
+  f: |t, (name, plan)| Table.insert(t, name, plan),
+)
+
+fn plan_is_quiet(plan: Plan) -> Bool {
+  plan match {
+    Same            -> True
+    Two(op, _)      -> op_is_quiet(op)
+    Two8(op)        -> op_is_quiet(op)
+    Shift(op, _)    -> op_is_quiet(op)
+    One(_, _, _)    -> True
+    Words(op)       -> op_is_quiet(op)
+    Tests(_, _)     -> True
+    Opposite        -> True
+    Equality        -> True
+    Ordered         -> True
+    _               -> False
+  }
+}
+
+fn op_is_quiet(op: Op) -> Bool {
+  op match {
+    Div       -> False
+    Rem       -> False
+    UDiv      -> False
+    URem      -> False
+    Shl       -> False
+    Sar       -> False
+    Shr       -> False
+    Put       -> False
+    Set       -> False
+    Unique    -> False
+    Share     -> False
+    ShareIf   -> False
+    NoHandler -> False
+    _         -> True
+  }
+}
+
+fn primitive(ctx: Ctx, plan: Plan, args: List[Core], want: Int, live: Live, facts: Facts) -> Got {
+  plan match {
+    Two(op, kind) -> {
+      got = operands(ctx, all_for(wanted(kind), args), live, made(want, kind, facts))
+      Got(Do(op, kind, got.es), got.live, got.facts)
+    }
+    Words(op) where op == Put || op == Set -> {
+      wants = args match {
+        [array, index, value] -> [Arg(array, A_WORD), Arg(index, A_WORD), Arg(value, STORED)]
+        _                     -> all_for(A_WORD, args)
+      }
+      got = operands(ctx, wants, live, facts)
+      Got(Do(op, WORD, got.es), got.live, got.facts)
+    }
+    Words(op) -> {
+      got = operands(ctx, all_for(A_WORD, args), live, facts)
+      Got(Do(op, WORD, got.es), got.live, got.facts)
+    }
+    Two8(op) -> {
+      got = operands(ctx, all_for(A_WORD, args), live, facts)
+      whole = op match {
+        Narrow -> List.head(got.es) |> Option.or(Word(0))
+        _      -> Do(op, WORD, got.es)
+      }
+      Got(Do(And, WORD, [at_its_turn(whole), Word(255)]), got.live, got.facts)
+    }
+    Shift(op, kind) -> {
+      wants = args match {
+        [value, by] -> [Arg(value, wanted(kind)), Arg(by, A_WORD)]
+        _           -> all_for(A_WORD, args)
+      }
+      got = operands(ctx, wants, live, made(want, kind, facts))
+      Got(Do(op, kind, got.es), got.live, got.facts)
+    }
+    One(op, from, to) -> {
+      got = operands(ctx, all_for(wanted(from), args), live, made(want, to, facts))
+      Got(Do(op, to, got.es), got.live, got.facts)
+    }
+    Tests(cc, kind) -> {
+      got = operands(ctx, all_for(wanted(kind), args), live, facts)
+      Got(test_of(cc, kind, got.es), got.live, got.facts)
+    }
+    Opposite -> {
+      e = List.head(args) |> Option.or(Num(0))
+      got = condition(ctx, e, live, facts)
+      Got(Not(got.e), got.live, got.facts)
+    }
+    Equality -> {
+      got = structure(ctx, args, live, facts)
+      Got(Test(CC_E, WORD, got.e, Word(0)), got.live, got.facts)
+    }
+    Ordered -> {
+      got = structure(ctx, args, live, facts)
+      Got(Do(Add, WORD, [got.e, Word(1)]), got.live, got.facts)
+    }
+    Routine(name) -> {
+      got = operands(ctx, all_for(A_WORD, args), before_call(live, facts), facts)
+      Got(Call(name, got.es, False, True), got.live, got.facts)
+    }
+    Exit -> {
+      got = operands(ctx, all_for(A_WORD, args), nothing_after(facts), facts)
+      Got(Call("exit", got.es, False, False), got.live, got.facts)
+    }
+    Same -> low(ctx, List.head(args) |> Option.or(Num(0)), want, live, facts)
+  }
+}
+
+## Compares two values of any type: below 0, 0, or above.
+fn structure(ctx: Ctx, args: List[Core], live: Live, facts: Facts) -> Got {
+  got = operands(ctx, all_for(A_WORD, args), before_call(live, facts), facts)
+  Got(Call("compare", got.es, False, True), got.live, got.facts)
+}
+
+# ---- Conditions ----
+
+fn test_of(cc: Int, kind: Int, args: List[Low]) -> Low {
+  args match {
+    [Word(n), b] -> Test(swapped(cc), kind, b, Word(n))
+    [a, b]       -> Test(cc, kind, a, b)
+    _            -> panic("a comparison has two sides")
+  }
+}
+
+## What is 1 or 0 to decide which way to go.
+fn condition(ctx: Ctx, e: Core, live: Live, facts: Facts) -> Got {
+  e match {
+    Branch(a, b, Num(0)) -> in_range(ctx, a, b) match {
+      Some((x, size, True)) -> range_check(ctx, CC_B, x, size, live, facts)
+      _                     -> both(ctx, a, b, True, live, facts)
+    }
+    Branch(a, Num(1), b) -> in_range(ctx, a, b) match {
+      Some((x, size, False)) -> range_check(ctx, CC_AE, x, size, live, facts)
+      _                      -> both(ctx, a, b, False, live, facts)
+    }
+    _ -> low(ctx, e, CONDITION, live, facts)
+  }
+}
+
+fn both(ctx: Ctx, a: Core, b: Core, is_and: Bool, live: Live, facts: Facts) -> Got {
+  second = condition(ctx, b, start_arm(live, facts), facts)
+  # Without `b`, the code after both is next.
+  either = joined(second.live, start_arm(live, second.facts))
+  first = condition(ctx, a, settled(either, live), second.facts)
+  Got(
+    if is_and { Both(first.e, second.e) } else { Either(first.e, second.e) },
+    first.live,
+    first.facts,
+  )
+}
+
+## The number and the size if `a` and `b` together ask whether the number is from 0 up to below the
+## size, or whether it is not.
+fn in_range(ctx: Ctx, a: Core, b: Core) -> Option[(Core, Core, Bool)] {
+  (a, b) match {
+    (Compare(low_op, ty, x, Num(0)), Compare(op, _, y, size)) -> {
+      is_same = x match {
+        Local(n) -> y match {
+          Local(m) -> n == m
+          _        -> False
+        }
+        _ -> False
+      }
+      if is_same && is_word(ctx, ty) && is_size(ctx, size) {
+        if low_op == ">=" && op == "<" {
+          Some((x, size, True))
+        } else if low_op == "<" && op == ">=" {
+          Some((x, size, False))
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
+}
+
+fn range_check(ctx: Ctx, cc: Int, x: Core, size: Core, live: Live, facts: Facts) -> Got {
+  got = operands(ctx, all_for(A_WORD, [x, size]), live, facts)
+  Got(test_of(cc, WORD, got.es), got.live, got.facts)
+}
+
+fn is_word(ctx: Ctx, ty: Ty) -> Bool {
+  Core.is_word_ty(ctx.types, ty)
+}
+
+fn signed(op: String) -> Int {
+  op match {
+    "==" -> CC_E
+    "!=" -> CC_NE
+    "<"  -> CC_L
+    "<=" -> CC_LE
+    ">"  -> CC_G
+    _    -> CC_GE
+  }
+}
+
+fn unsigned(op: String) -> Int {
+  op match {
+    "==" -> CC_E
+    "!=" -> CC_NE
+    "<"  -> CC_B
+    "<=" -> CC_BE
+    ">"  -> CC_A
+    _    -> CC_AE
+  }
+}
+
+fn comparison(
+  ctx: Ctx,
+  op: String,
+  ty: Ty,
+  left: Core,
+  right: Core,
+  live: Live,
+  facts: Facts,
+) -> Got {
+  cc = signed(op)
+  is_equality = cc == CC_E || cc == CC_NE
+  if is_word(ctx, ty) {
+    direct(ctx, cc, WORD, left, right, live, facts)
+  } else {
+    head_of(ctx.types, ty) match {
+      Con("Int64.Int64", _)   -> direct(ctx, cc, SIGNED, left, right, live, facts)
+      Con("UInt64.UInt64", _) -> direct(ctx, unsigned(op), UNSIGNED, left, right, live, facts)
+      Con("UInt.UInt", _) where is_equality -> direct(ctx, cc, WORD, left, right, live, facts)
+      Con("String.String", _) where is_equality -> (left, right) match {
+        (_, Str("")) -> empty_text(ctx, cc, left, live, facts)
+        (Str(_), _)  -> direct(ctx, cc, TEXT, right, left, live, facts)
+        _            -> direct(ctx, cc, TEXT, left, right, live, facts)
+      }
+      _ -> {
+        if is_equality && (is_number(left) || is_number(right)) {
+          direct(ctx, cc, WHOLE, left, right, live, facts)
+        } else {
+          got = structure(ctx, [left, right], live, facts)
+          Got(Test(cc, WORD, got.e, Word(0)), got.live, got.facts)
+        }
+      }
+    }
+  }
+}
+
+fn is_number(e: Core) -> Bool {
+  e match {
+    Num(_)      -> True
+    Make(_, []) -> True
+    _           -> False
+  }
+}
+
+fn direct(
+  ctx: Ctx,
+  cc: Int,
+  kind: Int,
+  left: Core,
+  right: Core,
+  live: Live,
+  facts: Facts,
+) -> Got {
+  want = if kind > UNSIGNED { A_WORD } else { wanted(kind) }
+  got = operands(ctx, all_for(want, [left, right]), live, facts)
+  Got(test_of(cc, kind, got.es), got.live, got.facts)
+}
+
+fn empty_text(ctx: Ctx, cc: Int, text: Core, live: Live, facts: Facts) -> Got {
+  got = operands(ctx, all_for(A_WORD, [text]), live, facts)
+  Got(Test(cc, WORD, Do(Size, WORD, got.es), Word(0)), got.live, got.facts)
+}
+
+# ---- Ways on ----
+
+type GotArm(arm: Arm, live: Live, facts: Facts)
+
+fn arm(ctx: Ctx, body: Core, want: Int, live: Live, facts: Facts) -> GotArm {
+  got = low(ctx, body, want, start_arm(live, facts), facts)
+  closed(got, facts.next)
+}
+
+## The way on that `got` is, where the locals from the number `first` on live inside.
+fn closed(got: Got, first: Int) -> GotArm {
+  live = outside(got.live, first)
+  GotArm(Arm(got.e, after_of(live), live.ends), live, got.facts)
+}
+
+fn branch(
+  ctx: Ctx,
+  test: Core,
+  yes: Core,
+  no: Core,
+  want: Int,
+  live: Live,
+  facts: Facts,
+) -> Got {
+  e = Branch(test, yes, no)
+  (yes, no) match {
+    (_, Num(0)) where want == CONDITION -> condition(ctx, e, live, facts)
+    (Num(1), _) where want == CONDITION -> condition(ctx, e, live, facts)
+    _ -> {
+      second = arm(ctx, no, want, live, facts)
+      first = arm(ctx, yes, want, live, second.facts)
+      before = settled(joined(first.live, second.live), live)
+      got = condition(ctx, test, before, first.facts)
+      Got(If(got.e, first.arm, second.arm, after_of(live)), got.live, got.facts)
+    }
+  }
+}
+
+fn select(ctx: Ctx, id: Int, cases: List[Case], want: Int, live: Live, facts: Facts) -> Got {
+  named(ctx, id) match {
+    Get(x, _) -> {
+      got = ways(ctx, x, cases, want, None, live, facts)
+      Got(Cases(got.ways, None, after_of(live)), settled(got.live, live), got.facts)
+    }
+    value -> {
+      # A number or a text gets a register, as if it were not known.
+      (x, ctx, facts) = new_local(ctx, facts)
+      got = ways(with_name(ctx, id, Get(x, FAR)), x, cases, want, None, live, facts)
+      Got(
+        Bind(x, value, Cases(got.ways, None, after_of(live))),
+        settled(got.live, live),
+        got.facts,
+      )
+    }
+  }
+}
+
+type GotWays(ways: List[Way], live: Live, facts: Facts)
+
+## The cases of a match on the local `x`. `lost` is what is needed if none of them fits. Without it
+## one of them always does.
+fn ways(
+  ctx: Ctx,
+  x: Int,
+  cases: List[Case],
+  want: Int,
+  lost: Option[Live],
+  live: Live,
+  facts: Facts,
+) -> GotWays {
+  (ways, next, facts) = List.fold(
+    List.reverse(cases),
+    from: ([], lost, facts),
+    f: |(ways, next, facts), c| {
+      got = way(ctx, x, c, want, next, Option.is_some(lost), live, facts)
+      ([got.way, ..ways], Some(got.live), got.facts)
+    },
+  )
+  GotWays(ways, next |> Option.or(nothing_after(facts)), facts)
+}
+
+type GotWay(way: Way, live: Live, facts: Facts)
+
+## `next` is what is needed at the next case, if there is one.
+fn way(
+  ctx: Ctx,
+  x: Int,
+  c: Case,
+  want: Int,
+  next: Option[Live],
+  is_error: Bool,
+  live: Live,
+  facts: Facts,
+) -> GotWay {
+  first = facts.next
+  is_sure = Option.is_none(next) && Option.is_none(c.guard)
+  (inside, steps, facts) = steps_of(ctx, c.pattern, x, is_sure, is_error, [], facts)
+  got = low(inside, c.body, want, start_arm(live, facts), facts)
+  arm = Arm(got.e, after_of(got.live), got.live.ends)
+  (guard, before, facts) = c.guard match {
+    Some(g) -> {
+      either = or_next(got.live, next)
+      test = condition(inside, g, either, got.facts)
+      (Some(test.e), test.live, test.facts)
+    }
+    None -> (None, got.live, got.facts)
+  }
+  # After a guard that never ends, `before` does not have what the next case needs.
+  has_next = Option.is_some(guard) && before.ends
+  (steps, _, before, facts) = List.fold(
+    steps,
+    from: ([], has_next, before, facts),
+    f: |(done, has_next, live, facts), step| {
+      step match {
+        Take(id, Get(of, _), index) -> {
+          if use_of(live.uses, id) == 0 {
+            (done, has_next, live, facts)
+          } else {
+            one = read(of, A_WORD, live, defined(id, live, facts))
+            ([Take(id, one.e, index), ..done], has_next, one.live, one.facts)
+          }
+        }
+        _ -> {
+          # If the test fails, the next case is next.
+          live = if has_next { live } else { or_next(live, next) }
+          (of, kind) = tested(step)
+          one = read(of, if kind == WORD { A_WORD } else { wanted(kind) }, live, facts)
+          ([with_tested(step, one.e), ..done], True, one.live, one.facts)
+        }
+      }
+    },
+  )
+  before = outside(before, first)
+  GotWay(Way(steps, guard, arm, after_of(before)), before, facts)
+}
+
+fn or_next(live: Live, next: Option[Live]) -> Live {
+  next match {
+    Some(other) -> joined(live, other)
+    None        -> live
+  }
+}
+
+## The local that a step looks at, and the kind that it needs.
+fn tested(step: Step) -> (Int, Int) {
+  step match {
+    IsInt(Get(id, _), _)           -> (id, WORD)
+    IsNum(Get(id, _), _)           -> (id, WORD)
+    IsObject(Get(id, _))           -> (id, WORD)
+    IsTag(Get(id, _), _)           -> (id, WORD)
+    IsWide(Get(id, _), kind, _, _) -> (id, kind)
+    IsText(Get(id, _), _)          -> (id, WORD)
+    _                              -> panic("a step looks at a local")
+  }
+}
+
+fn with_tested(step: Step, x: Low) -> Step {
+  step match {
+    IsInt(_, n)            -> IsInt(x, n)
+    IsNum(_, n)            -> IsNum(x, n)
+    IsObject(_)            -> IsObject(x)
+    IsTag(_, tag)          -> IsTag(x, tag)
+    IsWide(_, kind, hi, lo) -> IsWide(x, kind, hi, lo)
+    IsText(_, s)           -> IsText(x, s)
+    Take(id, _, index)     -> Take(id, x, index)
+  }
+}
+
+## The steps that see whether the local `x` fits `p`, the last one first, in front of `rev`.
+fn steps_of(
+  ctx: Ctx,
+  p: Pat,
+  x: Int,
+  is_sure: Bool,
+  is_error: Bool,
+  rev: List[Step],
+  facts: Facts,
+) -> (Ctx, List[Step], Facts) {
+  here = Get(x, FAR)
+  p match {
+    Any       -> (ctx, rev, facts)
+    Bound(id) -> (with_name(ctx, id, here), rev, facts)
+    IntIs(n)  -> (ctx, if is_sure { rev } else { [IsInt(here, n), ..rev] }, facts)
+    UIntIs(n) -> (ctx, if is_sure { rev } else { [IsInt(here, n), ..rev] }, facts)
+    Int64Is(hi, lo, is_unsigned) -> {
+      kind = if is_unsigned { UNSIGNED } else { SIGNED }
+      (ctx, if is_sure { rev } else { [IsWide(here, kind, hi, lo), ..rev] }, facts)
+    }
+    TextIs(s) -> (ctx, if is_sure { rev } else { [IsText(here, s), ..rev] }, facts)
+    Tagged(shape, fields) -> {
+      rev = if is_sure { rev } else { tag_steps(shape, here, is_error, rev) }
+      (tested, plain) = List.partition(List.enumerate(fields), |(_, p)| can_fail(p))
+      List.fold(List.append(tested, plain), from: (ctx, rev, facts), f: |acc, (i, p)| {
+        (ctx, rev, facts) = acc
+        p match {
+          Any -> acc
+          _ -> {
+            (field, ctx, facts) = new_local(ctx, facts)
+            steps_of(ctx, p, field, is_sure, False, [Take(field, here, i), ..rev], facts)
+          }
+        }
+      })
+    }
+    _ -> panic("this pattern of #{ctx.name} should not be here")
+  }
+}
+
+fn can_fail(p: Pat) -> Bool {
+  p match {
+    Any                   -> False
+    Bound(_)              -> False
+    Tagged(shape, fields) -> List.length(shape.all) > 1 || List.any(fields, can_fail)
+    _                     -> True
+  }
+}
+
+## An error can also be one of another type.
+fn tag_steps(shape: Shape, x: Low, is_error: Bool, rev: List[Step]) -> List[Step] {
+  objects = List.length(List.filter(shape.all, |(_, arity)| arity > 0))
+  has_words = is_error || objects < List.length(shape.all)
+  if List.length(shape.all) == 1 && !is_error {
+    rev
+  } else if shape.arity == 0 {
+    [IsNum(x, shape.tag), ..rev]
+  } else {
+    rev = if has_words { [IsObject(x), ..rev] } else { rev }
+    if is_error || objects > 1 { [IsTag(x, shape.tag), ..rev] } else { rev }
+  }
+}
+
+# ---- Loops ----
+
+## The label of the loop around the body of a function that calls itself at its end.
+const SELF = -1
+
+fn repeat(
+  ctx: Ctx,
+  label: Int,
+  inits: List[(Int, Core)],
+  body: Core,
+  want: Int,
+  live: Live,
+  facts: Facts,
+) -> Got {
+  ctx = if List.is_empty(ctx.around) { Ctx(rounds: rounds_in(body), ..ctx) } else { ctx }
+  rounds = Table.at(ctx.rounds, label) |> Option.or([])
+  kept = kept_in(rounds, List.map(inits, |(id, _)| id))
+  # A parameter that never changes gets its value once, before the loop. If that is more than another
+  # name, the other start values are computed there too, so that all keep their order.
+  needs_order = List.any(List.zip(kept, inits), |(is_kept, (_, init))| {
+    is_kept && Option.is_none(same_value(ctx, init))
+  })
+  (ctx, starts, bound, facts) = List.fold(
+    List.zip(kept, inits),
+    from: (ctx, [], [], facts),
+    f: |(ctx, starts, bound, facts), (is_kept, (id, init))| {
+      same_value(ctx, init) match {
+        Some(value) where is_kept -> (with_name(ctx, id, value), [(id, None), ..starts], bound, facts)
+        None where needs_order -> {
+          (new, inside, facts) = new_local(ctx, facts)
+          bound = [(new, init, ctx), ..bound]
+          if is_kept {
+            (with_name(inside, id, Get(new, FAR)), [(id, None), ..starts], bound, facts)
+          } else {
+            # No local of `Core` has a number below 0.
+            inside = with_name(inside, -1 - new, Get(new, FAR))
+            (inside, [(id, Some(Local(-1 - new))), ..starts], bound, facts)
+          }
+        }
+        _ -> (ctx, [(id, Some(init)), ..starts], bound, facts)
+      }
+    },
+  )
+  got = if List.is_empty(rounds) {
+    low(ctx, body, want, live, facts)
+  } else {
+    turning(ctx, label, List.reverse(starts), body, want, live, facts)
+  }
+  List.fold(bound, from: got, f: |got, (id, init, ctx)| {
+    one = low(ctx, init, id, got.live, got.facts)
+    Got(Bind(id, one.e, got.e), one.live, defined(id, got.live, one.facts))
+  })
+}
+
+## The arguments of every way back to the start of a loop in `e`, by its label. One can be anywhere,
+## as the value of a part that never has one.
+fn rounds_in(e: Core) -> Table[Int, List[List[Core]]] {
+  Core.fold_all(e, from: Table.empty(), f: |t, x| {
+    x match {
+      Again(label, args) -> Table.set(t, label, [args, ..Table.at(t, label) |> Option.or([])])
+      _                  -> t
+    }
+  })
+}
+
+## The arguments of every call of `name` at the end of `e`, before `acc`.
+fn last_calls_of(name: String, e: Core, acc: List[List[Core]]) -> List[List[Core]] {
+  in_cases = |cases, acc| {
+    List.fold(cases, from: acc, f: |acc, c: Case| last_calls_of(name, c.body, acc))
+  }
+  e match {
+    CallFn(callee, _, args, _) -> if callee == name { [args, ..acc] } else { acc }
+    Let(_, _, body)     -> last_calls_of(name, body, acc)
+    Seq(_, after)       -> last_calls_of(name, after, acc)
+    Branch(_, yes, no)  -> last_calls_of(name, no, last_calls_of(name, yes, acc))
+    Select(_, cases)    -> in_cases(cases, acc)
+    Repeat(_, _, body)  -> last_calls_of(name, body, acc)
+    Rescue(_, _, cases) -> in_cases(cases, acc)
+    RescueDefect(_, _, on_defect) -> last_calls_of(name, on_defect, acc)
+    _                   -> acc
+  }
+}
+
+## Which of the parameters have the same value in every round.
+fn kept_in(rounds: List[List[Core]], params: List[Int]) -> List[Bool] {
+  start = List.map(params, |_| True)
+  List.fold(rounds, from: start, f: |kept, args| {
+    List.map(List.zip(kept, List.zip(params, args)), |(is_kept, (id, arg))| {
+      is_kept && (arg match {
+        Local(n) -> n == id
+        _        -> False
+      })
+    })
+  })
+}
+
+## A loop that goes back to its start. A parameter has a start value if it changes.
+fn turning(
+  ctx: Ctx,
+  label: Int,
+  params: List[(Int, Option[Core])],
+  body: Core,
+  want: Int,
+  live: Live,
+  facts: Facts,
+) -> Got {
+  number_of_loop = facts.next
+  (bit, rate) = ctx.around match {
+    [outer, ..] -> (
+      if outer.bit < LAST_BIT { outer.bit * 2 } else { LAST_BIT },
+      Int.min(outer.rate * 8, 4096),
+    )
+    [] -> (1, 8)
+  }
+  first = number_of_loop + 1
+  (inside, new_params, start_facts) = List.fold(
+    params,
+    from: (ctx, [], Facts(next: first, ..facts)),
+    f: |(ctx, acc, facts), (id, start)| {
+      if Option.is_none(start) {
+        (ctx, [(id, -1), ..acc], facts)
+      } else {
+        (new, ctx, facts) = new_local(ctx, facts)
+        (with_name(ctx, id, Get(new, FAR)), [(id, new), ..acc], facts)
+      }
+    },
+  )
+  around = Around(number_of_loop, bit, first, rate, List.reverse(new_params))
+  inside = Ctx(
+    loops: Table.set(inside.loops, label, around),
+    around: [around, ..inside.around],
+    ..inside
+  )
+  got = low(inside, body, want, start_arm(live, start_facts), start_facts)
+  head = got.live
+  calls = if Int.bit_and(head.calm, bit) == 0 {
+    2
+  } else if Int.bit_and(head.noisy, bit) != 0 {
+    1
+  } else {
+    0
+  }
+  changing = List.filter(around.params, |(_, new)| new >= 0)
+  weights = weights_of(first, List.map(changing, |(_, new)| new), head, start_facts, got.facts)
+  before = left(ctx.around, bit, settled(outside(head, number_of_loop), live))
+  args = List.filter_map(List.zip(params, around.params), |((_, start), (_, new))| {
+    start |> Option.map(|e| Arg(e, new))
+  })
+  starts = operands(ctx, args, before, got.facts)
+  facts = List.fold(changing, from: starts.facts, f: |facts, (_, new)| defined(new, head, facts))
+  e = Loop(
+    number_of_loop,
+    List.zip(List.map(changing, |(_, new)| new), starts.es),
+    Arm(got.e, after_of(head), head.ends),
+    weights,
+    calls,
+    after_of(live),
+  )
+  Got(e, starts.live, facts)
+}
+
+## The loops from the 30th level on share the last bit.
+const LAST_BIT = 0x20000000
+
+## The locals from outside that the loop uses, and its parameters, the most used first.
+fn weights_of(
+  first: Int,
+  params: List[Int],
+  head: Live,
+  before: Facts,
+  after: Facts,
+) -> List[(Int, Int)] {
+  outer = List.filter(head.log, |id| number(id) < first)
+  needed = List.filter(params, |id| use_of(head.uses, id) != 0)
+  all = List.filter_map(List.append(needed, outer), |id| {
+    was = Table.at(before.weights, id) |> Option.or(0)
+    weight = (Table.at(after.weights, id) |> Option.or(0)) - was
+    if weight > 0 || number(id) >= first { Some((id, weight)) } else { None }
+  })
+  List.sort_by(all, |(_, a), (_, b)| Ord.compare(b, a))
+}
+
+## What is needed before a loop, from what is needed at its start.
+fn left(around: List[Around], bit: Int, live: Live) -> Live {
+  others = if bit == LAST_BIT { -1 } else { Int.bit_not(bit) }
+  back = Int.bit_and(live.back, others)
+  (floor, rate) = List.find(around, |a| Int.bit_and(a.bit, back) != 0) match {
+    Some(a) -> (a.first, a.rate)
+    None    -> (0, 0)
+  }
+  Live(
+    back:,
+    calm: Int.bit_and(live.calm, others),
+    noisy: Int.bit_and(live.noisy, others),
+    floor:,
+    rate:,
+    ..live
+  )
+}
+
+fn round(ctx: Ctx, around: Around, args: List[Core], facts: Facts) -> Got {
+  changing = List.filter_map(List.zip(around.params, args), |((id, new), e)| {
+    if new < 0 { None } else { Some((id, Arg(e, new))) }
+  })
+  ordered = in_order(ctx, changing)
+  live = Live(
+    Table.empty(),
+    [],
+    facts.count,
+    facts.count,
+    around.bit,
+    around.bit,
+    0,
+    around.first,
+    around.rate,
+    False,
+  )
+  got = operands(ctx, ordered, live, facts)
+  Got(Round(around.label, List.zip(List.map(ordered, |a| a.want), got.es)), got.live, got.facts)
+}
+
+## The arguments of a round in an order where the one for a parameter comes after the others that use
+## this parameter, if that is possible and makes no difference. Then it can take its register.
+fn in_order(ctx: Ctx, args: List[(Int, Arg)]) -> List[Arg] {
+  (plain, complex) = List.partition(args, |(_, a)| Option.is_some(same_value(ctx, a.e)))
+  count = List.length(complex)
+  if count < 2 || count > 8 || !List.all(complex, |(_, a)| is_quiet(a.e)) {
+    List.map(args, |(_, a)| a)
+  } else {
+    # The last one is chosen first.
+    ordered = loop go(rest: List.reverse(complex), done: List.map(plain, |(_, a)| a)) {
+      free = List.find(rest, |(id, _)| {
+        !List.any(rest, |(other, a)| other != id && Core.mentions(a.e, id))
+      })
+      chosen = if Option.is_some(free) { free } else { List.head(rest) }
+      chosen match {
+        Some((id, a)) -> go(List.filter(rest, |(other, _)| other != id), [a, ..done])
+        None          -> done
+      }
+    }
+    ordered
+  }
+}
+
+# ---- Closures ----
+
+fn closure(ctx: Ctx, own: Int, params: List[Int], body: Core, live: Live, facts: Facts) -> Got {
+  used = List.filter_map(Table.keys(locals_in(body)), |id| {
+    Table.at(ctx.names, id) |> Option.map(|value| (id, value))
+  })
+  (captured, constants) = List.partition(used, |(_, value)| {
+    value match {
+      Get(_, _) -> True
+      _         -> False
+    }
+  })
+  known = List.fold(constants, from: Table.empty(), f: |t, (id, value)| Table.set(t, id, value))
+  name = "#{ctx.name}$#{List.length(facts.lifted) + 1}"
+  ids = List.map(captured, |(id, _)| id)
+  facts = Facts(lifted: [Lifted(name, own, params, ids, known, body), ..facts.lifted], ..facts)
+  if List.is_empty(ids) {
+    Got(Func(name), live, facts)
+  } else {
+    got = operands(ctx, all_for(STORED, List.map(ids, Local)), live, facts)
+    object(CLOSURE, [Code(name), ..got.es], got)
+  }
+}
+
+## All locals that `e` uses, also those that it makes.
+fn locals_in(e: Core) -> Table[Int, Bool] {
+  Core.fold_all(e, from: Table.empty(), f: |t, x| {
+    x match {
+      Local(id)     -> Table.set(t, id, True)
+      Select(id, _) -> Table.set(t, id, True)
+      _             -> t
+    }
+  })
+}
+
+# ---- Errors and defects ----
+
+fn rescue(
+  ctx: Ctx,
+  body: Core,
+  caught: Int,
+  cases: List[Case],
+  want: Int,
+  live: Live,
+  facts: Facts,
+) -> Got {
+  first = facts.next
+  (x, inside, facts) = new_local(ctx, facts)
+  inside = with_name(inside, caught, Get(x, FAR))
+  # An error that fits no case goes on.
+  lost = read(x, A_WORD, nothing_after(facts), facts)
+  lost_arm = Arm(Throw(lost.e), after_of(lost.live), False)
+  got = ways(inside, x, cases, want, Some(lost.live), live, lost.facts)
+  on_catch = closed(Got(Cases(got.ways, Some(lost_arm), after_of(live)), got.live, got.facts), first)
+  guarded(ctx, body, if want == TAIL { RESULT } else { want }, x, on_catch, live, Catch)
+}
+
+fn rescue_defect(
+  ctx: Ctx,
+  body: Core,
+  caught: Int,
+  on_defect: Core,
+  want: Int,
+  live: Live,
+  facts: Facts,
+) -> Got {
+  first = facts.next
+  (x, inside, facts) = new_local(ctx, facts)
+  inside = with_name(inside, caught, Get(x, FAR))
+  got = low(inside, on_defect, want, start_arm(live, facts), facts)
+  guarded(ctx, body, RESULT, x, closed(got, first), live, CatchDefect)
+}
+
+## All that the handler and the code after need is in the frame before the body starts.
+fn guarded(
+  ctx: Ctx,
+  body: Core,
+  want: Int,
+  caught: Int,
+  on_catch: GotArm,
+  live: Live,
+  form: fn(Low, Int, Arm, After) -> Low,
+) -> Got {
+  got = low(ctx, body, want, start_arm(live, on_catch.facts), on_catch.facts)
+  before = settled(joined(got.live, on_catch.live), live)
+  Got(form(got.e, caught, on_catch.arm, after_of(live)), before_call(before, got.facts), got.facts)
+}
+
+# ---- Functions ----
+
+## The function in the form for machine code, and the closures in it.
+pub fn function(known: Known, f: Lifted, types: Table[Int, Ty], can_fail: Bool) -> (Fn, List[Lifted]) {
+  none = Table.empty()
+  outer = Ctx(known, f.name, types, f.known, Table.empty(), 0, Table.empty(), [], none)
+  empty = Facts(1, 0, 0, Table.empty(), [], Table.empty(), Table.empty(), [])
+  (own, ctx, facts) = if f.own < 0 {
+    (-1, outer, empty)
+  } else {
+    (new, ctx, facts) = new_local(outer, empty)
+    (new, with_name(ctx, f.own, Get(new, FAR)), facts)
+  }
+  (ctx, params, facts) = new_locals(ctx, f.params, facts)
+  (ctx, captured, facts) = new_locals(ctx, f.captured, facts)
+  end = Live(Table.empty(), [], 0, 0, 0, 0, 0, 0, 0, True)
+  rounds = if f.own < 0 { last_calls_of(f.name, f.body, []) } else { [] }
+  got = if List.is_empty(rounds) {
+    low(ctx, f.body, TAIL, end, facts)
+  } else {
+    starts = List.map(List.zip(kept_in(rounds, f.params), f.params), |(is_kept, id)| {
+      (id, if is_kept { None } else { Some(Local(id)) })
+    })
+    turning(Ctx(rounds: rounds_in(f.body), ..ctx), SELF, starts, f.body, TAIL, end, facts)
+  }
+  got = List.fold(List.reverse(List.enumerate(captured)), from: got, f: |got, (i, id)| {
+    if use_of(got.live.uses, id) == 0 {
+      got
+    } else {
+      record = read(own, A_WORD, got.live, defined(id, got.live, got.facts))
+      Got(Bind(id, Field(record.e, i + 1), got.e), record.live, record.facts)
+    }
+  })
+  facts = List.fold(params, from: got.facts, f: |facts, id| defined(id, got.live, facts))
+  made = Fn(
+    f.name,
+    own,
+    params,
+    got.e,
+    after_of(got.live),
+    kinds(facts),
+    facts.next,
+    facts.places,
+    can_fail,
+  )
+  (made, facts.lifted)
+}
+
+fn new_locals(ctx: Ctx, ids: List[Int], facts: Facts) -> (Ctx, List[Int], Facts) {
+  (ctx, rev, facts) = List.fold(ids, from: (ctx, [], facts), f: |(ctx, rev, facts), id| {
+    (new, ctx, facts) = new_local(ctx, facts)
+    (with_name(ctx, id, Get(new, FAR)), [new, ..rev], facts)
+  })
+  (ctx, List.reverse(rev), facts)
+}
+
+# ---- The kinds of locals ----
+
+## The kinds of the locals that are no words. A Float that is computed, or computed with, is in an SSE
+## register. A number of 64 bits is without its object if this saves objects: if nobody needs it as a
+## word, or only one does and it was computed. The locals that take their values from each other
+## are of the same kind.
+fn kinds(facts: Facts) -> Table[Int, Int] {
+  if Table.is_empty(facts.marks) {
+    Table.empty()
+  } else {
+    near = List.fold(facts.flows, from: Table.empty(), f: |t, (a, b)| {
+      if a == b { t } else { with_neighbor(with_neighbor(t, a, b), b, a) }
+    })
+    (kinds, _) = List.fold(
+      Table.keys(facts.marks),
+      from: (Table.empty(), Table.empty()),
+      f: |(kinds, seen), id| {
+        if Option.is_some(Table.at(seen, id)) {
+          (kinds, seen)
+        } else {
+          (group, seen) = connected(near, id, seen)
+          kind = kind_of_group(facts, group)
+          if kind == WORD {
+            (kinds, seen)
+          } else {
+            (List.fold(group, from: kinds, f: |t, id| Table.set(t, id, kind)), seen)
+          }
+        }
+      },
+    )
+    kinds
+  }
+}
+
+fn with_neighbor(near: Table[Int, List[Int]], a: Int, b: Int) -> Table[Int, List[Int]] {
+  Table.set(near, a, [b, ..Table.at(near, a) |> Option.or([])])
+}
+
+fn connected(
+  near: Table[Int, List[Int]],
+  id: Int,
+  seen: Table[Int, Bool],
+) -> (List[Int], Table[Int, Bool]) {
+  loop go(work: [id], group: [], seen: seen) {
+    work match {
+      [] -> (group, seen)
+      [x, ..rest] -> {
+        if Option.is_some(Table.at(seen, x)) {
+          go(rest, group, seen)
+        } else {
+          work = List.append(Table.at(near, x) |> Option.or([]), rest)
+          go(work, [x, ..group], Table.set(seen, x, True))
+        }
+      }
+    }
+  }
+}
+
+fn kind_of_group(facts: Facts, group: List[Int]) -> Int {
+  (marks, words) = List.fold(group, from: (0, 0), f: |(marks, words), id| {
+    (
+      Int.bit_or(marks, Table.at(facts.marks, id) |> Option.or(0)),
+      Int.max(words, Table.at(facts.words, id) |> Option.or(0)),
+    )
+  })
+  kind = Int.bit_and(marks, 3)
+  is_computed = Int.bit_and(marks, 8) != 0
+  if kind == REAL || words == 0 || words == 1 && is_computed { kind } else { WORD }
+}
+
+## The kind that a value has when it is made. `kinds` are those of the locals.
+pub fn kind_of(kinds: Table[Int, Int], e: Low) -> Int {
+  e match {
+    Get(id, _)       -> Table.at(kinds, id) |> Option.or(WORD)
+    Do(_, kind, _)   -> kind
+    Real(_, _)       -> REAL
+    Wide(kind, _, _) -> kind
+    Then(_, after)   -> kind_of(kinds, after)
+    Bind(_, _, body) -> kind_of(kinds, body)
+    _                -> WORD
+  }
+}
+
+# ---- Tests ----
+
+fn lowered(params: List[Int], body: Core) -> Fn {
+  known = Known(Table.empty(), Table.empty(), Table.empty())
+  start = Lifted("Main.f", -1, params, [], Table.empty(), body)
+  (f, _) = function(known, start, Table.empty(), False)
+  f
+}
+
+fn sum(a: Core, b: Core) -> Core {
+  Prim("+", [a, b])
+}
+
+fn less(a: Core, b: Core) -> Core {
+  Compare("<", Con("Int.Int", []), a, b)
+}
+
+## The marks of all uses of the local `id` in the operands of an operation or a call.
+fn uses_in(e: Low, id: Int) -> List[Int] {
+  e match {
+    Get(n, next)   -> if n == id { [next] } else { [] }
+    Do(_, _, args) -> List.flat_map(args, |a| uses_in(a, id))
+    Call(args:, ..) -> List.flat_map(args, |a| uses_in(a, id))
+    Then(a, b)     -> List.append(uses_in(a, id), uses_in(b, id))
+    _              -> []
+  }
+}
+
+@test
+fn the_last_use_of_a_local_is_known() {
+  f = lowered([0], sum(sum(Local(0), Num(1)), Local(0)))
+  id = List.head(f.params) |> Option.or(0)
+  assert uses_in(f.body, id) == [NEAR, LAST]
+  # After the call, all registers are lost.
+  call = CallFn("Main.g", [], [Local(0)], False)
+  f = lowered([0], Seq(call, sum(Local(0), Local(0))))
+  assert uses_in(f.body, id) == [FAR, NEAR, LAST]
+}
+
+@test
+fn what_nobody_needs_is_left_out() {
+  f = lowered([0], Let(1, sum(Local(0), Num(1)), Num(7)))
+  assert f.body match {
+    Word(7) -> True
+    _       -> False
+  }
+  # A division can stop the program.
+  f = lowered([0], Let(1, Prim("/", [Num(1), Local(0)]), Num(7)))
+  assert f.body match {
+    Then(Do(Div, _, _), Word(7)) -> True
+    _                            -> False
+  }
+}
+
+## The number of the parameters of a loop that change, or -1.
+fn changing_in(e: Low) -> Int {
+  e match {
+    Loop(params:, ..) -> List.length(params)
+    _                 -> -1
+  }
+}
+
+@test
+fn a_function_that_calls_itself_at_its_end_is_a_loop() {
+  again = |a, b| CallFn("Main.f", [], [a, b], False)
+  both = |body| lowered([0, 1], Branch(less(Local(0), Num(9)), body, Local(1))).body
+  assert changing_in(both(again(sum(Local(0), Num(1)), Local(1)))) == 1
+  assert changing_in(both(again(Local(1), Local(0)))) == 2
+  assert changing_in(both(sum(again(Local(1), Local(0)), Num(1)))) == -1
+}
+
+@test
+fn a_loop_can_go_on_with_the_one_around_it() {
+  # Also where the inner loop has no value that anything needs.
+  outer = Again(1, [sum(Local(1), Num(1))])
+  inner = Repeat(
+    2,
+    [(2, Local(1))],
+    Branch(less(Local(2), Num(9)), Again(2, [sum(Local(2), Num(1))]), outer),
+  )
+  f = lowered([0], Repeat(1, [(1, Local(0))], Seq(inner, Local(1))))
+  assert changing_in(f.body) == 1
+}
+
+@test
+fn a_check_of_an_index_is_one_comparison() {
+  size = Prim("Std.Array.size", [Local(0)])
+  from_0 = Compare(">=", Con("Int.Int", []), Local(1), Num(0))
+  check = |end| lowered([0, 1], Branch(Branch(from_0, end, Num(0)), Num(5), Num(6))).body
+  is_one = |e| {
+    e match {
+      If(Test(cc, _, _, _), _, _, _) -> cc == CC_B
+      _                              -> False
+    }
+  }
+  assert is_one(check(less(Local(1), size)))
+  # The end can be below 0, and the other check is about another number.
+  assert !is_one(check(less(Local(1), Local(0))))
+  assert !is_one(check(less(Local(0), size)))
+}
+
+@test
+fn a_number_is_without_its_object_where_that_saves_one() {
+  kind_of_first = |params, body| {
+    f = lowered(params, body)
+    Table.at(f.kinds, List.head(f.params) |> Option.or(0)) |> Option.or(WORD)
+  }
+  twice = |op| Prim(op, [Local(0), Local(0)])
+  g = |x| CallFn("Main.g", [], [x], False)
+  assert kind_of_first([0], twice("Float.*")) == REAL
+  assert kind_of_first([0], g(Local(0))) == WORD
+  assert kind_of_first([0], twice("Int64.*")) == SIGNED
+  assert kind_of_first([0], twice("UInt64.*")) == UNSIGNED
+  # It has an object already, which the call needs.
+  assert kind_of_first([0], Seq(g(Local(0)), twice("Int64.*"))) == WORD
+}

@@ -1,0 +1,338 @@
+# Lidar-inertial odometry as FAST-LIO2 (Xu, Cai, He, Lin and Zhang, 2022): the inertial sensor moves
+# the state and takes the motion out of a scan, and an iterated Kalman filter on the manifold of the
+# states fits the raw points of the scan to planes of the map.
+#
+# The state is that of `Imu` with the gravity, and the pose of the lidar on the body: 24 numbers.
+# Differences to the paper: the map is a hash table of cubes instead of an incremental k-d tree, the
+# gravity may change its length, the scan is thinned to the first point of every cube instead of the
+# mean, and the neighbours are looked up again in every round.
+
+import Common.Flat
+import Common.IntTable
+import Imu
+import Imu.{Nav, Noise}
+import Lie.Se3
+import Lie.Se3.{Se3}
+import Lie.So3
+import Lie.So3.{So3}
+import Linalg.Mat3
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Mat
+import Math
+import Rigid
+import Std.Array
+import Std.Array.{Array}
+import VoxelMap
+import VoxelMap.{VoxelMap}
+
+const SIZE = 24
+
+## `mount` is the pose `body_lidar`. `spread` is the covariance of the 24 numbers: those of `Imu`,
+## then the rotation of the mount on its right, and its translation.
+pub type Filter(nav: Nav, mount: Se3[Float], spread: Array[Float], map: VoxelMap)
+
+## `apart` is the distance of the points that are taken from a scan, and `deviation` that of a point
+## from its plane.
+pub type Options(noise: Noise, apart: Float, deviation: Float, rounds: Int)
+
+pub fn start(nav: Nav, mount: Se3[Float], map: VoxelMap) -> Filter {
+  # Deviations of the parts of the state: where the map begins is the origin, so it is sure.
+  sure = [1.0e-3, 1.0e-3, 0.1, 0.03, 0.1, 0.03, 0.005, 0.01]
+  deviations = Array.from_list(sure)
+  spread = loop go(i: 0, p: Array.repeat(0.0, SIZE * SIZE)) {
+    if i == SIZE {
+      p
+    } else {
+      s = Flat.at(deviations, i / 3)
+      go(i + 1, Array.set(p, i * SIZE + i, s * s))
+    }
+  }
+  Filter(nav:, mount:, spread:, map:)
+}
+
+## Moves the filter over the samples from `first` to `last` of the inertial sensor, `dt` apart. Gives
+## also the state at each sample before the last.
+pub fn predict(
+  filter: Filter,
+  samples: Array[Float],
+  first: Int,
+  last: Int,
+  dt: Float,
+  noise: Noise,
+) -> (Filter, List[Nav]) {
+  loop go(i: first, nav: filter.nav, spread: filter.spread, before: []) {
+    if i == last {
+      (Filter(nav:, spread:, ..filter), before.reverse())
+    } else {
+      (gyro, accel) = between(samples, i)
+      f = Imu.transition(nav, gyro, accel, dt, 18)
+      go(
+        i + 1,
+        Imu.advance(nav, gyro, accel, dt),
+        Imu.spread(spread, SIZE, f, 18, noise, dt),
+        [nav, ..before],
+      )
+    }
+  }
+}
+
+## The means of the samples `i` and `i + 1`.
+fn between(samples: Array[Float], i: Int) -> (Vec3[Float], Vec3[Float]) {
+  mean = |k: Int| Mat.vec3(samples, k).add(Mat.vec3(samples, k + 6)).scale(0.5)
+  (mean(6 * i), mean(6 * i + 3))
+}
+
+## The points of a scan as if all were measured at its end, when the state was `end`. `before` has
+## the states at the samples from `first` on, `dt` apart. The points come in columns, whose times
+## go evenly from the first state to the last one.
+pub fn unmoved(
+  points: Array[Float],
+  columns: Int,
+  before: Array[Nav],
+  end: Nav,
+  mount: Se3[Float],
+  samples: Array[Float],
+  first: Int,
+  dt: Float,
+) -> Array[Float] {
+  steps = Array.size(before)
+  rings = Array.size(points) / (3 * columns)
+  pose_of = |nav: Nav| Se3.from_parts(nav.rotation, nav.position)
+  back = pose_of(end).compose(mount).inverse()
+  loop column(j: 0, points: points) {
+    if j == columns {
+      points
+    } else {
+      at = Float.from_int(j * steps) / Float.from_int(columns)
+      i = Float.truncate(at)
+      (gyro, accel) = between(samples, first + i)
+      then = Imu.advance(Flat.at(before, i), gyro, accel, dt * (at - Float.from_int(i)))
+      to_end = back.compose(pose_of(then)).compose(mount)
+      column(
+        j + 1,
+        loop ring(r: 0, points: points) {
+          if r == rings {
+            points
+          } else {
+            k = 3 * (r * columns + j)
+            ring(r + 1, Mat.set_vec3(points, k, to_end.act(Mat.vec3(points, k))))
+          }
+        },
+      )
+    }
+  }
+}
+
+## The first point in every cube with the side `size`.
+pub fn thinned(points: Array[Float], size: Float) -> Array[Float] {
+  n = Array.size(points) / 3
+  place = |x: Float| Float.floor(x / size)
+  (_, kept) = loop go(i: 0, seen: IntTable.with_room(16), kept: []) {
+    if i == n {
+      (seen, kept)
+    } else {
+      p = Mat.vec3(points, 3 * i)
+      key = VoxelMap.key(place(p.x), place(p.y), place(p.z))
+      if IntTable.get(seen, key, 0) == 1 {
+        go(i + 1, seen, kept)
+      } else {
+        go(i + 1, IntTable.set(seen, key, 1), [p, ..kept])
+      }
+    }
+  }
+  Mat.from_vecs(kept.reverse())
+}
+
+## The plane through the five points of the map next to `p`, as its unit normal and the distance of
+## `p` from it. None if they are far, or not on a plane.
+pub fn plane_at(map: VoxelMap, p: Vec3[Float]) -> Option[(Vec3[Float], Float)] {
+  (found, far) = VoxelMap.nearest(map, p, 5)
+  if Flat.at(far, 4) > map.size * map.size {
+    None
+  } else {
+    point = |i: Int| Mat.vec3(map.points, Flat.at(found, i))
+    middle = point(0).add(point(1)).add(point(2)).add(point(3)).add(point(4)).scale(0.2)
+    shape = loop go(i: 0, m: Mat3.zero()) {
+      if i == 5 {
+        m
+      } else {
+        d = point(i).sub(middle)
+        go(i + 1, m.add(Mat3.outer(d, d)))
+      }
+    }
+    (values, normal, _) = Rigid.axes(shape)
+    flat = loop go(i: 0) {
+      if i == 5 {
+        True
+      } else if Float.abs(normal.dot(point(i).sub(middle))) > 0.1 {
+        False
+      } else {
+        go(i + 1)
+      }
+    }
+    # Points on one line lie on many planes.
+    if flat && values.y > 0.1 * values.z {
+      Some((normal, normal.dot(p.sub(middle))))
+    } else {
+      None
+    }
+  }
+}
+
+## The sums `h^T h` and `h^T r` over the distances `r` of the points from their planes, where `h` has
+## their derivatives by the rotation and position of the body and those of the mount, and how many
+## points have a plane.
+fn planes(filter: Filter, points: Array[Float]) -> (Array[Float], Array[Float], Int) {
+  r = filter.nav.rotation.to_matrix()
+  rm = filter.mount.rotation().to_matrix()
+  (back, back_mount) = (r.transpose(), rm.transpose())
+  n = Array.size(points) / 3
+  loop go(i: 0, a: Array.repeat(0.0, 144), b: Array.repeat(0.0, 12), used: 0) {
+    if i == n {
+      (a, b, used)
+    } else {
+      p = Mat.vec3(points, 3 * i)
+      q = rm.mul_vec(p).add(filter.mount.translation())
+      plane_at(filter.map, r.mul_vec(q).add(filter.nav.position)) match {
+        # Near the lidar, a distance from the plane has to be smaller to be taken for noise.
+        Some((normal, far)) where Float.abs(far) < 0.11 * Math.sqrt(p.norm()) -> {
+          inside = back.mul_vec(normal)
+          (u, v) = (q.cross(inside), p.cross(back_mount.mul_vec(inside)))
+          row = Array.from_list(
+            [
+              u.x,
+              u.y,
+              u.z,
+              normal.x,
+              normal.y,
+              normal.z,
+              v.x,
+              v.y,
+              v.z,
+              inside.x,
+              inside.y,
+              inside.z,
+            ],
+          )
+          a = loop term(j: 0, a: a) {
+            if j == 12 {
+              a
+            } else {
+              term(j + 1, Mat.add_scaled(a, 12 * j, row, 0, 12, Flat.at(row, j)))
+            }
+          }
+          go(i + 1, a, Mat.add_scaled(b, 0, row, 0, 12, far), used + 1)
+        }
+        _ -> go(i + 1, a, b, used)
+      }
+    }
+  }
+}
+
+# Where the 12 numbers of a row of `planes` are among those of the state.
+fn place(i: Int) -> Int {
+  if i < 6 { i } else { i + 12 }
+}
+
+## The state after the scan has said what it can. `points` are those of the lidar without their
+## motion. Every round goes to the best state for the planes around the last one and the prediction
+## `filter` together, and the covariance is that of the last round.
+pub fn update(filter: Filter, points: Array[Float], options: Options) -> Filter {
+  certain = Mat.inverse(filter.spread, SIZE) |> Option.or(Mat.diagonal(SIZE, 0.0))
+  weight = 1.0 / (options.deviation * options.deviation)
+  loop go(round: 1, now: filter) {
+    (a, b, _) = planes(now, points)
+    so_far = Mat.from_vecs(
+      Imu.change(filter.nav, now.nav).append(
+        [
+          So3.local(filter.mount.rotation(), now.mount.rotation()),
+          now.mount.translation().sub(filter.mount.translation()),
+        ],
+      ),
+    )
+    # How `so_far` changes with a change from the present state.
+    slope = Mat.diagonal(SIZE, 1.0)
+      |> Mat.set_block(SIZE, 0, 0, So3.right_jacobian_inverse(Mat.vec3(so_far, 0)))
+      |> Mat.set_block(SIZE, 18, 18, So3.right_jacobian_inverse(Mat.vec3(so_far, 18)))
+    turned = Mat.mul(Mat.transpose(slope, SIZE, SIZE), certain, SIZE, SIZE, SIZE)
+    prior = Mat.mul(turned, slope, SIZE, SIZE, SIZE)
+    whole = loop put(k: 0, h: prior) {
+      if k == 144 {
+        h
+      } else {
+        at = place(k / 12) * SIZE + place(k % 12)
+        put(k + 1, Array.set(h, at, Flat.at(h, at) + weight * Flat.at(a, k)))
+      }
+    }
+    side = loop put(k: 0, g: Mat.mul_vec(turned, so_far, SIZE, SIZE)) {
+      if k == 12 {
+        g
+      } else {
+        put(k + 1, Array.set(g, place(k), Flat.at(g, place(k)) + weight * Flat.at(b, k)))
+      }
+    }
+    Mat.cholesky(whole, SIZE) match {
+      None -> filter
+      Some(factor) -> {
+        d = Mat.scale(Mat.solve_factored(factor, SIZE, side), -1.0)
+        next = Filter(
+          nav: Imu.moved(now.nav, d, 0, 18),
+          mount: Se3.from_parts(
+            now.mount.rotation().retract(Mat.vec3(d, 18)),
+            now.mount.translation().add(Mat.vec3(d, 21)),
+          ),
+          ..now,
+        )
+        if round == options.rounds || Mat.norm(d) < 1.0e-4 {
+          Filter(spread: Mat.inverse(whole, SIZE) |> Option.or(filter.spread), ..next)
+        } else {
+          go(round + 1, next)
+        }
+      }
+    }
+  }
+}
+
+## Puts the points of a scan into the map from where the state sees them.
+pub fn mapped(filter: Filter, points: Array[Float]) -> Filter {
+  pose = Se3.from_parts(filter.nav.rotation, filter.nav.position).compose(filter.mount)
+  Filter(nav:, mount:, spread:, map:) = filter
+  map = loop go(i: 0, map: map) {
+    if 3 * i == Array.size(points) {
+      map
+    } else {
+      go(i + 1, VoxelMap.insert(map, pose.act(Mat.vec3(points, 3 * i))))
+    }
+  }
+  Filter(nav:, mount:, spread:, map:)
+}
+
+## One scan, whose first and last column were measured at the samples `first` and `last` of the
+## inertial sensor.
+pub fn step(
+  filter: Filter,
+  scan: Array[Float],
+  columns: Int,
+  samples: Array[Float],
+  first: Int,
+  last: Int,
+  dt: Float,
+  options: Options,
+) -> Filter {
+  (ahead, before) = predict(filter, samples, first, last, dt, options.noise)
+  still = unmoved(
+    scan,
+    columns,
+    Array.from_list(before),
+    ahead.nav,
+    ahead.mount,
+    samples,
+    first,
+    dt,
+  )
+  points = thinned(still, options.apart)
+  # There is nothing to fit the first scan to.
+  now = if ahead.map.cubes == 0 { ahead } else { update(ahead, points, options) }
+  mapped(now, points)
+}

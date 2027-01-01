@@ -1,0 +1,523 @@
+import Std.Array
+import Ir2Arena.{IntSlot, BoxSlot}
+import Ir2Types
+import Ir2CycleGc
+import Ir2CycleGc.{
+  Immutable,
+  MutableCell,
+  RecursiveClosure,
+  OpaqueHost,
+  TypeDecl,
+  CycleClass,
+  Snapshot,
+  CyclePlan,
+  LiveNode,
+  CommitResult,
+  analyze_snapshot,
+  can_form_cycle,
+  classify,
+  commit_plan,
+  differential_cases,
+  differential_report,
+  format_plan,
+  make_ring_260,
+  make_snapshot,
+  valid_decls,
+  valid_snapshot,
+  validate_component,
+}
+import Ir2Layout
+import Ir2Layout.{FullTypeLayout, CycleLayout, scalar, sso, cycle_valid, classify_cycle, rc_shape_code}
+import Ir2RcFrame
+import Ir2RcFrame.{
+  Arm,
+  InlineSSO,
+  Heap,
+  Niche,
+  BitCopy,
+  Skip,
+  ValueCopy,
+  Acyclic,
+  CycRetain,
+  CycRelease,
+  FastUse,
+  Dup,
+  Transfer,
+  Drop,
+  Keep,
+  CycDup,
+  CycTransfer,
+  CycDrop,
+  CycKeep,
+  Need,
+  Node,
+  Normal,
+}
+import Ir2ResourceVerify
+import Ir2ResourceVerify.{Operand, Block, Live, Action, CycleActionRow, Safepoint}
+import Ir2C11Outline
+import Ir2C11Outline.{
+  CycleTypeSpec,
+  Alloc,
+  Retain,
+  Release,
+  SetEdge,
+  BorrowOn,
+  BorrowOff,
+  BeginAsync,
+  PollCommit,
+  WaitCommit,
+  CollectSync,
+  valid_ident,
+  emit_cycle_unit,
+}
+
+fn boxed_layout(name: String, recursive: Bool) -> FullTypeLayout {
+  FullTypeLayout(is_recursive_scc: recursive, ..scalar(name, BoxSlot))
+}
+
+fn opaque_layout(name: String) -> FullTypeLayout {
+  FullTypeLayout(kind: Ir2Types.OpaqueBoxed, is_external: True, ..scalar(name, BoxSlot))
+}
+
+# ---- Step 1: Type-graph cycle classification ----
+
+@test
+fn cycle_type_graph_immutable_list_excluded() {
+  ds = [TypeDecl(0, "List", Immutable, [0])]
+  assert valid_decls(ds)
+  assert can_form_cycle(ds, 0) == Some(False)
+  assert classify(ds, 0, [True]) == Some(CycleClass(0, True, False, 0, 1))
+}
+
+@test
+fn cycle_type_graph_mut_self_and_closure() {
+  ds = [
+    TypeDecl(0, "MutNode", MutableCell, [0]),
+    TypeDecl(1, "Clos", RecursiveClosure, [1]),
+  ]
+  assert can_form_cycle(ds, 0) == Some(True)
+  assert can_form_cycle(ds, 1) == Some(True)
+  assert classify(ds, 0, [True, True]) == Some(CycleClass(0, True, True, 1, 0))
+}
+
+@test
+fn cycle_type_graph_mixed_scc_and_wrapper() {
+  ds = [
+    TypeDecl(0, "MutA", MutableCell, [1]),
+    TypeDecl(1, "ImmB", Immutable, [0, 3]),
+    TypeDecl(2, "Wrapper", Immutable, [0, 3]),
+    TypeDecl(3, "Str", Immutable, []),
+  ]
+  assert can_form_cycle(ds, 0) == Some(True)
+  assert can_form_cycle(ds, 1) == Some(True)
+  assert can_form_cycle(ds, 2) == Some(False)
+  assert can_form_cycle(ds, 3) == Some(False)
+  assert classify(ds, 1, [True, True, True, True]) == Some(CycleClass(1, True, True, 1, 1))
+  assert classify(ds, 2, [True, True, True, True]) == Some(CycleClass(2, False, False, 1, 1))
+}
+
+@test
+fn cycle_type_graph_opaque_and_invalid() {
+  ds = [TypeDecl(0, "Host", OpaqueHost, [])]
+  assert can_form_cycle(ds, 0) == Some(True)
+  assert classify(ds, 0, [True]) == Some(CycleClass(0, False, True, 0, 0))
+
+  bad_edge = [TypeDecl(0, "Bad", MutableCell, [1])]
+  assert !valid_decls(bad_edge)
+  assert can_form_cycle(bad_edge, 0) == None
+  assert classify(bad_edge, 0, [True]) == None
+
+  bad_id = [TypeDecl(1, "BadId", MutableCell, [])]
+  assert !valid_decls(bad_id)
+  assert classify(bad_id, 0, [True]) == None
+  assert classify(ds, 0, []) == None
+  assert classify(ds, 1, [True]) == None
+}
+
+# ---- Step 1: Snapshot Partial Mark-and-Sweep + WCC ----
+
+@test
+fn cycle_analyze_basic_cases() {
+  cases = differential_cases()
+  assert List.length(cases) == 10
+  report = differential_report()
+  assert String.contains(report, "empty: white=0 comps=0")
+  assert String.contains(report, "self_cycle: white=1 comps=1 [1]")
+  assert String.contains(report, "two_cycle: white=2 comps=1 [1,2]")
+  assert String.contains(report, "three_cycle: white=3 comps=1 [1,2,3]")
+  assert String.contains(report, "external_root: white=0 comps=0")
+  assert String.contains(report, "borrowed_cycle: white=0 comps=0")
+  assert String.contains(report, "dead_to_live: white=2 comps=1 [1,2]")
+  assert String.contains(report, "two_wccs: white=4 comps=2 [1,2][3,4]")
+  assert String.contains(report, "mixed_live_and_dead: white=4 comps=2 [3,4,5][6]")
+}
+
+@test
+fn cycle_analyze_ring_260() {
+  ring = make_ring_260()
+  assert valid_snapshot(ring)
+  analyze_snapshot(ring) match {
+    None -> assert False
+    Some(plan) -> {
+      assert plan.white_count == 260
+      assert plan.comp_count == 1
+      assert Array.size(plan.comp_nodes) == 260
+      assert Array.size(plan.comp_offsets) == 2
+      assert Array.get(plan.comp_offsets, 0) == Some(0)
+      assert Array.get(plan.comp_offsets, 1) == Some(260)
+      assert List.all(List.range(0, 260), |i| Array.get(plan.comp_nodes, i) == Some(i))
+      assert String.starts_with(format_plan(ring, plan), "white=260 comps=1 [1,2,3,")
+    }
+  }
+}
+
+@test
+fn cycle_rejects_invalid_snapshots() {
+  bad_rc = make_snapshot([1], [0], [0], [[0]])
+  assert !valid_snapshot(bad_rc)
+  assert analyze_snapshot(bad_rc) == None
+
+  bad_edge = make_snapshot([1], [1], [0], [[1]])
+  assert !valid_snapshot(bad_edge)
+  assert analyze_snapshot(bad_edge) == None
+
+  dup_id = make_snapshot([7, 7], [1, 1], [0, 0], [[1], [0]])
+  assert !valid_snapshot(dup_id)
+  assert analyze_snapshot(dup_id) == None
+
+  zero_id = make_snapshot([0], [1], [0], [[0]])
+  assert !valid_snapshot(zero_id)
+  assert analyze_snapshot(zero_id) == None
+
+  mismatch = Snapshot(1, Array.from_list([1, 2]), Array.from_list([0]), Array.from_list([1]), Array.from_list([0]), Array.from_list([0]), Array.from_list([1]), Array.from_list([0]))
+  assert !valid_snapshot(mismatch)
+  assert analyze_snapshot(mismatch) == None
+}
+
+@test
+fn cycle_rejects_non_csr_and_rc_underflow() {
+  trailing = Snapshot(1, Array.from_list([1]), Array.from_list([0]), Array.from_list([1]), Array.from_list([0]), Array.from_list([0]), Array.from_list([0]), Array.from_list([0]))
+  assert !valid_snapshot(trailing)
+  assert analyze_snapshot(trailing) == None
+
+  gap = Snapshot(2, Array.from_list([1, 2]), Array.from_list([0, 0]), Array.from_list([2, 2]), Array.from_list([0, 0]), Array.from_list([0, 2]), Array.from_list([1, 1]), Array.from_list([1, 0, 0]))
+  assert !valid_snapshot(gap)
+
+  overlap = Snapshot(2, Array.from_list([1, 2]), Array.from_list([0, 0]), Array.from_list([2, 2]), Array.from_list([0, 0]), Array.from_list([0, 0]), Array.from_list([1, 1]), Array.from_list([1]))
+  assert !valid_snapshot(overlap)
+
+  empty_with_edge = Snapshot(0, Array.empty(), Array.empty(), Array.empty(), Array.empty(), Array.empty(), Array.empty(), Array.from_list([0]))
+  assert !valid_snapshot(empty_with_edge)
+  assert analyze_snapshot(empty_with_edge) == None
+
+  underflow = make_snapshot([1, 2], [1, 1], [0, 0], [[1, 1], []])
+  assert !valid_snapshot(underflow)
+  assert analyze_snapshot(underflow) == None
+}
+
+@test
+fn cycle_multiedge_and_wcc_topologies() {
+  multi_self = make_snapshot([5], [2], [0], [[0, 0]])
+  assert valid_snapshot(multi_self)
+  assert Option.map(analyze_snapshot(multi_self), |p| format_plan(multi_self, p)) == Some("white=1 comps=1 [5]")
+
+  two_sccs_one_wcc = make_snapshot([1, 2, 3, 4], [1, 2, 1, 1], [0, 0, 0, 0], [[1], [0], [3, 1], [2]])
+  assert Option.map(analyze_snapshot(two_sccs_one_wcc), |p| format_plan(two_sccs_one_wcc, p)) == Some("white=4 comps=1 [1,2,3,4]")
+
+  interleaved = make_snapshot([10, 20, 30, 40], [1, 1, 1, 1], [0, 0, 0, 0], [[2], [3], [0], [1]])
+  assert Option.map(analyze_snapshot(interleaved), |p| format_plan(interleaved, p)) == Some("white=4 comps=2 [10,30][20,40]")
+}
+
+# ---- Step 1: Safepoint ABA-proof validation & commit ----
+
+@test
+fn cycle_commit_clean_and_mutated_wccs() {
+  s = make_snapshot([10, 20, 30, 40], [1, 1, 1, 1], [0, 0, 0, 0], [[1], [0], [3], [2]])
+  plan = analyze_snapshot(s) match {
+    Some(p) -> p
+    None -> panic("expected valid plan")
+  }
+  clean_live = [
+    LiveNode(10, 0, 1, 0),
+    LiveNode(20, 0, 1, 0),
+    LiveNode(30, 0, 1, 0),
+    LiveNode(40, 0, 1, 0),
+  ]
+  assert validate_component(s, plan, 0, clean_live)
+  assert validate_component(s, plan, 1, clean_live)
+  assert !validate_component(s, plan, -1, clean_live)
+  assert !validate_component(s, plan, 2, clean_live)
+  assert commit_plan(s, plan, clean_live) == Some(CommitResult([10, 20, 30, 40], [], 2, 0))
+
+  mutated_live = [
+    LiveNode(10, 1, 1, 0),
+    LiveNode(20, 0, 1, 0),
+    LiveNode(30, 0, 1, 0),
+    LiveNode(40, 0, 1, 0),
+  ]
+  assert !validate_component(s, plan, 0, mutated_live)
+  assert validate_component(s, plan, 1, mutated_live)
+  assert commit_plan(s, plan, mutated_live) == Some(CommitResult([30, 40], [10, 20], 1, 1))
+
+  borrowed_live = [
+    LiveNode(10, 0, 1, 1),
+    LiveNode(20, 0, 1, 0),
+    LiveNode(30, 0, 1, 0),
+    LiveNode(40, 0, 1, 0),
+  ]
+  assert commit_plan(s, plan, borrowed_live) == Some(CommitResult([30, 40], [10, 20], 1, 1))
+
+  rc_changed = [
+    LiveNode(10, 0, 2, 0),
+    LiveNode(20, 0, 1, 0),
+    LiveNode(30, 0, 1, 0),
+    LiveNode(40, 0, 1, 0),
+  ]
+  assert commit_plan(s, plan, rc_changed) == Some(CommitResult([30, 40], [10, 20], 1, 1))
+
+  aba_gone = [
+    LiveNode(20, 0, 1, 0),
+    LiveNode(30, 0, 1, 0),
+    LiveNode(40, 0, 1, 0),
+  ]
+  assert commit_plan(s, plan, aba_gone) == Some(CommitResult([30, 40], [20], 1, 1))
+}
+
+@test
+fn cycle_commit_rejects_foreign_plan_and_bad_live() {
+  dead_s = make_snapshot([1], [1], [0], [[0]])
+  dead_plan = analyze_snapshot(dead_s) match {
+    Some(p) -> p
+    None -> panic("expected valid plan")
+  }
+  live_s = make_snapshot([1], [1], [0], [[]])
+  live_nodes = [LiveNode(1, 0, 1, 0)]
+  assert !validate_component(live_s, dead_plan, 0, live_nodes)
+  assert commit_plan(live_s, dead_plan, live_nodes) == None
+
+  bad_offsets = CyclePlan(1, 1, Array.from_list([0]), Array.from_list([0]))
+  assert !validate_component(dead_s, bad_offsets, 0, live_nodes)
+  assert commit_plan(dead_s, bad_offsets, live_nodes) == None
+
+  dup_live = [LiveNode(1, 0, 1, 0), LiveNode(1, 1, 1, 0)]
+  assert !validate_component(dead_s, dead_plan, 0, dup_live)
+  assert commit_plan(dead_s, dead_plan, dup_live) == None
+}
+
+# ---- Step 2: Ir2Layout, Ir2RcFrame, Ir2ResourceVerify ----
+
+@test
+fn cycle_layout_classification_and_guards() {
+  ds_list = [TypeDecl(0, "List", Immutable, [0])]
+  list_res = classify_cycle(ds_list, 0, boxed_layout("List", True), [True])
+  assert list_res == Some(CycleLayout(boxed_layout("List", True), False, 0, 1))
+  assert Option.and_then(list_res, rc_shape_code) == Some(0)
+
+  ds_mut = [TypeDecl(0, "Mut", MutableCell, [0])]
+  mut_res = classify_cycle(ds_mut, 0, boxed_layout("Mut", True), [True])
+  assert mut_res == Some(CycleLayout(boxed_layout("Mut", True), True, 1, 0))
+  assert Option.and_then(mut_res, rc_shape_code) == Some(2)
+
+  ds_host = [TypeDecl(0, "Host", OpaqueHost, [])]
+  host_res = classify_cycle(ds_host, 0, opaque_layout("Host"), [True])
+  assert host_res == Some(CycleLayout(opaque_layout("Host"), True, 0, 0))
+
+  assert !cycle_valid(CycleLayout(scalar("Int", IntSlot), True, 0, 0))
+  assert !cycle_valid(CycleLayout(scalar("Int", IntSlot), False, 1, 0))
+  assert !cycle_valid(CycleLayout(boxed_layout("Wrap", False), False, 1, 0))
+  assert !cycle_valid(CycleLayout(boxed_layout("NonRec", False), True, 0, 0))
+  assert !cycle_valid(CycleLayout(sso(), True, 0, 0))
+  assert !cycle_valid(CycleLayout(boxed_layout("Mut", True), True, -1, 0))
+  assert rc_shape_code(CycleLayout(scalar("Int", IntSlot), False, 0, 0)) == None
+  assert rc_shape_code(CycleLayout(sso(), False, 0, 0)) == None
+  mixed = FullTypeLayout(kind: Ir2Types.MixedUnboxed, has_rc: True, ..scalar("Mix", BoxSlot))
+  assert rc_shape_code(CycleLayout(mixed, False, 0, 0)) == None
+  assert classify_cycle(ds_mut, 0, boxed_layout("Mut", False), [True]) == None
+  assert classify_cycle(ds_mut, 0, boxed_layout("Wrong", True), [True]) == None
+  assert classify_cycle(ds_list, 0, boxed_layout("List", True), [False]) == None
+}
+
+@test
+fn cycle_rc_frame_dispatch_and_poll_rules() {
+  assert Ir2RcFrame.cycle_rc(InlineSSO, True, False) == Some(Acyclic(BitCopy))
+  assert Ir2RcFrame.cycle_rc(InlineSSO, False, False) == Some(Acyclic(Skip))
+  assert Ir2RcFrame.cycle_rc(Niche, True, False) == Some(Acyclic(ValueCopy))
+  assert Ir2RcFrame.cycle_rc(Heap, True, True) == Some(CycRetain)
+  assert Ir2RcFrame.cycle_rc(Heap, False, True) == Some(CycRelease)
+  assert Ir2RcFrame.cycle_rc(InlineSSO, True, True) == None
+  assert Ir2RcFrame.cycle_rc(Niche, False, True) == None
+
+  assert Ir2RcFrame.perceus_cycle(True, True, False) == FastUse(Dup)
+  assert Ir2RcFrame.perceus_cycle(True, False, False) == FastUse(Transfer)
+  assert Ir2RcFrame.perceus_cycle(False, False, False) == FastUse(Drop)
+  assert Ir2RcFrame.perceus_cycle(False, True, False) == FastUse(Keep)
+  assert Ir2RcFrame.perceus_cycle(True, True, True) == CycDup
+  assert Ir2RcFrame.perceus_cycle(True, False, True) == CycTransfer
+  assert Ir2RcFrame.perceus_cycle(False, False, True) == CycDrop
+  assert Ir2RcFrame.perceus_cycle(False, True, True) == CycKeep
+
+  assert Ir2RcFrame.needs_poll_commit(True, True, False)
+  assert !Ir2RcFrame.needs_poll_commit(True, True, True)
+  assert !Ir2RcFrame.needs_poll_commit(True, False, False)
+  assert !Ir2RcFrame.needs_poll_commit(False, True, False)
+}
+
+@test
+fn cycle_resource_verify_dispatch_and_safepoints() {
+  n_esc = Need(True, False, False, False, False)
+  ns = [Node(1, [], n_esc), Node(2, [], n_esc)]
+  blocks = [Block(3, [1, 2], [], [4], [Normal], []), Block(4, [2], [], [], [Normal], [])]
+  rows = Ir2ResourceVerify.liveness(blocks) match {
+    Some(ls) -> ls
+    None -> panic("expected liveness rows")
+  }
+  assert rows == [Live(3, [1, 2]), Live(4, [2])]
+  ops = [Operand(3, 1, True), Operand(3, 1, False), Operand(3, 2, True), Operand(3, 2, False), Operand(4, 2, False)]
+
+  base = Ir2ResourceVerify.insert_rc(ops, ns, blocks, rows)
+  fast_rows = Ir2ResourceVerify.insert_cycle_rc(ops, ns, blocks, rows, [])
+  expected_fast = List.map(base, |a| CycleActionRow(a.id, False, FastUse(a.use_mode)))
+  assert fast_rows == expected_fast
+
+  cyc_rows = Ir2ResourceVerify.insert_cycle_rc(ops, ns, blocks, rows, [2])
+  assert cyc_rows == [
+    CycleActionRow(1, False, FastUse(Dup)),
+    CycleActionRow(1, False, FastUse(Drop)),
+    CycleActionRow(2, True, CycDup),
+    CycleActionRow(2, True, CycKeep),
+    CycleActionRow(2, True, CycDrop),
+  ]
+
+  acyc_layout = CycleLayout(boxed_layout("List", True), False, 0, 1)
+  cyc_layout = CycleLayout(boxed_layout("Mut", True), True, 1, 0)
+  assert Ir2ResourceVerify.verify_cycle_safepoints([acyc_layout], [Safepoint(3, False, False)], blocks)
+  assert !Ir2ResourceVerify.verify_cycle_safepoints([acyc_layout], [Safepoint(3, False, True)], blocks)
+  assert Ir2ResourceVerify.verify_cycle_safepoints([cyc_layout], [Safepoint(3, False, True), Safepoint(4, True, False)], blocks)
+  assert !Ir2ResourceVerify.verify_cycle_safepoints([cyc_layout], [Safepoint(3, False, False)], blocks)
+  assert !Ir2ResourceVerify.verify_cycle_safepoints([cyc_layout], [Safepoint(4, True, True)], blocks)
+  assert !Ir2ResourceVerify.verify_cycle_safepoints([cyc_layout], [Safepoint(9, False, True)], blocks)
+  assert !Ir2ResourceVerify.verify_cycle_safepoints([cyc_layout], [Safepoint(3, False, True), Safepoint(3, False, True)], blocks)
+  assert !Ir2ResourceVerify.verify_cycle_safepoints([cyc_layout], [], blocks)
+  assert !Ir2ResourceVerify.verify_cycle_safepoints([cyc_layout], [Safepoint(4, True, False)], blocks)
+  dup_blocks = [Block(3, [], [], [], [Normal], []), Block(3, [], [], [], [Normal], [])]
+  assert !Ir2ResourceVerify.verify_cycle_safepoints([cyc_layout], [Safepoint(3, False, True)], dup_blocks)
+}
+
+# ---- Step 3: Ir2C11Outline.emit_cycle_unit ----
+
+@test
+fn cycle_c11_emitter_acyclic_and_cyclic_units() {
+  acyc_spec = CycleTypeSpec("List", CycleLayout(boxed_layout("List", True), False, 0, 1))
+  acyc_code = emit_cycle_unit([acyc_spec], "run_acyclic", [])
+  acyc_code match {
+    None -> assert False
+    Some(s) -> {
+      assert String.contains(s, "#include \"emela_rt.h\"")
+      assert !String.contains(s, "emela_cycle_gc.h")
+      assert String.contains(s, "em_unit_run_acyclic(void)")
+      assert Ir2C11Outline.portable(s)
+    }
+  }
+
+  cyc_spec = CycleTypeSpec("Mut", CycleLayout(boxed_layout("Mut", True), True, 1, 0))
+  ops = [
+    Alloc(0, 0),
+    Retain(0),
+    SetEdge(0, 0, 0),
+    BorrowOn(0),
+    BorrowOff(0),
+    Release(0),
+    Release(0),
+    BeginAsync,
+    PollCommit,
+    WaitCommit,
+    CollectSync,
+  ]
+  emit_cycle_unit([cyc_spec], "run_cycle_demo", ops) match {
+    None -> assert False
+    Some(s) -> {
+      assert String.contains(s, "#include \"emela_cycle_gc.h\"")
+      assert String.contains(s, "EmCycleTypeDesc em_desc_unit_run_cycle_demo[]")
+      assert String.contains(s, "static size_t em_unit_run_cycle_demo(EmCycleGC *gc)")
+      assert String.contains(s, "em_cyc_alloc_typed")
+      assert String.contains(s, "em_cyc_set_edge(gc, n0, 0u, n0);")
+      assert String.contains(s, "em_cyc_borrow_begin(n0);")
+      assert String.contains(s, "em_cyc_borrow_end(gc, n0);")
+      assert String.contains(s, "em_cyc_begin_async(gc);")
+      assert String.contains(s, "em_cyc_poll_commit(gc);")
+      assert String.contains(s, "em_cyc_wait_and_commit(gc);")
+      assert String.contains(s, "em_cyc_collect_sync(gc);")
+      assert Ir2C11Outline.portable(s)
+    }
+  }
+
+  unit_a = emit_cycle_unit([cyc_spec], "a", [])
+  unit_desc_a = emit_cycle_unit([], "desc_a", [])
+  unit_a_descs = emit_cycle_unit([], "a_descs", [])
+  assert Option.or(Option.map(unit_a, |s| String.contains(s, "em_desc_unit_a[]") && String.contains(s, "em_unit_a(")), False)
+  assert Option.or(Option.map(unit_desc_a, |s| String.contains(s, "em_unit_desc_a(void)") && !String.contains(s, "em_desc_unit_a")), False)
+  assert Option.or(Option.map(unit_a_descs, |s| String.contains(s, "em_unit_a_descs(void)") && !String.contains(s, "em_desc_unit_a")), False)
+}
+
+@test
+fn cycle_c11_emitter_rejects_invalid_inputs() {
+  acyc_spec = CycleTypeSpec("List", CycleLayout(boxed_layout("List", True), False, 0, 1))
+  cyc_spec = CycleTypeSpec("Mut", CycleLayout(boxed_layout("Mut", True), True, 1, 0))
+  bad_spec = CycleTypeSpec("Bad", CycleLayout(scalar("Int", IntSlot), True, 0, 0))
+
+  assert emit_cycle_unit([cyc_spec], "bad name", []) == None
+  assert emit_cycle_unit([bad_spec], "ok_fn", []) == None
+  assert emit_cycle_unit([acyc_spec], "ok_fn", [Alloc(0, 0)]) == None
+  assert emit_cycle_unit([cyc_spec], "ok_fn", [Alloc(0, 0), SetEdge(0, 1, 0), Release(0)]) == None
+  assert emit_cycle_unit([cyc_spec], "ok_fn", [Alloc(0, 0), BorrowOn(0), PollCommit, BorrowOff(0), Release(0)]) == None
+  assert emit_cycle_unit([cyc_spec], "ok_fn", [Alloc(0, 0), BorrowOn(0)]) == None
+  assert emit_cycle_unit([cyc_spec], "ok_fn", [Retain(0)]) == None
+  assert emit_cycle_unit([cyc_spec], "ok_fn", [Alloc(0, 0), Alloc(0, 0)]) == None
+}
+
+@test
+fn cycle_c11_emitter_rejects_ownership_bugs() {
+  cyc_spec = CycleTypeSpec("Mut", CycleLayout(boxed_layout("Mut", True), True, 1, 0))
+  assert Option.is_some(emit_cycle_unit([cyc_spec], "ok_balanced", [Alloc(0, 0), Retain(0), BorrowOn(0), Release(0), BorrowOff(0), Release(0)]))
+  assert emit_cycle_unit([cyc_spec], "ok_fn", [Alloc(0, 0), Release(0), Release(0)]) == None
+  assert emit_cycle_unit([cyc_spec], "ok_fn", [Alloc(0, 0), Release(0), Retain(0)]) == None
+  assert emit_cycle_unit([cyc_spec], "ok_fn", [Alloc(0, 0), Release(0), SetEdge(0, 0, 0)]) == None
+  assert emit_cycle_unit([cyc_spec], "ok_fn", [Alloc(0, 0), SetEdge(0, 0, 0), Release(0), CollectSync, SetEdge(0, 0, -1)]) == None
+  assert emit_cycle_unit([cyc_spec], "ok_fn", [Alloc(0, 0), BorrowOn(0), Release(0), BorrowOff(0)]) == None
+  assert emit_cycle_unit([cyc_spec], "ok_fn", [Alloc(0, 0)]) == None
+}
+
+@test
+fn cycle_c11_emitter_rejects_reserved_names_and_acyclic_ops() {
+  acyc_spec = CycleTypeSpec("List", CycleLayout(boxed_layout("List", True), False, 0, 1))
+  assert !valid_ident("")
+  assert !valid_ident("9bad")
+  assert !valid_ident("a-b")
+  assert !valid_ident("_ok_1")
+  assert !valid_ident("a__b")
+  assert !valid_ident("return")
+  assert !valid_ident("size_t")
+  assert !valid_ident("em_cyc_release")
+  assert !valid_ident("em_drop")
+  assert !valid_ident("EmCycleGC")
+  assert !valid_ident("CYCLIC")
+  assert !valid_ident("RECORD")
+  assert !valid_ident("FLAT")
+  assert !valid_ident("Fresh")
+  assert !valid_ident("Reject")
+  assert !valid_ident("malloc")
+  assert !valid_ident("free")
+  assert !valid_ident("abort")
+  assert valid_ident("ok_fn_1")
+  cyc_spec = CycleTypeSpec("Mut", CycleLayout(boxed_layout("Mut", True), True, 1, 0))
+  bad_names = ["return", "CYCLIC", "RECORD", "FLAT", "Fresh", "Reject", "malloc", "free", "abort"]
+  assert List.all(bad_names, |nm| emit_cycle_unit([], nm, []) == None)
+  assert List.all(bad_names, |nm| emit_cycle_unit([acyc_spec], nm, []) == None)
+  assert List.all(bad_names, |nm| emit_cycle_unit([cyc_spec], nm, []) == None)
+  assert emit_cycle_unit([acyc_spec], "ok_fn", [BeginAsync]) == None
+  assert emit_cycle_unit([acyc_spec], "ok_fn", [PollCommit]) == None
+  assert emit_cycle_unit([acyc_spec], "ok_fn", [WaitCommit]) == None
+  assert emit_cycle_unit([acyc_spec], "ok_fn", [CollectSync]) == None
+  assert emit_cycle_unit([], "ok_fn", [PollCommit]) == None
+}

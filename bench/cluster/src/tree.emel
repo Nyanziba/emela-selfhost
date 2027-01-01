@@ -1,0 +1,521 @@
+# Trees: CART classification trees with Gini impurity (Breiman et al., 1984) and presorted
+# features, random forests with out-of-bag error, and histogram gradient boosting with the
+# second-order objective and regularization of XGBoost (Chen and Guestrin, 2016).
+
+import Common.Flat
+import Common.Rng
+import Data
+import Isolation
+import Math
+import Std.Array.{Array}
+
+pub type ClassConfig(classes: Int, max_depth: Int, random: Bool, mtry: Int, seed: Int)
+
+pub type ClassTree(
+  feature: Array[Int],
+  threshold: Array[Float],
+  left: Array[Int],
+  right: Array[Int],
+  value: Array[Int],
+  size: Int,
+)
+
+pub type ForestResult(pred: Array[Int], oob_error: Float)
+
+fn majority(labels: Array[Int], indices: Array[Int], classes: Int) -> (Int, Bool) {
+  m = Array.size(indices)
+  counts = loop go(t: 0, counts: Array.repeat(0, classes)) {
+    if t == m {
+      counts
+    } else {
+      lab = Flat.at(labels, Flat.at(indices, t))
+      go(t + 1, Array.set(counts, lab, Flat.at(counts, lab) + 1))
+    }
+  }
+  best = loop find(c: 0, bi: 0, bv: -1) {
+    if c == classes {
+      bi
+    } else if Flat.at(counts, c) > bv {
+      find(c + 1, c, Flat.at(counts, c))
+    } else {
+      find(c + 1, bi, bv)
+    }
+  }
+  (best, Flat.at(counts, best) == m)
+}
+
+fn counts_of(labels: Array[Int], indices: Array[Int], classes: Int) -> Array[Int] {
+  m = Array.size(indices)
+  loop go(t: 0, counts: Array.repeat(0, classes)) {
+    if t == m {
+      counts
+    } else {
+      lab = Flat.at(labels, Flat.at(indices, t))
+      go(t + 1, Array.set(counts, lab, Flat.at(counts, lab) + 1))
+    }
+  }
+}
+
+fn weighted_gini(
+  total: Array[Int],
+  left_counts: Array[Int],
+  left_n: Int,
+  m: Int,
+  classes: Int,
+) -> Float {
+  right_n = m - left_n
+  lsum = loop go(c: 0, acc: 0.0) {
+    if c == classes {
+      acc
+    } else {
+      x = Float.from_int(Flat.at(left_counts, c))
+      go(c + 1, acc + x * x)
+    }
+  }
+  rsum = loop go(c: 0, acc: 0.0) {
+    if c == classes {
+      acc
+    } else {
+      x = Float.from_int(Flat.at(total, c) - Flat.at(left_counts, c))
+      go(c + 1, acc + x * x)
+    }
+  }
+  fn_f = Float.from_int(m)
+  ln = Float.from_int(left_n)
+  rn = Float.from_int(right_n)
+  gl = 1.0 - lsum / (ln * ln)
+  gr = 1.0 - rsum / (rn * rn)
+  (ln / fn_f) * gl + (rn / fn_f) * gr
+}
+
+fn cmp_feature(points: Array[Float], d: Int, f: Int, a: Int, b: Int) -> Ordering {
+  va = Flat.at(points, a * d + f)
+  vb = Flat.at(points, b * d + f)
+  if va < vb {
+    Less
+  } else if va > vb {
+    Greater
+  } else if a < b {
+    Less
+  } else if a > b {
+    Greater
+  } else {
+    Equal
+  }
+}
+
+## Sort the node's points by every feature once. `orders[f * m + t]` is the point index at
+## position `t` in feature `f`'s order.
+fn sorted_orders(points: Array[Float], indices: Array[Int], n: Int, d: Int) -> Array[Int] {
+  loop feat(f: 0, orders: Array.repeat(0, d * n)) {
+    if f == d {
+      orders
+    } else {
+      sorted = Array.from_list(
+        List.sort_by(Array.to_list(indices), |a, b| cmp_feature(points, d, f, a, b)),
+      )
+      orders = loop put(t: 0, orders: orders) {
+        if t == n {
+          orders
+        } else {
+          put(t + 1, Array.set(orders, f * n + t, Flat.at(sorted, t)))
+        }
+      }
+      feat(f + 1, orders)
+    }
+  }
+}
+
+## Split each feature's presorted order into the two children, keeping the order.
+fn partition_orders(
+  points: Array[Float],
+  orders: Array[Int],
+  m: Int,
+  d: Int,
+  bf: Int,
+  threshold: Float,
+  left_n: Int,
+  inclusive: Bool,
+) -> (Array[Int], Array[Int]) {
+  rm = m - left_n
+  loop feat(f: 0, lo: Array.repeat(0, d * left_n), ro: Array.repeat(0, d * rm)) {
+    if f == d {
+      (lo, ro)
+    } else {
+      (lo, ro) = loop pos(t: 0, il: 0, ir: 0, lo: lo, ro: ro) {
+        if t == m {
+          (lo, ro)
+        } else {
+          idx = Flat.at(orders, f * m + t)
+          x = Flat.at(points, idx * d + bf)
+          go_left = if inclusive { x <= threshold } else { x < threshold }
+          if go_left {
+            pos(t + 1, il + 1, ir, Array.set(lo, f * left_n + il, idx), ro)
+          } else {
+            pos(t + 1, il, ir + 1, lo, Array.set(ro, f * rm + ir, idx))
+          }
+        }
+      }
+      feat(f + 1, lo, ro)
+    }
+  }
+}
+
+## The best Gini split of the node from the presorted orders, and the size of its left child.
+fn best_split(
+  points: Array[Float],
+  labels: Array[Int],
+  indices: Array[Int],
+  orders: Array[Int],
+  d: Int,
+  classes: Int,
+  features: List[Int],
+) -> (Int, Float, Int) {
+  m = Array.size(indices)
+  total = counts_of(labels, indices, classes)
+  loop feat(fs: features, bestf: -1, bestt: 0.0, bestn: 0, bestg: 2.0) {
+    fs match {
+      [] -> (bestf, bestt, bestn)
+      [f, ..more] -> {
+        (bf, bt, bn, bg) = loop scan(
+          pos: 0,
+          left_counts: Array.repeat(0, classes),
+          left_n: 0,
+          bf: -1,
+          bt: 0.0,
+          bn: 0,
+          bg: 2.0,
+        ) {
+          if pos >= m {
+            (bf, bt, bn, bg)
+          } else {
+            idx = Flat.at(orders, f * m + pos)
+            lab = Flat.at(labels, idx)
+            left_counts = Array.set(left_counts, lab, Flat.at(left_counts, lab) + 1)
+            left_n = left_n + 1
+            if pos < m - 1 {
+              v = Flat.at(points, idx * d + f)
+              nv = Flat.at(points, Flat.at(orders, f * m + pos + 1) * d + f)
+              if nv > v {
+                t = (v + nv) * 0.5
+                g = weighted_gini(total, left_counts, left_n, m, classes)
+                if g < bg {
+                  scan(pos + 1, left_counts, left_n, f, t, left_n, g)
+                } else {
+                  scan(pos + 1, left_counts, left_n, bf, bt, bn, bg)
+                }
+              } else {
+                scan(pos + 1, left_counts, left_n, bf, bt, bn, bg)
+              }
+            } else {
+              scan(pos + 1, left_counts, left_n, bf, bt, bn, bg)
+            }
+          }
+        }
+        if bg < bestg {
+          feat(more, bf, bt, bn, bg)
+        } else {
+          feat(more, bestf, bestt, bestn, bestg)
+        }
+      }
+    }
+  }
+}
+
+fn random_features(d: Int, mtry: Int, s: Int) -> (List[Int], Int) {
+  arr = Array.repeat(0, d)
+  arr = loop fill(i: 0, arr: arr) {
+    if i == d { arr } else { fill(i + 1, Array.set(arr, i, i)) }
+  }
+  (arr, s) = loop mix(i: 0, arr: arr, s: s) {
+    if i >= mtry {
+      (arr, s)
+    } else {
+      s = Rng.step(s)
+      j = i + Rng.below(s, d - i)
+      mix(i + 1, Flat.swap(arr, i, j), s)
+    }
+  }
+  (List.range(0, mtry).map(|t| Flat.at(arr, t)), s)
+}
+
+pub fn split_rows(
+  points: Array[Float],
+  indices: Array[Int],
+  f: Int,
+  d: Int,
+  threshold: Float,
+  inclusive: Bool,
+) -> (Array[Int], Array[Int]) {
+  m = Array.size(indices)
+  (ls, rs) = loop go(t: 0, ls: [], rs: []) {
+    if t == m {
+      (List.reverse(ls), List.reverse(rs))
+    } else {
+      idx = Flat.at(indices, t)
+      x = Flat.at(points, idx * d + f)
+      go_left = if inclusive { x <= threshold } else { x < threshold }
+      if go_left {
+        go(t + 1, [idx, ..ls], rs)
+      } else {
+        go(t + 1, ls, [idx, ..rs])
+      }
+    }
+  }
+  (Array.from_list(ls), Array.from_list(rs))
+}
+
+fn build_class_tree(
+  points: Array[Float],
+  labels: Array[Int],
+  n: Int,
+  d: Int,
+  cfg: ClassConfig,
+  root_indices: Array[Int],
+) -> ClassTree {
+  cap = 2 * n + 4
+  root_orders = sorted_orders(points, root_indices, n, d)
+  (feature, threshold, left, right, value, size) = loop grow(
+    stack: [(0, root_indices, root_orders, 0, Rng.seed(cfg.seed))],
+    feature: Array.repeat(-1, cap),
+    threshold: Array.repeat(0.0, cap),
+    left: Array.repeat(-1, cap),
+    right: Array.repeat(-1, cap),
+    value: Array.repeat(0, cap),
+    size: 1,
+  ) {
+    stack match {
+      [] -> (feature, threshold, left, right, value, size)
+      [(node, indices, orders, depth, s), ..rest] -> {
+        m = Array.size(indices)
+        (lab, pure) = majority(labels, indices, cfg.classes)
+        if m <= 1 || pure || depth >= cfg.max_depth {
+          grow(rest, feature, threshold, left, right, Array.set(value, node, lab), size)
+        } else {
+          (feats, s2) = if cfg.random {
+            random_features(d, cfg.mtry, s)
+          } else {
+            (List.range(0, d), s)
+          }
+          (bf, bt, bn) = best_split(points, labels, indices, orders, d, cfg.classes, feats)
+          if bf < 0 {
+            grow(rest, feature, threshold, left, right, Array.set(value, node, lab), size)
+          } else {
+            (li, ri) = split_rows(points, indices, bf, d, bt, True)
+            (lo, ro) = partition_orders(points, orders, m, d, bf, bt, bn, True)
+            left_node = size
+            right_node = size + 1
+            feature = Array.set(feature, node, bf)
+            threshold = Array.set(threshold, node, bt)
+            left = Array.set(left, node, left_node)
+            right = Array.set(right, node, right_node)
+            s_left = Rng.step(s2)
+            s_right = Rng.step(s_left)
+            grow(
+              [
+                (left_node, li, lo, depth + 1, s_left),
+                (right_node, ri, ro, depth + 1, s_right),
+                ..rest,
+              ],
+              feature,
+              threshold,
+              left,
+              right,
+              value,
+              size + 2,
+            )
+          }
+        }
+      }
+    }
+  }
+  ClassTree(
+    feature: feature,
+    threshold: threshold,
+    left: left,
+    right: right,
+    value: value,
+    size: size,
+  )
+}
+
+fn class_predict_one(tree: ClassTree, points: Array[Float], i: Int, d: Int) -> Int {
+  loop go(node: 0) {
+    f = Flat.at(tree.feature, node)
+    if f < 0 {
+      Flat.at(tree.value, node)
+    } else {
+      x = Flat.at(points, i * d + f)
+      if x <= Flat.at(tree.threshold, node) {
+        go(Flat.at(tree.left, node))
+      } else {
+        go(Flat.at(tree.right, node))
+      }
+    }
+  }
+}
+
+pub fn class_predict(tree: ClassTree, points: Array[Float], n: Int, d: Int) -> Array[Int] {
+  Flat.tabulate(n, |i| class_predict_one(tree, points, i, d))
+}
+
+pub fn decision_tree(
+  points: Array[Float],
+  labels: Array[Int],
+  n: Int,
+  d: Int,
+  classes: Int,
+  max_depth: Int,
+) -> ClassTree {
+  all = Array.repeat(0, n)
+  all = loop fill(i: 0, all: all) {
+    if i == n { all } else { fill(i + 1, Array.set(all, i, i)) }
+  }
+  cfg = ClassConfig(classes: classes, max_depth: max_depth, random: False, mtry: d, seed: 1)
+  build_class_tree(points, labels, n, d, cfg, all)
+}
+
+## Random forest with bootstrap samples. Out-of-bag error uses only the trees for which a point
+## was not in the bootstrap sample.
+pub fn random_forest_full(
+  points: Array[Float],
+  labels: Array[Int],
+  n: Int,
+  d: Int,
+  classes: Int,
+  trees: Int,
+  max_depth: Int,
+  seed: Int,
+) -> ForestResult {
+  mtry = Int.max(1, Math.sqrt(Float.from_int(d)) |> Float.truncate)
+  (votes, oob_votes) = loop go(
+    t: 0,
+    s: Rng.seed(seed),
+    votes: Array.repeat(0, n * classes),
+    oob_votes: Array.repeat(0, n * classes),
+  ) {
+    if t == trees {
+      (votes, oob_votes)
+    } else {
+      (sample, in_bag, s2) = loop boot(
+        i: 0,
+        s: s,
+        sample: Array.repeat(0, n),
+        in_bag: Array.repeat(0, n),
+      ) {
+        if i == n {
+          (sample, in_bag, s)
+        } else {
+          s = Rng.step(s)
+          j = Rng.below(s, n)
+          boot(i + 1, s, Array.set(sample, i, j), Array.set(in_bag, j, 1))
+        }
+      }
+      cfg = ClassConfig(classes: classes, max_depth: max_depth, random: True, mtry: mtry, seed: s2)
+      tree = build_class_tree(points, labels, n, d, cfg, sample)
+      (votes, oob_votes) = loop vote(i: 0, votes: votes, oob_votes: oob_votes) {
+        if i == n {
+          (votes, oob_votes)
+        } else {
+          pred = class_predict_one(tree, points, i, d)
+          votes = Array.set(votes, i * classes + pred, Flat.at(votes, i * classes + pred) + 1)
+          oob_votes = if Flat.at(in_bag, i) == 0 {
+            Array.set(oob_votes, i * classes + pred, Flat.at(oob_votes, i * classes + pred) + 1)
+          } else {
+            oob_votes
+          }
+          vote(i + 1, votes, oob_votes)
+        }
+      }
+      go(t + 1, Rng.step(Rng.step(s2)), votes, oob_votes)
+    }
+  }
+  pred = Flat.tabulate(n, |i| {
+    loop best(c: 0, bi: 0, bv: -1) {
+      if c == classes {
+        bi
+      } else if Flat.at(votes, i * classes + c) > bv {
+        best(c + 1, c, Flat.at(votes, i * classes + c))
+      } else {
+        best(c + 1, bi, bv)
+      }
+    }
+  })
+  (oob_wrong, oob_used) = loop go(i: 0, wrong: 0, used: 0) {
+    if i == n {
+      (wrong, used)
+    } else {
+      total = loop sum(c: 0, acc: 0) {
+        if c == classes {
+          acc
+        } else {
+          sum(c + 1, acc + Flat.at(oob_votes, i * classes + c))
+        }
+      }
+      if total == 0 {
+        go(i + 1, wrong, used)
+      } else {
+        pick = loop best(c: 0, bi: 0, bv: -1) {
+          if c == classes {
+            bi
+          } else if Flat.at(oob_votes, i * classes + c) > bv {
+            best(c + 1, c, Flat.at(oob_votes, i * classes + c))
+          } else {
+            best(c + 1, bi, bv)
+          }
+        }
+        go(i + 1, wrong + if pick == Flat.at(labels, i) { 0 } else { 1 }, used + 1)
+      }
+    }
+  }
+  oob_rate = if oob_used > 0 { Float.from_int(oob_wrong) / Float.from_int(oob_used) } else { 1.0 }
+  ForestResult(pred: pred, oob_error: oob_rate)
+}
+
+pub fn random_forest(
+  points: Array[Float],
+  labels: Array[Int],
+  n: Int,
+  d: Int,
+  classes: Int,
+  trees: Int,
+  max_depth: Int,
+  seed: Int,
+) -> Array[Int] {
+  random_forest_full(points, labels, n, d, classes, trees, max_depth, seed).pred
+}
+
+pub fn decision_tree_bench(n: Int) -> List[String] {
+  (points, truth) = Data.blobs(n, 3, 17)
+  tree = decision_tree(points, truth, n, 2, 3, 6)
+  pred = class_predict(tree, points, n, 2)
+  acc = Data.accuracy(pred, truth, n)
+  ["right: #{acc > 0.99}", "accuracy: #{acc}", "labels: #{Data.label_hash(pred)}"]
+}
+
+pub fn random_forest_bench(n: Int) -> List[String] {
+  (points, truth) = Data.blobs(n, 3, 17)
+  result = random_forest_full(points, truth, n, 2, 3, 15, 6, 51)
+  acc = Data.accuracy(result.pred, truth, n)
+  [
+    "right: #{acc > 0.98 && result.oob_error < 0.05}",
+    "accuracy: #{acc}",
+    "oob: #{result.oob_error}",
+    "labels: #{Data.label_hash(result.pred)}",
+  ]
+}
+
+pub fn isolation_forest(
+  points: Array[Float],
+  n: Int,
+  d: Int,
+  trees: Int,
+  sample_size: Int,
+  seed: Int,
+) -> Array[Float] {
+  Isolation.isolation_forest(points, n, d, trees, sample_size, seed)
+}
+
+pub fn isolation_forest_bench(n: Int) -> List[String] {
+  Isolation.isolation_forest_bench(n)
+}

@@ -1,0 +1,432 @@
+# A mixture of experts (Shazeer et al., 2017) with the top-2 gating and the balance loss of Switch
+# transformers / GShard (Fedus et al., 2021; Lepikhin et al., 2020). The scores `x W` [n x ne] go
+# through an operation that keeps the softmax of the two largest scores of a row and puts 0
+# elsewhere (equal scores: lower number first). The output is the sum over the experts of their
+# column of the weights times their output, and the balance loss is
+# 0.01 * ne * sum_e share_e * mean_p_e, with share the fixed part of rows sent to an expert and p
+# the full softmax. A second inference function applies each expert only to the rows that chose it.
+# The task is a function with a different linear formula in each quarter of the plane.
+
+import Common.Flat
+import Common.Rng
+import Math
+import Std.Array
+import Std.Array.{Array}
+import Tape
+import Tape.{Normal, Op, Program, Tape, Tensor}
+import TapeLayers
+import TapeNets
+import TapeNets.{Dense}
+import Training
+import Training.{Learner}
+
+fn before(v: Array[Float], at: Int, i: Int, j: Int) -> Bool {
+  a = Flat.at(v, at + i)
+  b = Flat.at(v, at + j)
+  a > b || (a == b && i < j)
+}
+
+## The two best places of `ne` scores from `at`, equal ones in index order.
+fn top_two(v: Array[Float], at: Int, ne: Int) -> (Int, Int) {
+  loop go(j: 0, b1: -1, b2: -1) {
+    if j == ne {
+      (b1, b2)
+    } else if b1 < 0 || before(v, at, j, b1) {
+      go(j + 1, j, b1)
+    } else if b2 < 0 || before(v, at, j, b2) {
+      go(j + 1, b1, j)
+    } else {
+      go(j + 1, b1, b2)
+    }
+  }
+}
+
+## The softmax of the two largest of each row of `scores`, 0 elsewhere.
+pub fn gating(t: Tape, scores: Tensor) -> (Tape, Tensor) {
+  n = scores.rows
+  ne = scores.cols
+  if ne < 2 { panic("top two of #{ne} experts") }
+  (t, out) = Tape.room(t, n, ne)
+  (t, chosen) = Tape.room(t, n, 2)
+  op = Op(
+    forward: |v, _| {
+      loop rows(r: 0, v: v) {
+        if r == n {
+          v
+        } else {
+          base = r * ne
+          (b1, b2) = top_two(v, scores.at + base, ne)
+          s1 = Flat.at(v, scores.at + base + b1)
+          s2 = Flat.at(v, scores.at + base + b2)
+          top = Float.max(s1, s2)
+          e1 = Math.exp(s1 - top)
+          e2 = Math.exp(s2 - top)
+          sum = e1 + e2
+          v = loop zero(j: 0, v: v) {
+            if j == ne { v } else { zero(j + 1, Array.set(v, out.at + base + j, 0.0)) }
+          }
+          v = Array.set(v, out.at + base + b1, e1 / sum)
+          v = Array.set(v, out.at + base + b2, e2 / sum)
+          v = Array.set(v, chosen.at + 2 * r, Float.from_int(b1))
+          rows(r + 1, Array.set(v, chosen.at + 2 * r + 1, Float.from_int(b2)))
+        }
+      }
+    },
+    backward: |v, _, g| {
+      loop rows(r: 0, g: g) {
+        if r == n {
+          g
+        } else {
+          base = r * ne
+          b1 = Float.truncate(Flat.at(v, chosen.at + 2 * r))
+          b2 = Float.truncate(Flat.at(v, chosen.at + 2 * r + 1))
+          w1 = Flat.at(v, out.at + base + b1)
+          w2 = Flat.at(v, out.at + base + b2)
+          gy1 = Flat.at(g, out.at + base + b1)
+          gy2 = Flat.at(g, out.at + base + b2)
+          dot = w1 * gy1 + w2 * gy2
+          p1 = scores.at + base + b1
+          p2 = scores.at + base + b2
+          g = Array.set(g, p1, Flat.at(g, p1) + w1 * (gy1 - dot))
+          g = Array.set(g, p2, Flat.at(g, p2) + w2 * (gy2 - dot))
+          rows(r + 1, g)
+        }
+      }
+    },
+  )
+  (Tape.record(t, op), out)
+}
+
+## `0.01 * ne * sum_e share_e * mean_p_e` of the scores, with `share` fixed in the slopes.
+pub fn balance(t: Tape, scores: Tensor) -> (Tape, Tensor) {
+  n = scores.rows
+  ne = scores.cols
+  (t, out) = Tape.room(t, 1, 1)
+  (t, note) = Tape.room(t, 1, ne)
+  factor = 0.01 * Float.from_int(ne)
+  op = Op(
+    forward: |v, _| {
+      (counts, sums) = loop rows(r: 0, counts: Array.repeat(0.0, ne), sums: Array.repeat(0.0, ne)) {
+        if r == n {
+          (counts, sums)
+        } else {
+          base = r * ne
+          (b1, b2) = top_two(v, scores.at + base, ne)
+          counts = Array.set(counts, b1, Flat.at(counts, b1) + 1.0)
+          counts = Array.set(counts, b2, Flat.at(counts, b2) + 1.0)
+          top = loop go(j: 1, top: Flat.at(v, scores.at + base)) {
+            if j >= ne { top } else { go(j + 1, Float.max(top, Flat.at(v, scores.at + base + j))) }
+          }
+          z = loop go(j: 0, sum: 0.0) {
+            if j == ne {
+              sum
+            } else {
+              go(j + 1, sum + Math.exp(Flat.at(v, scores.at + base + j) - top))
+            }
+          }
+          sums = loop go(j: 0, sums: sums) {
+            if j == ne {
+              sums
+            } else {
+              p = Math.exp(Flat.at(v, scores.at + base + j) - top) / z
+              go(j + 1, Array.set(sums, j, Flat.at(sums, j) + p / Float.from_int(n)))
+            }
+          }
+          rows(r + 1, counts, sums)
+        }
+      }
+      v = loop go(j: 0, v: v, dot: 0.0) {
+        if j == ne {
+          Array.set(v, out.at, factor * dot)
+        } else {
+          share = Flat.at(counts, j) / Float.from_int(n)
+          v = Array.set(v, note.at + j, share)
+          go(j + 1, v, dot + share * Flat.at(sums, j))
+        }
+      }
+      v
+    },
+    backward: |v, _, g| {
+      d = factor * Flat.at(g, out.at) / Float.from_int(n)
+      loop rows(r: 0, g: g) {
+        if r == n {
+          g
+        } else {
+          base = r * ne
+          top = loop go(j: 1, top: Flat.at(v, scores.at + base)) {
+            if j >= ne { top } else { go(j + 1, Float.max(top, Flat.at(v, scores.at + base + j))) }
+          }
+          z = loop go(j: 0, sum: 0.0) {
+            if j == ne {
+              sum
+            } else {
+              go(j + 1, sum + Math.exp(Flat.at(v, scores.at + base + j) - top))
+            }
+          }
+          along = loop go(j: 0, acc: 0.0) {
+            if j == ne {
+              acc
+            } else {
+              p = Math.exp(Flat.at(v, scores.at + base + j) - top) / z
+              go(j + 1, acc + Flat.at(v, note.at + j) * p)
+            }
+          }
+          g = loop go(j: 0, g: g) {
+            if j == ne {
+              g
+            } else {
+              p = Math.exp(Flat.at(v, scores.at + base + j) - top) / z
+              at = scores.at + base + j
+              go(
+                j + 1,
+                Array.set(g, at, Flat.at(g, at) + d * p * (Flat.at(v, note.at + j) - along)),
+              )
+            }
+          }
+          rows(r + 1, g)
+        }
+      }
+    },
+  )
+  (Tape.record(t, op), out)
+}
+
+## One expert: `tanh(x first + shift) second + shift`.
+pub type Expert(first: Dense, second: Dense)
+
+pub type Shape(inputs: Int, hidden: Int, outputs: Int, experts: Int)
+
+pub type Model(
+  program: Program,
+  shape: Shape,
+  gate: Tensor,
+  experts: List[Expert],
+  x: Tensor,
+  y: Tensor,
+  weights: Tensor,
+  out: Tensor,
+  loss: Tensor,
+)
+
+fn make_experts(t: Tape, z: Shape) -> (Tape, List[Expert]) {
+  if z.experts <= 0 { panic("no experts") }
+  loop go(i: 0, t: t, done: []) {
+    if i == z.experts {
+      (t, done)
+    } else {
+      (t, first) = TapeNets.dense(t, z.inputs, z.hidden, 1.0)
+      (t, second) = TapeNets.dense(t, z.hidden, z.outputs, 0.5)
+      go(i + 1, t, [Expert(first:, second:), ..done])
+    }
+  }
+}
+
+fn expert_out(t: Tape, e: Expert, x: Tensor) -> (Tape, Tensor) {
+  (t, h) = TapeNets.through(t, e.first, x)
+  (t, h) = TapeLayers.tanh(t, h)
+  TapeNets.through(t, e.second, h)
+}
+
+fn dense_sum(t: Tape, weights: Tensor, x: Tensor, rest: List[Expert], e: Int) -> (Tape, Tensor) {
+  rest match {
+    [] -> panic("no expert")
+    [one, ..more] -> {
+      (t, y) = expert_out(t, one, x)
+      (t, col) = Tape.columns(t, weights, e, e + 1)
+      (t, part) = Tape.mul(t, col, y)
+      if List.length(more) == 0 {
+        (t, part)
+      } else {
+        (t, others) = dense_sum(t, weights, x, more, e + 1)
+        Tape.add(t, part, others)
+      }
+    }
+  }
+}
+
+## The dense output: every expert runs on all rows and its column of the weights multiplies it.
+pub fn dense_output(t: Tape, weights: Tensor, x: Tensor, experts: List[Expert]) -> (Tape, Tensor) {
+  dense_sum(t, weights, x, experts, 0)
+}
+
+pub fn model(z: Shape) -> Model {
+  (t, gate) = Tape.parameter(
+    Tape.empty(),
+    z.inputs,
+    z.experts,
+    Normal(1.0 / Math.sqrt(Float.from_int(z.inputs))),
+  )
+  (t, experts) = make_experts(t, z)
+  (t, x) = Tape.room(t, 16, z.inputs)
+  (t, y) = Tape.room(t, 16, z.outputs)
+  (t, scores) = Tape.matmul(t, x, gate)
+  (t, weights) = gating(t, scores)
+  (t, out) = dense_output(t, weights, x, experts)
+  (t, task) = Tape.mean_square(t, out, y)
+  (t, bal) = balance(t, scores)
+  (t, loss) = Tape.add(t, task, bal)
+  Model(
+    program: Tape.program(t, loss),
+    shape: z,
+    gate:,
+    experts:,
+    x:,
+    y:,
+    weights:,
+    out:,
+    loss: task,
+  )
+}
+
+## Inference that runs every expert only on the rows whose weight for it is not 0, and adds the
+## weighted outputs into their rows. `x` and `weights` are flat arrays of the dense shapes.
+pub fn sparse_infer(
+  values: Array[Float],
+  m: Model,
+  x: Array[Float],
+  weights: Array[Float],
+) -> Array[Float] {
+  z = m.shape
+  n = Tape.count(m.x) / z.inputs
+  loop go(es: m.experts, e: 0, out: Array.repeat(0.0, n * z.outputs)) {
+    es match {
+      [] -> out
+      [ex, ..more] -> {
+        out = loop rows(r: 0, out: out) {
+          if r == n {
+            out
+          } else {
+            w = Flat.at(weights, r * z.experts + e)
+            if w == 0.0 {
+              rows(r + 1, out)
+            } else {
+              h = Flat.tabulate(z.hidden, |j| {
+                s = Flat.at(values, ex.first.shift.at + j)
+                acc = loop go(k: 0, acc: s) {
+                  if k == z.inputs {
+                    acc
+                  } else {
+                    go(
+                      k + 1,
+                      acc
+                        + Flat.at(x, r * z.inputs + k)
+                          * Flat.at(values, ex.first.weight.at + k * z.hidden + j),
+                    )
+                  }
+                }
+                Math.tanh(acc)
+              })
+              out = loop add_l(l: 0, out: out) {
+                if l == z.outputs {
+                  out
+                } else {
+                  val = Flat.at(values, ex.second.shift.at + l)
+                  got = loop go(j: 0, acc: val) {
+                    if j == z.hidden {
+                      acc
+                    } else {
+                      go(
+                        j + 1,
+                        acc
+                          + Flat.at(h, j)
+                            * Flat.at(values, ex.second.weight.at + j * z.outputs + l),
+                      )
+                    }
+                  }
+                  add_l(
+                    l + 1,
+                    Array.set(out, r * z.outputs + l, Flat.at(out, r * z.outputs + l) + w * got),
+                  )
+                }
+              }
+              rows(r + 1, out)
+            }
+          }
+        }
+        go(more, e + 1, out)
+      }
+    }
+  }
+}
+
+fn target(x: Float, y: Float) -> Float {
+  if x > 0.0 {
+    if y > 0.0 { 1.5 * x + 0.5 * y } else { 0.5 * x - 1.5 * y }
+  } else if y > 0.0 {
+    -1.0 * x + 2.0 * y
+  } else {
+    -1.5 * x - 0.5 * y
+  }
+}
+
+## New random places in [-1, 1] squared and the formula of the quarter that holds each one.
+pub fn put_batch(v: Array[Float], m: Model, s: Int) -> (Int, Array[Float]) {
+  z = m.shape
+  n = m.x.rows
+  loop go(i: 0, s: s, v: v) {
+    if i == n {
+      (s, v)
+    } else {
+      s = Rng.step(s)
+      x0 = Rng.between(s, -1.0, 1.0)
+      s = Rng.step(s)
+      x1 = Rng.between(s, -1.0, 1.0)
+      v = Array.set(v, m.x.at + i * 2, x0)
+      v = Array.set(v, m.x.at + i * 2 + 1, x1)
+      go(i + 1, s, Array.set(v, m.y.at + i, target(x0, x1)))
+    }
+  }
+}
+
+pub fn bench_experts(steps: Int) -> List[String] {
+  small = steps < 20
+  z = if small {
+    Shape(inputs: 2, hidden: 3, outputs: 1, experts: 2)
+  } else {
+    Shape(inputs: 2, hidden: 8, outputs: 1, experts: 4)
+  }
+  m = model(z)
+  p = m.program
+  (_, start) = put_batch(Tape.initial(p, 1), m, Rng.seed(3))
+  slope = Training.slope_error_along(p, start, Array.empty(), 3)
+  l = loop go(i: 0, l: Training.learner(p, 1), s: Rng.seed(2)) {
+    if i == steps {
+      l
+    } else {
+      Learner(values:, slopes:, first:, second:, updates:) = l
+      (s, values) = put_batch(values, m, s)
+      warm = if steps < 20 { 1 } else { 20 }
+      rate = Training.cosine_rate(i, warm, steps, 0.02, 0.0004)
+      l = Training.step(
+        p,
+        Learner(values:, slopes:, first:, second:, updates:),
+        Array.empty(),
+        Training.plain(rate),
+      )
+      go(i + 1, l, s)
+    }
+  }
+  rounds = if small { 1 } else { 8 }
+  (_, _, sum, same) = List.range(0, rounds).fold(
+    (l.values, Rng.seed(50), 0.0, True),
+    |(v, s, sum, same), _| {
+      (s, v) = put_batch(v, m, s)
+      v = Tape.forward(p, v, Array.empty())
+      dense = Tape.read(v, m.out)
+      w = Tape.read(v, m.weights)
+      x = Tape.read(v, m.x)
+      sparse = sparse_infer(v, m, x, w)
+      ok = List.range(0, Array.size(dense)).all(|i| {
+        Float.abs(Flat.at(dense, i) - Flat.at(sparse, i)) < 1.0e-12
+      })
+      (v, s, sum + Flat.at(v, m.loss.at), same && ok)
+    },
+  )
+  miss = sum / Float.from_int(rounds)
+  [
+    "right: #{slope < 1.0e-8 && same && (small || miss < 0.05)}",
+    "sparse same: #{same}",
+    "mean square: #{miss}",
+    "parameters: #{p.learned}",
+  ]
+}

@@ -1,0 +1,710 @@
+# Native scalar search. The default pipeline gate stays closed until ABI benchmarks.
+import Core
+import Core.{Branch, CallFn, Closure, Compare, Con, Core, CoreFn, Let, Local, Make, Num, Prim, Program, Repeat, Ty}
+import Holders
+import IrBulkCompare
+import IrBulkFill
+import IrFactRemap
+import IrContract
+import IrFacts
+import IrFacts.{FactTable, Proved, ScanClaim}
+import IrFastPath
+import IrMeta
+import IrFusion
+import IrInline
+import IrShare
+import Syntax
+import IrOpt
+import IrProof
+import IrRepr
+import IrVerify.{VerifyError}
+import Mono
+import OptPolicy
+import Scope
+import Scope.{BOOL, Globals, INT, UINT8}
+import Table.{Table}
+import Target.{Target}
+
+const FIND = "Std.Array.find_index"
+
+type Sites(next: Int, claims: Table[Int, ScanClaim], facts: FactTable)
+
+pub opaque type Proofs(
+  source: Program, pre: Program, lowered: Program, loops: Table[String, IrOpt.ScanLoop], initial: FactTable, sites: Sites, active: Bool,
+)
+
+fn empty(facts: FactTable) -> Sites {
+  Sites(0, Table.empty(), facts)
+}
+
+fn helper(g: Globals, name: String, size: Bool) -> Bool {
+  Table.get(g.functions, name) match {
+    Some(f) where f.name == name && f.module == "Std.Array" && f.is_intrinsic && List.is_empty(f.fails) -> {
+      f.type_params match {
+        [a] -> {
+          t = Con("'#{a.name}", [])
+          array = Con("Std.Array.Array", [t])
+          args = List.map(f.params, |(_, ty)| ty)
+          if size { args == [array] && f.returns == INT } else { args == [array, INT] && f.returns == t }
+        }
+        _ -> False
+      }
+    }
+    _ -> False
+  }
+}
+
+fn option_shape(g: Globals) -> Bool {
+  Table.get(g.types, "Option.Option") match {
+    Some(info) -> (info.params, info.constructors) match {
+      ([p], [a, b]) -> a.name == "Option.None" && b.name == "Option.Some"
+        && a.shape == IrContract.none_shape() && b.shape == IrContract.some_shape()
+        && List.is_empty(a.fields) && List.map(b.fields, |(_, ty)| ty) == [Con("'#{p}", [])]
+      _ -> False
+    }
+    None -> False
+  }
+}
+
+fn bool_shape(g: Globals) -> Bool {
+  Table.get(g.types, "Bool.Bool") match {
+    Some(info) -> info.constructors match {
+      [a, b] -> a.name == "Bool.False" && b.name == "Bool.True"
+        && a.shape == Core.Shape(0, 0, [(0, 0), (1, 0)])
+        && b.shape == Core.Shape(1, 0, [(0, 0), (1, 0)])
+      _ -> False
+    }
+    None -> False
+  }
+}
+
+fn declarations(g: Globals, t: Ty) -> Bool {
+  (t == UINT8 || t == BOOL) && Mono.strict_find_index(g, FIND)
+    && helper(g, "Std.Array.size", True) && helper(g, "Std.Array.item_at", False)
+    && IrBulkCompare.verified_builtin_array_eq(g, t)
+    && option_shape(g) && (t != BOOL || bool_shape(g))
+}
+
+# The call's retained type instantiates both Array[A] and the callback argument.
+# A capture must also have a typed parameter or a dominating immutable binding.
+fn parameter(g: Globals, f: CoreFn, id: Int, t: Ty) -> Bool {
+  Table.get(g.functions, f.name) match {
+    Some(info) where List.length(info.params) == List.length(f.params) -> {
+      List.any(List.zip(f.params, info.params), |(n, pair)| {
+        (_, ty) = pair
+        id == n && t == ty
+      })
+    }
+    _ -> False
+  }
+}
+
+fn source_matches(g: Globals, f: CoreFn, site: Core, a: Core, t: Ty) -> Bool {
+  expected = Con("Std.Array.Array", [t])
+  a match {
+    Local(n) -> parameter(g, f, n, expected) || !Core.all_in(f.body, |e| e match {
+      Let(id, init, body) where id == n -> {
+        plausible = init match {
+          CallFn("Std.Array.repeat", [elem], _, False) -> elem == t
+          CallFn("Std.Array.set", _, _, False) -> True
+          CallFn(name, _, _, False) -> Table.get(g.functions, name) match {
+            Some(info) -> info.returns == expected
+            None -> False
+          }
+          Prim("Std.Array.from_list", _) -> True
+          Make(shape, _) -> List.is_empty(shape.all)
+          Local(p) -> parameter(g, f, p, expected)
+          _ -> False
+        }
+        !plausible || Core.all_in(body, |x| x != site)
+      }
+      _ -> True
+    })
+    CallFn("Std.Array.repeat", [elem], _, False) -> elem == t
+    CallFn(name, _, _, _) -> Table.get(g.functions, name) match {
+      Some(info) -> info.returns == expected
+      None -> False
+    }
+    Prim("Std.Array.from_list", _) -> True
+    Make(shape, _) -> List.is_empty(shape.all)
+    _ -> False
+  }
+}
+
+fn typed_call(g: Globals, name: String, t: Ty) -> Bool {
+  Table.get(g.functions, name) match {
+    Some(info) -> info.returns == t && List.is_empty(info.fails)
+    None -> False
+  }
+}
+
+fn definition(g: Globals, f: CoreFn, at_site: Core, k: Core, t: Ty) -> Option[Core] {
+  k match {
+    Num(_) -> Some(k)
+    Local(id) -> {
+      if parameter(g, f, id, t) {
+        Some(k)
+      } else {
+        Core.fold_all(f.body, from: None, f: |prior, e| e match {
+          Let(n, CallFn(name, types, args, False), body) where n == id && !Core.all_in(body, |x| x != at_site) -> {
+            if typed_call(g, name, t) { Some(CallFn(name, types, args, False)) } else { None }
+          }
+          Let(n, Num(v), body) where n == id && !Core.all_in(body, |x| x != at_site) -> Some(Num(v))
+          _ -> prior
+        })
+      }
+    }
+    _ -> None
+  }
+}
+
+fn layout(g: Globals, target: Target, t: Ty) -> Option[(Int, Int)] {
+  if !IrFacts.native_scan(target) || !declarations(g, t) {
+    None
+  } else {
+    rt = IrRepr.analyze_module(g, target)
+    (v, values) = IrRepr.layout_for_ty(g, rt, t)
+    IrRepr.eq_safe_array_slot(g, values, target, t) |> Option.map(|(slot, _)| (v.repr_id, slot.repr_id))
+  }
+}
+
+fn record(s: Sites, is_const: Bool, name: String, c: ScanClaim, g: Globals) -> Option[Sites] {
+  key = IrFacts.scan_site(c.site)
+  t = IrFacts.record_pending_scan_with_owner(s.facts, is_const, name, c)
+  t = IrFacts.resolve_scan(t, c, g)
+  t = IrFacts.adopt_plan(t, key, IrFastPath.BulkScan, c.target)
+  t = IrFacts.record_lowered_op(t, key, c.target)
+  if IrFacts.scan_verdict(t, c) == Proved {
+    Some(Sites(c.site + 1, Table.set(s.claims, c.site, c), t))
+  } else {
+    None
+  }
+}
+
+fn result(c: ScanClaim, j: Int) -> Core {
+  scan = Prim("$ir.array_scan", [Local(c.array), c.needle, Num(c.site)])
+  found = Make(IrContract.some_shape(), [Local(j)])
+  body = Let(j, scan, Branch(Compare("==", INT, Local(j), Num(-1)), Num(0), found))
+  c.generated match {
+    Let(a, init, Let(_, _, Repeat(..))) -> Let(a, init, body)
+    _ -> body
+  }
+}
+
+type Context(g: Globals, target: Target, loops: Table[String, IrOpt.ScanLoop])
+
+fn candidate(
+  cx: Context, f: CoreFn, is_const: Bool, e: Core, s: Sites,
+) -> Option[ScanClaim] {
+  label = e match {
+    Let(_, _, Let(_, _, Repeat(l, _, _))) -> l
+    Let(_, _, Repeat(l, _, _)) -> l
+    _ -> -1
+  }
+  Table.get(cx.loops, IrOpt.scan_key(is_const, f.name, label)) match {
+    Some(trace) where trace.generated == e -> trace.call match {
+      CallFn("Std.Array.find_index", [t], [a, Closure(_, [x], Compare("==", ct, Local(y), k), False)], _) where x == y && t == ct && source_matches(cx.g, f, e, a, t) -> {
+        id = a match {
+          Local(n) -> n
+          _ -> label - 2
+        }
+        definition(cx.g, f, e, k, t) |> Option.and_then(|def| {
+          IrFacts.needle_range(t, k, def) |> Option.and_then(|(lo, hi)| {
+            layout(cx.g, cx.target, t) |> Option.map(|(v, slot)| {
+              ScanClaim(s.next, is_const, f.name, label, trace.call, e, id, label - 1, label + 1,
+                x, t, ct, k, t, def, lo, hi, cx.target, v, slot, IrFacts.version(s.facts, FIND))
+            })
+          })
+        })
+      }
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+fn rewrite_all(
+  cx: Context, fs: Table[String, CoreFn], is_const: Bool, start: Sites,
+) -> (Table[String, CoreFn], Sites) {
+  List.fold(Table.values(fs), from: (fs, start), f: |(out, s), f| {
+    if !List.is_empty(IrProof.search_for(f.params, f.body, cx.target).wrong) {
+      (out, s)
+    } else {
+      fresh = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
+      (body, next) = Core.rewrite(f.body, s, enter: |e, st| {
+        candidate(cx, f, is_const, e, st) match {
+          Some(c) -> record(st, is_const, f.name, c, cx.g) match {
+            Some(done) -> (result(c, fresh + st.next - s.next), done)
+            None -> (e, st)
+          }
+          None -> (e, st)
+        }
+      }, leave: |e, st| (e, st))
+      (Table.insert(out, f.name, CoreFn(body:, ..f)), next)
+    }
+  })
+}
+
+fn run(p: Program, cx: Context, facts: FactTable) -> (Program, Sites) {
+  (fs, s) = rewrite_all(cx, p.functions, False, empty(facts))
+  (cs, done) = rewrite_all(cx, p.consts, True, s)
+  (Program(fs, cs), done)
+}
+
+pub fn lower(
+  source: Program, p: Program, loops: Table[String, IrOpt.ScanLoop], facts: FactTable,
+  g: Globals, policy: OptPolicy.Policy, target: Target, enabled: Bool,
+) -> (Program, Proofs) {
+  active = enabled && policy.optimize && policy.emit_facts && policy.enable_fact_harvest
+    && IrFacts.native_scan(target) && !Table.is_empty(loops)
+    && IrFacts.verdict(source, facts, IrContract.ArrayFindIndex) == Proved
+  (out, sites) = if active { run(p, Context(g, target, loops), facts) } else { (p, empty(facts)) }
+  (out, Proofs(source, p, out, loops, facts, sites, active))
+}
+
+fn check(xs: List[String]) -> () fails VerifyError {
+  xs match {
+    [msg, .._] -> fail VerifyError(msg)
+    [] -> ()
+  }
+}
+
+fn same(fs: Table[String, CoreFn], gs: Table[String, CoreFn]) -> Bool {
+  List.length(Table.keys(fs)) == List.length(Table.keys(gs)) && List.all(Table.values(fs), |f| {
+    Table.get(gs, f.name) match {
+      Some(g) -> f.params == g.params && f.body == g.body && f.can_fail == g.can_fail
+      None -> False
+    }
+  })
+}
+
+pub fn verify_lowered(pre_scan: Program, lowered: Program, ps: Proofs, g: Globals, target: Target) -> () fails VerifyError {
+  s = ps.sites
+  () = check(IrFacts.op_count_problems(lowered, s.facts, IrFastPath.BulkScan))
+  if !IrFacts.consistent(s.facts, True) || !IrFacts.reproved(ps.source, s.facts) {
+    fail VerifyError("stale scan evidence")
+  }
+  (expected, replay) = if ps.active {
+    run(pre_scan, Context(g, target, ps.loops), ps.initial)
+  } else { (pre_scan, empty(ps.initial)) }
+  if List.length(Table.keys(s.claims)) != s.next || replay.next != s.next || !List.all(Table.values(s.claims), |c| {
+    Table.at(replay.claims, c.site) == Some(c) && IrFacts.scan_verdict(s.facts, c) == Proved
+  }) || !same(expected.functions, lowered.functions) || !same(expected.consts, lowered.consts) {
+    fail VerifyError("scan lowering differs from typed loop replay")
+  }
+}
+
+fn has_scan(body: Core) -> Bool {
+  !Core.all_in(body, |e| e match {
+    Prim("$ir.array_scan", _) -> False
+    _ -> True
+  })
+}
+
+# Check both sides so an erased scan cannot take the empty path.
+fn needs_finish(owned: Table[String, CoreFn], f: CoreFn) -> Bool fails VerifyError {
+  before = Table.get(owned, f.name) match {
+    Some(b) -> b
+    None -> fail VerifyError("changed scan operands")
+  }
+  if !has_scan(f.body) && !has_scan(before.body) { False } else {
+    () = check(IrProof.scan_problems(f.params, f.body))
+    if operands(before.body) != operands(f.body) { fail VerifyError("changed scan operands") }
+    True
+  }
+}
+
+fn operands(body: Core) -> List[Core] {
+  # Earlier finishes remove their own site IDs, including inside a folded needle.
+  (normalized, _) = Core.rewrite(body, (), enter: |e, st| (e, st), leave: |e, st| e match {
+    Prim("$ir.array_zero", [n, Num(_)]) -> (Prim("$ir.array_zero", [n]), st)
+    Prim("$ir.array_slice", [a, l, h, Num(_)]) -> (Prim("$ir.array_slice", [a, l, h]), st)
+    Prim("$ir.array_same", [a, b, Num(_)]) -> (Prim("$ir.array_same", [a, b]), st)
+    _ -> (e, st)
+  })
+  Core.fold_all(normalized, from: [], f: |xs, e| e match {
+    Prim("$ir.array_scan", _) -> [e, ..xs]
+    _ -> xs
+  })
+}
+
+fn matches_needle(c: ScanClaim, k: Core) -> Bool {
+  c.needle match {
+    Local(_) -> k match {
+      Num(_) -> Option.is_some(IrFacts.needle_range(c.elem, k, k))
+      _ -> True
+    }
+    _ -> c.needle == k
+  }
+}
+
+fn survives(ps: Proofs, facts: FactTable, c: ScanClaim, g: Globals, target: Target, k: Core) -> Bool {
+  c.target == target && IrFacts.scan_verdict(ps.sites.facts, c) == Proved
+    && IrFacts.scan_dependencies_current(ps.sites.facts, facts, c)
+    && layout(g, target, c.elem) == Some((c.value_repr, c.slot_repr))
+    && matches_needle(c, k)
+}
+
+fn finish_all(
+  fs: Table[String, CoreFn], owned: Table[String, CoreFn], ps: Proofs, start: Sites,
+  g: Globals, target: Target, enabled: Bool, is_const: Bool, rows: List[IrBulkFill.Binding],
+) -> (Table[String, CoreFn], Sites, List[IrBulkFill.Binding]) fails VerifyError {
+  List.fold(Table.values(fs), from: (fs, start, rows), f: |(out, s, rows), f| {
+    if !needs_finish(owned, f) { (out, s, rows) } else {
+      (numbered, (ok, next, origins)) = Core.rewrite(f.body, (True, s, Table.empty()), enter: |e, state| {
+        (ok, st, origins) = state
+        e match {
+          Prim("$ir.array_scan", [a, k, Num(id)]) -> Table.at(ps.sites.claims, id) match {
+            Some(c) where enabled && survives(ps, st.facts, c, g, target, k) -> record(st, is_const, f.name, ScanClaim(site: st.next, ..c), g) match {
+                Some(done) -> (Prim("$ir.array_scan", [a, k, Num(st.next)]), (ok, done, Table.set(origins, st.next, id)))
+                None -> (e, (False, st, origins))
+              }
+            _ -> (e, (False, st, origins))
+          }
+          _ -> (e, state)
+        }
+      }, leave: |e, st| (e, st))
+      if !ok { fail VerifyError("unproved scan after sharing") }
+      (body, rows) = IrBulkFill.collect(numbered, f.name, is_const, "$ir.array_scan", IrFastPath.BulkScan,
+        origins, |id| Option.map(Table.at(next.claims, id), IrFactRemap.Scan), rows)
+      (Table.insert(out, f.name, CoreFn(body:, ..f)), next, rows)
+    }
+  })
+}
+
+pub fn finish_with_facts(
+  source: Program, owned: Program, program: Program, facts: FactTable, g: Globals,
+  policy: OptPolicy.Policy, target: Target, ps: Proofs, entry: String,
+) -> (Program, FactTable) fails VerifyError {
+  (out, final, _) = finish_with_bindings(source, owned, program, facts, g, policy, target, ps, entry)
+  () = check(IrFacts.count_problems(out, final))
+  (out, final)
+}
+
+pub fn finish_with_bindings(
+  source: Program, owned: Program, program: Program, facts: FactTable, g: Globals,
+  policy: OptPolicy.Policy, target: Target, ps: Proofs, entry: String,
+) -> (Program, FactTable, List[IrBulkFill.Binding]) fails VerifyError {
+  enabled = ps.active && policy.optimize && policy.emit_facts && policy.enable_fact_harvest
+  # Replay the trusted transformations to bind cloned, renamed and deleted operands
+  # to the verified input. Only enabled searches pay for this conservative check.
+  if ps.sites.next > 0 {
+    () = verify_lowered(ps.pre, ps.lowered, ps, g, target)
+    expected = IrShare.mark(IrInline.inline(ps.lowered, policy, target, entry), entry)
+    if !same(expected.functions, owned.functions) || !same(expected.consts, owned.consts) {
+      fail VerifyError("untracked scan after inlining")
+    }
+  }
+  () = check(IrFacts.consumed_plan_problems(ps.sites.facts, target))
+  if !IrFacts.reproved(source, ps.sites.facts) { fail VerifyError("invalid original scan proofs") }
+  (fs, s, rows) = finish_all(program.functions, owned.functions, ps, empty(facts), g, target, enabled, False, [])
+  (cs, done, rows) = finish_all(program.consts, owned.consts, ps, s, g, target, enabled, True, rows)
+  out = Program(fs, cs)
+  () = check(IrFacts.op_count_problems(out, done.facts, IrFastPath.BulkScan))
+  () = check(IrFacts.consumed_plan_problems(done.facts, target))
+  () = check(IrFacts.post_repr_problems(done.facts))
+  () = check(IrFacts.empty_table_problems(done.facts))
+  if !IrFacts.reproved(source, done.facts) { fail VerifyError("invalid final scan proofs") }
+  (out, done.facts, List.reverse(rows))
+}
+
+pub fn remarks(ps: Proofs) -> List[IrMeta.OptRemark] {
+  List.reverse(List.fold(Table.values(ps.sites.claims), from: [], f: |rs, c| {
+    name = Holders.original(c.owner)
+    if Scope.is_library(name) { rs } else {
+      IrMeta.with_remark(rs, IrMeta.OptRemark(
+        stage: IrMeta.Stage2, kind: IrMeta.FastPathAdopted, pass: "IrBulkScan",
+        fn_symbol: name, callee: FIND, reason_code: "bulk_scan", suggestion: "", loop_budget: None, policy_preset: None, cause_binding: None,
+      ))
+    }
+  }))
+}
+
+# Fixtures model the quantified callback in the bundled declaration.
+const HOME = "Main.scan"
+
+pub fn globals_for(t: Ty) -> Globals {
+  a = Con("'A", [])
+  array = |ty| Con("Std.Array.Array", [ty])
+  option = Con("Option.Option", [INT])
+  info = |name, args, ret, intrinsic| {
+    q = if name == FIND { 1 } else { 0 }
+    Scope.FnInfo(name, "Std.Array", [Scope.ResolvedTypeParam("A", [])],
+      List.map(args, |ty| ("p", ty)), ret, q, [], [], q, [], [], [], [], [], True, False, [],
+      intrinsic, [], True, False, [], [])
+  }
+  home = info(HOME, [array(t), t], option, False)
+  fs = Table.empty()
+    |> Table.insert(HOME, Scope.FnInfo(module: "Main", type_params: [], ..home))
+    |> Table.insert(FIND, info(FIND, [array(a), Core.Fun([a], BOOL, -1, -1)], option, False))
+    |> Table.insert("Std.Array.size", info("Std.Array.size", [array(a)], INT, True))
+    |> Table.insert("Std.Array.item_at", info("Std.Array.item_at", [array(a), INT], a, True))
+  shapes = [(0, 0), (1, 0)]
+  flags = [
+    Scope.CtorInfo("Bool.False", "Bool.Bool", [], [], [], None, Core.Shape(0, 0, shapes)),
+    Scope.CtorInfo("Bool.True", "Bool.Bool", [], [], [], None, Core.Shape(1, 0, shapes)),
+  ]
+  options = [
+    Scope.CtorInfo("Option.None", "Option.Option", ["A"], [], [], None, IrContract.none_shape()),
+    Scope.CtorInfo("Option.Some", "Option.Option", ["A"], [("0", a)], [None], None, IrContract.some_shape()),
+  ]
+  types = Table.empty()
+    |> Table.insert("Std.Array.Array", Scope.TypeInfo("Std.Array.Array", "Std.Array", Syntax.RecordKind, ["A"], ["Eq"], [], True, False))
+    |> Table.insert("UInt8.UInt8", Scope.TypeInfo("UInt8.UInt8", "UInt8", Syntax.RecordKind, [], ["Eq"], [], True, False))
+    |> Table.insert("Bool.Bool", Scope.TypeInfo("Bool.Bool", "Bool", Syntax.EnumKind, [], ["Eq"], flags, True, False))
+    |> Table.insert("Option.Option", Scope.TypeInfo("Option.Option", "Option", Syntax.EnumKind, ["A"], ["Eq"], options, True, False))
+  Globals(types:, functions: fs, ..Scope.no_globals())
+}
+
+pub fn source_for(t: Ty, k: Core) -> Program {
+  callback = Closure(2, [3], Compare("==", t, Local(3), k), False)
+  f = CoreFn(HOME, [], [0, 1], CallFn(FIND, [t], [Local(0), callback], True), False, Table.empty())
+  fs = List.fold(IrContract.known_bodies(IrContract.ArrayFindIndex), from: Table.insert(Table.empty(), HOME, f),
+    f: |acc, lib| Table.insert(acc, lib.name, lib))
+  Program(fs, Table.empty())
+}
+
+fn fixture(source: Program, g: Globals, target: Target, policy: OptPolicy.Policy, enabled: Bool) -> (Program, Program, Proofs) {
+  fused = IrFusion.fuse(source, policy.optimize, target)
+  opt = IrOpt.optimize(fused.program, policy)
+  facts = IrFacts.harvest(source, IrMeta.both(fused.meta, opt.meta))
+  (out, ps) = lower(source, opt.program, opt.scans, facts, g, policy, target, enabled)
+  (opt.program, out, ps)
+}
+
+fn accepted(pre: Program, out: Program, ps: Proofs, g: Globals, target: Target) -> Bool {
+  ok = Some(verify_lowered(pre, out, ps, g, target)) escape { VerifyError(_) -> None }
+  Option.is_some(ok)
+}
+
+fn replace_home(p: Program, body: Core) -> Program {
+  f = CoreFn(HOME, [], [0, 1], body, False, Table.empty())
+  Program(Table.insert(p.functions, HOME, f), p.consts)
+}
+
+fn first(ps: Proofs) -> ScanClaim {
+  Table.at(ps.sites.claims, 0) match {
+    Some(c) -> c
+    None -> panic("missing scan")
+  }
+}
+
+@test
+fn native_byte_and_boolean_sites_survive_ownership() {
+  linux = Target.from_name("linux-x86_64") match {
+    Some(t) -> t
+    None -> panic("linux-x86_64")
+  }
+  List.each([Target.MacOsArm64, Target.LinuxArm64, linux], |target| {
+    policy = OptPolicy.derive(OptPolicy.Balanced, target)
+    List.each([(UINT8, Num(255)), (BOOL, Num(0)), (UINT8, Local(1)), (BOOL, Local(1))], |(t, k)| {
+      source = source_for(t, k)
+      g = globals_for(t)
+      (pre, out, ps) = fixture(source, g, target, policy, True)
+      assert ps.sites.next == 1
+      assert IrFacts.live_count(ps.sites.facts) == 6
+      assert accepted(pre, out, ps, g, target)
+      assert List.any(remarks(ps), |r| r.stage == IrMeta.Stage2 && r.fn_symbol == HOME
+        && r.pass == "IrBulkScan" && r.reason_code == "bulk_scan")
+      owned = IrShare.mark(IrInline.inline(out, policy, target, HOME), HOME)
+      (done, facts) = finish_with_facts(source, owned, owned, ps.initial, g, policy, target, ps, HOME)
+        escape { VerifyError(msg) -> panic(msg) }
+      assert IrFacts.count_problems(done, facts) == []
+      assert IrFacts.counters(facts, HOME).proof_required_lowered_op == 1
+    })
+  })
+}
+
+@test
+fn excluded_types_effects_and_out_of_range_values() {
+  target = Target.LinuxArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  List.each([(INT, Num(1)), (Scope.UINT, Num(1)), (Scope.FLOAT, Num(0)), (Core.Open(0), Num(1)),
+    (BOOL, Num(2)), (UINT8, Num(-1)), (UINT8, Num(256)), (UINT8, Local(3)),
+    (UINT8, CallFn("Main.needle", [], [], False))], |(t, k)| {
+    (_, _, ps) = fixture(source_for(t, k), globals_for(t), target, policy, True)
+    assert ps.sites.next == 0
+  })
+}
+
+@test
+fn gates_and_replacement_declarations() {
+  g = globals_for(UINT8)
+  p = source_for(UINT8, Num(1))
+  rejects = |g, target, preset, enabled| {
+    (_, _, ps) = fixture(p, g, target, OptPolicy.derive(preset, target), enabled)
+    ps.sites.next == 0
+  }
+  assert rejects(g, Target.Js, OptPolicy.Balanced, True)
+  assert rejects(g, Target.Wasm, OptPolicy.Balanced, True)
+  assert rejects(g, Target.LinuxArm64, OptPolicy.Dev, True)
+  assert rejects(g, Target.LinuxArm64, OptPolicy.Balanced, False)
+  impls = Table.insert(g.impls, Scope.impl_key("UInt8.UInt8", "Eq.Eq"),
+    Scope.ImplInfo("Eq.Eq", "UInt8.UInt8", "Main", [], Table.empty(), 0))
+  assert rejects(Globals(impls:, ..g), Target.LinuxArm64, OptPolicy.Balanced, True)
+  f = Table.get(g.functions, FIND) match {
+    Some(fn_info) -> fn_info
+    None -> panic(FIND)
+  }
+  bad = Scope.FnInfo(type_params: [Scope.ResolvedTypeParam("B", []), ..f.type_params], ..f)
+  changed = Globals(functions: Table.insert(g.functions, FIND, bad), ..g)
+  assert !Mono.strict_find_index(changed, FIND)
+  assert rejects(changed, Target.LinuxArm64, OptPolicy.Balanced, True)
+}
+
+@test
+fn replay_rejects_stale_forged_or_missing_evidence() {
+  g = globals_for(UINT8)
+  target = Target.LinuxArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  (pre, out, ps) = fixture(source_for(UINT8, Num(1)), g, target, policy, True)
+  c = first(ps)
+  assert !accepted(pre, pre, ps, g, target)
+  assert !accepted(pre, out, ps, g, Target.MacOsArm64)
+  assert !IrFacts.scan_dependencies_current(ps.sites.facts, IrFacts.invalidate(ps.initial, "UInt8.UInt8"), c)
+  assert !accepted(replace_home(pre, Core.Seq(c.generated, c.generated)), out, ps, g, target)
+  assert !accepted(replace_home(pre, Num(0)), out, ps, g, target)
+  assert !accepted(pre, replace_home(out, result(c, 100)), ps, g, target)
+  assert !accepted(pre, replace_home(out, result(ScanClaim(site: 1, ..c), 8)), ps, g, target)
+  assert Option.is_none(record(empty(ps.initial), False, HOME, ScanClaim(value_repr: 9999, ..c), g))
+  assert Option.is_none(record(empty(ps.initial), False, HOME, ScanClaim(high: 256, ..c), g))
+  assert Option.is_none(record(empty(ps.initial), False, HOME, ScanClaim(compared: INT, ..c), g))
+  assert Option.is_none(record(empty(ps.initial), False, HOME, ScanClaim(label: c.label + 1, ..c), g))
+  stale = IrFacts.invalidate(ps.sites.facts, FIND)
+  assert IrFacts.scan_verdict(stale, c) != Proved
+  assert !accepted(pre, out, Proofs(sites: Sites(facts: stale, ..ps.sites), ..ps), g, target)
+}
+
+@test
+fn final_counts_apply_even_without_scans() {
+  target = Target.Js
+  policy = OptPolicy.derive(OptPolicy.Dev, target)
+  p = source_for(UINT8, Num(1))
+  g = globals_for(UINT8)
+  (_, out, ps) = fixture(p, g, target, policy, False)
+  List.each(["$ir.array_scan", "$ir.array_zero", "$ir.array_slice", "$ir.array_same"], |name| {
+    bad = replace_home(out, Prim(name, [Local(0), Num(1)]))
+    result = Some(finish_with_facts(p, bad, bad, ps.initial, g, policy, target, ps, HOME))
+      escape { VerifyError(_) -> None }
+    assert Option.is_none(result)
+  })
+}
+
+@test
+fn unique_numbers_and_nonnegative_sites_are_mandatory() {
+  scan = |id| Prim("$ir.array_scan", [Local(0), Num(1), Num(id)])
+  assert IrProof.scan_problems([0], scan(0)) == []
+  assert IrProof.scan_problems([0], scan(-1)) != []
+  assert IrProof.search_for([0], Let(0, scan(0), Num(0)), Target.LinuxArm64).wrong != []
+  assert IrOpt.scan_key(False, HOME, 1) != IrOpt.scan_key(True, HOME, 1)
+  assert IrOpt.scan_key(False, HOME, 1) != IrOpt.scan_key(False, "Main.other", 1)
+}
+
+@test
+fn mono_preserves_find_index_types_for_both_passes() {
+  List.each([UINT8, BOOL, Core.Open(99), INT], |t| {
+    g = globals_for(t)
+    p = Mono.specialize(g, source_for(t, Num(0))) escape { Mono.MonoError(msg) -> panic(msg) }
+    f = Table.get(p.functions, HOME) match {
+      Some(f) -> f
+      None -> panic(HOME)
+    }
+    f.body match {
+      CallFn("Std.Array.find_index", ts, _, _) -> {
+        assert ts == [t]
+      }
+      _ -> assert False
+    }
+  })
+}
+
+@test
+fn inlining_rebinds_clones_and_preserves_the_original() {
+  target = Target.LinuxArm64
+  policy = OptPolicy.derive(OptPolicy.Speed, target)
+  g = globals_for(UINT8)
+  base = source_for(UINT8, Local(1))
+  entry = "Main.entry"
+  call = |k| CallFn(HOME, [], [Local(10), Num(k)], False)
+  List.each([(Num(0), 0), (Make(Scope.tuple_shape(2), [call(1), call(2)]), 2)], |(body, count)| {
+    f = CoreFn(entry, [], [10], body, False, Table.empty())
+    p = Program(Table.insert(base.functions, entry, f), base.consts)
+    (pre, out, ps) = fixture(p, g, target, policy, True)
+    assert ps.sites.next == 1 && accepted(pre, out, ps, g, target)
+    owned = IrShare.mark(IrInline.inline(out, policy, target, entry), entry)
+    (done, facts) = finish_with_facts(p, owned, owned, ps.initial, g, policy, target, ps, entry)
+      escape { VerifyError(msg) -> panic(msg) }
+    assert IrFacts.counters(facts, entry).proof_required_lowered_op == count
+    assert IrFacts.counters(facts, HOME).proof_required_lowered_op == 1
+    assert IrFacts.count_problems(done, facts) == []
+  })
+}
+
+@test
+fn reassigned_operands_and_missing_origins_are_refused() {
+  target = Target.LinuxArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  g = globals_for(UINT8)
+  p = source_for(UINT8, Local(1))
+  (pre, out, ps) = fixture(p, g, target, policy, True)
+  assert accepted(pre, out, ps, g, target)
+  wrong = replace_home(out, Prim("$ir.array_scan", [Local(1), Local(0), Num(0)]))
+  result = Some(finish_with_facts(p, wrong, wrong, ps.initial, g, policy, target, ps, HOME))
+    escape { VerifyError(_) -> None }
+  assert Option.is_none(result)
+  owned = IrShare.mark(IrInline.inline(out, policy, target, HOME), HOME)
+  erased = replace_home(owned, Num(0))
+  removed = Some(finish_with_facts(p, owned, erased, ps.initial, g, policy, target, ps, HOME))
+    escape { VerifyError(_) -> None }
+  assert Option.is_none(removed)
+  (_, _, wrong_ty) = fixture(p, globals_for(INT), target, policy, True)
+  assert wrong_ty.sites.next == 0
+  (_, _, no_origin) = fixture(source_for(UINT8, Local(80)), g, target, policy, True)
+  assert no_origin.sites.next == 0
+}
+
+@test
+fn discarded_branch_leaves_no_scan_site() {
+  target = Target.LinuxArm64
+  policy = OptPolicy.derive(OptPolicy.Speed, target)
+  g = globals_for(UINT8)
+  base = source_for(UINT8, Local(1))
+  f = Table.get(base.functions, HOME) match {
+    Some(f) -> f
+    None -> panic(HOME)
+  }
+  flag = CoreFn("Main.no", [], [], Num(0), False, Table.empty())
+  body = Branch(CallFn(flag.name, [], [], False), f.body, Num(0))
+  p = Program(Table.insert(base.functions, flag.name, flag), base.consts)
+  p = replace_home(p, body)
+  (pre, out, ps) = fixture(p, g, target, policy, True)
+  assert ps.sites.next == 1 && accepted(pre, out, ps, g, target)
+  owned = IrShare.mark(IrInline.inline(out, policy, target, HOME), HOME)
+  (done, facts) = finish_with_facts(p, owned, owned, ps.initial, g, policy, target, ps, HOME)
+    escape { VerifyError(msg) -> panic(msg) }
+  assert IrFacts.counters(facts, HOME).proof_required_lowered_op == 0
+  assert IrFacts.count_problems(done, facts) == []
+}
+
+@test
+fn same_repeat_number_in_distinct_owners_is_independent() {
+  g = globals_for(UINT8)
+  target = Target.MacOsArm64
+  policy = OptPolicy.derive(OptPolicy.Balanced, target)
+  base = source_for(UINT8, Num(1))
+  make = |name, value| {
+    a = Make(Core.Shape(0, 1, []), [Num(1)])
+    test = Closure(2, [3], Compare("==", UINT8, Local(3), Num(value)), False)
+    CoreFn(name, [], [], CallFn(FIND, [UINT8], [a, test], True), False, Table.empty())
+  }
+  other = "Main.other"
+  fs = Table.insert(Table.insert(base.functions, HOME, make(HOME, 2)), other, make(other, 3))
+  p = Program(fs, Table.insert(Table.empty(), HOME, make(HOME, 4)))
+  (pre, out, ps) = fixture(p, g, target, policy, True)
+  assert ps.sites.next == 3 && accepted(pre, out, ps, g, target)
+  label = first(ps).label
+  assert List.all(Table.values(ps.sites.claims), |c| {
+    expected = if c.is_const { 4 } else if c.owner == HOME { 2 } else { 3 }
+    c.label == label && c.needle == Num(expected)
+  })
+}

@@ -1,0 +1,304 @@
+# From graphs to the code of the machine: the registers by linear scan (Poletto and Sarkar, 1999).
+#
+# Each register of a graph lives from its first to its last place in the order of the blocks. When
+# the registers of the machine run out, the one that lives the longest goes to the stack. Two more
+# registers of the machine carry what comes from the stack and constants. A call saves the registers
+# that live on after it.
+
+import Common.Flat
+import Compile.Assembly.{
+  Back,
+  Code,
+  Enter,
+  Fetch,
+  FromSlot,
+  Go,
+  GoIf,
+  Halt,
+  Keep,
+  Label,
+  Move,
+  Pop,
+  Print,
+  Push,
+  Reserve,
+  Result,
+  Set,
+  ToSlot,
+  Work,
+  WorkFixed,
+}
+import Compile.Flow.{
+  Branch,
+  Compute,
+  Copy,
+  Fixed,
+  Graph,
+  Instruction,
+  Invoke,
+  Jump,
+  Leave,
+  Load,
+  Operand,
+  Phi,
+  Put,
+  Register,
+  Unit,
+  Write,
+}
+import Compile.Optimize
+import Std.Array
+import Std.Array.{Array}
+import Std.Map
+import Std.Map.{Map}
+
+pub enum Place {
+  Nowhere
+  Machine(Int)
+  Slot(Int)
+}
+  derive Eq, Show
+
+## The places of the registers of a graph, the instructions where each one starts and ends to live,
+## and the number of slots on the stack.
+pub type Allocation(places: Array[Place], from: Array[Int], to: Array[Int], slots: Int)
+
+## The life of each register, with two places for each instruction: it reads at the even one and
+## writes at the odd one. A register that is never used ends before it starts.
+fn lives(g: Graph) -> (Array[Int], Array[Int]) {
+  live = Optimize.liveness(g)
+  at_place = |(from, to), r, at| {
+    (
+      Array.set(from, r, Int.min(at, Flat.at(from, r))),
+      Array.set(to, r, Int.max(at, Flat.at(to, r))),
+    )
+  }
+  read = |acc, xs: List[Operand], at| xs.fold(
+    from: acc,
+    f: |acc, x| x match {
+      Register(r) -> at_place(acc, r, at)
+      Fixed(_)    -> acc
+    },
+  )
+  none = (Array.repeat(1000000000, g.registers), Array.repeat(-1, g.registers))
+  (acc, _) = List.range(0, Array.size(g.nodes)).fold(from: (none, 0), f: |(acc, at), i| {
+    node = Flat.at(g.nodes, i)
+    acc = Map.fold(Flat.at(live.at_start, i), from: acc, f: |acc, r, _| at_place(acc, r, at))
+    (acc, at) = node.instructions.fold(from: (acc, at), f: |(acc, at), x| {
+      acc = read(acc, Optimize.reads(x), at)
+      acc = Optimize.writes(x) match {
+        Some(r) -> at_place(acc, r, at + 1)
+        None    -> acc
+      }
+      (acc, at + 2)
+    })
+    acc = read(acc, Optimize.exit_reads(node.exit), at)
+    acc = Map.fold(Flat.at(live.at_end, i), from: acc, f: |acc, r, _| at_place(acc, r, at + 1))
+    (acc, at + 2)
+  })
+  acc
+}
+
+## Places for all the registers, with `machine` registers of the machine.
+pub fn allocate(g: Graph, machine: Int) -> Allocation {
+  (from, to) = lives(g)
+  count = List.length(g.parameters)
+  by_start = List.range(0, g.registers).filter(|r| Flat.at(to, r) >= 0).sort_by(
+    |a, b| Flat.at(from, a).compare(Flat.at(from, b)),
+  )
+  # `active` has the registers of the graph that are in the machine, the one that ends first in front.
+  loop go(
+    rest: by_start,
+    active: [],
+    free: List.range(0, machine),
+    slots: 0,
+    places: Array.repeat(Nowhere, g.registers),
+  ) {
+    rest match {
+      [] -> Allocation(places, from, to, slots)
+      [r, ..rest] -> {
+        (over, active) = List.partition(active, |a| Flat.at(to, a) < Flat.at(from, r))
+        free = over.fold(
+          from: free,
+          f: |free, a| Flat.at(places, a) match {
+            Machine(m) -> [m, ..free]
+            _          -> free
+          },
+        )
+        free match {
+          [m, ..free] -> {
+            go(rest, by_end(active, r, to), free, slots, Array.set(places, r, Machine(m)))
+          }
+          [] -> {
+            longest = List.last(active) |> Option.or(r)
+            (loser, active) = if Flat.at(to, longest) > Flat.at(to, r) {
+              (longest, by_end(active.filter(|a| a != longest), r, to))
+            } else {
+              (r, active)
+            }
+            places = if loser == r {
+              places
+            } else {
+              Array.set(places, r, Flat.at(places, loser))
+            }
+            # An argument has a slot already.
+            if loser < count {
+              go(rest, active, [], slots, Array.set(places, loser, Slot(loser - 2 - count)))
+            } else {
+              go(rest, active, [], slots + 1, Array.set(places, loser, Slot(slots)))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn by_end(active: List[Int], r: Int, to: Array[Int]) -> List[Int] {
+  (before, after) = List.partition(active, |a| Flat.at(to, a) <= Flat.at(to, r))
+  List.append(before, [r, ..after])
+}
+
+## What the code of a function needs to know. The block `i` has the label `labels + i`.
+type Context(
+  places: Array[Place],
+  from: Array[Int],
+  to: Array[Int],
+  machine: Int,
+  labels: Int,
+  functions: Map[String, Int],
+  arguments: Int,
+)
+
+fn place(c: Context, r: Int) -> Place {
+  Flat.at(c.places, r)
+}
+
+## The register of the machine with the value of `x`, after `code`, which is the last one first.
+fn fetch(c: Context, code: List[Code], x: Operand, spare: Int) -> (Int, List[Code]) {
+  t = c.machine + spare
+  x match {
+    Fixed(n) -> (t, [Set(t, n), ..code])
+    Register(r) -> place(c, r) match {
+      Machine(m) -> (m, code)
+      Slot(s)    -> (t, [FromSlot(t, s), ..code])
+      Nowhere    -> panic("the register #{r} has no place")
+    }
+  }
+}
+
+## Writes the register `r` by `make`, which gets the register of the machine to write.
+fn written(
+  c: Context,
+  code: List[Code],
+  r: Int,
+  make: fn(Int) -> Code fails {} uses {},
+) -> List[Code] {
+  place(c, r) match {
+    Machine(m) -> [make(m), ..code]
+    Slot(s)    -> [ToSlot(s, c.machine), make(c.machine), ..code]
+    Nowhere    -> [make(c.machine), ..code]
+  }
+}
+
+fn instruction(c: Context, code: List[Code], i: Instruction, at: Int) -> List[Code] {
+  i match {
+    Copy(r, Fixed(n)) -> written(c, code, r, |m| Set(m, n))
+    Copy(r, x) -> {
+      (a, code) = fetch(c, code, x, 0)
+      written(c, code, r, |m| Move(m, a))
+    }
+    Compute(r, o, x, Fixed(n)) -> {
+      (a, code) = fetch(c, code, x, 0)
+      written(c, code, r, |m| WorkFixed(o, m, a, n))
+    }
+    Compute(r, o, x, y) -> {
+      (a, code) = fetch(c, code, x, 0)
+      (b, code) = fetch(c, code, y, 1)
+      written(c, code, r, |m| Work(o, m, a, b))
+    }
+    Load(r, array, x) -> {
+      (a, code) = fetch(c, code, x, 0)
+      written(c, code, r, |m| Fetch(m, array, a))
+    }
+    Put(array, x, y) -> {
+      (a, code) = fetch(c, code, x, 0)
+      (b, code) = fetch(c, code, y, 1)
+      [Keep(array, a, b), ..code]
+    }
+    Write(x) -> {
+      (a, code) = fetch(c, code, x, 0)
+      [Print(a), ..code]
+    }
+    Invoke(r, f, xs) -> {
+      saved = List.enumerate(Array.to_list(c.places)).filter_map(
+        |(q, p)| p match {
+          Machine(m) where Flat.at(c.from, q) <= at && Flat.at(c.to, q) > at + 1 -> Some(m)
+          _                                                                      -> None
+        },
+      )
+      code = saved.fold(from: code, f: |code, m| [Push(m), ..code])
+      code = xs.fold(from: code, f: |code, x| {
+        (a, code) = fetch(c, code, x, 0)
+        [Push(a), ..code]
+      })
+      label = Map.get(c.functions, f) |> Option.or(-1)
+      code = written(c, [Enter(label, List.length(xs)), ..code], r, Result)
+      List.reverse(saved).fold(from: code, f: |code, m| [Pop(m), ..code])
+    }
+    Phi(_, _)         -> panic("a phi is no instruction of the machine")
+  }
+}
+
+## The code of one function.
+fn function(g: Graph, machine: Int, labels: Int, functions: Map[String, Int]) -> List[Code] {
+  a = allocate(g, machine)
+  arguments = List.length(g.parameters)
+  c = Context(a.places, a.from, a.to, machine, labels, functions, arguments)
+  start = [Reserve(a.slots), Label(Map.get(functions, g.name) |> Option.or(-1))]
+  # An argument that is written before it is read has no register at the start.
+  code = g.parameters.fold(
+    from: start,
+    f: |code, r| place(c, r) match {
+      Machine(m) where Flat.at(c.from, r) == 0 -> [FromSlot(m, r - 2 - arguments), ..code]
+      _                                        -> code
+    },
+  )
+  (code, _) = List.range(0, Array.size(g.nodes)).fold(from: (code, 0), f: |(code, at), i| {
+    node = Flat.at(g.nodes, i)
+    (code, at) = node.instructions.fold(
+      from: ([Label(labels + i), ..code], at),
+      f: |(code, at), x| {
+        (instruction(c, code, x, at), at + 2)
+      },
+    )
+    code = node.exit match {
+      Jump(t) -> [Go(labels + t), ..code]
+      Branch(x, t, u) -> {
+        (a, code) = fetch(c, code, x, 0)
+        [Go(labels + u), GoIf(a, labels + t), ..code]
+      }
+      Leave(x) -> {
+        (a, code) = fetch(c, code, x, 0)
+        [Back(a, arguments), ..code]
+      }
+    }
+    (code, at + 2)
+  })
+  List.reverse(code)
+}
+
+## The code of a program that calls `main` and stops. The machine has two registers more than
+## `machine`.
+pub fn generate(u: Unit, machine: Int) -> List[Code] {
+  # The labels of the functions come first, and then those of their blocks.
+  functions = Map.from_list(List.enumerate(u.graphs).map(|(i, g)| (g.name, i)))
+  main = Map.get(functions, "main") |> Option.or(-1)
+  (parts, _) = u.graphs.fold(
+    from: ([[Enter(main, 0), Halt]], List.length(u.graphs)),
+    f: |(acc, labels), g| {
+      ([function(g, machine, labels, functions), ..acc], labels + Array.size(g.nodes))
+    },
+  )
+  List.flatten(List.reverse(parts))
+}

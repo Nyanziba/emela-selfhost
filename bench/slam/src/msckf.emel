@@ -1,0 +1,367 @@
+# Visual-inertial odometry as MSCKF (Mourikis and Roumeliotis 2007).
+#
+# The state is the inertial state of `Imu` (15 numbers, gravity known) and up to 10 camera poses
+# `world_camera`, cloned at every image. The covariance follows them all. A feature that ends, or
+# all features when the oldest clone leaves, are triangulated and their 2M image residuals eliminate
+# the point by QR; the rest of the Jacobian updates the state by the extended Kalman filter.
+#
+# No first-estimates Jacobian is kept (the decision of the task): the heading gets too sure over
+# time because the rotations of the clones turn in every update, as the note of Huang and Mourikis
+# (2010) says.
+
+import Common.Flat
+import Epipolar
+import Imu
+import Imu.{Nav, Noise}
+import Lie.Se3
+import Lie.Se3.{Se3}
+import Lie.So3
+import Linalg.Mat3
+import Linalg.Mat3.{Mat3}
+import Linalg.Vec3
+import Linalg.Vec3.{Vec3}
+import Mat
+import Math
+import Std.Array
+import Std.Array.{Array}
+
+pub const CLONES = 10
+
+## `mount` is the pose `body_camera`. `spread` is the covariance of the 15 numbers of `nav` and of 6
+## for each clone, oldest first.
+pub type Filter(nav: Nav, mount: Se3[Float], clones: Array[Se3[Float]], spread: Array[Float])
+
+## Observed points in the clones: `frames` are indices into `clones`, and `seen` holds two image
+## numbers for each.
+pub type Track(frames: Array[Int], seen: Array[Float])
+
+## The rows of the image projection and the residual at `point`: the derivative of the predicted
+## image by the rotation and the position of the camera (right, small) and by the point.
+pub type Terms(
+  rotation: Mat3[Float],
+  translation: Mat3[Float],
+  point: Mat3[Float],
+  residual: Array[Float],
+)
+
+fn row_into(a: Array[Float], row: Int, width: Int, col: Int, v: Vec3[Float]) -> Array[Float] {
+  a = Array.set(a, row * width + col, v.x)
+  a = Array.set(a, row * width + col + 1, v.y)
+  Array.set(a, row * width + col + 2, v.z)
+}
+
+fn rows_of(j0: Vec3[Float], j1: Vec3[Float], m: Mat3[Float]) -> Mat3[Float] {
+  t = m.transpose()
+  Mat3.from_rows(t.mul_vec(j0), t.mul_vec(j1), Vec3.zero())
+}
+
+fn row_of(m: Mat3[Float], i: Int) -> Vec3[Float] {
+  if i == 0 {
+    Vec3(x: m.m00, y: m.m01, z: m.m02)
+  } else if i == 1 {
+    Vec3(x: m.m10, y: m.m11, z: m.m12)
+  } else {
+    Vec3(x: m.m20, y: m.m21, z: m.m22)
+  }
+}
+
+fn neg(m: Mat3[Float]) -> Mat3[Float] {
+  Mat3.from_rows(row_of(m, 0).scale(-1.0), row_of(m, 1).scale(-1.0), row_of(m, 2).scale(-1.0))
+}
+
+pub fn terms(pose: Se3[Float], point: Vec3[Float], u: Float, v: Float) -> Terms {
+  r = pose.rotation().to_matrix()
+  q = r.transpose().mul_vec(point.sub(pose.translation()))
+  invz = 1.0 / q.z
+  x = q.x * invz
+  y = q.y * invz
+  j0 = Vec3(x: invz, y: 0.0, z: -x * invz)
+  j1 = Vec3(x: 0.0, y: invz, z: -y * invz)
+  projected = rows_of(j0, j1, r.transpose())
+  Terms(
+    rotation: rows_of(j0, j1, Mat.cross(q)),
+    translation: neg(projected),
+    point: projected,
+    residual: Array.from_list([u - x, v - y]),
+  )
+}
+
+pub fn start(nav: Nav, mount: Se3[Float]) -> Filter {
+  deviations = [
+    0.002,
+    0.002,
+    0.002,
+    0.005,
+    0.005,
+    0.005,
+    0.005,
+    0.005,
+    0.005,
+    0.01,
+    0.01,
+    0.01,
+    0.05,
+    0.05,
+    0.05,
+  ]
+  spread = Flat.tabulate(225, |k| {
+    if k / 15 == k % 15 {
+      d = Flat.at(Array.from_list(deviations), k / 15)
+      d * d
+    } else {
+      0.0
+    }
+  })
+  Filter(nav:, mount:, clones: Array.empty(), spread:)
+}
+
+## One sample of the inertial sensor.
+pub fn predict(
+  filter: Filter,
+  gyro: Vec3[Float],
+  accel: Vec3[Float],
+  dt: Float,
+  noise: Noise,
+) -> Filter {
+  n = 15 + 6 * Array.size(filter.clones)
+  f = Imu.transition(filter.nav, gyro, accel, dt, 15)
+  nav = Imu.advance(filter.nav, gyro, accel, dt)
+  spread = Imu.spread(filter.spread, n, f, 15, noise, dt)
+  Filter(nav:, spread:, ..filter)
+}
+
+## Adds the present camera pose as the newest clone and grows the covariance.
+pub fn clone(filter: Filter) -> Filter {
+  n = 15 + 6 * Array.size(filter.clones)
+  next = n + 6
+  r_wi = filter.nav.rotation.to_matrix()
+  r_ic = filter.mount.rotation().to_matrix()
+  p_ic = filter.mount.translation()
+  pose = Se3.from_parts(
+    filter.nav.rotation.compose(filter.mount.rotation()),
+    filter.nav.position.add(filter.nav.rotation.act(p_ic)),
+  )
+  j = Array.repeat(0.0, 6 * n)
+  rt = r_ic.transpose()
+  j = row_into(j, 0, n, 0, row_of(rt, 0))
+  j = row_into(j, 1, n, 0, row_of(rt, 1))
+  j = row_into(j, 2, n, 0, row_of(rt, 2))
+  lever = r_wi.mul(Mat.cross(p_ic)).scale(-1.0)
+  j = row_into(j, 3, n, 0, row_of(lever, 0))
+  j = row_into(j, 4, n, 0, row_of(lever, 1))
+  j = row_into(j, 5, n, 0, row_of(lever, 2))
+  j = Array.set(j, 3 * n + 3, 1.0)
+  j = Array.set(j, 4 * n + 4, 1.0)
+  j = Array.set(j, 5 * n + 5, 1.0)
+  jt = Mat.transpose(j, 6, n)
+  top_right = Mat.mul(filter.spread, jt, n, n, 6)
+  corner = Mat.mul(j, top_right, 6, n, 6)
+  spread = Flat.tabulate(next * next, |k| {
+    (i, c) = (k / next, k % next)
+    if i < n && c < n {
+      Flat.at(filter.spread, i * n + c)
+    } else if i < n {
+      Flat.at(top_right, i * 6 + c - n)
+    } else if c < n {
+      Flat.at(top_right, c * 6 + i - n)
+    } else {
+      Flat.at(corner, (i - n) * 6 + c - n)
+    }
+  })
+  actual = Array.append(filter.clones, Array.from_list([pose]))
+  Filter(nav: filter.nav, mount: filter.mount, clones: actual, spread:)
+}
+
+## Drops the oldest clone and the first six rows and columns of the covariance.
+pub fn drop_oldest(filter: Filter) -> Filter {
+  n = 15 + 6 * Array.size(filter.clones)
+  if Array.size(filter.clones) == 0 {
+    filter
+  } else {
+    rest = n - 6
+    spread = Flat.tabulate(rest * rest, |k| {
+      (i, c) = (k / rest, k % rest)
+      oi = if i < 15 { i } else { i + 6 }
+      oc = if c < 15 { c } else { c + 6 }
+      Flat.at(filter.spread, oi * n + oc)
+    })
+    Filter(
+      nav: filter.nav,
+      mount: filter.mount,
+      clones: Array.slice(filter.clones, 1, Array.size(filter.clones)),
+      spread:,
+    )
+  }
+}
+
+## The 95 percent value of the chi squared with `k` numbers (Wilson and Hilferty, 1931).
+pub fn chi2_limit(k: Int) -> Float {
+  f = Float.from_int(k)
+  t = 1.0 - 2.0 / (9.0 * f) + 1.645 * Math.sqrt(2.0 / (9.0 * f))
+  f * t * t * t
+}
+
+## Keeps the rows of `m` that are left after the first `pivots` columns were turned away.
+fn after_pivots(
+  cameras: Array[Se3[Float]],
+  seen: Array[Float],
+  frames: Array[Int],
+  point: Vec3[Float],
+  n: Int,
+) -> Option[(Array[Float], Array[Float])] {
+  m = Array.size(frames)
+  width = 3 + n + 1
+  rows = 2 * m
+  a = Array.repeat(0.0, rows * width)
+  loop go(k: 0, a: a) {
+    if k == m {
+      Some(a)
+    } else {
+      pose = Flat.at(cameras, k)
+      q = pose.rotation().to_matrix().transpose().mul_vec(point.sub(pose.translation()))
+      if q.z <= 0.0 {
+        None
+      } else {
+        idx = Flat.at(frames, k)
+        u = Flat.at(seen, 2 * k)
+        v = Flat.at(seen, 2 * k + 1)
+        t = terms(pose, point, u, v)
+        at = 3 + 15 + 6 * idx
+        a = row_into(a, 2 * k, width, 0, row_of(t.point, 0))
+        a = row_into(a, 2 * k + 1, width, 0, row_of(t.point, 1))
+        a = row_into(a, 2 * k, width, at, row_of(t.rotation, 0))
+        a = row_into(a, 2 * k + 1, width, at, row_of(t.rotation, 1))
+        a = row_into(a, 2 * k, width, at + 3, row_of(t.translation, 0))
+        a = row_into(a, 2 * k + 1, width, at + 3, row_of(t.translation, 1))
+        a = Array.set(a, (2 * k) * width + width - 1, Flat.at(t.residual, 0))
+        go(k + 1, Array.set(a, (2 * k + 1) * width + width - 1, Flat.at(t.residual, 1)))
+      }
+    }
+  }.and_then(|a| {
+    turned = Mat.triangular(a, rows, width, 3)
+    k = rows - 3
+    h = Flat.tabulate(k * n, |i| Flat.at(turned, (3 + i / n) * width + 3 + i % n))
+    r = Flat.tabulate(k, |i| Flat.at(turned, (3 + i) * width + 3 + n))
+    Some((h, r))
+  })
+}
+
+fn transpose_rows(h: Array[Float], rows: Int, cols: Int) -> Array[Float] {
+  Mat.transpose(h, rows, cols)
+}
+
+## Gates one track and gives its rows and residual, if it passes and its point is in front.
+fn track_rows(
+  filter: Filter,
+  track: Track,
+  n: Int,
+  sigma2: Float,
+) -> Option[(Array[Float], Array[Float])] {
+  frames = track.frames
+  m = Array.size(frames)
+  if m < 2 {
+    None
+  } else {
+    cameras = Flat.tabulate(m, |k| Flat.at(filter.clones, Flat.at(frames, k)))
+    Epipolar.triangulate(cameras, track.seen, 2).and_then(|point| {
+      after_pivots(cameras, track.seen, frames, point, n).and_then(|(h, r)| {
+        k = Array.size(r)
+        hp = Mat.mul(h, filter.spread, k, n, n)
+        ht = transpose_rows(h, k, n)
+        s = Mat.mul(hp, ht, k, n, k)
+        loop go(i: 0, s: s) {
+          if i == k {
+            Mat.solve(s, k, r).map(|x| {
+              chi2 = Mat.dot(r, 0, x, 0, k)
+              if chi2 < chi2_limit(k) { (h, r) } else { (Array.empty(), Array.empty()) }
+            })
+          } else {
+            go(i + 1, Array.set(s, i * k + i, Flat.at(s, i * k + i) + sigma2))
+          }
+        }
+      })
+    }).and_then(|(h, r)| if Array.size(r) == 0 { None } else { Some((h, r)) })
+  }
+}
+
+## Updates the filter with the `tracks` that refer to the clones it has now.
+pub fn update(filter: Filter, tracks: List[Track], sigma: Float) -> Filter {
+  n = 15 + 6 * Array.size(filter.clones)
+  sigma2 = sigma * sigma
+  parts = tracks.filter_map(|track| track_rows(filter, track, n, sigma2))
+  rows = parts.fold(0, |sum, (h, r)| sum + Array.size(r))
+  if rows == 0 {
+    filter
+  } else {
+    h_all = Array.concat(parts.map(|(h, _)| h))
+    r_all = Array.concat(parts.map(|(_, r)| r))
+    (h, r, m) = if rows > n {
+      both = Flat.tabulate(rows * (n + 1), |k| {
+        if k % (n + 1) < n {
+          Flat.at(h_all, k / (n + 1) * n + k % (n + 1))
+        } else {
+          Flat.at(r_all, k / (n + 1))
+        }
+      })
+      turned = Mat.triangular(both, rows, n + 1, n)
+      kept_h = Flat.tabulate(n * n, |k| Flat.at(turned, k / n * (n + 1) + k % n))
+      kept_r = Flat.tabulate(n, |i| Flat.at(turned, i * (n + 1) + n))
+      (kept_h, kept_r, n)
+    } else {
+      (h_all, r_all, rows)
+    }
+    ht = transpose_rows(h, m, n)
+    hp = Mat.mul(h, filter.spread, m, n, n)
+    s = Mat.mul(hp, ht, m, n, m)
+    loop go(i: 0, s: s) {
+      if i == m {
+        decide(filter, h, r, hp, s, n, m, sigma2)
+      } else {
+        go(i + 1, Array.set(s, i * m + i, Flat.at(s, i * m + i) + sigma2))
+      }
+    }
+  }
+}
+
+fn decide(
+  filter: Filter,
+  h: Array[Float],
+  r: Array[Float],
+  hp: Array[Float],
+  s: Array[Float],
+  n: Int,
+  m: Int,
+  sigma2: Float,
+) -> Filter {
+  Mat.inverse(s, m) match {
+    None -> filter
+    Some(si) -> {
+      pht = transpose_rows(hp, m, n)
+      k = Mat.mul(pht, si, n, m, m)
+      dx = Mat.mul_vec(k, r, n, m)
+      khp = Mat.mul(k, hp, n, m, n)
+      spread = Mat.symmetric(
+        Flat.tabulate(n * n, |i| Flat.at(filter.spread, i) - Flat.at(khp, i)),
+        n,
+      )
+      nav = Imu.moved(filter.nav, dx, 0, 15)
+      clones = Flat.tabulate(Array.size(filter.clones), |c| {
+        pose = Flat.at(filter.clones, c)
+        d = Array.slice(dx, 15 + 6 * c, 21 + 6 * c)
+        Se3.from_parts(
+          pose.rotation().retract(Vec3(x: Flat.at(d, 0), y: Flat.at(d, 1), z: Flat.at(d, 2))),
+          pose.translation().add(Vec3(x: Flat.at(d, 3), y: Flat.at(d, 4), z: Flat.at(d, 5))),
+        )
+      })
+      Filter(nav:, clones:, ..filter)
+    }
+  }
+}
+
+## The pose of the camera in the world from an inertial state.
+pub fn camera_pose(nav: Nav, mount: Se3[Float]) -> Se3[Float] {
+  Se3.from_parts(
+    nav.rotation.compose(mount.rotation()),
+    nav.position.add(nav.rotation.act(mount.translation())),
+  )
+}

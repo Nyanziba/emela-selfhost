@@ -1,0 +1,235 @@
+# Following many boxes: SORT (Bewley et al., 2016) and ByteTrack (Zhang et al., 2022).
+#
+# Both keep a Kalman filter for every track and match the predicted boxes with the found ones by their
+# overlap. SORT throws finds with low scores away and forgets a track that is not seen. ByteTrack
+# matches in two rounds, first the sure finds and then the others with the tracks that are left, and
+# waits for lost tracks. The numbers are those of the published programs. Simplified: ByteTrack does
+# not look for two tracks on the same box.
+
+import Assign
+import Boxes
+import Boxes.{Box}
+import Common.Flat
+import Crowd
+import Crowd.{Film, Find}
+import Kalman
+import Kalman.{Gaussian}
+import Linalg.Matrix
+import Linalg.Matrix.{Matrix}
+import Linalg.Vector
+import Linalg.Vector.{Vector}
+import Math
+import Metrics
+import Metrics.{Marked}
+import Std.Array
+
+## `streak` counts the pictures in a row in which the track was seen, `unseen` those since the last.
+pub type Track(id: Int, state: Gaussian, streak: Int, unseen: Int, confirmed: Bool)
+
+pub type Tracks(all: List[Track], next: Int, frame: Int)
+
+pub fn none() -> Tracks {
+  Tracks(all: [], next: 1, frame: 0)
+}
+
+## The matrix that adds the last numbers of a state (speeds) to the first ones.
+fn motion(size: Int) -> Matrix[Float] {
+  Matrix.tabulate(size, size, |i, j| if i == j || j == i + 4 { 1.0 } else { 0.0 })
+}
+
+## The matrix that takes the first four numbers out of a state.
+fn first_four(size: Int) -> Matrix[Float] {
+  Matrix.tabulate(4, size, |i, j| if i == j { 1.0 } else { 0.0 })
+}
+
+## Pairs of tracks and finds, tracks without a find, and finds without a track. `cost` gets the box of
+## the track and the find.
+fn matched(
+  tracks: List[Track],
+  box: fn(Track) -> Box fails {} uses {},
+  finds: List[Find],
+  cost: fn(Box, Find) -> Float fails {} uses {},
+  limit: Float,
+) -> (List[(Track, Find)], List[Track], List[Find]) {
+  (rows, columns) = (Array.from_list(tracks), Array.from_list(finds))
+  (n, m) = (Array.size(rows), Array.size(columns))
+  boxes = Array.map(rows, box)
+  costs = Flat.tabulate(n * m, |i| cost(Flat.at(boxes, i / m), Flat.at(columns, i % m)))
+  pairs = Assign.below(costs, n, m, limit)
+  row = pairs.fold(Array.repeat(False, n), |a, (i, _)| Array.set(a, i, True))
+  column = pairs.fold(Array.repeat(False, m), |a, (_, j)| Array.set(a, j, True))
+  (
+    pairs.map(|(i, j)| (Flat.at(rows, i), Flat.at(columns, j))),
+    List.range(0, n).filter(|i| !Flat.at(row, i)).map(|i| Flat.at(rows, i)),
+    List.range(0, m).filter(|j| !Flat.at(column, j)).map(|j| Flat.at(columns, j)),
+  )
+}
+
+fn by_overlap(a: Box, f: Find) -> Float {
+  1.0 - Boxes.overlap(a, f.box)
+}
+
+# SORT. The state is the centre, the area, the ratio of width to height, and the speeds of the first
+# three.
+
+fn sort_numbers(b: Box) -> Vector[Float] {
+  (w, h) = (b.right - b.left, b.bottom - b.top)
+  Vector.from_list([(b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0, w * h, w / h])
+}
+
+fn sort_box(t: Track) -> Box {
+  at = |i: Int| Kalman.at(t.state.mean, i)
+  w = Math.sqrt(Float.max(0.0, at(2) * at(3)))
+  h = if w == 0.0 { 0.0 } else { at(2) / w }
+  Box(at(0) - w / 2.0, at(1) - h / 2.0, at(0) + w / 2.0, at(1) + h / 2.0)
+}
+
+## The next picture of a film. Gives the tracks that were seen in it and are sure enough.
+pub fn sort_step(tracks: Tracks, finds: List[Find]) -> (Tracks, List[Marked]) {
+  (f, h) = (motion(7), first_four(7))
+  q = Kalman.diagonal([1.0, 1.0, 1.0, 1.0, 0.01, 0.01, 0.0001])
+  r = Kalman.diagonal([1.0, 1.0, 10.0, 10.0])
+  frame = tracks.frame + 1
+  predicted = tracks.all.map(|t| {
+    at = |i: Int| Kalman.at(t.state.mean, i)
+    # An area must not become negative.
+    mean = if at(2) + at(6) > 0.0 {
+      t.state.mean
+    } else {
+      Vector.tabulate(7, |i| if i == 6 { 0.0 } else { at(i) })
+    }
+    state = Kalman.predict(Gaussian(mean:, spread: t.state.spread), f, q)
+    Track(state:, streak: if t.unseen > 0 { 0 } else { t.streak }, unseen: t.unseen + 1, ..t)
+  })
+  (pairs, lost, free) = matched(predicted, sort_box, finds, by_overlap, 0.7)
+  seen = pairs.map(|(t, d)| {
+    state = Kalman.measured(t.state, h, r, sort_numbers(d.box))
+    Track(state:, streak: t.streak + 1, unseen: 0, ..t)
+  })
+  spread = Kalman.diagonal([10.0, 10.0, 10.0, 10.0, 10000.0, 10000.0, 10000.0])
+  fresh = free.enumerate().map(|(i, d)| {
+    z = sort_numbers(d.box)
+    mean = Vector.tabulate(7, |i| if i < 4 { Kalman.at(z, i) } else { 0.0 })
+    Track(tracks.next + i, Gaussian(mean:, spread:), 0, 0, True)
+  })
+  kept = lost.filter(|t| t.unseen <= 1)
+  shown = seen.append(fresh).filter(|t| t.streak >= 3 || frame <= 3)
+  all = seen.append(kept).append(fresh)
+  next = Tracks(all:, next: tracks.next + fresh.length(), frame:)
+  (next, shown.map(|t| Marked(t.id, sort_box(t))))
+}
+
+# ByteTrack. The state is the centre, the ratio of width to height, the height, and their speeds. All
+# noise grows with the height.
+
+fn byte_numbers(b: Box) -> Vector[Float] {
+  (w, h) = (b.right - b.left, b.bottom - b.top)
+  Vector.from_list([(b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0, w / h, h])
+}
+
+fn byte_box(t: Track) -> Box {
+  at = |i: Int| Kalman.at(t.state.mean, i)
+  (w, h) = (at(2) * at(3), at(3))
+  Box(at(0) - w / 2.0, at(1) - h / 2.0, at(0) + w / 2.0, at(1) + h / 2.0)
+}
+
+fn squares(values: List[Float]) -> Matrix[Float] {
+  Kalman.diagonal(values.map(|v| v * v))
+}
+
+fn byte_predicted(t: Track, f: Matrix[Float]) -> Track {
+  at = |i: Int| Kalman.at(t.state.mean, i)
+  # A track that is lost does not grow.
+  mean = if t.unseen > 0 {
+    Vector.tabulate(8, |i| if i == 7 { 0.0 } else { at(i) })
+  } else {
+    t.state.mean
+  }
+  (p, v) = (at(3) / 20.0, at(3) / 160.0)
+  q = squares([p, p, 0.01, p, v, v, 0.00001, v])
+  Track(
+    state: Kalman.predict(Gaussian(mean:, spread: t.state.spread), f, q),
+    unseen: t.unseen + 1,
+    ..t,
+  )
+}
+
+fn byte_seen(t: Track, d: Find, h: Matrix[Float]) -> Track {
+  p = Kalman.at(t.state.mean, 3) / 20.0
+  state = Kalman.measured(t.state, h, squares([p, p, 0.1, p]), byte_numbers(d.box))
+  Track(state:, streak: t.streak + 1, unseen: 0, confirmed: True, ..t)
+}
+
+fn byte_new(d: Find, id: Int, confirmed: Bool) -> Track {
+  z = byte_numbers(d.box)
+  h = Kalman.at(z, 3)
+  (p, v) = (h / 10.0, h / 16.0)
+  mean = Vector.tabulate(8, |i| if i < 4 { Kalman.at(z, i) } else { 0.0 })
+  spread = squares([p, p, 0.01, p, v, v, 0.00001, v])
+  Track(id, Gaussian(mean:, spread:), 0, 0, confirmed)
+}
+
+## A track is lost after `patience` pictures.
+pub fn byte_step(tracks: Tracks, finds: List[Find], patience: Int) -> (Tracks, List[Marked]) {
+  (f, h) = (motion(8), first_four(8))
+  frame = tracks.frame + 1
+  (sure, rest) = finds.partition(|d| d.score > 0.5)
+  unsure = rest.filter(|d| d.score > 0.1)
+  (known, trial) = tracks.all.map(|t| byte_predicted(t, f)).partition(|t| t.confirmed)
+  # An overlap counts less if the find is not sure.
+  with_score = |a: Box, d: Find| 1.0 - Boxes.overlap(a, d.box) * d.score
+  (first, left, open) = matched(known, byte_box, sure, with_score, 0.8)
+  # Only tracks that were seen in the last picture may have an unsure find.
+  (recent, gone) = left.partition(|t| t.unseen == 1)
+  (second, lost, _) = matched(recent, byte_box, unsure, by_overlap, 0.5)
+  (third, _, free) = matched(trial, byte_box, open, with_score, 0.7)
+  seen = first.append(second).append(third).map(|(t, d)| byte_seen(t, d, h))
+  fresh = free.filter(|d| d.score >= 0.6).enumerate().map(|(i, d)| {
+    byte_new(d, tracks.next + i, frame == 1)
+  })
+  waiting = lost.append(gone).filter(|t| t.unseen <= patience)
+  all = seen.append(waiting).append(fresh)
+  next = Tracks(all:, next: tracks.next + fresh.length(), frame:)
+  shown = seen.append(fresh).filter(|t| t.confirmed)
+  (next, shown.map(|t| Marked(t.id, byte_box(t))))
+}
+
+## The tracks in all pictures of a film.
+pub fn follow(
+  finds: List[List[Find]],
+  step: fn(Tracks, List[Find]) -> (Tracks, List[Marked]) fails {} uses {},
+) -> List[List[Marked]] {
+  (_, shown) = finds.fold((none(), []), |(tracks, shown), now| {
+    (tracks, marked) = step(tracks, now)
+    (tracks, [marked, ..shown])
+  })
+  shown.reverse()
+}
+
+pub fn with_sort(film: Film) -> List[List[Marked]] {
+  follow(film.finds.map(|now| now.filter(|d| d.score > 0.5)), sort_step)
+}
+
+pub fn with_bytes(film: Film) -> List[List[Marked]] {
+  follow(film.finds, |tracks, finds| byte_step(tracks, finds, 30))
+}
+
+fn report(film: Film, found: List[List[Marked]], accuracy: Float, identity: Float) -> List[String] {
+  c = Metrics.clear(film.truth, found)
+  (a, i) = (Metrics.accuracy(c), Metrics.identity_score(film.truth, found))
+  [
+    "right: #{a > accuracy && i > identity}",
+    "misses: #{c.misses}, false: #{c.false_ones}, switches: #{c.switches} of #{c.truths}",
+    "accuracy: #{a}, identities: #{i}, overlap: #{c.overlap}",
+  ]
+}
+
+pub fn sort_tracking(size: Int) -> List[String] {
+  film = Crowd.film(12, size, 1)
+  report(film, with_sort(film), 0.6, 0.3)
+}
+
+pub fn byte_tracking(size: Int) -> List[String] {
+  film = Crowd.film(12, size, 1)
+  report(film, with_bytes(film), 0.8, 0.6)
+}

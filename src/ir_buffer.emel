@@ -1,0 +1,611 @@
+# DRAFT 05.6 §2.4, ranges of scalar elements at the representation boundary.
+# Allocation and the active guard come from the current program. An unknown size,
+# unproved liveness, or unsupported layout must keep the ordinary checked operation.
+
+import Core.{Con, Core, FloatVal, Num, Num64, NumU32, Ty}
+import IrFastPath
+import IrFastPath.{BytesConcatN, FastPathOpKind, StringConcatN}
+import IrRepr
+import IrRepr.{ModuleReprTable, ReprScalar, TypeLayout}
+import Scope
+import Scope.{FLOAT, INT, TEXT}
+import Table
+import Target.{Js, MacOsArm64, Target, Wasm}
+
+## Native and Wasm need room for the eight-byte header and all payload words.
+## JS uses the runtime's upper bound on dense arrays.
+pub fn fits_zero_fill(target: Target, count: Int) -> Bool {
+  count > 0 && count <= most_elements(target)
+}
+
+pub enum AccessMode {
+  Read
+  Write
+  ReadWrite
+}
+  derive Eq
+
+pub type PendingBufferRange(
+  logical_alloc_origin: Int,
+  element_count: Int,
+  logical_index: Option[Int],
+  guard_token: Option[Int],
+)
+  derive Eq
+
+pub type Allocation(
+  origin: Int,
+  identity: Int,
+  live: Bool,
+  capacity: Int,
+  alignment: Int,
+  repr: Int,
+  permissions: AccessMode,
+)
+
+pub type BufferRange(
+  allocation_identity: Int,
+  accessible_capacity: Int,
+  byte_offset: Int,
+  byte_length: Int,
+  element_count: Int,
+  stride: Int,
+  alignment: Int,
+  repr: Int,
+  element_type: String,
+  target: Target,
+  access_mode: AccessMode,
+)
+  derive Eq
+
+## Empty ranges give the backend no address to form, even at the end of a buffer.
+pub enum Access {
+  NoAccess
+  Bytes(allocation: Int, offset: Int, length: Int, mode: AccessMode)
+}
+  derive Eq
+
+pub fn materialize(
+  rt: ModuleReprTable,
+  pending: PendingBufferRange,
+  alloc: Allocation,
+  mode: AccessMode,
+  active_guard: Option[Int],
+) -> Option[BufferRange] {
+  count = Int.max(0, pending.element_count)
+  index = Option.or(pending.logical_index, 0)
+  IrRepr.layout_by_id(rt, alloc.repr) match {
+    Some(l) where l.kind == ReprScalar && !l.is_external && l.repr_id == alloc.repr -> {
+      if (!access_allowed(pending, alloc, mode, active_guard)
+        || invalid_extent(alloc, l, index, count)) {
+        None
+      } else {
+        Some(BufferRange(
+          alloc.identity, alloc.capacity, index * l.size, count * l.size, count,
+          l.size, l.align, alloc.repr, l.type_name, rt.target, mode,
+        ))
+      }
+    }
+    _ -> None
+  }
+}
+
+fn access_allowed(pending: PendingBufferRange, alloc: Allocation, mode: AccessMode, active_guard: Option[Int]) -> Bool {
+  guarded = pending.guard_token == None || pending.guard_token == active_guard
+  allowed = alloc.permissions == ReadWrite || alloc.permissions == mode
+  alloc.live && alloc.origin == pending.logical_alloc_origin && guarded && allowed
+}
+
+fn invalid_extent(alloc: Allocation, l: TypeLayout, index: Int, count: Int) -> Bool {
+  # Bound the factors before multiplying. Checking a sum of byte sizes can wrap.
+  (alloc.capacity < 0 || index < 0 || l.size <= 0 || l.align <= 0
+    || alloc.alignment <= 0 || alloc.alignment % l.align != 0 || l.size % l.align != 0
+    || index > alloc.capacity / l.size || count > (alloc.capacity - index * l.size) / l.size)
+}
+
+pub fn access(r: BufferRange) -> Access {
+  if r.byte_length == 0 {
+    NoAccess
+  } else {
+    Bytes(r.allocation_identity, r.byte_offset, r.byte_length, r.access_mode)
+  }
+}
+
+## A verifier must replay the proof against the current allocation and the actual operation.
+pub fn verifies(
+  rt: ModuleReprTable,
+  pending: PendingBufferRange,
+  alloc: Allocation,
+  active_guard: Option[Int],
+  proof: BufferRange,
+  actual: Access,
+) -> Bool {
+  materialize(rt, pending, alloc, proof.access_mode, active_guard) == Some(proof)
+    && access(proof) == actual
+}
+
+## Only the representation and constant checks for BulkFill. A caller must separately
+## verify the range, standard declaration, fresh allocation and fresh result contract.
+pub fn zero_fill_value(rt: ModuleReprTable, r: BufferRange, value: Core) -> Bool {
+  layout_ok = zero_fill_layout(rt, r)
+  literal_ok = value match {
+    Num(_) -> List.any(["Int.Int", "UInt8.UInt8", "Bool.Bool"], |name| name == r.element_type)
+    NumU32(_) -> r.element_type == "UInt.UInt"
+    Num64(_, _, unsigned) -> r.element_type == (if unsigned { "UInt64.UInt64" } else { "Int64.Int64" })
+    FloatVal(_, _) -> r.element_type == "Float.Float"
+    _ -> False
+  }
+  layout_ok && literal_ok && r.access_mode != Read && r.target == rt.target
+    && IrRepr.trivial_bitwise_copy(rt, r.repr)
+    && IrRepr.zero_bit_valid(rt, r.repr)
+    && IrRepr.is_all_zero_fill_constant(rt, value, Con(r.element_type, []), r.repr)
+}
+
+fn zero_fill_layout(rt: ModuleReprTable, r: BufferRange) -> Bool {
+  IrRepr.layout_by_id(rt, r.repr) match {
+    Some(l) -> l.kind == ReprScalar && !l.is_external && l.repr_id == r.repr
+      && l.type_name == r.element_type && l.size == r.stride && l.align == r.alignment
+    None -> False
+  }
+}
+
+## The range of the fresh array of `n` zeros that the site makes. `IrBulkFill` and `IrFacts` both go by
+## this one, so what one of them accepts the other one does too.
+pub fn zero_fill_range(rt: ModuleReprTable, slot: TypeLayout, site: Int, n: Int) -> Option[BufferRange] {
+  if !fits_zero_fill(rt.target, n) {
+    None
+  } else {
+    # The width comes from the target and not from the slot, which has to agree with it.
+    (known, _) = IrRepr.int_array_slot(rt.target)
+    dst = Allocation(site, site, True, n * known.size, known.align, slot.repr_id, Write)
+    pending = PendingBufferRange(site, n, None, None)
+    materialize(rt, pending, dst, Write, None) match {
+      Some(r) where (verifies(rt, pending, dst, None, r, Bytes(site, 0, dst.capacity, Write))
+        && zero_fill_value(rt, r, Num(0))) -> Some(r)
+      _ -> None
+    }
+  }
+}
+
+# ---- Copies of a range that is only known when the program runs ----
+
+## The ends of a slice, in elements. None for one that the code computes. `is_clamped` is the claim
+## that `0 <= lo < hi <= size of the source` holds wherever the copy runs. Only a proof on the code
+## around the copy may make it.
+pub type CopyBounds(lo: Option[Int], hi: Option[Int], is_clamped: Bool)
+  derive Eq
+
+pub type PendingCopyRange(logical_alloc_origin: Int, element_type: Ty, bounds: CopyBounds)
+  derive Eq
+
+## A place in an array, counted in elements.
+pub enum Index {
+  Known(Int)
+  Lo
+  Hi
+  ## `Hi - Lo`, the size of the result
+  Length
+}
+  derive Eq
+
+## The elements from `first` to the one before `end` of the array.
+pub type IndexRange(allocation_identity: Int, first: Index, end: Index, access_mode: AccessMode)
+  derive Eq
+
+pub type CopyRange(
+  source: IndexRange,
+  destination: IndexRange,
+  stride: Int,
+  alignment: Int,
+  repr: Int,
+  element_type: String,
+  target: Target,
+)
+  derive Eq
+
+## The source of a copy is any array that was there before, which no allocation of a site is.
+fn source_of(site: Int) -> Int {
+  -1 - site
+}
+
+## The most elements of an array that the backend can address.
+fn most_elements(target: Target) -> Int {
+  if target == Js { 33554432 } else { (2147483647 - 8) / 8 }
+}
+
+fn valid_bounds(target: Target, b: CopyBounds) -> Bool {
+  most = most_elements(target)
+  low = Option.or(b.lo, 0)
+  high = Option.or(b.hi, most)
+  b.is_clamped && low >= 0 && low < high && high <= most
+}
+
+## A copy to a fresh array that has just the size of the range. None if a bound has no proof, or if
+## the elements cannot be copied as they are.
+pub fn materialize_copy(pending: PendingCopyRange, target: Target) -> Option[CopyRange] {
+  site = pending.logical_alloc_origin
+  IrRepr.array_slot(target, pending.element_type) match {
+    Some((slot, rt)) where (site >= 0 && valid_bounds(target, pending.bounds) && slot.size > 0
+      && slot.size % slot.align == 0 && IrRepr.trivial_bitwise_copy(rt, slot.repr_id)) -> {
+      index = |n, symbol| Option.map(n, Known) |> Option.or(symbol)
+      (lo, hi) = (pending.bounds.lo, pending.bounds.hi)
+      length = (lo, hi) match {
+        (Some(a), Some(b)) -> Known(b - a)
+        _                  -> Length
+      }
+      Some(CopyRange(
+        source: IndexRange(source_of(site), index(lo, Lo), index(hi, Hi), Read),
+        destination: IndexRange(site, Known(0), length, Write),
+        stride: slot.size,
+        alignment: slot.align,
+        repr: slot.repr_id,
+        element_type: slot.type_name,
+        target:,
+      ))
+    }
+    _ -> None
+  }
+}
+
+pub fn verifies_copy(pending: PendingCopyRange, r: CopyRange) -> Bool {
+  materialize_copy(pending, r.target) == Some(r)
+}
+
+## Native backends copy with an operation that needs this.
+pub fn are_disjoint(r: CopyRange) -> Bool {
+  r.source.allocation_identity != r.destination.allocation_identity
+    && r.destination.access_mode == Write && r.source.access_mode == Read
+}
+
+# ---- Appending two arrays whose elements copy as raw words ----
+
+pub type PendingAppendRange(logical_alloc_origin: Int, element_type: Ty)
+  derive Eq
+
+pub type AppendRange(
+  source: IndexRange,
+  other: IndexRange,
+  destination: IndexRange,
+  stride: Int,
+  alignment: Int,
+  repr: Int,
+  element_type: String,
+  target: Target,
+)
+  derive Eq
+
+pub fn materialize_append(pending: PendingAppendRange, target: Target) -> Option[AppendRange] {
+  site = pending.logical_alloc_origin
+  IrRepr.array_slot(target, pending.element_type) match {
+    Some((slot, rt)) where (site >= 0 && slot.size > 0
+      && slot.size % slot.align == 0 && IrRepr.trivial_bitwise_copy(rt, slot.repr_id)) -> {
+      Some(AppendRange(
+        source: IndexRange(-1 - site * 2, Known(0), Length, Read),
+        other: IndexRange(-2 - site * 2, Known(0), Length, Read),
+        destination: IndexRange(site, Known(0), Length, Write),
+        stride: slot.size,
+        alignment: slot.align,
+        repr: slot.repr_id,
+        element_type: slot.type_name,
+        target:,
+      ))
+    }
+    _ -> None
+  }
+}
+
+pub fn verifies_append(pending: PendingAppendRange, r: AppendRange) -> Bool {
+  materialize_append(pending, r.target) == Some(r)
+}
+
+pub fn append_disjoint(r: AppendRange) -> Bool {
+  r.source.allocation_identity != r.destination.allocation_identity
+    && r.other.allocation_identity != r.destination.allocation_identity
+    && r.destination.access_mode == Write
+    && r.source.access_mode == Read
+    && r.other.access_mode == Read
+}
+
+fn example() -> (ModuleReprTable, PendingBufferRange, Allocation) {
+  g = Scope.no_globals()
+  (l, rt) = IrRepr.layout_for_ty(g, IrRepr.analyze_module(g, MacOsArm64), FLOAT)
+  (rt, PendingBufferRange(5, 2, Some(1), Some(7)), Allocation(5, 9, True, 24, 8, l.repr_id, ReadWrite))
+}
+
+@test
+fn checked_mul_and_subtraction_bound_the_whole_range() {
+  (rt, p, a) = example()
+  valid = |index, count| Option.is_some(materialize(
+    rt, PendingBufferRange(logical_index: Some(index), element_count: count, ..p), a, Write, Some(7),
+  ))
+  assert valid(1, 2)
+  assert valid(3, 0)
+  assert !valid(4, 0)
+  assert !valid(-1, 1)
+  assert !valid(1, 3)
+  assert !valid(0, 536870912)
+  assert !valid(536870912, 1)
+  assert materialize(rt, p, Allocation(capacity: 23, ..a), Write, Some(7)) == None
+}
+
+@test
+fn empty_repeats_never_form_an_address() {
+  (rt, p, a) = example()
+  empty = PendingBufferRange(element_count: -1, logical_index: None, ..p)
+  r = materialize(rt, empty, Allocation(capacity: 0, ..a), Write, Some(7))
+  assert Option.map(r, access) == Some(NoAccess)
+}
+
+@test
+fn a_guard_and_a_live_aligned_writable_allocation_are_required() {
+  (rt, p, a) = example()
+  check = |allocation| materialize(rt, p, allocation, Write, Some(7))
+  assert check(Allocation(live: False, ..a)) == None
+  assert check(Allocation(origin: 6, ..a)) == None
+  assert check(Allocation(alignment: 4, ..a)) == None
+  assert check(Allocation(permissions: Read, ..a)) == None
+  assert check(Allocation(repr: -1, ..a)) == None
+  (text, _) = IrRepr.layout_for_ty(Scope.no_globals(), rt, TEXT)
+  assert check(Allocation(repr: text.repr_id, ..a)) == None
+  assert materialize(rt, p, a, Write, Some(8)) == None
+  assert materialize(rt, p, a, Write, None) == None
+}
+
+@test
+fn changed_access_layout_or_allocation_invalidates_the_proof() {
+  (rt, p, a) = example()
+  materialize(rt, p, a, Write, Some(7)) match {
+    None -> assert False
+    Some(r) -> {
+      op = Bytes(9, 8, 16, Write)
+      assert verifies(rt, p, a, Some(7), r, op)
+      assert !verifies(rt, p, a, Some(7), r, Bytes(9, 8, 8, Write))
+      assert !verifies(rt, p, a, Some(7), r, Bytes(9, 8, 16, Read))
+      assert !verifies(rt, p, Allocation(identity: 10, ..a), Some(7), r, op)
+      g = Scope.no_globals()
+      (other, _) = IrRepr.layout_for_ty(g, rt, INT)
+      assert !verifies(rt, p, Allocation(repr: other.repr_id, ..a), Some(7), r, op)
+      replacement = TypeLayout(repr_id: a.repr, ..other)
+      changed = ModuleReprTable(layouts: Table.set(rt.layouts, a.repr, replacement), ..rt)
+      assert !verifies(changed, p, a, Some(7), r, op)
+      assert !zero_fill_value(changed, r, FloatVal(0, 0))
+      assert !verifies(IrRepr.analyze_module(g, Wasm), p, a, Some(7), r, op)
+      assert zero_fill_value(rt, r, FloatVal(0, 0))
+      assert !zero_fill_value(rt, r, FloatVal(-2147483647 - 1, 0))
+      assert !zero_fill_value(rt, r, Num(0))
+    }
+  }
+}
+
+@test
+fn a_copy_needs_clamped_bounds_and_elements_that_are_words() {
+  bounds = |lo, hi| CopyBounds(lo, hi, True)
+  pending = |ty, b| PendingCopyRange(4, ty, b)
+  dynamic = pending(INT, bounds(None, None))
+  r = materialize_copy(dynamic, MacOsArm64) match {
+    Some(r) -> r
+    None    -> panic("no range")
+  }
+  check_dynamic_copy(dynamic, r)
+  assert !verifies_copy(pending(INT, bounds(Some(1), None)), r)
+  assert !verifies_copy(pending(FLOAT, bounds(None, None)), r)
+  made = |ty, b| Option.is_some(materialize_copy(pending(ty, b), MacOsArm64))
+  assert made(Scope.UNIT, bounds(None, None)) && made(INT, bounds(Some(0), Some(1)))
+  assert !made(INT, CopyBounds(None, None, False))
+  assert !made(TEXT, bounds(None, None)) && !made(Scope.INT64, bounds(None, None))
+  assert !made(INT, bounds(Some(3), Some(3))) && !made(INT, bounds(Some(-1), None))
+  assert !made(INT, bounds(None, Some(0))) && !made(INT, bounds(None, Some(268435455)))
+  assert Option.is_none(materialize_copy(PendingCopyRange(-1, INT, bounds(None, None)), MacOsArm64))
+  materialize_copy(pending(INT, bounds(Some(2), Some(6))), Js) match {
+    Some(r) -> assert r.destination.end == Known(4) && r.source.first == Known(2) && r.stride == 4
+    None    -> assert False
+  }
+}
+
+fn check_dynamic_copy(dynamic: PendingCopyRange, r: CopyRange) -> () {
+  assert r.source == IndexRange(-5, Lo, Hi, Read) && r.destination == IndexRange(4, Known(0), Length, Write)
+  assert r.stride == 8 && are_disjoint(r) && verifies_copy(dynamic, r)
+  assert !are_disjoint(CopyRange(source: r.destination, ..r))
+  assert !verifies_copy(dynamic, CopyRange(source: r.destination, ..r))
+  assert !verifies_copy(dynamic, CopyRange(destination: IndexRange(5, Known(0), Length, Write), ..r))
+  assert !verifies_copy(dynamic, CopyRange(stride: 4, ..r))
+  assert !verifies_copy(dynamic, CopyRange(target: Js, ..r))
+}
+
+# ---- Joins of texts and of Bytes ----
+
+## Where the parts of a joined value are in its allocation. `least` and `most` bound the payload.
+pub type ConcatLayout(header: Int, nul: Int, align: Int, least: Int, most: Int, type_name: String)
+  derive Eq
+
+## The layout of the value that `$ir.string_concat` or `$ir.bytes_concat` makes. This is the heap
+## object of the current runtime, and not the `ReprInlineSSO` that `IrRepr` plans for the type: a
+## target that starts to keep short values inline has to raise `least` or give None. Neither type stores a terminator.
+pub fn concat_layout(kind: FastPathOpKind, target: Target) -> Option[ConcatLayout] {
+  most = if target == Wasm { 2147483632 } else { 2147483639 }
+  of = |name| Some(ConcatLayout(8, 0, 8, 1, most, name))
+  if target == Js {
+    None
+  } else {
+    kind match {
+      StringConcatN -> of("String.String")
+      BytesConcatN  -> of("Std.Bytes.Bytes")
+      _             -> None
+    }
+  }
+}
+
+## A number of bytes in the allocation: one that is known, or the size of the payload when the
+## program runs and so many more.
+pub enum Extent {
+  Exactly(Int)
+  PayloadPlus(Int)
+}
+  derive Eq
+
+## `lengths` has the size of each piece, None for one that is only known when the program runs.
+## `guard_token` is the site whose guard bounds the sum of all of them.
+pub type PendingConcatRange(
+  logical_alloc_origin: Int,
+  kind: FastPathOpKind,
+  lengths: List[Option[Int]],
+  guard_token: Option[Int],
+)
+  derive Eq
+
+pub type ConcatRange(
+  allocation_identity: Int,
+  source_identity: Int,
+  accessible_capacity: Extent,
+  header_bytes: Int,
+  byte_offset: Int,
+  byte_length: Extent,
+  nul_offset: Extent,
+  nul_bytes: Int,
+  alignment: Int,
+  element_type: String,
+  target: Target,
+  access_mode: AccessMode,
+  guard_token: Option[Int],
+)
+  derive Eq
+
+## The sum of `lengths`, if all are known and it is at most `most`. What is left is compared before
+## each step, so no sum can wrap.
+pub fn exact_payload(lengths: List[Option[Int]], most: Int) -> Option[Int] {
+  loop go(rest: lengths, sum: 0) {
+    rest match {
+      []                -> if sum <= most { Some(sum) } else { None }
+      [None, .._]       -> None
+      [Some(n), ..more] -> if n < 0 || most - sum < n { None } else { go(more, sum + n) }
+    }
+  }
+}
+
+## A piece without a known size counts for nothing here only because the guard has to bound it.
+fn known_part_fits(lengths: List[Option[Int]], most: Int) -> Bool {
+  known = List.filter(lengths, Option.is_some)
+  Option.is_some(exact_payload(known, most))
+}
+
+fn concat_extent(lengths: List[Option[Int]], l: ConcatLayout, is_guarded: Bool) -> Option[Extent] {
+  if List.all(lengths, Option.is_some) {
+    exact_payload(lengths, l.most) |> Option.and_then(|n| if n >= l.least { Some(Exactly(n)) } else { None })
+  } else if is_guarded && known_part_fits(lengths, l.most) {
+    Some(PayloadPlus(0))
+  } else {
+    None
+  }
+}
+
+## The range of the fresh value. None if the guard of the claim is not the one that holds here, if a
+## size is unknown and there is no guard, or if the sum of the known ones is out of range.
+pub fn materialize_concat(
+  pending: PendingConcatRange, target: Target, active_guard: Option[Int],
+) -> Option[ConcatRange] {
+  site = pending.logical_alloc_origin
+  is_guarded = Option.is_some(pending.guard_token) && pending.guard_token == active_guard
+  is_stale = Option.is_some(pending.guard_token) && !is_guarded
+  concat_layout(pending.kind, target) match {
+    Some(l) where site >= 0 && !is_stale && List.length(pending.lengths) >= 2 -> {
+      payload = concat_extent(pending.lengths, l, is_guarded)
+      payload |> Option.map(|payload| {
+        # `most` leaves room for the header.
+        after = |more| payload match {
+          Exactly(n)     -> Exactly(n + more)
+          PayloadPlus(n) -> PayloadPlus(n + more)
+        }
+        ConcatRange(
+          allocation_identity: site,
+          source_identity: source_of(site),
+          accessible_capacity: after(l.header + l.nul),
+          header_bytes: l.header,
+          byte_offset: l.header,
+          byte_length: payload,
+          nul_offset: after(l.header),
+          nul_bytes: l.nul,
+          alignment: l.align,
+          element_type: l.type_name,
+          target:,
+          access_mode: Write,
+          guard_token: pending.guard_token,
+        )
+      })
+    }
+    _ -> None
+  }
+}
+
+## Makes the range again. `r.guard_token` says which guard it was made under. That this guard is in
+## the program is for `IrProof.concat_problems` to show, as for `CopyBounds.is_clamped`.
+pub fn verifies_concat(pending: PendingConcatRange, r: ConcatRange) -> Bool {
+  materialize_concat(pending, r.target, r.guard_token) == Some(r)
+}
+
+## The pieces were there before the allocation, so none of them can be in it.
+pub fn is_apart(r: ConcatRange) -> Bool {
+  r.allocation_identity >= 0 && r.source_identity < 0 && r.access_mode == Write
+}
+
+@test
+fn a_joined_text_ends_at_the_payload() {
+  pending = PendingConcatRange(3, StringConcatN, [Some(20), Some(0), Some(5)], None)
+  r = materialize_concat(pending, Wasm, None) match {
+    Some(r) -> r
+    None    -> panic("no range")
+  }
+  # Header [0, 8), payload [8, 33), empty terminator range [33, 33).
+  assert r.header_bytes == 8 && r.byte_offset == 8 && r.byte_length == Exactly(25)
+  assert r.nul_offset == Exactly(33) && r.nul_bytes == 0 && r.accessible_capacity == Exactly(33)
+  assert verifies_concat(pending, r) && is_apart(r)
+  bad = [
+    ConcatRange(nul_bytes: 1, ..r), ConcatRange(accessible_capacity: Exactly(34), ..r),
+    ConcatRange(accessible_capacity: Exactly(32), ..r), ConcatRange(byte_offset: 0, ..r),
+    ConcatRange(byte_length: Exactly(26), ..r), ConcatRange(nul_offset: Exactly(34), ..r),
+    ConcatRange(source_identity: 3, ..r), ConcatRange(allocation_identity: 4, ..r),
+    ConcatRange(access_mode: Read, ..r), ConcatRange(target: Js, ..r), ConcatRange(guard_token: Some(3), ..r),
+  ]
+  assert List.all(bad, |other| !verifies_concat(pending, other))
+  assert !is_apart(ConcatRange(source_identity: 3, ..r))
+  # Bytes have no NUL.
+  bytes = materialize_concat(PendingConcatRange(kind: BytesConcatN, ..pending), MacOsArm64, None)
+  assert Option.map(bytes, |r| (r.byte_offset, r.accessible_capacity, r.nul_bytes)) == Some((8, Exactly(33), 0))
+}
+
+@test
+fn an_unknown_size_needs_the_guard_that_holds() {
+  made = |lengths, token, active| {
+    materialize_concat(PendingConcatRange(3, StringConcatN, lengths, token), MacOsArm64, active)
+  }
+  open = [Some(2), None]
+  assert Option.map(made(open, Some(3), Some(3)), |r| (r.byte_length, r.nul_offset, r.accessible_capacity))
+    == Some((PayloadPlus(0), PayloadPlus(8), PayloadPlus(8)))
+  assert made(open, None, None) == None && made(open, None, Some(3)) == None
+  assert made(open, Some(3), None) == None && made(open, Some(3), Some(4)) == None
+  # A claim about a guard that is not there is refused for known sizes too.
+  known = [Some(2), Some(3)]
+  assert made(known, Some(3), None) == None && Option.is_some(made(known, None, None))
+  assert made([], None, None) == None && made([Some(2)], None, None) == None
+  assert materialize_concat(PendingConcatRange(3, StringConcatN, known, None), Js, None) == None
+  assert materialize_concat(PendingConcatRange(-1, StringConcatN, known, None), Wasm, None) == None
+}
+
+@test
+fn the_rest_is_compared_before_each_sum() {
+  most = 2147483632
+  List.each([StringConcatN, BytesConcatN], |kind| {
+    assert Option.map(concat_layout(kind, Wasm), |l| (l.most, l.nul)) == Some((most, 0))
+    assert Option.map(concat_layout(kind, MacOsArm64), |l| (l.most, l.nul)) == Some((2147483639, 0))
+  })
+  assert exact_payload([Some(most), Some(0)], most) == Some(most)
+  assert exact_payload([Some(most), Some(1)], most) == None
+  # Both sums wrap: to a negative number, and to a small one that would fit.
+  assert exact_payload([Some(most), Some(most)], most) == None
+  assert exact_payload([Some(2147483647), Some(2147483647), Some(4)], most) == None
+  assert exact_payload([Some(-1), Some(2)], most) == None && exact_payload([Some(1), None], most) == None
+  made = |lengths| {
+    Option.is_some(materialize_concat(PendingConcatRange(0, StringConcatN, lengths, Some(0)), Wasm, Some(0)))
+  }
+  assert made([Some(most), Some(0)]) && !made([Some(most), Some(1)]) && !made([Some(0), Some(0)])
+  assert made([Some(most), None]) && !made([Some(most), None, Some(1)])
+}
