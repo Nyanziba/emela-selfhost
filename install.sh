@@ -1,8 +1,8 @@
 #!/bin/sh
-# 1-line installer for emela-selfhost (emelac).
+# 1-line installer for emelac.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Nyanziba/emela-selfhost/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | sh
 #
 # Environment overrides:
 #   EMELAC_VERSION  Release tag (e.g. v0.1.0) or "latest" (default: latest)
@@ -11,7 +11,7 @@
 
 set -eu
 
-REPO="Nyanziba/emela-selfhost"
+REPO="Nyanziba/emelac"
 VERSION="${EMELAC_VERSION:-latest}"
 PREFIX="${EMELAC_PREFIX:-$HOME/.local}"
 

@@ -1,8 +1,8 @@
-# emela-selfhost
+# emelac
 
 An Emela compiler written in Emela. It compiles a subset of the language (`docs/subset.md`), in
-which it is written itself, directly from `Pome.toml` projects or `.emel` files to 5 standalone
-targets:
+which it is written itself, from `Pome.toml` projects or `.emel` files. It makes 5 standalone targets
+by itself, and C for a C compiler:
 
 | Target | Default file | Output |
 | --- | --- | --- |
@@ -11,18 +11,19 @@ targets:
 | `linux-x86_64` (default on Linux x86_64) | `main` | static ELF64 (x86_64) |
 | `js` | `main.mjs` | self-contained Node.js ESM (`#!/usr/bin/env node`) |
 | `wasm` | `main.wasm` | standalone WASI preview1 WebAssembly binary (runnable with `wasmtime`) |
+| `c` | `main` | one C11 file, `main.c`, and the program that the C compiler of the system makes of it |
 | `native` | `main` | alias for the current host native target |
 
 It reads source files, resolves `Pome.toml` manifests and their dependencies, emits AArch64,
 x86_64, JavaScript, or WebAssembly bytecode directly, writes outputs via native OS syscalls, and
 signs Mach-O binaries itself: no C compiler, assembler, linker, LLVM, `wasm-tools`, `codesign`,
-`xxd`, or Rust toolchain is required. Output bytes depend only on the sources and target, not on
-the host OS or architecture.
+`xxd`, or Rust toolchain is required. Only `--target c` starts a C compiler. Output bytes depend only
+on the sources and target, not on the host OS or architecture. For `c` these are the bytes of the C file.
 
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Nyanziba/emela-selfhost/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | sh
 ```
 
 Installs `~/.local/bin/emelac` and `~/.local/lib/emelac/`, verifying SHA-256 checksums against the
@@ -52,17 +53,23 @@ emelac build . --target wasm -o build/emelac.wasm
 emelac build tests/programs/hello.emel -o hello && ./hello
 emelac build tests/programs/hello.emel --target js -o hello.mjs && node hello.mjs
 emelac build tests/programs/hello.emel --target wasm -o hello.wasm && wasmtime hello.wasm
+emelac build tests/programs/hello.emel --target c -o hello && ./hello      # leaves hello.c too
+EMELA_CC=clang EMELA_CC_ARGS=-O3 emelac build . --target c -o build/emelac-c
+emelac build . --target c -o build/emelac.c                                # needs no C compiler
 emelac test . -o build/selftest && ./build/selftest
 ```
 
 Options:
 - `build [INPUT]` / `test [INPUT]`: `INPUT` defaults to `.` (accepts a project directory, a
   `Pome.toml` path, or a single `.emel` file).
-- `--target NAME`: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `native`, `js`, or `wasm`
+- `--target NAME`: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `native`, `js`, `wasm`, or `c`
   (overrides `[build].target` in `Pome.toml` and defaults to the host OS and architecture).
 - `-o FILE` / `--out-dir DIR`: output path (default for projects:
   `<project>/target/emela/<target>/<main|main.mjs|main.wasm>`; for single files:
-  `main`, `main.mjs`, or `main.wasm`).
+  `main`, `main.mjs`, or `main.wasm`). With `--target c` the C file is `FILE.c`, and `-o NAME.c` makes
+  only that. A name that ends in `.emel`, or that is `Pome.toml`, is refused, so that no source is lost.
+- `EMELA_CC` and `EMELA_CC_ARGS` in the environment choose the C compiler for `--target c` and give it
+  more options, as for the official compiler. Without them it is the first of `cc`, `clang` and `gcc`.
 - `--lib DIR`: explicit standard library directory (otherwise auto-discovered from `<project>/lib`,
   `<exe_dir>/../lib/emelac`, `<exe_dir>/../lib`, `<exe_dir>/lib`, `./lib`, or `/usr/local/lib/emelac`).
 - `--hex`: legacy hex-on-stdout mode for Stage-0 / `bin/emelac` compatibility.
@@ -71,7 +78,7 @@ Options:
   the same calling conventions and representation of values.
 - `--opt-remarks FILE.jsonl` records optimization decisions and suggestions, one JSON object per
   line. When a callback loop would exceed its budget, `evidence` gives the requested growth and
-  the limit. The name has to end in `.jsonl`.
+  the limit. The name has to end in `.jsonl` and cannot be that of the output.
 
 ## Dependencies
 
@@ -146,19 +153,28 @@ number, and as a word of 64 bits otherwise. A word that is needed after a call t
 also written to a stack in the linear memory, where the collector finds it. The JavaScript backend
 counts the tail calls that can go round in a circle, and leaves the stack when there are too many.
 
+The C backend has nothing of the registers and frames of the AArch64 and x86-64 backends. It holds a
+local as a number of C if its type is certain to be one. A word that is needed after a call that may
+collect is also written to a stack of words, as on WebAssembly, so a collection is exact and no object
+moves. `docs/c-target.md` describes the C file: values, functions, errors, memory, and how to compile it
+by hand.
+
 ## Bootstrap & Verification
 
 ```sh
-bin/bootstrap --seed                     # bootstrap from seed/emelac.mjs across all 5 targets
+bin/bootstrap --seed                     # bootstrap from seed/emelac.mjs across all targets
 bin/bootstrap --selfhost build/stage2    # pure self-hosted bootstrap on macOS and Linux (Docker)
 bin/conformance --linux build/stage2-linux-arm64 build/stage2
+bin/c-conformance build/stage2           # the programs of tests/programs by way of C, and the command line
+bin/c-runtime-test build/stage2          # the C code that every such program has
 ```
 
 GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) bootstraps from
 `seed/emelac.mjs` independently on `macos-latest` (`macos-arm64`), `ubuntu-24.04` (`linux-x86_64`),
-and `ubuntu-24.04-arm` (`linux-arm64`), builds all 5 targets on each runner, tests all programs of
-`tests/programs` across Native, JS, and Wasm, and asserts via `diff -u` that all 3 runners
-produce byte-for-byte identical binaries for every target.
+and `ubuntu-24.04-arm` (`linux-arm64`), builds all targets on each runner, tests all programs of
+`tests/programs` across Native, JS, Wasm, and C, and asserts via `diff -u` that all 3 runners
+produce byte-for-byte identical files for every target. The compiler made by way of C has to write the
+same bytes as the one in machine code.
 
 ## Direct File I/O & `Pome.toml`
 
@@ -181,15 +197,17 @@ maps relative file paths to Emela module names.
 `IrShare` with `IrClasses` and `IrTakes` (array ownership), `IrMeta`,
 `IrHints` and `OptPolicy` (`--opt-remarks` and `--opt-profile`),
 `SelfRec` (stackless state-machine lowering for deep non-tail self-recursion), `Macho` with `Digest`
-(Mach-O + ad-hoc signature), `Elf` (ELF64 for AArch64 and x86_64), `Pome` (`Pome.toml` manifest &
-module tree loader), and `Target`.
+(Mach-O + ad-hoc signature), `Elf` (ELF64 for AArch64 and x86_64), `MachineOutput` (what only machine
+code needs), `Pome` (`Pome.toml` manifest & module tree loader), and `Target`.
 
 | Backend | Modules |
 | --- | --- |
 | AArch64 | `Codegen`, `ArmPlan` (what a function needs), `ArmState` (where its values are), `ArmBody`, `ArmOps`, `ArmPrims`, `Aarch`, `Runtime`, `AsmText`, `Assembler` |
 | x86-64 | `X64Codegen`, `X64Low` (what a function needs), `X64Places` (where its values are), `X64Values`, `Amd64`, `X64Runtime`, `X64Assembler` |
-| WebAssembly | `WasmCodegen`, `WasmKinds` (how a value is held), `WasmFacts` (what can collect or fail), `WasmFrame` (what the collector sees), `WasmModule`, `WasmCode`, `WasmRuntime`, `WasmText` |
-| JavaScript | `JsCodegen`, `JsBody`, `JsMatch`, `JsPrims`, `JsUses` (how locals are used), `JsCalls` (tail calls), `JsMachine` (deep recursion), `JsCode`, `JsOutput`, `JsRuntime` |
+| For more than one target | `ValueKinds` (how a value is held), `CollectFacts` (what can collect or fail), `TailCalls` (tail calls that go in circles) |
+| WebAssembly | `WasmCodegen`, `WasmOps`, `WasmFrame` (what the collector sees), `WasmModule`, `WasmCode`, `WasmRuntime`, `WasmText` |
+| JavaScript | `JsCodegen`, `JsBody`, `JsMatch`, `JsPrims`, `JsUses` (how locals are used), `JsMachine` (deep recursion), `JsCode`, `JsOutput`, `JsRuntime` |
+| C | `CCodegen`, `CModule`, `CFunction`, `CBody`, `CMatch`, `CPrims`, `CFrame` (what the collector sees), `CCode`, `CRuntime`, `COutput` (starts the C compiler) |
 
 Smaller parts of the front: `Derive` makes the `impl`s of `derive Encode` and the like, `LeftOut` takes
 out of a dependency what cannot be built, `Attempt` makes the body of `Exit.attempt`, and `WideCalls`

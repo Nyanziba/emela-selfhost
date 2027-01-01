@@ -62,7 +62,7 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
 - Higher-order `fails` flow and polymorphism: function types `fn(T1, T2) -> R [fails E1 | E2 | {}]
   [uses {} | uses { R }]`, first-class failing functions, failing lambdas and local functions, polymorphic error
   propagation through higher-order functions (e.g. `List.map`), rigid hidden error-set soundness,
-  and uniform indirect-call error propagation across all 5 targets.
+  and uniform indirect-call error propagation across all targets.
 - `Record(field: v, ..base)` and `record.field`.
 - `&& || !`.
 - Blocks, bindings with patterns, local functions, `|x| body` and typed `|x: T| body`, `if`,
@@ -98,9 +98,18 @@ the data of Unicode 17 (`lib/std/graphemes.emel`, `lib/UNICODE-LICENSE.txt`).
 `Std.Fs` provides direct file I/O using native macOS ARM64, Linux ARM64, and Linux x86_64 syscalls
 (and `node:fs` on `--target js`): `read_bytes`, `read_text`, `write_bytes`, `write_executable`,
 `write_text`, `exists`, `is_dir`, `mkdir`, `mkdir_all`, `list_dir`, `remove`, and `is_linux`.
+There is no file with a path that contains a NUL byte, and none can be made.
 On `--target wasm` (WASI preview1), `Std.Fs` operations are stubbed and return `None` / `False`.
 
-`Std.Process` additionally provides `program_path()` (`argv[0]`).
+`Std.Process` additionally provides `program_path()` (`argv[0]`) and
+`run_program(command: List[String]) -> Int`. Neither is in the official library.
+`run_program` runs the file named by the first argument without searching `PATH`, passes the
+remaining arguments as they are, and waits. The child inherits the environment and standard input,
+output and error. The result is the exit code or 128 plus the signal number. It is 127 if the
+program cannot start, the list is empty or any argument contains a NUL byte. On WASI the arguments
+are evaluated, but no program runs and the result is always 127. On `--target js` it is also 127 after a
+signal that Node.js has no name for, and a script that is named without a `/` finds `./` before its name
+in `$0`.
 
 ## Dependencies
 
@@ -148,6 +157,9 @@ general FFI `@external` beyond the test print hook, and `derive` rules inside `t
 - Words that Emela keeps for later (`mod`, ..) can be names, and what is experimental in the library (the
   bits of a Float, in `Float` and `Std.Bytes`) needs no `[experimental]` in `Pome.toml`.
 - A failed `assert` writes `defect: assertion failed`, without the expression and its values.
-- On native targets, recursion depth is limited by a stack of 1 GiB rather than the 8 MiB system
-  stack. On `--target js` and `--target wasm`, tail calls run in constant stack space and deep
-  non-tail self-recursion is lowered to an explicit heap stack.
+- A generic function cannot be used for types that are nested in each other more than 24 levels deep.
+- On native targets and `--target c`, recursion depth is limited by a stack of 1 GiB rather than the
+  8 MiB system stack. On `--target js` and `--target wasm`, tail calls run in constant stack space and deep
+  non-tail self-recursion is lowered to an explicit heap stack. This is not done for a function that can
+  fail, or that has an `escape`, a `loop` or a closure that calls it: these end with an overflow of the
+  stack of the engine if they go too deep, and so do functions that call each other.
