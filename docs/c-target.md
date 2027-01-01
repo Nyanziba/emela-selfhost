@@ -268,22 +268,22 @@ there. When it refuses, the heap does with what it has. It asks again when it ge
 after each collection, and if an object has no place without more.
 
 Where there is little room, `em_due` is set sooner: when half of the room is taken that there was after the
-last collection. All of that may be in holes that are too small for the next object. So the largest part
-that is free is used last, be it a hole or what is behind the last object, and `em_due` is set as well when
-less than half of it is left. Runs are shorter then, so that there are several in it. If there is no room
-for an object even so, the program ends with `defect: out of memory`.
+last collection. All of that may be in holes that are too small for the next object. So half of the largest
+part that is free is kept for the end, be it a hole or what is behind the last object, and `em_due` is set as
+well when less is left of it. Runs are shorter then, so that there are several in it. If there is no room for
+an object even so, the program ends with `defect: out of memory`.
 
-There is a list for each size of holes below 16 words, and one for each power of two from there on. A small
-hole has room for an object or two. So the others go first, those of the smallest sizes before larger ones,
-and the holes of a list in the order of their addresses. In the first list that can have one for an object
-some are too short for it. Only 16 are tried there, then come the other lists, and then the room behind the
-last object.
+There is a list for each size of holes from 2 to 15 words, and one for each power of two from there on. A
+single free word is not used. A small hole has room for an object or two. So the others go first, those of the
+smallest sizes before larger ones. A collection puts the holes of a list into the order of their addresses,
+and what is left of a hole goes to the front. In the first list that can have one for an object some are too
+short for it. Only 16 are tried there, then come the other lists, and then the room behind the last object.
 
 If that is not enough, or if it is the largest part and less than half of it would be left, the first of
 these lists becomes a tree before the search. If the system does not give what should be there, this is done
 after it, and there is a second search. The tree is ordered by the bits of the sizes and stays until the next
-collection. So the smallest hole that is long enough is found in no more steps than a size has bits, and
-larger ones are there for larger objects.
+collection. The smallest hole that is long enough is on one of two ways through it, and no way is longer than
+a size has bits. So larger ones are there for larger objects.
 
 An object that the collector finds waits in a ring before its fields are looked at. So the memory of
 several objects is fetched at the same time.
