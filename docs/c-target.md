@@ -261,10 +261,11 @@ free words, it takes the next hole, or new memory from the system, and all of th
 sets `em_due` when twice as much was taken since the last collection as was alive after it, and 64 MiB more.
 The native targets collect as often.
 
-The heap is one range of addresses, 64 TiB if the system allows that and less if not. `-DEM_HEAP_LIMIT=N`
-asks for `N` bytes, and then none of the two stacks is larger than half of that. The system gives the memory
-itself only when the heap gets there. When it refuses, the heap does with what it has. It asks again when it
-gets near the end of that, after each collection, and if an object has no place without more.
+The heap is one range of addresses, 1 TiB if the system allows that and less if not. `-DEM_HEAP_LIMIT=N`
+asks for `N` bytes, and then none of the two stacks is larger than half of that. On macOS a program with
+64 TiB needs 0.1 s more to start and to end. The system gives the memory itself only when the heap gets
+there. When it refuses, the heap does with what it has. It asks again when it gets near the end of that,
+after each collection, and if an object has no place without more.
 
 Where there is little room, `em_due` is set sooner: when half of the room is taken that there was after the
 last collection. All of that may be in holes that are too small for the next object. So the largest part
