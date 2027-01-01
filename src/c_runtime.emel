@@ -189,7 +189,7 @@ const ALLOCATION = """
 #define EM_LEAST_BUDGET (64u * 1024 * 1024 / 8)
 #define EM_RUN 8192u
 static Word *em_heap, *em_stack, *em_stack_end, *em_next, *em_end;
-static size_t em_capacity, em_writable, em_top, em_used, em_budget = EM_LEAST_BUDGET;
+static size_t em_capacity, em_writable, em_top, em_enough, em_used, em_budget = EM_LEAST_BUDGET;
 static int em_full;
 #ifdef EM_GC_STRESS
 /* -DEM_GC_STRESS=99 collects at each of the first 99 places that ask, and then at every 99th. */
@@ -201,8 +201,9 @@ static unsigned em_asked;
 
 /* Holes of less than 16 words have a list for each size. Larger sizes share a list by top bit.
    A hole holds the link and its length in its first two words. The sweep makes the lists in the
-   order of the addresses. */
+   order of the addresses, and em_wide is how many words it found in the larger ones. */
 static Word em_holes[64], em_nonempty;
+static size_t em_wide;
 
 static unsigned em_bin(size_t n) {
   return n < 16 ? (unsigned)n : 16u + (63 - __builtin_clzll(n)) - 4;
@@ -242,24 +243,32 @@ static Word *em_take_hole(size_t need, size_t *length, size_t tries) {
   return NULL;
 }
 
-/* There is always 1 MiB more that can be written than is used. So if the system refuses the next one,
-   there is room until the next collection, and after it the heap does not get larger. */
+/* Asks the system for the memory up to here, in steps of whole pages. */
+static int em_ask(size_t end, size_t step) {
+  end = (end + step - 1) & ~(step - 1);
+  if (end > em_capacity) end = em_capacity;
+  if (end <= em_writable) return 1;
+  if (mprotect(em_heap + em_writable, (end - em_writable) * 8, PROT_READ | PROT_WRITE)) return 0;
+  em_writable = end;
+  return 1;
+}
+
+/* There is 1 MiB more that can be written than is used. So if the system refuses the next one, there
+   is room until the next collection, and after it the heap does not get larger. For a large object
+   the system may have just enough. */
 static Word *em_grow(size_t need, size_t *length) {
   const size_t step = 1024 * 1024 / sizeof(Word);
   if (need > em_capacity - em_top) return NULL;
   if (*length > em_capacity - em_top) *length = need;
   size_t end = em_top + *length;
-  size_t limit = (end + 2 * step - 1) & ~(step - 1);
-  if (limit > em_capacity) limit = em_capacity;
-  if (limit > em_writable) {
-    size_t bytes = (limit - em_writable) * 8;
-    if (!mprotect(em_heap + em_writable, bytes, PROT_READ | PROT_WRITE)) em_writable = limit;
-    else if (end > em_writable) return NULL;
-    else em_capacity = em_writable;
+  if (!em_ask(end + step, step)) {
+    if (!em_ask(end, step) && !em_ask(end, EM_RUN)) return NULL;
+    em_capacity = em_writable;
+    em_enough = 0;
   }
   Word *p = em_heap + em_top;
   em_top = end;
-  if (em_capacity - end < step) em_full = 1;
+  if (end >= em_enough) em_full = 1;
   return p;
 }
 
@@ -275,14 +284,23 @@ static void em_charge(size_t n) {
   if (em_used >= em_budget) em_full = 1;
 }
 
-/* Refilling never collects. A caller can still be filling another object. */
-static __attribute__((noinline)) Word *em_refill(size_t n) {
-  size_t length = n > EM_RUN ? n : EM_RUN;
+/* Finds the next run for small objects. Where there is little room it is a short one. */
+static int em_next_run(size_t n) {
+  size_t length = em_budget / 8 < EM_RUN ? em_budget / 8 : EM_RUN;
+  if (length < n) length = n;
   Word *p = em_reserve_run(n, &length);
-  if (!p) em_oom();
-  em_next = p + n;
+  if (!p) return 0;
+  em_next = p;
   em_end = p + length;
   em_charge(length);
+  return 1;
+}
+
+/* Refilling never collects. A caller can still be filling another object. */
+static __attribute__((noinline)) Word *em_refill(size_t n) {
+  if (!em_next_run(n)) em_oom();
+  Word *p = em_next;
+  em_next = p + n;
   return p;
 }
 
@@ -400,6 +418,7 @@ static void em_sweep(void) {
   Word *last[64];
   for (unsigned i = 0; i < 64; ++i) last[i] = &em_holes[i];
   em_nonempty = 0;
+  em_wide = 0;
   em_next = em_end = em_heap;
   size_t at = 0;
   while (at < em_top) {
@@ -419,6 +438,7 @@ static void em_sweep(void) {
       *last[bin] = (Word)p;
       last[bin] = p;
       em_nonempty |= UINT64_C(1) << bin;
+      if (bin > 15) em_wide += to - from;
     }
     at = to;
   }
@@ -437,20 +457,27 @@ static void em_collect_with(Word *sp, const Word *roots, size_t count) {
   live += em_mark(roots, count);
   for (size_t i = 0; i < EM_CONSTS + 1; ++i) live += em_mark(&em_consts[i].value, 1);
   em_sweep();
-  /* Where the heap cannot get larger, half of the room is left for what is made until the next poll. */
-  size_t room = (em_capacity - live) / 2;
+  /* Where the heap cannot get larger, half of the room is left for what is made until the next poll.
+     The next object may not fit in a small hole. So these only count if there is hardly anything else. */
+  size_t top = em_capacity - em_top, room = top + em_wide, small = em_top - live - em_wide;
+  if (room < small / 8) room += small;
   em_budget = 2 * live + EM_LEAST_BUDGET;
-  if (em_budget > room) em_budget = room;
+  if (em_budget > room / 2) em_budget = room / 2;
+  em_enough = em_top + top / 2;
   em_used = 0;
   em_full = 0;
 }
 
 EM_LOCAL void em_collect(Word *sp) { em_collect_with(sp, NULL, 0); }
 
-/* Large objects get their own run. Retry once with all arguments still live. */
+/* Large objects get their own run. If there is none, a collection can make one: all arguments are
+   still alive. */
 static Word *em_take(Word *sp, size_t n, const Word *roots, size_t count) {
   if (EM_UNLIKELY(em_due)) em_collect_with(sp, roots, count);
-  if (n <= 256) return em_new(n);
+  if (n <= 256) {
+    if (n > (size_t)(em_end - em_next) && !em_next_run(n)) em_collect_with(sp, roots, count);
+    return em_new(n);
+  }
   Word *p = em_reserve_run(n, &n);
   if (!p) {
     em_collect_with(sp, roots, count);
@@ -965,6 +992,7 @@ static void *em_start(void *arg) {
       }
       em_heap = em_next = em_end = heap;
       em_capacity = bytes / 8;
+      em_enough = em_capacity / 2;
       exit(em_main(em_stack));
     }
   }

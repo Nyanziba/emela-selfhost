@@ -260,9 +260,10 @@ often.
 The heap is one range of addresses, 64 TiB if the system allows that and less if not. `-DEM_HEAP_LIMIT=N`
 asks for `N` bytes, and then none of the two stacks is larger than half of that. The system gives the memory
 itself only when the heap gets there. If there is not enough room for the next 64 MiB and twice what is
-alive, `em_due` is set as soon as half of the room is taken. If the system gives no more memory, there is a
-collection too, and after it the heap does not grow. If there is no room for an object even so, the program
-ends with `defect: out of memory`.
+alive, `em_due` is set as soon as half of the room is taken, or half of what is free behind the last object.
+The next object may not fit in a hole of less than 16 words, so these only count if there is hardly anything
+else. If the system gives no more memory, there is a collection too, and after it the heap does not grow. If
+there is no room for an object even so, the program ends with `defect: out of memory`.
 
 Wide holes are taken first, in the order of their addresses. A hole of less than 16 words has room for an
 object or two, so these are used last. An object that the collector finds waits in a ring before its
