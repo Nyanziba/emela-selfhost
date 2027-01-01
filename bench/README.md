@@ -14,11 +14,12 @@ bench/run --list sort   # the benchmarks of an area with their small and full si
 ## Running
 
 ```sh
-bench/run                                      # everything, on native, js and wasm (this takes hours)
-bench/run --targets native linalg sort:heap    # one area, and one benchmark of another
-bench/run --size small compute                 # a quick look: small sizes, so hardly any times
-bench/run --json now.jsonl image vision        # also one line of JSON for each result
-bench/run --table a.jsonl b.jsonl              # one report from several such files
+bench/run                                           # everything, as machine code, js and wasm (this takes hours)
+bench/run --targets machine linalg sort:heap        # one area, and one benchmark of another
+bench/run --targets native --compilers official,now # both by way of C, with the same C compiler
+bench/run --size small compute                      # a quick look: small sizes, so hardly any times
+bench/run --json now.jsonl image vision             # also one line of JSON for each result
+bench/run --table a.jsonl b.jsonl                   # one report from several such files
 ```
 
 It needs Python 3.8, Node.js for `js` and [Wasmtime](https://wasmtime.dev) for `wasm`. The report is
@@ -28,7 +29,7 @@ These compilers are compared, unless `--compilers` says otherwise:
 
 | Name | Compiler |
 | --- | --- |
-| `official` | `emela` from the `PATH` or `~/.emela/bin`. Its native programs go through the C compiler of the machine. Its native output is the right one for all others. |
+| `official` | `emela` from the `PATH` or `~/.emela/bin`. Its programs for this machine go through the C compiler, also where the others make machine code. What they print is right for all others. |
 | `before` | this compiler before it had an optimizer: a fixed commit with `before.patch`, which only makes it read the programs of today. The clone needs that commit, so a shallow one is not enough. |
 | `now` | the compiler of this checkout as it is, built from the seed and then by itself, or `--now FILE`. |
 
@@ -43,28 +44,28 @@ Python, and `node` or `wasmtime` if programs for them are to run. A script that 
 archive takes it with `--from FOLDER`.
 
 ```sh
-bench/run --pack bench.tgz --targets native,js     # here
+bench/run --pack bench.tgz --targets machine,js    # here
 tar xzf bench.tgz && emela-bench/run --limit 20    # there
 ```
 
 This compiler builds for every machine (`--targets linux-x86_64`), but the official one only for the
-machine that it runs on. To have its native times too, pack on a machine of the same kind.
+machine that it runs on. To have its times too, pack on a machine of the same kind.
 
 ### Against Ruby
 
 `compute` and `structures` have the programs of the table of
 [Spinel](https://github.com/matz/spinel), a compiler for Ruby. `--ruby FOLDER` times the originals,
-from the folder `benchmark` of its sources, with the installed Ruby (2.7 or later), and the native
-programs at the same sizes. This comes after the other tables, which `--size small` keeps short:
+from the folder `benchmark` of its sources, with the installed Ruby (2.7 or later), and the programs
+in machine code at the same sizes. This comes after the other tables, which `--size small` keeps short:
 
 ```sh
-bench/run --targets native --size small --ruby spinel/benchmark compute structures
+bench/run --targets machine --size small --ruby spinel/benchmark compute structures
 ```
 
 ## Reading the result
 
-- **Problems** come first: a program that prints something else than the native program of the
-  official compiler, that fails, or that a compiler refuses. They make the exit code 1. Without the
+- **Problems** come first: a program that prints something else than that of the official compiler
+  for this machine, that fails, or that a compiler refuses. They make the exit code 1. Without the
   official compiler the outputs are compared with the stored ones, which are of the small sizes.
   Every Emela run must also print at least one `right: True`, and every check must pass. Even
   identical wrong answers fail. `--write-expected` keeps the previous file if a check fails.
@@ -91,7 +92,7 @@ compiler. With it a change of this compiler can be checked without the official 
 minutes:
 
 ```sh
-bench/run --check                    # all areas on native, js and wasm, no times
+bench/run --check                    # all areas as machine code, js and wasm, no times
 bench/run --write-expected sort      # after a change of a benchmark, needs the official compiler
 ```
 
@@ -110,7 +111,7 @@ the first sentence of the comment at the top of `main.emel` is what `--list` say
    known answer, a property that must hold, or a slower method. Include a sum, an error or a hash
    to pin the result to the last digit across targets.
 4. Add `Bench("name", small, size, Topic.name)` to the list in `main.emel`. `size` takes 0.2 to 1
-   second as the official native program. `small` takes a few milliseconds, also where `Array.set`
+   second as the program of the official compiler. `small` takes a few milliseconds, also where `Array.set`
    copies the whole array. For a short training run, check a deterministic intermediate result.
    Keep the convergence check at full size.
 5. `bench/run --write-expected AREA`, and `bench/run AREA:name` to see the times.

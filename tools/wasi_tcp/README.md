@@ -14,9 +14,9 @@ also needs a CA file, connection settings and a PostgreSQL server.
 
 ```sh
 mkdir -p build
-node seed/emelac.mjs build . --target native -o build/stage1
-build/stage1 build tools/wasi_tcp --lib lib --target native -o build/wasi-tcp
-build/stage1 test tools/wasi_tcp --lib lib --target native -o build/test-wasi-tcp
+node seed/emelac.mjs build . -o build/stage1
+build/stage1 build tools/wasi_tcp --lib lib -o build/wasi-tcp
+build/stage1 test tools/wasi_tcp --lib lib -o build/test-wasi-tcp
 build/test-wasi-tcp
 emela build --target wasm --out-dir build/guest "$GUEST"
 wasm-tools print build/guest/main.wasm -o build/input.wat
