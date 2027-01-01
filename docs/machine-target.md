@@ -76,9 +76,9 @@ Nothing is read from the file that the compiler knows: with `const SIZES = Sizes
 the number 10 for the first field, and for the size of a known array its number of elements.
 
 The same object is there once, also when several functions have it. What is in an object comes right after
-it, as its own copy, if it is small. A large one that a local stands for, and the value of a const, have
-one place to which all others refer. On x86-64 a function has one place too, whether it is used by the
-code or in an object.
+it, as its own copy. Only the value of a const has one place to which all others refer, and so has an object
+of more than four words that a local stands for, or that an array gets from the list of a const. On x86-64 a
+function has one place too, whether the code uses it or an object.
 
 The objects follow the texts and the 64-bit numbers. Each starts at a multiple of 8 bytes. An address in
 one is a `.quad` with the name of a text, a number, a function or another object. An object inside one
