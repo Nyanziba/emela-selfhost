@@ -78,7 +78,7 @@ Options:
   the same calling conventions and representation of values.
 - `--opt-remarks FILE.jsonl` records optimization decisions and suggestions, one JSON object per
   line. When a callback loop would exceed its budget, `evidence` gives the requested growth and
-  the limit. The name has to end in `.jsonl`.
+  the limit. The name has to end in `.jsonl` and cannot be that of the output.
 
 ## Dependencies
 
