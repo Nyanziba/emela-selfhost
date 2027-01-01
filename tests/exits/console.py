@@ -8,16 +8,36 @@ import time
 data = ('0123456789あ\0' * 32769 + '\n').encode()
 with tempfile.TemporaryDirectory(dir='build/exits') as tmp:
     root = Path(tmp)
-    (root / 'timer.mjs').write_text('export function start() { setInterval(() => {}, 1000); }\n')
+    (root / 'timer.mjs').write_text('''export function start() {
+  for (const delay of [5, 10]) {
+    setTimeout(() => { throw Error("late"); }, delay);
+    Promise.reject(Error("rejected"));
+  }
+  setTimeout(() => console.log("later"), 20);
+}
+export function micro() {
+  Promise.resolve().then(() => console.log("micro"));
+}
+export function cork() {
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.cork();
+    stream.cork();
+    stream.write("pending");
+  }
+}
+''')
     src = root / 'console.emel'
     out = root / 'main.mjs'
     for mode, status, ending in [
         ('code', 23, 'start()\n  Process.exit_code(23)'),
-        ('normal', 0, '()'),
-        ('defect', 101, 'panic("stop")'),
+        ('normal', 0, 'start()'),
+        ('defect', 101, 'start()\n  panic("stop")'),
+        ('micro', 101, 'micro()\n  panic("stop")'),
+        ('cork', 101, 'cork()\n  panic("stop")'),
+        ('cork-code', 23, 'cork()\n  Process.exit_code(23)'),
     ]:
         result = '' if mode == 'normal' else ' -> ExitCode'
-        src.write_text('''import Std.Process.{ExitCode, Process}
+        text = ('''import Std.Process.{ExitCode, Process}
 
 @external(js, "console.log")
 pure fn log(s: String) -> ()
@@ -28,11 +48,20 @@ pure fn err(s: String) -> ()
 @external(js, "./timer.mjs", "start")
 pure fn start() -> ()
 
+@external(js, "./timer.mjs", "micro")
+pure fn micro() -> ()
+
+@external(js, "./timer.mjs", "cork")
+pure fn cork() -> ()
+
 pub fn main()''' + result + r''' {
   s = String.concat(List.map(List.range(0, 32769), |_| "0123456789あ\u{0}"))
   log(s)
   err(s)
   ''' + ending + '\n}\n')
+        if mode.startswith('cork') or mode == 'micro':
+            text = text.replace('  log(s)\n  err(s)\n', '')
+        src.write_text(text)
         sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out],
                check=True, timeout=30)
         with sp.Popen(['node', out], stdout=sp.PIPE, stderr=sp.PIPE) as p:
@@ -43,7 +72,16 @@ pub fn main()''' + result + r''' {
                 p.kill()
                 p.communicate()
                 raise
-        expected = data + (b'defect: stop\n' if mode == 'defect' else b'')
-        assert (p.returncode, stdout, stderr) == (status, data, expected), (
-            mode, p.returncode, len(stdout), len(stderr))
+        assert p.returncode == status, (mode, p.returncode, stderr[-200:])
+        if mode == 'micro':
+            assert (stdout, stderr) == (b'micro\n', b'defect: stop\n')
+        elif mode == 'cork':
+            assert (stdout, stderr) == (b'pending', b'pendingdefect: stop\n')
+        elif mode == 'cork-code':
+            assert stdout in (b'', b'pending') and stderr in (b'', b'pending')
+        elif mode == 'defect':
+            assert stdout in (data, data + b'later\n')
+            assert stderr == data + b'defect: stop\n'
+        else:
+            assert (stdout, stderr) == (data + b'later\n', data)
 print('ok console pipes')

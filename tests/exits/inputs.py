@@ -68,4 +68,24 @@ pub fn main() {{ assert fetch() == 73 }}
     reject(main, outside)
     use(outside.resolve())
     reject(main, outside)
+    # A generated header never grants permission to replace a direct import.
+    use('./main.mjs')
+    host.write_text('#!/usr/bin/env node\n/* Made by emelac. */\nexport const answer = () => 73;\n')
+    reject(project, host)
+    reject(project, copies / host.name)
+    for out, args in [
+        (src / 'out' / 'main.mjs', ['--out-dir', src / 'out']),
+        (src / 'app.mjs', ['-o', src / 'app.mjs']),
+        (project / 'dst' / 'main.mjs', ['-o', project / 'dst' / 'main.mjs', '--opt-remarks', src / 'r.jsonl']),
+    ]:
+        for attempt in range(3):
+            sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', *args],
+                   check=True, timeout=30)
+            sp.run(['node', out], check=True, timeout=5)
+            assert out.read_text().splitlines()[1] == '/* Made by emelac. */'
+            files = set(out.parent.rglob('*'))
+            if attempt == 0:
+                first = files
+            else:
+                assert files == first, files - first
 print('ok JS input protection')

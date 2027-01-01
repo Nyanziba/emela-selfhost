@@ -42,10 +42,21 @@ pub fn example() -> Int { lookup() }
     assert p.returncode == 0, p
     assert compile_js(project, target / 'main.mjs').returncode == 0
     dest = target / 'emela_project' / 'sibling.mjs'
-    original = dest.read_bytes()
-    dest.write_text('keep')
+    os.utime(dest, (1000000000, 1000000000))
+    assert compile_js(project, target / 'main.mjs').returncode == 0
+    assert dest.stat().st_mtime == 1000000000
+    sibling = folder / 'sibling.mjs'
+    sibling.write_text("export const lookup = () => 74;\n")
+    assert compile_js(project, target / 'main.mjs').returncode == 0
+    original = sibling.read_bytes()
+    assert dest.read_bytes() == original
+    dest.unlink()
+    dest.mkdir()
     assert compile_js(project, target / 'main.mjs').returncode == 1
-    assert dest.read_text() == 'keep'
+    dest.rmdir()
+    os.link(folder / 'some#file.mjs', dest)
+    assert compile_js(project, target / 'main.mjs').returncode == 1
+    assert (folder / 'some#file.mjs').read_text() == "export {lookup} from './sibling.mjs';\n"
     dest.unlink()
     dest.symlink_to(folder.resolve() / 'sibling.mjs')
     assert compile_js(project, target / 'main.mjs').returncode == 1
@@ -60,7 +71,7 @@ pub fn example() -> Int { lookup() }
 import assert from "node:assert/strict";
 import * as m from "./main.mjs";
 assert.deepEqual(Object.keys(m),["example"]);
-assert.equal(m.example(),73);
+assert.equal(m.example(),74);
 '''], cwd=relocated, check=True)
     outside = root / 'outside #%.mjs'
     outside.write_text("export {answer} from './side.mjs';\n")
@@ -83,4 +94,14 @@ pub fn main() { assert fetch() == 73 }
     p = compile_js('../main.emel', out, cwd=nested)
     assert p.returncode == 0, p
     sp.run(['node', out], cwd=relocated, check=True, timeout=10)
+    # An absolute input does not require listing the working directory's ancestors.
+    mode = project.stat().st_mode
+    try:
+        project.chmod(0o311)
+        if not os.access(project, os.R_OK):
+            p = compile_js('main.emel', out, cwd=source.parent)
+            assert p.returncode == 1 and b'absolute path' in p.stderr, p
+            assert compile_js(source.resolve(), out, cwd=source.parent).returncode == 0
+    finally:
+        project.chmod(mode)
 print('ok host linking')

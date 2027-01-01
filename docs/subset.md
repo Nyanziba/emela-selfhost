@@ -154,8 +154,10 @@ error: Main:3:13: `Dep.now` cannot be used: Dep:6:23: there is no module `Std.Cl
 `@external(js, "./host.mjs", "read")` loads a named export. Relative paths start in the
 declaring file's directory. Single-file builds copy the referenced files. Project builds
 copy sibling assets under `emela_project/` so imports between them survive relocation.
-Existing copies with identical contents are reused. A link or a different file at the
-destination stops the build. Remove the old copy or choose a new output directory.
+The compiler manages copies under `emela_project/`, `emela_core/`, `emela_pomes/` and
+`emela_tests/` in the output directory. It leaves identical copies untouched and updates
+changed regular files. It refuses to write through links or replace directories or input
+files. Keep hand-written files out of these copy directories.
 Dependency directories currently use the resolved module root as their name. Files outside
 the source root may still depend on their original location.
 
@@ -164,9 +166,15 @@ adds a property to the default object. Importing the module leaves `main` idle. 
 calls it when the module is the entry. An export called while Emela is running throws a
 `Defect`. Synchronous callbacks may call back into Emela. A callback failure exposes
 `Symbol.for("emela.fail")` with the shown error followed by any notes, one per line.
-Direct exports must have empty error and effect sets. Host exceptions become defects.
-The executable also handles a later uncaught timer exception. An imported library leaves
-the host's process-wide exception handling alone.
+Direct exports must have empty error and effect sets. They may use `dbg` and `SystemConsole`.
+Synchronous host exceptions become defects. An imported library leaves the host's
+process-wide exception handling alone.
+
+When an executable uses the JS boundary, returning from `main` lets Node finish pending
+work. A live interval keeps it running. Uncaught exceptions and unhandled rejections after
+`main` returns leave its status unchanged. On a defect the launcher uncorks both output
+streams and waits for queued writes before printing the diagnostic and exiting with 101.
+This preserves output that the official 0.30.0 launcher can truncate on a slow pipe.
 
 The boundary accepts the numeric primitives, Bool, String, Bytes, unit, host objects,
 functions, and arrays of boundary values other than functions. Convert Option and records
