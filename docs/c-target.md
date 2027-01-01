@@ -248,9 +248,10 @@ Only in the routines of the runtime that get an `sp`, and in polls: `if (em_due)
 objects between two of them. Objects that are only made on the way to a failure count as well, if the
 program can come by there again after it. But a loop does not poll for them if the failure ends the loop.
 
-A function that calls itself polls when it begins. What it makes after that call stays at least until the
-next poll, and the next one can be after the end of the whole recursion. That is not more than the stack
-of C has room for.
+If functions that call each other in a circle make small objects on the way around, one of them polls when
+it begins. It is the same for one that calls itself. What they make after the call has come back stays at
+least until the next poll, and the next one can be after the end of the whole recursion. That is not more
+than the stack of C has room for.
 
 `em_new` gives memory for a small object and never collects. If there is no room in the current run of
 free words, it takes the next hole, or new memory from the system. It sets `em_due` when twice as much was
@@ -273,7 +274,7 @@ So an object can be filled word by word after `em_new`, and its address can be i
 collector does not know, as long as there is no call that gets an `sp`. All fields of an object are
 evaluated before `em_new`, and the last one is stored before the next such call. This holds in the runtime
 too: a routine that makes more than one object, as `em_read_chunks` does, has those that it has made so
-far in `sp[..]` when it collects.
+far in `sp[..]` when it collects, or hands them to the collector together with its arguments.
 
 With `-DEM_GC_STRESS` there is a collection at every place where there can be one, and free memory is
 filled with a pattern. That is for tests. Large programs would take too long: `-DEM_GC_STRESS=99` only
@@ -335,7 +336,7 @@ struct EmGuard { struct EmGuard *before; int32_t turns; jmp_buf at; };
 struct EmConst { Word value; Word name; Word (*make)(Word *sp); uint32_t state; };
 ```
 
-these that are inline or macros, and never collect
+these that are inline or macros, and except for `EM_CIRCLE` never collect
 
 ```c
 EM_HEAD(tag, size)              /* the head of an object, for `static const` too */
@@ -345,7 +346,8 @@ EM_TEXT(name, "..")             /* makes a `static const` text */
 EM_LIKELY(x) EM_UNLIKELY(x)
 EM_JUMP                         /* 1 */
 EM_TURNS                        /* some hundred */
-EM_CIRCLE(r, R, call, sp)       /* `r = call;` from outside of a circle. R is the type of `r` */
+EM_CIRCLE(r, R, call, sp)       /* `r = call;` from outside of a circle. R is the type of `r`. This can
+                                   collect if a function in the circle can */
 EM_LATER(f)                     /* makes `f` the `em_next_call` */
 Word em_small(uint32_t)         uint32_t: a cast of the word
 Word em_of_real(double)         double em_real(Word)
