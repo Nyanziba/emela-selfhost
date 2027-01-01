@@ -15,7 +15,9 @@
 #   If a function value is called on the way, it is the function that is used as the value.
 #
 # What is only done on the way to a certain failure is `cold`: nothing of the function is needed
-# after it. A `Rescue` makes it `hot`, since the function goes on there.
+# after it. A `Rescue` makes it `hot`, since the function goes on there. What is cold is done once,
+# because the failure leaves the loops and the functions around it. So it needs no poll, unless the
+# loop itself, or the call that comes back, is on the way to the failure.
 
 import Core
 import Core.{
@@ -62,13 +64,14 @@ import ValueKinds.{Address, Found, Kind, Long, Machine, Nothing, Small, ULong, W
 # ---- What a program needs ----
 
 ## `functions` and `consts` are what can be reached. One that another needs comes before it, but for
-## the ones in `circles`: every circle of calls has one of them. `looping` are the consts in circles:
-## it can be that one of these needs itself. `values` are functions that are used as values.
+## the ones in `circles`: every circle of calls has one of them. `rings` has all that can come back to
+## itself. Those that can reach each other have the same name there. `values` are functions that are
+## used as values.
 pub type Needed(
   functions: List[CoreFn],
   consts: List[CoreFn],
   circles: Table[String, Bool],
-  looping: Table[String, Bool],
+  rings: Table[String, String],
   values: Table[String, Bool],
 )
 
@@ -92,7 +95,10 @@ pub fn needed(program: Program, roots: List[String]) -> Needed {
         (ring, r) = left(r, f.name)
         n = ring match {
           [_] where !Table.contains(n.circles, f.name) -> n
-          _ -> Needed(looping: with_consts(n.looping, program, ring), ..n)
+          _ -> {
+            rings = List.fold(ring, from: n.rings, f: |t, name| Table.insert(t, name, f.name))
+            Needed(rings:, ..n)
+          }
         }
         if is_const {
           go(rest, open, Needed(consts: [f, ..n.consts], ..n), r)
@@ -161,12 +167,6 @@ fn left(r: Rings, name: String) -> (List[String], Rings) {
   }
 }
 
-fn with_consts(t: Table[String, Bool], program: Program, ring: List[String]) -> Table[String, Bool] {
-  List.fold(ring, from: t, f: |t, name| {
-    if Table.contains(program.consts, name) { Table.insert(t, name, True) } else { t }
-  })
-}
-
 ## Only programs that can reach the intrinsic need the code for starting a child.
 pub fn uses_run(program: Program, entry_name: String) -> Bool {
   n = needed(program, [entry_name])
@@ -210,6 +210,8 @@ pub type Facts(
   fails: Bool,
   ## It always does.
   doomed: Bool,
+  ## It makes small objects on the way to a failure, and after that it may be called again.
+  back: Bool,
   ## A function value may be called.
   applies: Bool,
   ## The stack of words may be used, if only for calls of itself (`SelfRec`).
@@ -232,13 +234,15 @@ type Piece(
   hot: Deeds,
   cold: Deeds,
   fails: Bool,
+  back: Bool,
   applies: Bool,
   stacks: Bool,
   calls: List[(String, Heat)],
-  loops: List[(Int, Piece)],
+  loops: List[(Int, Heat, Piece)],
 )
 
-## What the deeds of a called function count as: what they are there, all cold, or all hot.
+## Where a call or a loop is. The deeds of a called function count as what they are there, or they are
+## all cold, or all hot.
 enum Heat {
   AsIs
   Cold
@@ -278,76 +282,117 @@ pub fn plan(m: Machine, n: Needed, found: Table[String, Found]) -> Plan {
   )
   pieces = List.reverse(pieces)
   is_const = List.fold(n.consts, from: Table.empty(), f: |t, c| Table.insert(t, c.name, True))
+  # Which functions poll if they need to is known before all else. So whatever is found below only adds
+  # to what is known, and that comes to an end.
+  appliers = applying(pieces)
+  entries = List.fold(Table.keys(n.values), from: n.circles, f: |t, name| {
+    if Table.contains(appliers, name) { Table.insert(t, name, True) } else { t }
+  })
   # A poll at its start is part of the function, and so is what a const does with a defect.
   whole = |name: String, f: Facts, doomed: Bool| {
-    (f, _) = with_poll(Facts(doomed:, ..f), polls_at_start(n, name, f))
-    if Table.contains(is_const, name) && (f.fails || Table.contains(n.looping, name)) {
+    f = Facts(doomed:, ..f)
+    f = if Table.contains(entries, name) {
+      Facts(hot: Deeds(False, f.hot.collects || needs_poll(f)), back: False, ..f)
+    } else {
+      f
+    }
+    # It can be that a const in a circle needs itself.
+    if Table.contains(is_const, name) && (f.fails || Table.contains(n.rings, name)) {
       Facts(fails: True, cold: either(f.cold, Deeds(False, True)), ..f)
     } else {
       f
     }
   }
   start = List.fold(pieces, from: Table.empty(), f: |t, (name, _)| {
-    Table.insert(
-      t,
-      name,
-      Facts(NO_DEEDS, NO_DEEDS, False, Table.contains(doomed, name), False, False),
-    )
+    (doomed, applies) = (Table.contains(doomed, name), Table.contains(appliers, name))
+    Table.insert(t, name, Facts(NO_DEEDS, NO_DEEDS, False, doomed, False, applies, False))
   })
   facts = loop settle_all(t: start) {
     (next, changed) = List.fold(pieces, from: (t, False), f: |(t, changed), (name, p)| {
-      (f, _) = settled(p, t)
+      (f, _) = settled(n, name, p, t)
       f = whole(name, f, Table.contains(doomed, name))
       if Table.get(t, name) == Some(f) { (t, changed) } else { (Table.insert(t, name, f), True) }
     })
     if changed { settle_all(next) } else { next }
   }
   polls = List.fold(pieces, from: Table.empty(), f: |t, (name, p)| {
-    (f, loops) = settled(p, facts)
-    Table.insert(t, name, Polls(f.hot.small && polls_at_start(n, name, f), loops))
+    (f, loops) = settled(n, name, p, facts)
+    Table.insert(t, name, Polls(Table.contains(entries, name) && needs_poll(f), loops))
   })
   polls = List.fold(closures, from: polls, f: |t, (name, p)| {
-    (f, loops) = settled(p, facts)
-    Table.insert(t, name, Polls(f.hot.small && f.applies, loops))
+    (f, loops) = settled(n, name, p, facts)
+    Table.insert(t, name, Polls(f.applies && needs_poll(f), loops))
   })
   Plan(facts, polls, recursive)
 }
 
-fn polls_at_start(n: Needed, name: String, f: Facts) -> Bool {
-  Table.contains(n.circles, name) || (f.applies && Table.contains(n.values, name))
-}
-
-fn with_poll(f: Facts, polls: Bool) -> (Facts, Bool) {
-  if polls && f.hot.small {
-    (Facts(hot: Deeds(False, True), ..f), True)
-  } else {
-    (f, False)
+## The functions and consts that may call a function value, if only in what they call.
+fn applying(pieces: List[(String, Piece)]) -> Table[String, Bool] {
+  loop go(known: Table.empty()) {
+    (next, changed) = List.fold(pieces, from: (known, False), f: |(t, changed), (name, p)| {
+      if !Table.contains(t, name) && may_apply(p, t) {
+        (Table.insert(t, name, True), True)
+      } else {
+        (t, changed)
+      }
+    })
+    if changed { go(next) } else { next }
   }
 }
 
-## The facts of `p`, and which of its loops poll.
-fn settled(p: Piece, known: Table[String, Facts]) -> (Facts, Table[Int, Bool]) {
-  start = Facts(p.hot, p.cold, p.fails, False, p.applies, p.stacks)
-  f = List.fold(p.calls, from: start, f: |f, (name, heat)| {
-    Table.get(known, name) match {
+fn may_apply(p: Piece, known: Table[String, Bool]) -> Bool {
+  in_a_call = List.any(p.calls, |(name, _)| Table.contains(known, name))
+  p.applies || in_a_call || List.any(p.loops, |(_, _, body)| may_apply(body, known))
+}
+
+## Whether what does `f` has to begin with a poll, if it can be called again and again.
+fn needs_poll(f: Facts) -> Bool {
+  f.hot.small || f.back
+}
+
+## The facts of `p`, which is in the function `name`, and which of its loops poll.
+fn settled(
+  n: Needed,
+  name: String,
+  p: Piece,
+  known: Table[String, Facts],
+) -> (Facts, Table[Int, Bool]) {
+  ring = Table.get(n.rings, name)
+  start = Facts(p.hot, p.cold, p.fails, False, p.back, p.applies, p.stacks)
+  f = List.fold(p.calls, from: start, f: |f, (callee, heat)| {
+    Table.get(known, callee) match {
       None -> f
       Some(g) -> {
-        (hot, cold) = heat match {
-          AsIs -> (g.hot, g.cold)
-          Cold -> (Deeds(False, False), either(g.hot, g.cold))
-          Hot  -> (either(g.hot, g.cold), Deeds(False, False))
+        all = either(g.hot, g.cold)
+        # Whether the call can come back to `name`: by the names of functions, or by a function value.
+        in_ring = Option.is_some(ring) && Table.get(n.rings, callee) == ring
+        back = g.back && (in_ring || g.applies)
+        (hot, cold, back) = heat match {
+          AsIs -> (g.hot, g.cold, back)
+          # Then all that is on the way can be done again and again.
+          Cold -> (NO_DEEDS, all, back || (in_ring && all.small) || (g.applies && g.hot.small))
+          Hot  -> (all, NO_DEEDS, back)
         }
-        with_part(f, Facts(hot:, cold:, ..g))
+        with_part(f, Facts(hot:, cold:, back:, ..g))
       }
     }
   })
-  List.fold(p.loops, from: (f, Table.empty()), f: |(f, polls), (label, body)| {
-    (g, inner) = settled(body, known)
-    (g, is_polled) = with_poll(g, True)
+  List.fold(p.loops, from: (f, Table.empty()), f: |(f, polls), (label, heat, body)| {
+    (g, inner) = settled(n, name, body, known)
+    (g, is_polled) = heat match {
+      # All that the loop does is on the way to the failure.
+      Cold -> (Facts(cold: after_poll(g.cold), ..g), g.cold.small)
+      _    -> (Facts(hot: after_poll(g.hot), ..g), g.hot.small)
+    }
     polls = List.fold(Table.keys(inner), from: polls, f: |t, l| Table.set(t, l, True))
     polls = if is_polled { Table.set(polls, label, True) } else { polls }
     (with_part(f, g), polls)
   })
+}
+
+## What a loop does, with the poll that it has if it makes small objects.
+fn after_poll(d: Deeds) -> Deeds {
+  Deeds(False, d.small || d.collects)
 }
 
 fn with_part(f: Facts, g: Facts) -> Facts {
@@ -356,6 +401,7 @@ fn with_part(f: Facts, g: Facts) -> Facts {
     either(f.cold, g.cold),
     f.fails || g.fails,
     f.doomed,
+    f.back || g.back,
     f.applies || g.applies,
     f.stacks || g.stacks,
   )
@@ -387,7 +433,7 @@ type Scan(
 type Scanned(piece: Piece, closures: List[(String, Piece)], doomed: Bool)
 
 const NO_DEEDS = Deeds(False, False)
-const EMPTY = Piece(NO_DEEDS, NO_DEEDS, False, False, False, [], [])
+const EMPTY = Piece(NO_DEEDS, NO_DEEDS, False, False, False, False, [], [])
 
 fn scan_function(
   m: Machine,
@@ -507,7 +553,9 @@ fn scan(s: Scan, e: Core, want: Kind) -> Scan {
     Prim(name, args)              -> scan_prim(s, name, args, want)
     Apply(callee, args, _) -> {
       s = does(can_fail(s), Deeds(True, True))
-      s = Scan(piece: Piece(applies: True, ..s.piece), ..s)
+      # The call can come back to this function, also if it is on the way to a failure.
+      back = s.piece.back || (s.after && !s.rescued)
+      s = Scan(piece: Piece(back:, applies: True, ..s.piece), ..s)
       all_before(s, [callee, ..args], [])
     }
     Make(_, [])                   -> s
@@ -528,7 +576,7 @@ fn scan(s: Scan, e: Core, want: Kind) -> Scan {
       (outside, outer) = (s.piece, s.loops)
       loops = Table.set(outer, label, params)
       s = scan(Scan(piece: EMPTY, loops:, ..s), body, want)
-      piece = Piece(loops: [(label, s.piece), ..outside.loops], ..outside)
+      piece = Piece(loops: [(label, heat(s), s.piece), ..outside.loops], ..outside)
       s = Scan(piece:, loops: outer, ..s)
       List.fold(List.reverse(inits), from: s, f: |s, (id, x)| before(s, x, kind_of(s, id)))
     }
@@ -793,7 +841,10 @@ fn a_const_in_a_circle_can_fail() {
   ]
   leaf = function("leaf", Num(3))
   n = needed(Program(table([leaf, ..functions]), table(consts)), ["f", "ABOVE"])
-  assert List.sort(Table.keys(n.looping)) == ["BAD", "OWN", "USES"]
+  assert List.sort(Table.keys(n.rings)) == ["BAD", "OWN", "USES", "g", "h"]
+  assert Table.get(n.rings, "g") == Table.get(n.rings, "BAD")
+  assert Table.get(n.rings, "h") == Table.get(n.rings, "USES")
+  assert Table.get(n.rings, "h") != Table.get(n.rings, "g")
   m = Machine(False, True, None)
   p = plan(m, n, ValueKinds.find(m, n.functions, n.consts, n.values))
   fails = |name| facts_of(p, name).fails
@@ -822,6 +873,79 @@ fn a_loop_polls_if_its_rounds_make_objects() {
   assert Table.at(polls.loops, 10) == Some(True)
   assert Table.at(polls.loops, 20) == None
   assert !polls.polls
+}
+
+fn polls_of(p: Plan, name: String) -> Polls {
+  Table.get(p.polls, name) match {
+    Some(x) -> x
+    None    -> panic("#{name} is there")
+  }
+}
+
+@test
+fn a_loop_on_the_way_to_a_failure_polls() {
+  repeat = |label, x| Repeat(label, [], Branch(Local(0), Num(0), Seq(x, Again(label, []))))
+  # What the loop of `g` makes is made once, for the error.
+  p = plan_of(
+    [
+      ("f", Branch(Local(0), call("g"), Seq(repeat(10, pair()), Raise(Num(0))))),
+      ("g", repeat(20, Branch(Local(0), Raise(pair()), Num(0)))),
+    ],
+  )
+  assert Table.at(polls_of(p, "f").loops, 10) == Some(True)
+  assert Table.at(polls_of(p, "g").loops, 20) == None
+  assert may_collect(facts_of(p, "f")) && !collects(facts_of(p, "f"))
+  assert !may_collect(facts_of(p, "g"))
+}
+
+@test
+fn a_circle_polls_if_it_goes_on_before_a_failure() {
+  fails = |x: Core| Seq(x, Raise(Num(0)))
+  polls = |body: Core| polls_of(plan_of([("f", body)]), "f").polls
+  assert polls(Branch(Local(0), Raise(pair()), fails(Rescue(call("f"), 5, []))))
+  # Here the error leaves the circle.
+  assert !polls(Branch(Local(0), Raise(pair()), call("f")))
+  # A function value can come back from there too.
+  applies = fails(Apply(Local(0), [], False))
+  own = Closure(7, [8], applies, False)
+  p = plan_of([("f", Seq(FnValue("g", []), own)), ("g", applies)])
+  assert polls_of(p, "g").polls && polls_of(p, closure_name("f", 7)).polls
+  assert !polls_of(p, "f").polls
+}
+
+@test
+fn what_comes_back_by_way_of_a_failure_is_no_work_of_a_loop() {
+  applies = Raise(Apply(Local(0), [], False))
+  # The loop leaves before the function value is called. But if that calls `g`, all begins again.
+  rounds = Repeat(10, [], Branch(Local(0), applies, Branch(Local(0), Num(0), Again(10, []))))
+  p = plan_of([("f", Seq(FnValue("g", []), call("g"))), ("g", rounds)])
+  assert Table.at(polls_of(p, "g").loops, 10) == None
+  assert polls_of(p, "g").polls && !polls_of(p, "f").polls
+  # As long as nobody uses `g` as a value, nothing comes back to it.
+  p = plan_of([("f", call("g")), ("g", rounds)])
+  assert !polls_of(p, "g").polls && !collects(facts_of(p, "g"))
+}
+
+@test
+fn the_plan_of_a_circle_comes_to_an_end() {
+  rescued = |name: String| Rescue(call(name), 5, [])
+  either = |parts: List[Core]| List.fold(parts, from: Num(0), f: |e, x| Branch(Local(0), x, e))
+  # `b` polls, but that is only known when it is known that `a` calls function values. What `a`, `c` and
+  # `d` do before a failure went around in their circle until then.
+  p = plan_of(
+    [
+      ("f", Seq(call("a"), FnValue("b", []))),
+      (
+        "a",
+        either([Seq(call("b"), Raise(Num(0))), call("c"), rescued("d"), Apply(Local(0), [], False)]),
+      ),
+      ("b", Seq(rescued("a"), pair())),
+      ("c", call("d")),
+      ("d", either([call("a"), rescued("c")])),
+    ],
+  )
+  assert polls_of(p, "b").polls
+  assert List.all(["a", "b", "c", "d"], |name| facts_of(p, name).applies)
 }
 
 @test
