@@ -239,14 +239,12 @@ fi
 echo "  binary: ${BIN}"
 echo "  stdlib: ${LIB}"
 
-case ":${PATH}:" in
-  *":${PREFIX}/bin:"*) ;;
-  *)
-    echo ""
-    echo "Add ${PREFIX}/bin to your PATH:"
-    echo "  export PATH=\"${PREFIX}/bin:\$PATH\""
-    ;;
-esac
+# The folder in PATH can have another name, or only a link to the program.
+if ! [ "$(command -v emelac)" -ef "$BIN" ]; then
+  echo ""
+  echo "Add ${PREFIX}/bin to your PATH:"
+  echo "  export PATH=\"${PREFIX}/bin:\$PATH\""
+fi
 
 if [ -n "$IS_FIRST" ]; then
   echo ""
