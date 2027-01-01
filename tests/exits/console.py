@@ -84,4 +84,30 @@ pub fn main()''' + result + r''' {
             assert stderr == data + b'defect: stop\n'
         else:
             assert (stdout, stderr) == (data + b'later\n', data)
+    src.write_text('''@external(js, "./timer.mjs", "start")
+pure fn start() -> ()
+pub fn main() {
+  start()
+  panic("stop")
+}
+''')
+    for mode, status, action in [
+        ('end', 101, 'process.stdout.end(); setInterval(() => {}, 100);'),
+        ('promise', 3, 'Promise.resolve().then(() => process.exit(3));'),
+        ('tick', 3, 'process.nextTick(() => process.exit(3));'),
+        ('timer', 101, 'setTimeout(() => process.exit(3), 1);'),
+    ]:
+        log = 'console.log("x".repeat(320000));' if mode in ('end', 'timer') else ''
+        (root / 'timer.mjs').write_text('export function start() {' + log + action + '}')
+        sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out],
+               check=True, timeout=30)
+        with sp.Popen(['node', out], stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            try:
+                if mode == 'end':
+                    assert p.stdout.read(1000) == b'x' * 1000
+                    p.stdout.close()
+                p.wait(timeout=3)
+                assert (p.returncode, p.stderr.read()) == (status, b'defect: stop\n'), mode
+            finally:
+                p.kill()
 print('ok console pipes')
