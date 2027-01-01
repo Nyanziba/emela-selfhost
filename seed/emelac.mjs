@@ -292,7 +292,6 @@ function $write(fd, s) {
 function $arg_count() { return Math.max(process.argv.length - 2, 0); }
 function $arg_at(i) { return $text(process.argv[i + 2] || ""); }
 function $program_path() { return $text(process.argv[1] || ""); }
-function $own_path() { return $text(import.meta.filename || ""); }
 function $path(p) { return Buffer.from(p, "latin1"); }
 function $one_chunk(b) { return { t: 1, a: { t: 1, a: b.toString("latin1"), b: 0 } }; }
 function $fs_read_chunks(p) {
@@ -332,6 +331,10 @@ function $fs_mkdir(p) {
 function $fs_remove(p) {
   try { $fs.unlinkSync($path(p)); return 1; } catch { return 0; }
 }
+// The name of the module is that of a link with `--preserve-symlinks-main`. From stdin there is no such file.
+let $own = "";
+try { $own = $text($fs.realpathSync(import.meta.filename)); } catch {}
+function $own_path() { return $own; }
 import { spawnSync as $spawnSync } from "node:child_process";
 import { constants as $os } from "node:os";
 function $run_program(s) {
@@ -377,457 +380,458 @@ const s72="error: `main` takes no parameters";
 const s75="dense owner changed during packing";
 const s80=" keeps too many values at the same time for ";
 const s81=": move a part of it to another function";
-const s82="#!/usr/bin/env node\nimport * as $fs from \"node:fs\";\nclass $Fail { constructor(v) { this.v = v; } }\nclass $Defect { constructor(m, c) { this.m = m; this.c = c; } }\nfunction $panic(m) { throw new $Defect(m, false); }\nfunction $panic_neg_shift(b) { $panic(\"negative shift amount: \" + b); }\nfunction $panic_cycle(n) { throw new $Defect(\"const \" + n + \" refers to itself while being evaluated\", true); }\n// The defect in what a `catch` got. V8 has errors of its own for a text or an array that is too long.\nfunction $caught(e) {\n  if (e instanceof $Defect) return e;\n  if (e instanceof RangeError ? /^Invalid (string|array|typed array) length|allocation failed/.test(e.message)\n    : e instanceof Error && e.code === \"ERR_STRING_TOO_LONG\") return new $Defect(\"out of memory\", false);\n  throw e;\n}\n// A function returns `$TC` when it leaves its last call to `$run`, because too many tail calls are on\n// the stack. `$depth` counts them since `$run` made the last one.\nconst $TC = {};\nlet $callee = null, $args = null, $depth = 0;\nfunction $later(f, args) { $callee = f; $args = args; return $TC; }\nfunction $run(r) { return r === $TC ? $calls() : r; }\nfunction $calls() {\n  let r;\n  do {\n    const f = $callee, args = $args;\n    $callee = $args = null;\n    $depth = 0;\n    r = f(...args);\n  } while (r === $TC);\n  // Nobody knows any more how many calls the function around this one has left on the stack.\n  $depth = 500;\n  return r;\n}\n// About how many bytes of the stack are in use by functions that call themselves.\nlet $used = 0;\n// The value of an error that a `catch` got, and the message of a defect. `used` is from before the `try`.\nfunction $error(e, used) {\n  if (!(e instanceof $Fail)) throw e;\n  $used = used;\n  $depth = 500;\n  return e.v;\n}\nfunction $defect(e, used) {\n  const m = $caught(e).m;\n  $used = used;\n  $depth = 500;\n  return m;\n}\n// The function that gives the value of a const. Its first use evaluates it. A defect comes again at\n// every use after that.\nfunction $const(name, make) {\n  let state = 0, value = 0;\n  function get() {\n    if (state === 3) $panic(value);\n    if (state === 1) $panic_cycle(name);\n    state = 1;\n    try {\n      value = make();\n      state = 2;\n      return value;\n    } catch (e) {\n      state = 0;\n      const defect = $caught(e);\n      if (defect.c) throw defect;\n      value = \"while evaluating const \" + name + \": \" + defect.m;\n      state = 3;\n      $panic(value);\n    }\n  }\n  return () => state === 2 ? value : get();\n}\nconst $letters = \"abcdeghijklmnopqrsuvwxyz\";\nfunction $div(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a / b | 0;\n}\nfunction $rem(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a % b | 0;\n}\nfunction $udiv(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a / b >>> 0;\n}\nfunction $urem(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a % b >>> 0;\n}\nfunction $shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a << b;\n}\nfunction $shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return a >> (b >= 32 ? 31 : b);\n}\nfunction $shru(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a >>> b | 0;\n}\nfunction $ushl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a << b >>> 0;\n}\nfunction $ushr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a >>> b;\n}\nfunction $order(a, b) { return a < b ? 0 : a > b ? 2 : 1; }\n// V8 computes with 64-bit integers in registers where `asIntN` or `asUintN` is around every operation.\nfunction $i64div(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asIntN(64, a / b);\n}\nfunction $i64rem(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asIntN(64, a % b);\n}\nfunction $u64div(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asUintN(64, a / b);\n}\nfunction $u64rem(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asUintN(64, a % b);\n}\nfunction $i64shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asIntN(64, a << BigInt(b));\n}\nfunction $i64shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return BigInt.asIntN(64, a >> BigInt(b >= 64 ? 63 : b));\n}\nfunction $i64shru(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asIntN(64, BigInt.asUintN(64, a) >> BigInt(b));\n}\nfunction $u64shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asUintN(64, a << BigInt(b));\n}\nfunction $u64shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asUintN(64, a >> BigInt(b));\n}\n// The same 8 bytes, for the bits of a number.\nconst $float = new Float64Array(1), $bits = new BigUint64Array($float.buffer);\n// Every NaN has the same bits.\nfunction $bits_of_float(x) { if (x !== x) return 0x7ff8000000000000n; $float[0] = x; return $bits[0]; }\nfunction $float_of_bits(b) { $bits[0] = b; return $float[0]; }\nfunction $float_min(a, b) { return a !== a ? b : (a > b ? b : a); }\nfunction $float_max(a, b) { return b !== b ? b : (a < b ? b : a); }\n// `x` as a whole number. The modes are those of `Float.float_to_int_mode`: the next one towards zero,\n// the next one down, the next one up, or the nearest one. The last takes the greater of two that are\n// as near, without their signs.\nfunction $whole(x, mode) {\n  if (mode === 1) return Math.floor(x);\n  if (mode === 2) return Math.ceil(x);\n  const n = Math.trunc(x);\n  return mode === 0 || Math.abs(x - n) < 0.5 ? n : n + Math.sign(x);\n}\nfunction $field(i) { return i < $letters.length ? $letters[i] : $letters[i % $letters.length] + (i / $letters.length | 0); }\n// -1 if `a` comes first, 0 if they are the same, or 1. A number is also a constructor without fields.\n// The last part is left to the loop, because the rest of a list is one.\nfunction $cmp(a, b) {\n  for (;;) {\n    if (a === b) return 0;\n    if (typeof a === \"string\" || typeof a === \"bigint\") return a < b ? -1 : 1;\n    if (typeof a === \"number\" || typeof b === \"number\") {\n      if (typeof a !== \"number\") a = a.t & 65535;\n      if (typeof b !== \"number\") b = b.t & 65535;\n      if (a !== a) return b !== b ? 0 : 1;\n      return a < b || b !== b ? -1 : a > b ? 1 : 0;\n    }\n    const s = a.t & 65535, t = b.t & 65535;\n    if (s !== t) return s < t ? -1 : 1;\n    let c = 0, i = 0;\n    if (a.f !== undefined) {\n      const x = a.f, y = b.f, n = Math.min(x.length, y.length) - 1;\n      while (i < n) if ((c = $cmp(x[i], y[i++])) !== 0) return c;\n      if (x.length !== y.length) return n >= 0 && (c = $cmp(x[n], y[n])) !== 0 ? c : x.length < y.length ? -1 : 1;\n      if (n < 0) return 0;\n      a = x[n]; b = y[n];\n    } else if (a.b === undefined) {\n      a = a.a; b = b.a;\n    } else {\n      if ((c = $cmp(a.a, b.a)) !== 0) return c;\n      if (a.c === undefined) {\n        a = a.b; b = b.b;\n      } else {\n        if ((c = $cmp(a.b, b.b)) !== 0) return c;\n        let last = \"c\";\n        for (i = 3; a[$field(i)] !== undefined; i++) {\n          if ((c = $cmp(a[last], b[last])) !== 0) return c;\n          last = $field(i);\n        }\n        a = a[last]; b = b[last];\n      }\n    }\n  }\n}\n// A text is a string with one character, 0 to 255, for each of its bytes.\nfunction $text(s) { return Buffer.from(s, \"utf8\").toString(\"latin1\"); }\nfunction $concat(xs) {\n  let s = \"\";\n  while (typeof xs !== \"number\") { s += xs.a; xs = xs.b; }\n  return s;\n}\nfunction $size_of(xs) {\n  let n = 0;\n  while (typeof xs !== \"number\") { n++; xs = xs.b; }\n  return n;\n}\nfunction $of_bytes(xs) {\n  if (typeof xs !== \"number\" && xs.b === 0) return String.fromCharCode(xs.a & 255);\n  const out = Buffer.allocUnsafe($size_of(xs));\n  for (let i = 0; typeof xs !== \"number\"; xs = xs.b) out[i++] = xs.a;\n  return out.toString(\"latin1\");\n}\n// The last word comes first.\nfunction $of_u32_le_rev(xs) {\n  let at = $size_of(xs) * 4;\n  const out = Buffer.allocUnsafe(at);\n  for (; typeof xs !== \"number\"; xs = xs.b) {\n    const w = xs.a;\n    out[--at] = w >>> 24;\n    out[--at] = w >>> 16;\n    out[--at] = w >>> 8;\n    out[--at] = w;\n  }\n  return out.toString(\"latin1\");\n}\nfunction $of_byte_chunks(xss) {\n  let n = 0, i = 0;\n  for (let l = xss; typeof l !== \"number\"; l = l.b) n += $size_of(l.a);\n  const out = Buffer.allocUnsafe(n);\n  for (; typeof xss !== \"number\"; xss = xss.b) {\n    for (let l = xss.a; typeof l !== \"number\"; l = l.b) out[i++] = l.a;\n  }\n  return out.toString(\"latin1\");\n}\n// V8 remembers for every place in the code what its arrays held, and gives later ones the same form.\n// An array that starts as a copy of this one gets the form for its own elements.\nconst $no_elements = [];\nfunction $array_from_list(xs) {\n  const f = $no_elements.slice();\n  while (typeof xs !== \"number\") { f.push(xs.a); xs = xs.b; }\n  return { t: 0, f };\n}\nfunction $array_fill(v, n) {\n  if (n <= 0) return { t: 0, f: $no_elements.slice() };\n  // `Array(n)` with more is a hash table.\n  if (n <= 33554432) return { t: 0, f: Reflect.construct(Array, [n]).fill(v) };\n  // V8 has no longer arrays.\n  if (n > 134217728) $panic(\"out of memory\");\n  const f = $no_elements.slice();\n  for (let i = 0; i < n; i++) f.push(v);\n  return { t: 0, f };\n}\n// Bit 16 of a tag is a mark: others can have this object too.\nfunction $share(v) {\n  if (typeof v === \"object\") v.t |= 65536;\n  return v;\n}\nfunction $share_if(object, v) { return object.t > 65535 ? $share(v) : v; }\nfunction $array_unique(a) { return a.t > 65535 ? { t: 0, f: a.f.slice() } : a; }\nfunction $array_append(a, b) {\n  const x = a.f, y = b.f;\n  if (x.length + y.length > 134217728) $panic(\"out of memory\");\n  return { t: 0, f: x.concat(y) };\n}\nfunction $array_set(a, i, v) {\n  if (a.t > 65535) a = { t: 0, f: a.f.slice() };\n  a.f[i] = v;\n  return a;\n}\nfunction $write(fd, s) {\n  const b = Buffer.from(s, \"latin1\");\n  let off = 0;\n  while (off < b.length) {\n    try {\n      const n = $fs.writeSync(fd, b, off, b.length - off);\n      if (n <= 0) break;\n      off += n;\n    } catch (e) {\n      if (e && (e.code === \"EINTR\" || e.code === \"EAGAIN\")) continue;\n      break;\n    }\n  }\n  return 0;\n}\nfunction $arg_count() { return Math.max(process.argv.length - 2, 0); }\nfunction $arg_at(i) { return $text(process.argv[i + 2] || \"\"); }\nfunction $program_path() { return $text(process.argv[1] || \"\"); }\nfunction $own_path() { return $text(import.meta.filename || \"\"); }\nfunction $path(p) { return Buffer.from(p, \"latin1\"); }\nfunction $one_chunk(b) { return { t: 1, a: { t: 1, a: b.toString(\"latin1\"), b: 0 } }; }\nfunction $fs_read_chunks(p) {\n  let b;\n  try { b = $fs.readFileSync($path(p)); } catch { return 0; }\n  return $one_chunk(b);\n}\n// The records of the system call that lists a folder, as `Std.Fs` reads them.\nfunction $fs_read_dir_chunks(p) {\n  let names;\n  try { names = $fs.readdirSync($path(p), \"buffer\"); } catch { return 0; }\n  const start = process.platform === \"linux\" ? 19 : 21;\n  const size = (name) => start + name.length + 8 & ~7;\n  const out = Buffer.alloc(names.reduce((n, name) => n + size(name), 0));\n  let off = 0;\n  for (const name of names) {\n    out[off] = 1;\n    out.writeUInt16LE(size(name), off + 16);\n    if (start === 21) out.writeUInt16LE(name.length, off + 18);\n    out.set(name, off + start);\n    off += size(name);\n  }\n  return $one_chunk(out);\n}\nfunction $fs_write_file(p, data, mode) {\n  try { $fs.writeFileSync($path(p), Buffer.from(data, \"latin1\"), { mode }); return 1; } catch { return 0; }\n}\nfunction $fs_exists(p) {\n  try { $fs.accessSync($path(p)); return 1; } catch { return 0; }\n}\nfunction $fs_is_dir(p) {\n  try { return $fs.statSync($path(p)).isDirectory() ? 1 : 0; } catch { return 0; }\n}\nfunction $fs_mkdir(p) {\n  try { $fs.mkdirSync($path(p), 0o755); return 1; } catch { return 0; }\n}\nfunction $fs_remove(p) {\n  try { $fs.unlinkSync($path(p)); return 1; } catch { return 0; }\n}\nimport { spawnSync as $spawnSync } from \"node:child_process\";\nimport { constants as $os } from \"node:os\";\nfunction $run_program(s) {\n  const [file, ...args] = $path(s).toString(\"utf8\").slice(0, -1).split(String.fromCharCode(0));\n  // A slash keeps spawnSync from searching PATH for a relative file name.\n  const path = file.includes(\"/\") ? file : \"./\" + file;\n  try {\n    const r = $spawnSync(path, args, { argv0: file, stdio: \"inherit\" });\n    if (r.error) return 127;\n    if (r.signal) return 128 + $os.signals[r.signal];\n    return r.status ?? 127;\n  } catch { return 127; }\n}";
-const s83="#!/usr/bin/env node\nimport * as $fs from \"node:fs\";\nclass $Fail { constructor(v) { this.v = v; } }\nclass $Defect { constructor(m, c) { this.m = m; this.c = c; } }\nfunction $panic(m) { throw new $Defect(m, false); }\nfunction $panic_neg_shift(b) { $panic(\"negative shift amount: \" + b); }\nfunction $panic_cycle(n) { throw new $Defect(\"const \" + n + \" refers to itself while being evaluated\", true); }\n// The defect in what a `catch` got. V8 has errors of its own for a text or an array that is too long.\nfunction $caught(e) {\n  if (e instanceof $Defect) return e;\n  if (e instanceof RangeError ? /^Invalid (string|array|typed array) length|allocation failed/.test(e.message)\n    : e instanceof Error && e.code === \"ERR_STRING_TOO_LONG\") return new $Defect(\"out of memory\", false);\n  throw e;\n}\n// A function returns `$TC` when it leaves its last call to `$run`, because too many tail calls are on\n// the stack. `$depth` counts them since `$run` made the last one.\nconst $TC = {};\nlet $callee = null, $args = null, $depth = 0;\nfunction $later(f, args) { $callee = f; $args = args; return $TC; }\nfunction $run(r) { return r === $TC ? $calls() : r; }\nfunction $calls() {\n  let r;\n  do {\n    const f = $callee, args = $args;\n    $callee = $args = null;\n    $depth = 0;\n    r = f(...args);\n  } while (r === $TC);\n  // Nobody knows any more how many calls the function around this one has left on the stack.\n  $depth = 500;\n  return r;\n}\n// About how many bytes of the stack are in use by functions that call themselves.\nlet $used = 0;\n// The value of an error that a `catch` got, and the message of a defect. `used` is from before the `try`.\nfunction $error(e, used) {\n  if (!(e instanceof $Fail)) throw e;\n  $used = used;\n  $depth = 500;\n  return e.v;\n}\nfunction $defect(e, used) {\n  const m = $caught(e).m;\n  $used = used;\n  $depth = 500;\n  return m;\n}\n// The function that gives the value of a const. Its first use evaluates it. A defect comes again at\n// every use after that.\nfunction $const(name, make) {\n  let state = 0, value = 0;\n  function get() {\n    if (state === 3) $panic(value);\n    if (state === 1) $panic_cycle(name);\n    state = 1;\n    try {\n      value = make();\n      state = 2;\n      return value;\n    } catch (e) {\n      state = 0;\n      const defect = $caught(e);\n      if (defect.c) throw defect;\n      value = \"while evaluating const \" + name + \": \" + defect.m;\n      state = 3;\n      $panic(value);\n    }\n  }\n  return () => state === 2 ? value : get();\n}\nconst $letters = \"abcdeghijklmnopqrsuvwxyz\";\nfunction $div(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a / b | 0;\n}\nfunction $rem(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a % b | 0;\n}\nfunction $udiv(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a / b >>> 0;\n}\nfunction $urem(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a % b >>> 0;\n}\nfunction $shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a << b;\n}\nfunction $shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return a >> (b >= 32 ? 31 : b);\n}\nfunction $shru(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a >>> b | 0;\n}\nfunction $ushl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a << b >>> 0;\n}\nfunction $ushr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a >>> b;\n}\nfunction $order(a, b) { return a < b ? 0 : a > b ? 2 : 1; }\n// V8 computes with 64-bit integers in registers where `asIntN` or `asUintN` is around every operation.\nfunction $i64div(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asIntN(64, a / b);\n}\nfunction $i64rem(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asIntN(64, a % b);\n}\nfunction $u64div(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asUintN(64, a / b);\n}\nfunction $u64rem(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asUintN(64, a % b);\n}\nfunction $i64shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asIntN(64, a << BigInt(b));\n}\nfunction $i64shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return BigInt.asIntN(64, a >> BigInt(b >= 64 ? 63 : b));\n}\nfunction $i64shru(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asIntN(64, BigInt.asUintN(64, a) >> BigInt(b));\n}\nfunction $u64shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asUintN(64, a << BigInt(b));\n}\nfunction $u64shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asUintN(64, a >> BigInt(b));\n}\n// The same 8 bytes, for the bits of a number.\nconst $float = new Float64Array(1), $bits = new BigUint64Array($float.buffer);\n// Every NaN has the same bits.\nfunction $bits_of_float(x) { if (x !== x) return 0x7ff8000000000000n; $float[0] = x; return $bits[0]; }\nfunction $float_of_bits(b) { $bits[0] = b; return $float[0]; }\nfunction $float_min(a, b) { return a !== a ? b : (a > b ? b : a); }\nfunction $float_max(a, b) { return b !== b ? b : (a < b ? b : a); }\n// `x` as a whole number. The modes are those of `Float.float_to_int_mode`: the next one towards zero,\n// the next one down, the next one up, or the nearest one. The last takes the greater of two that are\n// as near, without their signs.\nfunction $whole(x, mode) {\n  if (mode === 1) return Math.floor(x);\n  if (mode === 2) return Math.ceil(x);\n  const n = Math.trunc(x);\n  return mode === 0 || Math.abs(x - n) < 0.5 ? n : n + Math.sign(x);\n}\nfunction $field(i) { return i < $letters.length ? $letters[i] : $letters[i % $letters.length] + (i / $letters.length | 0); }\n// -1 if `a` comes first, 0 if they are the same, or 1. A number is also a constructor without fields.\n// The last part is left to the loop, because the rest of a list is one.\nfunction $cmp(a, b) {\n  for (;;) {\n    if (a === b) return 0;\n    if (typeof a === \"string\" || typeof a === \"bigint\") return a < b ? -1 : 1;\n    if (typeof a === \"number\" || typeof b === \"number\") {\n      if (typeof a !== \"number\") a = a.t & 65535;\n      if (typeof b !== \"number\") b = b.t & 65535;\n      if (a !== a) return b !== b ? 0 : 1;\n      return a < b || b !== b ? -1 : a > b ? 1 : 0;\n    }\n    const s = a.t & 65535, t = b.t & 65535;\n    if (s !== t) return s < t ? -1 : 1;\n    let c = 0, i = 0;\n    if (a.f !== undefined) {\n      const x = a.f, y = b.f, n = Math.min(x.length, y.length) - 1;\n      while (i < n) if ((c = $cmp(x[i], y[i++])) !== 0) return c;\n      if (x.length !== y.length) return n >= 0 && (c = $cmp(x[n], y[n])) !== 0 ? c : x.length < y.length ? -1 : 1;\n      if (n < 0) return 0;\n      a = x[n]; b = y[n];\n    } else if (a.b === undefined) {\n      a = a.a; b = b.a;\n    } else {\n      if ((c = $cmp(a.a, b.a)) !== 0) return c;\n      if (a.c === undefined) {\n        a = a.b; b = b.b;\n      } else {\n        if ((c = $cmp(a.b, b.b)) !== 0) return c;\n        let last = \"c\";\n        for (i = 3; a[$field(i)] !== undefined; i++) {\n          if ((c = $cmp(a[last], b[last])) !== 0) return c;\n          last = $field(i);\n        }\n        a = a[last]; b = b[last];\n      }\n    }\n  }\n}\n// A text is a string with one character, 0 to 255, for each of its bytes.\nfunction $text(s) { return Buffer.from(s, \"utf8\").toString(\"latin1\"); }\nfunction $concat(xs) {\n  let s = \"\";\n  while (typeof xs !== \"number\") { s += xs.a; xs = xs.b; }\n  return s;\n}\nfunction $size_of(xs) {\n  let n = 0;\n  while (typeof xs !== \"number\") { n++; xs = xs.b; }\n  return n;\n}\nfunction $of_bytes(xs) {\n  if (typeof xs !== \"number\" && xs.b === 0) return String.fromCharCode(xs.a & 255);\n  const out = Buffer.allocUnsafe($size_of(xs));\n  for (let i = 0; typeof xs !== \"number\"; xs = xs.b) out[i++] = xs.a;\n  return out.toString(\"latin1\");\n}\n// The last word comes first.\nfunction $of_u32_le_rev(xs) {\n  let at = $size_of(xs) * 4;\n  const out = Buffer.allocUnsafe(at);\n  for (; typeof xs !== \"number\"; xs = xs.b) {\n    const w = xs.a;\n    out[--at] = w >>> 24;\n    out[--at] = w >>> 16;\n    out[--at] = w >>> 8;\n    out[--at] = w;\n  }\n  return out.toString(\"latin1\");\n}\nfunction $of_byte_chunks(xss) {\n  let n = 0, i = 0;\n  for (let l = xss; typeof l !== \"number\"; l = l.b) n += $size_of(l.a);\n  const out = Buffer.allocUnsafe(n);\n  for (; typeof xss !== \"number\"; xss = xss.b) {\n    for (let l = xss.a; typeof l !== \"number\"; l = l.b) out[i++] = l.a;\n  }\n  return out.toString(\"latin1\");\n}\n// V8 remembers for every place in the code what its arrays held, and gives later ones the same form.\n// An array that starts as a copy of this one gets the form for its own elements.\nconst $no_elements = [];\nfunction $array_from_list(xs) {\n  const f = $no_elements.slice();\n  while (typeof xs !== \"number\") { f.push(xs.a); xs = xs.b; }\n  return { t: 0, f };\n}\nfunction $array_fill(v, n) {\n  if (n <= 0) return { t: 0, f: $no_elements.slice() };\n  // `Array(n)` with more is a hash table.\n  if (n <= 33554432) return { t: 0, f: Reflect.construct(Array, [n]).fill(v) };\n  // V8 has no longer arrays.\n  if (n > 134217728) $panic(\"out of memory\");\n  const f = $no_elements.slice();\n  for (let i = 0; i < n; i++) f.push(v);\n  return { t: 0, f };\n}\n// Bit 16 of a tag is a mark: others can have this object too.\nfunction $share(v) {\n  if (typeof v === \"object\") v.t |= 65536;\n  return v;\n}\nfunction $share_if(object, v) { return object.t > 65535 ? $share(v) : v; }\nfunction $array_unique(a) { return a.t > 65535 ? { t: 0, f: a.f.slice() } : a; }\nfunction $array_append(a, b) {\n  const x = a.f, y = b.f;\n  if (x.length + y.length > 134217728) $panic(\"out of memory\");\n  return { t: 0, f: x.concat(y) };\n}\nfunction $array_set(a, i, v) {\n  if (a.t > 65535) a = { t: 0, f: a.f.slice() };\n  a.f[i] = v;\n  return a;\n}\nfunction $write(fd, s) {\n  const b = Buffer.from(s, \"latin1\");\n  let off = 0;\n  while (off < b.length) {\n    try {\n      const n = $fs.writeSync(fd, b, off, b.length - off);\n      if (n <= 0) break;\n      off += n;\n    } catch (e) {\n      if (e && (e.code === \"EINTR\" || e.code === \"EAGAIN\")) continue;\n      break;\n    }\n  }\n  return 0;\n}\nfunction $arg_count() { return Math.max(process.argv.length - 2, 0); }\nfunction $arg_at(i) { return $text(process.argv[i + 2] || \"\"); }\nfunction $program_path() { return $text(process.argv[1] || \"\"); }\nfunction $own_path() { return $text(import.meta.filename || \"\"); }\nfunction $path(p) { return Buffer.from(p, \"latin1\"); }\nfunction $one_chunk(b) { return { t: 1, a: { t: 1, a: b.toString(\"latin1\"), b: 0 } }; }\nfunction $fs_read_chunks(p) {\n  let b;\n  try { b = $fs.readFileSync($path(p)); } catch { return 0; }\n  return $one_chunk(b);\n}\n// The records of the system call that lists a folder, as `Std.Fs` reads them.\nfunction $fs_read_dir_chunks(p) {\n  let names;\n  try { names = $fs.readdirSync($path(p), \"buffer\"); } catch { return 0; }\n  const start = process.platform === \"linux\" ? 19 : 21;\n  const size = (name) => start + name.length + 8 & ~7;\n  const out = Buffer.alloc(names.reduce((n, name) => n + size(name), 0));\n  let off = 0;\n  for (const name of names) {\n    out[off] = 1;\n    out.writeUInt16LE(size(name), off + 16);\n    if (start === 21) out.writeUInt16LE(name.length, off + 18);\n    out.set(name, off + start);\n    off += size(name);\n  }\n  return $one_chunk(out);\n}\nfunction $fs_write_file(p, data, mode) {\n  try { $fs.writeFileSync($path(p), Buffer.from(data, \"latin1\"), { mode }); return 1; } catch { return 0; }\n}\nfunction $fs_exists(p) {\n  try { $fs.accessSync($path(p)); return 1; } catch { return 0; }\n}\nfunction $fs_is_dir(p) {\n  try { return $fs.statSync($path(p)).isDirectory() ? 1 : 0; } catch { return 0; }\n}\nfunction $fs_mkdir(p) {\n  try { $fs.mkdirSync($path(p), 0o755); return 1; } catch { return 0; }\n}\nfunction $fs_remove(p) {\n  try { $fs.unlinkSync($path(p)); return 1; } catch { return 0; }\n}\n";
-const s84="}catch(e){\n$write(2,\"defect: \"+$caught(e).m+\"\\n\");\nprocess.exit(101);\n}\n";
-const s85=");\nif(whole>=-2147483648&&whole<=2147483647)return whole|0;\n";
-const s113="the js target does not know the intrinsic ";
-const s139="}\nif(stack.length===0)return result;\nstate=stack.pop();\n}\n";
-const s147="wasm: a loop loses a word that the code at its start takes for stored";
-const s148=" values at the same time, which is too many";
-const s149=" fails, which its callers do not know";
-const s150=" collects, which its callers do not know";
-const s151="wasm: a loop needs a word that is not known to be needed";
-const s174="wasm: a value that is not fixed";
-const s177="wasm: a jump to an unknown loop";
-const s179="wasm: an expression that is not for a backend";
-const s182="wasm: a parameter without a local";
-const s187="no target with kinds knows the intrinsic ";
-const s215="wasm: a pattern that is not for a backend";
-const s216="wasm: a field of a value that is no word";
-const s226="wasm: a saved value without a local";
-const s255="static int em_main(Word *sp) {\n  ";
-const s256="/* Made by emelac. To compile it: cc ";
-const s257="#define _GNU_SOURCE 1\n#define _DARWIN_C_SOURCE 1\n#include <dirent.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <math.h>\n#include <pthread.h>\n#include <setjmp.h>\n#include <signal.h>\n#include <spawn.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <sys/wait.h>\n#include <unistd.h>\n#ifdef __APPLE__\n#include <libproc.h>\n#endif\n\n#if defined __FAST_MATH__ || __FINITE_MATH_ONLY__\n#error Emela needs IEEE floating point\n#endif\n#if UINTPTR_MAX != UINT64_MAX || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n#error Emela needs a 64-bit little-endian system\n#endif\n\n/* A program can use any subset of the runtime. */\n#define EM_LOCAL static __attribute__((unused))\n#define EM_INLINE EM_LOCAL inline\n#define EM_LIKELY(x) __builtin_expect(!!(x), 1)\n#define EM_UNLIKELY(x) __builtin_expect(!!(x), 0)\n#define EM_JUMP 1\n#define EM_TURNS 256\n#define EM_HEAD(tag, size) (((uint64_t)(size) << 32) | (uint32_t)(tag))\n#define EM_SMALL(n) ((UINT64_C(1) << 48) | (uint32_t)(n))\n#define EM_INVERT UINT64_C(0xffff000000000000)\n#define EM_SHARED 65536u\n#define EM_TEXT_LIMIT 2147483639u\n#define EM_ARRAY_LIMIT 268435454u\n\ntypedef uint64_t Word;\ntypedef struct { Word v; Word e; } RWord;\ntypedef struct { uint32_t v; Word e; } RSmall;\ntypedef struct { double v; Word e; } RReal;\ntypedef struct { uint64_t v; Word e; } RLong;\nstruct EmGuard { struct EmGuard *before; int32_t turns; jmp_buf at; };\nstruct EmConst { Word value; Word name; Word (*make)(Word *sp); uint32_t state; };\n\nstatic struct EmConst em_consts[EM_CONSTS + 1];\nstatic int em_main(Word *sp);\nstatic struct EmGuard *em_guard;\n/* The message of a defect. Who catches it reads this first: a collection does not keep it. */\nstatic Word em_what;\nstatic int32_t em_turns = EM_TURNS;\nEM_LOCAL Word em_words[EM_ARGS];\nEM_LOCAL uint64_t em_longs[EM_ARGS];\nEM_LOCAL double em_reals[EM_ARGS];\nEM_LOCAL RWord (*em_next_call)(Word *sp);\n\nEM_INLINE Word em_small(uint32_t n) { return EM_SMALL(n); }\nEM_INLINE int em_is_object(Word v) { return !(v & EM_INVERT); }\nEM_INLINE uint32_t em_tag(Word v) { return *(const Word *)v & 65535u; }\nEM_INLINE uint32_t em_size(Word v) { return *(const Word *)v >> 32; }\nEM_INLINE int em_marked(Word v) { return ((uint32_t)*(const Word *)v >> 16) == 1; }\nEM_INLINE Word em_field(Word v, uint32_t i) { return ((const Word *)v + 1)[i]; }\nEM_INLINE uint64_t em_long(Word v) { return em_field(v, 0); }\nEM_INLINE const unsigned char *em_bytes(Word v) { return (const unsigned char *)v + 8; }\nEM_INLINE uint32_t em_byte(Word v, uint32_t i) { return em_bytes(v)[i]; }\n\nEM_INLINE uint64_t em_bits(double x) {\n  uint64_t bits;\n  memcpy(&bits, &x, sizeof bits);\n  return isnan(x) ? UINT64_C(0x7ff8000000000000) : bits;\n}\n\nEM_INLINE double em_from_bits(uint64_t bits) {\n  double x;\n  memcpy(&x, &bits, sizeof x);\n  return x;\n}\n\nEM_INLINE Word em_of_real(double x) { return em_bits(x) ^ EM_INVERT; }\nEM_INLINE double em_real(Word v) { return em_from_bits(v ^ EM_INVERT); }\n\n/* Float.compare puts NaN last. Both operations keep the left argument on a tie. */\nEM_INLINE double em_float_min(double a, double b) { return isnan(a) || a > b ? b : a; }\nEM_INLINE double em_float_max(double a, double b) { return isnan(b) || a < b ? b : a; }\nEM_INLINE uint32_t em_order(uint32_t a, uint32_t b) { return (a >= b) + (a > b); }\n\nEM_LOCAL Word em_share(Word v) {\n  if (em_is_object(v) && (uint32_t)*(const Word *)v < EM_SHARED && em_tag(v) != 0xfffe)\n    *(Word *)v |= EM_SHARED;\n  return v;\n}\n\nstatic int em_write_all(int fd, const unsigned char *data, size_t n) {\n  while (n) {\n    ssize_t done = write(fd, data, n);\n    if (done < 0 && errno == EINTR) continue;\n    if (done <= 0) return 0;\n    data += done;\n    n -= (size_t)done;\n  }\n  return 1;\n}\n\nEM_LOCAL void em_write(uint32_t fd, Word text) {\n  em_write_all((int)fd, em_bytes(text), em_size(text));\n}\n\nEM_LOCAL _Noreturn void em_exit(uint32_t code) { exit((int)code); }\n\nstatic _Noreturn void em_fatal(const unsigned char *message, size_t n) {\n  static const unsigned char newline = 10;\n  em_write_all(2, (const unsigned char *)\"defect: \", 8);\n  em_write_all(2, message, n);\n  em_write_all(2, &newline, 1);\n  em_exit(101);\n}\n\nstatic _Noreturn void em_oom(void) {\n  em_fatal((const unsigned char *)\"out of memory\", 13);\n}\n\nstatic void *em_resize(void *p, size_t bytes) {\n  void *q = realloc(p, bytes);\n  if (!q) em_oom();\n  return q;\n}\n\nEM_INLINE void em_open(struct EmGuard *g) {\n  g->before = em_guard;\n  g->turns = em_turns;\n  em_guard = g;\n}\n\nEM_INLINE void em_close(struct EmGuard *g) {\n  em_guard = g->before;\n  em_turns = g->turns;\n}\n\n/* Keep a const cycle distinct until every enclosing const has unwound. */\nstatic int em_cycle;\n\nstatic _Noreturn void em_raise(Word message, int cycle) {\n  struct EmGuard *g = em_guard;\n  if (!g) em_fatal(em_bytes(message), em_size(message));\n  em_what = message;\n  em_cycle = cycle;\n  em_close(g);\n  _longjmp(g->at, 1);\n}\n\nEM_LOCAL _Noreturn void em_panic(Word message) { em_raise(message, 0); }\n\n#define EM_TEXT(name, s) static const struct { Word head; char text[sizeof(s)]; } name = { EM_HEAD(-1, sizeof(s) - 1), s }\n\nEM_LOCAL _Noreturn void em_panic_zero(void) {\n  EM_TEXT(em_zero, \"division by zero\");\n  em_panic((Word)&em_zero);\n}\n\n/* Heap sizes and the budget count words. The heap has addresses for em_capacity words, and the system\n   gave memory for em_writable. It does not get larger than em_limit, which is less than the capacity if\n   the system refused more. */\n#define EM_LEAST_BUDGET (64u * 1024 * 1024 / 8)\n#define EM_RUN 8192u\nstatic Word *em_heap, *em_stack, *em_stack_end, *em_next, *em_end;\nstatic size_t em_capacity, em_limit, em_writable, em_top, em_used, em_budget = EM_LEAST_BUDGET;\nstatic int em_full;\n#ifdef EM_GC_STRESS\n/* -DEM_GC_STRESS=99 collects at each of the first 99 places that ask, and then at every 99th. */\nstatic unsigned em_asked;\n#define em_due (++em_asked <= EM_GC_STRESS || em_asked % EM_GC_STRESS == 0 || em_full)\n#else\n#define em_due em_full\n#endif\n\n/* Holes of less than 16 words have a list for each size. Larger sizes share a list by top bit.\n   A hole holds the link and its length in its first two words. The sweep makes the lists in the\n   order of the addresses.\n   When there is little room left, a list of several sizes becomes a tree before it is used. The bit\n   after the top bit of a size says on which side of the root it is, the next one on which side of the\n   node there, and so on. So no way through a tree is longer than a size has bits. The two words after\n   the length are the sides of a node, and the link leads to others of the same length. */\nstatic Word em_holes[64], em_nonempty, em_sorted;\n\n/* The largest free part is used last: what is behind the last object, or the hole em_last if that is\n   larger. When less than em_half of it is left, there is a collection. So there is room for what is\n   made until the next poll, whatever its size. */\nstatic Word *em_last;\nstatic size_t em_last_size, em_half;\n\nstatic unsigned em_bin(size_t n) {\n  return n < 16 ? (unsigned)n : 16u + (63 - __builtin_clzll(n)) - 4;\n}\n\nstatic void em_add_to_tree(Word *link, Word *p) {\n  size_t n = p[1];\n  unsigned bit = 63 - __builtin_clzll(n);\n  while (*link) {\n    Word *at = (Word *)*link;\n    if (at[1] == n) {\n      p[0] = at[0];\n      at[0] = (Word)p;\n      return;\n    }\n    link = &at[2 + (n >> --bit & 1)];\n  }\n  p[0] = p[2] = p[3] = 0;\n  *link = (Word)p;\n}\n\n/* Takes the smallest hole with `need` words out of a tree for sizes from `least` on. */\nstatic Word *em_take_from_tree(Word *link, size_t least, size_t need) {\n  Word *best = NULL, *larger = NULL;\n  if (need < least) need = least;\n  while (*link) {\n    Word *at = (Word *)*link;\n    if (at[1] >= need && (!best || at[1] < ((Word *)*best)[1])) best = link;\n    least >>= 1;\n    if (at[1] == need) break;\n    if (!(need & least) && at[3]) larger = &at[3];\n    link = &at[need & least ? 3 : 2];\n  }\n  /* The smallest one on the larger side of the last node that has one there. */\n  for (link = larger; link && *link; link = &((Word *)*link)[((Word *)*link)[2] ? 2 : 3])\n    if (!best || ((Word *)*link)[1] < ((Word *)*best)[1]) best = link;\n  if (!best) return NULL;\n  Word *p = (Word *)*best, *other = (Word *)p[0];\n  if (!other) {\n    /* A node without sides can have any place above its own. */\n    link = best;\n    for (Word *at = p; at[2] || at[3]; at = (Word *)*link) link = &at[at[2] ? 2 : 3];\n    other = (Word *)*link;\n    *link = 0;\n  }\n  if (other != p) {\n    other[2] = p[2];\n    other[3] = p[3];\n    *best = (Word)other;\n  }\n  return p;\n}\n\n/* In the list that has `need` between its sizes some holes are too short: only a few are tried. */\nstatic Word *em_take_from_list(Word *link, size_t need) {\n  for (int i = 0; *link && i < 16; ++i) {\n    Word *p = (Word *)*link;\n    if (p[1] >= need) {\n      *link = p[0];\n      return p;\n    }\n    link = p;\n  }\n  return NULL;\n}\n\nstatic void em_free_run(Word *p, size_t n) {\n  if (n < 2) return;\n  unsigned bin = em_bin(n);\n  p[1] = n;\n  em_nonempty |= UINT64_C(1) << bin;\n  if (em_sorted >> bin & 1) {\n    em_add_to_tree(&em_holes[bin], p);\n  } else {\n    p[0] = em_holes[bin];\n    em_holes[bin] = (Word)p;\n  }\n}\n\n/* Takes the start of a hole. */\nstatic Word *em_take_hole(size_t need, size_t *length) {\n  Word lists = em_nonempty & (UINT64_MAX << em_bin(need));\n  /* A small hole has room for an object or two, so any other is better. */\n  if (lists >> 16) lists &= UINT64_MAX << 16;\n  for (; lists; lists &= lists - 1) {\n    unsigned bin = __builtin_ctzll(lists);\n    Word *link = &em_holes[bin];\n    int is_tree = em_sorted >> bin & 1;\n    Word *p = is_tree ? em_take_from_tree(link, (size_t)16 << (bin - 16), need) : em_take_from_list(link, need);\n    if (!p) continue;\n    if (!*link) em_nonempty &= ~(UINT64_C(1) << bin);\n    size_t n = p[1];\n    if (n < *length) *length = n;\n    em_free_run(p + *length, n - *length);\n    return p;\n  }\n  return NULL;\n}\n\nstatic void em_sort_holes(unsigned bin) {\n  if (bin < 16 || em_sorted >> bin & 1) return;\n  Word *p = (Word *)em_holes[bin];\n  em_holes[bin] = 0;\n  em_sorted |= UINT64_C(1) << bin;\n  while (p) {\n    Word *next = (Word *)p[0];\n    em_add_to_tree(&em_holes[bin], p);\n    p = next;\n  }\n}\n\n/* Asks the system for the memory up to `end`, which is made a multiple of `step`. */\nstatic int em_ask(size_t end, size_t step) {\n  end = (end + step - 1) & ~(step - 1);\n  if (end > em_capacity) end = em_capacity;\n  if (end <= em_writable) return 1;\n  if (mprotect(em_heap + em_writable, (end - em_writable) * 8, PROT_READ | PROT_WRITE)) return 0;\n  em_writable = end;\n  return 1;\n}\n\n/* Gets memory up to `end`, and 1 MiB more. If the system refuses that, it may still have less. */\nstatic int em_reach(size_t end) {\n  size_t step = 1024 * 1024 / sizeof(Word);\n  if (em_ask(end + step, step)) {\n    /* It refused before, and now there is more again. */\n    if (em_writable > em_limit) em_limit = em_capacity;\n    return 1;\n  }\n  const size_t page = (size_t)sysconf(_SC_PAGESIZE) / sizeof(Word);\n  do step /= 2;\n  while (step >= page && !em_ask(end + step, step));\n  int has_all = em_ask(end, page);\n  em_limit = em_writable;\n  return has_all;\n}\n\nstatic Word *em_grow(size_t limit, size_t need, size_t *length) {\n  size_t room = limit - em_top, n = *length > room ? need : *length;\n  if (need > room) return NULL;\n  if (!em_reach(em_top + n)) {\n    if (n == need || !em_reach(em_top + need)) return NULL;\n    n = need;\n  }\n  Word *p = em_heap + em_top;\n  em_top += n;\n  *length = n;\n  return p;\n}\n\nstatic Word *em_take_last(size_t need, size_t *length) {\n  if (need > em_last_size) return NULL;\n  if (*length > em_last_size) *length = need;\n  Word *p = em_last;\n  em_last += *length;\n  em_last_size -= *length;\n  return p;\n}\n\nstatic Word *em_reserve_run(size_t need, size_t *length) {\n  if (need > em_capacity) return NULL;\n  /* What is behind the last object is not enough, or more than half of the largest part would be gone. */\n  if (em_limit - em_top < *length + (em_last ? 0 : em_half)) em_sort_holes(em_bin(need));\n  Word *p = em_take_hole(need, length);\n  if (!p) p = em_grow(em_limit, need, length);\n  if (!p) {\n    /* The system can have refused what seemed to be there, and then only some holes were tried. */\n    em_sort_holes(em_bin(need));\n    p = em_take_hole(need, length);\n  }\n  if (!p) p = em_take_last(need, length);\n  /* By now it can have more. */\n  if (!p) p = em_grow(em_capacity, need, length);\n  if ((em_last ? em_last_size : em_limit - em_top) < em_half) em_full = 1;\n  return p;\n}\n\nstatic void em_charge(size_t n) {\n  em_used += n;\n  if (em_used >= em_budget) em_full = 1;\n}\n\n/* Finds the next run for small objects. Where there is little room it is a short one. */\nstatic int em_next_run(size_t n) {\n  size_t length = em_half / 4 < EM_RUN ? em_half / 4 : EM_RUN;\n  if (length < n) length = n;\n  Word *p = em_reserve_run(n, &length);\n  if (!p) return 0;\n  em_next = p;\n  em_end = p + length;\n  em_charge(length);\n  return 1;\n}\n\n/* Refilling never collects. A caller can still be filling another object. */\nstatic __attribute__((noinline)) Word *em_refill(size_t n) {\n  if (!em_next_run(n)) em_oom();\n  Word *p = em_next;\n  em_next = p + n;\n  return p;\n}\n\nEM_INLINE Word *em_new(size_t n) {\n  Word *p = em_next;\n  if (EM_UNLIKELY(n > (size_t)(em_end - p))) return em_refill(n);\n  em_next = p + n;\n  return p;\n}\n\nEM_INLINE Word em_box(uint32_t tag, uint64_t bits) {\n  Word *p = em_new(2);\n  p[0] = EM_HEAD(tag, 8);\n  p[1] = bits;\n  return (Word)p;\n}\n\nEM_INLINE Word em_int64(uint64_t bits) { return em_box(-3, bits); }\nEM_INLINE Word em_uint64(uint64_t bits) { return em_box(-4, bits); }\n\nEM_LOCAL _Noreturn void em_panic_shift(uint32_t by) {\n  char text[48];\n  int n = snprintf(text, sizeof text, \"negative shift amount: %d\", (int32_t)by);\n  if (n < 0 || (size_t)n >= sizeof text) em_oom();\n  Word *p = em_new(1 + (n + 7) / 8);\n  p[0] = EM_HEAD(-1, n);\n  memcpy(p + 1, text, (size_t)n);\n  em_panic((Word)p);\n}\n\n/* One bit for each word, including heads and the padding of texts. */\nstatic Word *em_map;\nstatic size_t em_map_size;\n\nstatic void em_set_bits(size_t i, size_t n) {\n  Word *p = em_map + i / 64;\n  unsigned offset = i % 64;\n  size_t first = 64 - offset;\n  if (n < first) {\n    *p |= ((UINT64_C(1) << n) - 1) << offset;\n    return;\n  }\n  *p++ |= UINT64_MAX << offset;\n  n -= first;\n  if (n >= 64) memset(p, 255, n / 64 * sizeof(Word));\n  if (n % 64) p[n / 64] |= (UINT64_C(1) << (n % 64)) - 1;\n}\n\n/* An object that was found waits in a ring, so that the memory of several is fetched at the same time.\n   When the ring is full, the rest of the words is saved for later. A long list or a flat array\n   takes constant space. */\n#define EM_RING 256u\nstruct EmRange { const Word *p; size_t n; };\nstatic struct EmRange *em_pending;\nstatic size_t em_slots;\n\nstatic size_t em_mark(const Word *p, size_t n) {\n  const Word *ring[EM_RING];\n  const Word base = (Word)em_heap, size = em_top * 8;\n  size_t in = 0, out = 0, depth = 0, live = 0;\n  for (;;) {\n    for (; n && in - out < EM_RING; --n) {\n      Word at = *p++ - base;\n      if (at >= size) continue;\n      Word *bits = &em_map[at / 512], bit = UINT64_C(1) << (at / 8 % 64);\n      if (*bits & bit) continue;\n      *bits |= bit;\n      __builtin_prefetch((const void *)(base + at));\n      ring[in++ % EM_RING] = (const Word *)(base + at);\n    }\n    if (n) {\n      if (depth == em_slots) {\n        em_slots = em_slots ? em_slots * 2 : 256;\n        em_pending = em_resize(em_pending, em_slots * sizeof *em_pending);\n      }\n      em_pending[depth++] = (struct EmRange){p, n};\n    }\n    if (depth && in - out < EM_RING / 4) {\n      struct EmRange rest = em_pending[--depth];\n      p = rest.p;\n      n = rest.n;\n      continue;\n    }\n    if (in == out) return live;\n    const Word *obj = ring[out++ % EM_RING];\n    uint32_t tag = (uint32_t)obj[0];\n    size_t fields = obj[0] >> 32;\n    int raw = (int32_t)tag < 0;\n    size_t words = 1 + (raw ? (fields + 7) / 8 : fields);\n    em_set_bits(obj - em_heap, words);\n    live += words;\n    /* The address at the start of a closure is code. */\n    size_t skip = (tag & 65535u) == 0xfffe;\n    p = obj + 1 + skip;\n    n = raw ? 0 : fields - skip;\n  }\n}\n\n/* Find the next bit different from the bits in fill. */\nstatic size_t em_find_bit(size_t at, Word fill) {\n  while (at < em_top) {\n    Word bits = (em_map[at / 64] ^ fill) >> (at % 64);\n    if (bits) {\n      at += __builtin_ctzll(bits);\n      return at < em_top ? at : em_top;\n    }\n    at = (at | 63) + 1;\n  }\n  return em_top;\n}\n\nstatic void em_sweep(void) {\n  Word *last[64];\n  for (unsigned i = 0; i < 64; ++i) last[i] = &em_holes[i];\n  em_nonempty = em_sorted = 0;\n  em_next = em_end = em_heap;\n  size_t at = 0;\n  while (at < em_top) {\n    size_t from = em_find_bit(at, UINT64_MAX);\n    size_t to = em_find_bit(from, 0);\n#ifdef EM_GC_STRESS\n    if (to > from) memset(em_heap + from, 0xff, (to - from) * 8);\n#endif\n    if (to == em_top) {\n      em_top = from;\n      break;\n    }\n    if (to - from > 1) {\n      Word *p = em_heap + from;\n      unsigned bin = em_bin(to - from);\n      p[1] = to - from;\n      *last[bin] = (Word)p;\n      last[bin] = p;\n      em_nonempty |= UINT64_C(1) << bin;\n    }\n    at = to;\n  }\n  for (unsigned i = 0; i < 64; ++i) *last[i] = 0;\n}\n\n/* Takes the largest hole out of its list if it is larger than what is free behind the last object. */\nstatic void em_find_last(void) {\n  size_t size = em_limit - em_top;\n  Word *link = NULL;\n  unsigned bin = em_nonempty ? 63 - __builtin_clzll(em_nonempty) : 0;\n  /* No hole in the last list has as many words as this. */\n  if (size < UINT64_C(1) << (bin > 15 ? bin - 11 : 4))\n    for (Word *at = &em_holes[bin]; *at; at = (Word *)*at)\n      if (((Word *)*at)[1] > size) size = ((Word *)*(link = at))[1];\n  em_half = size - size / 2;\n  em_last = link ? (Word *)*link : NULL;\n  em_last_size = link ? size : 0;\n  if (link) *link = em_last[0];\n  if (!em_holes[bin]) em_nonempty &= ~(UINT64_C(1) << bin);\n}\n\nstatic void em_collect_with(Word *sp, const Word *roots, size_t count) {\n  if ((Word)sp < (Word)em_stack || (Word)sp > (Word)em_stack_end) em_oom();\n  size_t words = (em_top + 63) / 64;\n  if (words > em_map_size) {\n    em_map_size = words + 1024;\n    em_map = em_resize(em_map, em_map_size * sizeof(Word));\n  }\n  if (words) memset(em_map, 0, words * sizeof(Word));\n  size_t live = em_mark(em_stack, sp - em_stack);\n  live += em_mark(roots, count);\n  for (size_t i = 0; i < EM_CONSTS + 1; ++i) live += em_mark(&em_consts[i].value, 1);\n  em_sweep();\n  /* The system may have more by now. */\n  if (em_limit < em_capacity) em_reach(em_limit);\n  em_find_last();\n  /* Small objects can also have most of their room in small holes. */\n  size_t room = em_limit - live;\n  em_budget = 2 * live + EM_LEAST_BUDGET;\n  if (em_budget > room / 2) em_budget = room / 2;\n  em_used = 0;\n  em_full = 0;\n}\n\nEM_LOCAL void em_collect(Word *sp) { em_collect_with(sp, NULL, 0); }\n\n/* Large objects get their own run. If there is none, a collection can make one: all arguments are\n   still alive. */\nstatic Word *em_take(Word *sp, size_t n, const Word *roots, size_t count) {\n  if (EM_UNLIKELY(em_due)) em_collect_with(sp, roots, count);\n  if (n <= 256) {\n    if (n > (size_t)(em_end - em_next) && !em_next_run(n)) em_collect_with(sp, roots, count);\n    return em_new(n);\n  }\n  Word *p = em_reserve_run(n, &n);\n  if (!p) {\n    em_collect_with(sp, roots, count);\n    p = em_reserve_run(n, &n);\n    if (!p) em_oom();\n  }\n  em_charge(n);\n  return p;\n}\n\nEM_LOCAL uint32_t em_same_text(Word a, Word b) {\n  return a == b || (em_size(a) == em_size(b) &&\n                    !memcmp(em_bytes(a), em_bytes(b), em_size(a)));\n}\n\n/* Compare fields in order. The last pair in a list stays in this frame. */\nEM_LOCAL int32_t em_compare(Word a, Word b) {\n  while (a != b) {\n    if ((a >> 48) > 1) {\n      double x = em_real(a), y = em_real(b);\n      if (isnan(x) || isnan(y)) return !!isnan(x) - !!isnan(y);\n      return (x > y) - (x < y);\n    }\n    if (!em_is_object(a) || !em_is_object(b)) {\n      int32_t x = em_is_object(a) ? (int32_t)em_tag(a) : (int32_t)a;\n      int32_t y = em_is_object(b) ? (int32_t)em_tag(b) : (int32_t)b;\n      return (x > y) - (x < y);\n    }\n    uint32_t n = em_size(a), m = em_size(b), k = n < m ? n : m;\n    int32_t tag = (int32_t)*(const Word *)a;\n    if (tag == -1) {\n      int d = memcmp(em_bytes(a), em_bytes(b), k);\n      return d ? (d > 0) - (d < 0) : (n > m) - (n < m);\n    }\n    if (tag == -3 || tag == -4) {\n      Word sign = tag == -3 ? UINT64_C(1) << 63 : 0;\n      Word x = em_long(a) ^ sign, y = em_long(b) ^ sign;\n      return (x > y) - (x < y);\n    }\n    if (em_tag(a) != em_tag(b)) return em_tag(a) < em_tag(b) ? -1 : 1;\n    for (uint32_t i = 0; i < k; ++i) {\n      Word x = em_field(a, i), y = em_field(b, i);\n      if (i + 1 == k && n == m) {\n        a = x;\n        b = y;\n        break;\n      }\n      if (x != y) {\n        int32_t d = em_compare(x, y);\n        if (d) return d;\n      }\n    }\n    if (!k || n != m) return (n > m) - (n < m);\n  }\n  return 0;\n}\n\nstatic Word *em_new_text(Word *sp, size_t n, const Word *roots, size_t count) {\n  if (n > EM_TEXT_LIMIT) em_oom();\n  Word *p = em_take(sp, 1 + (n + 7) / 8, roots, count);\n  p[0] = EM_HEAD(-1, n);\n  return p;\n}\n\nstatic Word em_copy_text(Word *sp, const void *data, size_t n, Word root) {\n  Word *p = em_new_text(sp, n, &root, 1);\n  if (n) memcpy(p + 1, data, n);\n  return (Word)p;\n}\n\nstatic unsigned char *em_put_text(unsigned char *to, Word text) {\n  size_t n = em_size(text);\n  if (n) memcpy(to, em_bytes(text), n);\n  return to + n;\n}\n\nEM_LOCAL Word em_join(Word *sp, uint32_t n, const Word *texts) {\n  size_t bytes = 0;\n  for (uint32_t i = 0; i < n; ++i) bytes += em_size(texts[i]);\n  Word *p = em_new_text(sp, bytes, texts, n);\n  unsigned char *at = (unsigned char *)(p + 1);\n  for (uint32_t i = 0; i < n; ++i) at = em_put_text(at, texts[i]);\n  return (Word)p;\n}\n\n#define EM_FOR_LIST(c, list) for (Word c = (list); c != EM_SMALL(0); c = em_field(c, 1))\n\nstatic size_t em_length(Word list) {\n  size_t n = 0;\n  EM_FOR_LIST(c, list) ++n;\n  return n;\n}\n\nEM_LOCAL Word em_concat(Word *sp, Word list) {\n  size_t n = 0;\n  EM_FOR_LIST(c, list) {\n    n += em_size(em_field(c, 0));\n    if (n > EM_TEXT_LIMIT) em_oom();\n  }\n  Word *p = em_new_text(sp, n, &list, 1);\n  unsigned char *at = (unsigned char *)(p + 1);\n  EM_FOR_LIST(c, list) at = em_put_text(at, em_field(c, 0));\n  return (Word)p;\n}\n\nEM_LOCAL Word em_slice(Word *sp, Word text, uint32_t from, uint32_t to) {\n  if (to < from || to > em_size(text)) em_oom();\n  return em_copy_text(sp, em_bytes(text) + from, to - from, text);\n}\n\nstatic unsigned char *em_put_bytes(unsigned char *to, Word list) {\n  EM_FOR_LIST(c, list) *to++ = (unsigned char)em_field(c, 0);\n  return to;\n}\n\nEM_LOCAL Word em_of_bytes(Word *sp, Word list) {\n  Word *p = em_new_text(sp, em_length(list), &list, 1);\n  em_put_bytes((unsigned char *)(p + 1), list);\n  return (Word)p;\n}\n\nEM_LOCAL Word em_of_words_rev(Word *sp, Word list) {\n  size_t n = em_length(list) * 4;\n  Word *p = em_new_text(sp, n, &list, 1);\n  unsigned char *at = (unsigned char *)(p + 1) + n;\n  EM_FOR_LIST(c, list) {\n    uint32_t x = (uint32_t)em_field(c, 0);\n    at -= 4;\n    memcpy(at, &x, 4);\n  }\n  return (Word)p;\n}\n\nEM_LOCAL Word em_of_chunks(Word *sp, Word lists) {\n  size_t n = 0;\n  EM_FOR_LIST(c, lists) {\n    n += em_length(em_field(c, 0));\n    if (n > EM_TEXT_LIMIT) em_oom();\n  }\n  Word *p = em_new_text(sp, n, &lists, 1);\n  unsigned char *at = (unsigned char *)(p + 1);\n  EM_FOR_LIST(c, lists) at = em_put_bytes(at, em_field(c, 0));\n  return (Word)p;\n}\n\nstatic Word *em_new_array(Word *sp, size_t n, Word a, Word b) {\n  if (n > EM_ARRAY_LIMIT) em_oom();\n  Word *p = em_take(sp, n + 1, (Word[]){a, b}, 2);\n  p[0] = EM_HEAD(0, n);\n  return p;\n}\n\nEM_LOCAL Word em_array_from_list(Word *sp, Word list) {\n  Word *p = em_new_array(sp, em_length(list), list, 0);\n  Word *at = p + 1;\n  EM_FOR_LIST(c, list) *at++ = em_field(c, 0);\n  return (Word)p;\n}\n\nEM_LOCAL Word em_array_fill(Word *sp, Word value, uint32_t n) {\n  if ((int32_t)n < 0) n = 0;\n  Word *p = em_new_array(sp, n, value, 0);\n  for (uint32_t i = 0; i < n; ++i) p[i + 1] = value;\n  return (Word)p;\n}\n\nEM_LOCAL Word em_array_zero(Word *sp, uint32_t n) {\n  return em_array_fill(sp, EM_SMALL(0), n);\n}\n\nEM_LOCAL Word em_array_slice(Word *sp, Word a, uint32_t from, uint32_t to) {\n  if (to < from || to > em_size(a)) em_oom();\n  size_t n = to - from;\n  Word *p = em_new_array(sp, n, a, 0);\n  if (n) memcpy(p + 1, (const Word *)a + 1 + from, n * 8);\n  return (Word)p;\n}\n\nEM_LOCAL Word em_array_copy(Word *sp, Word a) {\n  return em_array_slice(sp, a, 0, em_size(a));\n}\n\nEM_LOCAL Word em_array_append(Word *sp, Word a, Word b) {\n  size_t n = em_size(a), m = em_size(b);\n  Word *p = em_new_array(sp, n + m, a, b);\n  if (n) memcpy(p + 1, (const Word *)a + 1, n * 8);\n  if (m) memcpy(p + 1 + n, (const Word *)b + 1, m * 8);\n  return (Word)p;\n}\n\nEM_LOCAL uint32_t em_array_same(Word a, Word b) {\n  size_t n = em_size(a);\n  return a == b || (n == em_size(b) &&\n                    !memcmp((const Word *)a + 1, (const Word *)b + 1, n * 8));\n}\n\nEM_LOCAL uint32_t em_array_scan(Word a, Word x) {\n  for (uint32_t i = 0; i < em_size(a); ++i)\n    if (em_field(a, i) == x) return i;\n  return UINT32_MAX;\n}\n\nEM_LOCAL uint32_t em_dense_sum32(Word a, uint32_t x) {\n  for (uint32_t i = 0; i < em_size(a); ++i) x += (uint32_t)em_field(a, i);\n  return x;\n}\n\nEM_LOCAL uint32_t em_dense_and32(Word a, uint32_t x) {\n  for (uint32_t i = 0; i < em_size(a); ++i) x &= (uint32_t)em_field(a, i);\n  return x;\n}\n\nEM_LOCAL uint32_t em_dense_or32(Word a, uint32_t x) {\n  for (uint32_t i = 0; i < em_size(a); ++i) x |= (uint32_t)em_field(a, i);\n  return x;\n}\n\nEM_LOCAL uint32_t em_dense_xor32(Word a, uint32_t x) {\n  for (uint32_t i = 0; i < em_size(a); ++i) x ^= (uint32_t)em_field(a, i);\n  return x;\n}\n\nEM_LOCAL Word em_dense_copy_words(Word a, Word to) {\n  if (a != to) memcpy((Word *)to + 1, (const Word *)a + 1, (size_t)em_size(a) * 8);\n  return to;\n}\n\nEM_LOCAL Word em_dense_inc32(Word a, Word to) {\n  uint32_t n = em_size(a);\n  for (uint32_t i = 0; i < n; ++i) ((Word *)to)[i + 1] = em_small((uint32_t)em_field(a, i) + 1);\n  return to;\n}\n\nEM_LOCAL Word em_dense_not_bool(Word a, Word to) {\n  uint32_t n = em_size(a);\n  for (uint32_t i = 0; i < n; ++i) ((Word *)to)[i + 1] = em_field(a, i) ^ 1;\n  return to;\n}\n\n/* Only the evaluation of the const and the message of a defect can collect. */\nEM_LOCAL Word em_const(Word *sp, uint32_t i) {\n  EM_TEXT(em_prefix, \"const \");\n  EM_TEXT(em_suffix, \" refers to itself while being evaluated\");\n  EM_TEXT(em_while, \"while evaluating const \");\n  EM_TEXT(em_colon, \": \");\n  struct EmConst *c = &em_consts[i];\n  if (c->state == 2) return c->value;\n  if (c->state == 3) em_panic(c->value);\n  if (c->state == 1) {\n    Word parts[] = {(Word)&em_prefix, c->name, (Word)&em_suffix};\n    em_raise(em_join(sp, 3, parts), 1);\n  }\n\n  c->state = 1;\n  struct EmGuard g;\n  em_open(&g);\n  if (_setjmp(g.at) == 0) {\n    c->value = c->make(sp);\n    em_close(&g);\n    c->state = 2;\n    return c->value;\n  }\n  if (em_cycle) {\n    c->state = 0;\n    em_raise(em_what, 1);\n  }\n  Word parts[] = {(Word)&em_while, c->name, (Word)&em_colon, em_what};\n  c->value = em_join(sp, 4, parts);\n  c->state = 3;\n  em_panic(c->value);\n}\n\n/* For a const whose evaluation can neither collect nor fail. */\nEM_INLINE Word em_quiet_const(uint32_t i) {\n  struct EmConst *c = &em_consts[i];\n  if (EM_UNLIKELY(c->state != 2)) {\n    c->value = c->make(NULL);\n    c->state = 2;\n  }\n  return c->value;\n}\n\nstatic int em_argc;\nstatic char **em_argv;\n\nEM_LOCAL uint32_t em_arg_count(void) { return em_argc > 0 ? em_argc - 1 : 0; }\n\nEM_LOCAL Word em_arg_at(Word *sp, uint32_t i) {\n  const char *s = i < em_arg_count() ? em_argv[i + 1] : \"\";\n  return em_copy_text(sp, s, strlen(s), 0);\n}\n\nEM_LOCAL Word em_program_path(Word *sp) {\n  const char *s = em_argc ? em_argv[0] : \"\";\n  return em_copy_text(sp, s, strlen(s), 0);\n}\n\n/* The path of the file that runs, or the empty text if the system does not tell. One that takes all the\n   room can be cut off. */\nEM_LOCAL Word em_own_path(Word *sp) {\n  char path[4096];\n#ifdef __APPLE__\n  ssize_t n = proc_pidpath(getpid(), path, sizeof path);\n#else\n  ssize_t n = readlink(\"/proc/self/exe\", path, sizeof path);\n#endif\n  return em_copy_text(sp, path, n > 0 && (size_t)n < sizeof path ? (size_t)n : 0, 0);\n}\n\nextern char **environ;\n\n/* Each argument ends in a zero byte, including the last one. */\nEM_LOCAL uint32_t em_run(Word args) {\n  const unsigned char *p = em_bytes(args);\n  size_t n = em_size(args);\n  if (!n || !p[0] || p[n - 1]) return 127;\n  size_t argc = 0;\n  for (size_t i = 0; i < n; ++i) argc += p[i] == 0;\n  char **argv = em_resize(NULL, (argc + 1) * sizeof *argv);\n  size_t k = 0;\n  for (size_t i = 0; i < n; ++i)\n    if (!i || !p[i - 1]) argv[k++] = (char *)(p + i);\n  argv[k] = NULL;\n  /* A parent can leave it to us to ignore SIGCHLD. Then Linux keeps no exit codes. */\n  signal(SIGCHLD, SIG_DFL);\n  pid_t pid;\n  int error = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);\n  free(argv);\n  if (error) return 127;\n  int status;\n  while (waitpid(pid, &status, 0) < 0)\n    if (errno != EINTR) return 127;\n  if (WIFEXITED(status)) return WEXITSTATUS(status);\n  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);\n  return 127;\n}\n\nEM_LOCAL uint32_t em_is_linux(void) {\n#ifdef __linux__\n  return 1;\n#else\n  return 0;\n#endif\n}\n\n/* The system would only see what is before a zero byte, which can be another file. There is no file\n   with an empty path, so that is what such a path becomes. */\nstatic char *em_path(Word path) {\n  size_t n = em_size(path);\n  if (memchr(em_bytes(path), 0, n)) n = 0;\n  char *s = em_resize(NULL, n + 1);\n  memcpy(s, em_bytes(path), n);\n  s[n] = 0;\n  return s;\n}\n\nEM_LOCAL uint32_t em_exists(Word path) {\n  char *s = em_path(path);\n  int rc = access(s, F_OK);\n  free(s);\n  return rc == 0;\n}\n\nEM_LOCAL uint32_t em_mkdir(Word path) {\n  char *s = em_path(path);\n  int rc = mkdir(s, 0755);\n  free(s);\n  return rc == 0;\n}\n\nEM_LOCAL uint32_t em_remove(Word path) {\n  char *s = em_path(path);\n  int rc = unlink(s);\n  free(s);\n  return rc == 0;\n}\n\nstatic DIR *em_open_dir(Word path) {\n  char *s = em_path(path);\n  DIR *dir;\n  do dir = opendir(s);\n  while (!dir && errno == EINTR);\n  free(s);\n  return dir;\n}\n\nEM_LOCAL uint32_t em_is_dir(Word path) {\n  DIR *dir = em_open_dir(path);\n  if (!dir) return 0;\n  closedir(dir);\n  return 1;\n}\n\nstatic int em_open_file(Word path, int flags, uint32_t mode) {\n  char *s = em_path(path);\n  int fd;\n  do fd = open(s, flags, (mode_t)mode);\n  while (fd < 0 && errno == EINTR);\n  free(s);\n  return fd;\n}\n\n/* It can be that the system only says at the end that the data did not arrive. */\nEM_LOCAL uint32_t em_write_file(Word path, Word data, uint32_t mode) {\n  int fd = em_open_file(path, O_WRONLY | O_CREAT | O_TRUNC, mode);\n  if (fd < 0) return 0;\n  int ok = em_write_all(fd, em_bytes(data), em_size(data));\n  return (!close(fd) || errno == EINTR) && ok;\n}\n\n/* Std.Fs reverses the list before joining the chunks. */\nstatic Word em_push_chunk(Word *sp, Word list, const unsigned char *data, size_t n) {\n  Word chunk = em_copy_text(sp, data, n, list);\n  Word *p = em_new(3);\n  p[0] = EM_HEAD(1, 2);\n  p[1] = chunk;\n  p[2] = list;\n  return (Word)p;\n}\n\nstatic Word em_some(Word list) {\n  Word *p = em_new(2);\n  p[0] = EM_HEAD(1, 1);\n  p[1] = list;\n  return (Word)p;\n}\n\nEM_LOCAL Word em_read_chunks(Word *sp, Word path) {\n  if (EM_UNLIKELY(em_due)) em_collect_with(sp, &path, 1);\n  int fd = em_open_file(path, O_RDONLY, 0);\n  if (fd < 0) return EM_SMALL(0);\n  Word list = EM_SMALL(0);\n  unsigned char buf[32768];\n  for (;;) {\n    ssize_t n = read(fd, buf, sizeof buf);\n    if (n < 0 && errno == EINTR) continue;\n    if (n <= 0) {\n      close(fd);\n      return n ? EM_SMALL(0) : em_some(list);\n    }\n    list = em_push_chunk(sp, list, buf, (size_t)n);\n  }\n}\n\n/* Encode just the fields read by Std.Fs.parse_dirents. The name follows\n   the type on Linux, and the name length and type on macOS. */\nEM_LOCAL Word em_read_dir_chunks(Word *sp, Word path) {\n  if (EM_UNLIKELY(em_due)) em_collect_with(sp, &path, 1);\n  DIR *dir = em_open_dir(path);\n  if (!dir) return EM_SMALL(0);\n  Word list = EM_SMALL(0);\n  unsigned char buf[32768];\n  size_t used = 0, start = em_is_linux() ? 19 : 21;\n  for (;;) {\n    errno = 0;\n    struct dirent *entry = readdir(dir);\n    if (!entry) {\n      if (errno == EINTR) continue;\n      int error = errno;\n      closedir(dir);\n      if (error) return EM_SMALL(0);\n      if (used) list = em_push_chunk(sp, list, buf, used);\n      return em_some(list);\n    }\n    size_t n = strlen(entry->d_name);\n    size_t len = (start + n + 8) & ~(size_t)7;\n    if (len > sizeof buf) {\n      closedir(dir);\n      return EM_SMALL(0);\n    }\n    if (used + len > sizeof buf) {\n      list = em_push_chunk(sp, list, buf, used);\n      used = 0;\n    }\n    unsigned char *p = buf + used;\n    memset(p, 0, len);\n    p[0] = 1;\n    p[16] = (unsigned char)len;\n    p[17] = (unsigned char)(len >> 8);\n    if (!em_is_linux()) {\n      p[18] = (unsigned char)n;\n      p[19] = (unsigned char)(n >> 8);\n    }\n    memcpy(p + start, entry->d_name, n);\n    used += len;\n  }\n}\n\n/* How many bytes to reserve for the heap if the system allows it. macOS needs 0.1 s for 64 TiB. */\n#ifndef EM_HEAP_LIMIT\n#define EM_HEAP_LIMIT (UINT64_C(1) << 40)\n#endif\n\n/* Reserve both stacks before the heap. Under a low address space limit\n   retry with smaller stacks. Leave a protected region above the word stack. */\nstatic void *em_start(void *arg) {\n  size_t stack = *(size_t *)arg;\n  int flags = MAP_PRIVATE | MAP_ANONYMOUS;\n  void *base = mmap(NULL, stack * 2, PROT_NONE, flags, -1, 0);\n  if (base == MAP_FAILED) return NULL;\n  if (!mprotect(base, stack, PROT_READ | PROT_WRITE)) {\n    em_stack = base;\n    em_stack_end = em_stack + stack / 8;\n    for (size_t bytes = EM_HEAP_LIMIT; bytes >= 2 * stack; bytes /= 2) {\n      void *heap = mmap(NULL, bytes, PROT_NONE, flags, -1, 0);\n      if (heap == MAP_FAILED) continue;\n      if (!heap || (Word)heap > (UINT64_C(1) << 48) - bytes) {\n        munmap(heap, bytes);\n        continue;\n      }\n      em_heap = em_next = em_end = heap;\n      em_capacity = em_limit = bytes / 8;\n      em_half = em_limit / 2;\n      exit(em_main(em_stack));\n    }\n  }\n  munmap(base, stack * 2);\n  return NULL;\n}\n\nint main(int argc, char **argv) {\n  em_argc = argc;\n  em_argv = argv;\n  pthread_attr_t attr;\n  if (pthread_attr_init(&attr)) em_oom();\n  for (size_t n = 1u << 30; n >= 1u << 20; n /= 2) {\n    pthread_t thread;\n    if (!pthread_attr_setstacksize(&attr, n) &&\n        !pthread_create(&thread, &attr, em_start, &n)) {\n      if (pthread_join(thread, NULL)) em_oom();\n    }\n  }\n  em_oom();\n}\n\n/* What only the code of the program needs. The least number divided by -1 is\n   itself, with the rest 0, and C has no result for it. */\nEM_INLINE uint32_t em_div(uint32_t a, uint32_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return b == UINT32_MAX ? -a : (uint32_t)((int32_t)a / (int32_t)b);\n}\nEM_INLINE uint32_t em_rem(uint32_t a, uint32_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return b == UINT32_MAX ? 0 : (uint32_t)((int32_t)a % (int32_t)b);\n}\nEM_INLINE uint32_t em_udiv(uint32_t a, uint32_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return a / b;\n}\nEM_INLINE uint32_t em_urem(uint32_t a, uint32_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return a % b;\n}\nEM_INLINE uint64_t em_div64(uint64_t a, uint64_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return b == UINT64_MAX ? -a : (uint64_t)((int64_t)a / (int64_t)b);\n}\nEM_INLINE uint64_t em_rem64(uint64_t a, uint64_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return b == UINT64_MAX ? 0 : (uint64_t)((int64_t)a % (int64_t)b);\n}\nEM_INLINE uint64_t em_udiv64(uint64_t a, uint64_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return a / b;\n}\nEM_INLINE uint64_t em_urem64(uint64_t a, uint64_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return a % b;\n}\n\n/* From the width of the type on, all bits are shifted out. */\nEM_INLINE int em_shift(uint32_t by, uint32_t width) {\n  if (EM_LIKELY(by < width)) return 1;\n  if ((int32_t)by < 0) em_panic_shift(by);\n  return 0;\n}\nEM_INLINE uint32_t em_shl(uint32_t a, uint32_t by) {\n  return em_shift(by, 32) ? a << by : 0;\n}\nEM_INLINE uint32_t em_shr(uint32_t a, uint32_t by) {\n  return (uint32_t)((int32_t)a >> (em_shift(by, 32) ? by : 31));\n}\nEM_INLINE uint32_t em_ushr(uint32_t a, uint32_t by) {\n  return em_shift(by, 32) ? a >> by : 0;\n}\nEM_INLINE uint64_t em_shl64(uint64_t a, uint32_t by) {\n  return em_shift(by, 64) ? a << by : 0;\n}\nEM_INLINE uint64_t em_shr64(uint64_t a, uint32_t by) {\n  return (uint64_t)((int64_t)a >> (em_shift(by, 64) ? by : 63));\n}\nEM_INLINE uint64_t em_ushr64(uint64_t a, uint32_t by) {\n  return em_shift(by, 64) ? a >> by : 0;\n}\n\nEM_INLINE uint32_t em_order_int(uint32_t a, uint32_t b) {\n  return ((int32_t)a >= (int32_t)b) + ((int32_t)a > (int32_t)b);\n}\nEM_INLINE uint32_t em_order_long(uint64_t a, uint64_t b) {\n  return ((int64_t)a >= (int64_t)b) + ((int64_t)a > (int64_t)b);\n}\nEM_INLINE uint32_t em_order_ulong(uint64_t a, uint64_t b) { return (a >= b) + (a > b); }\n\n/* The head of an object that nobody may change. */\n#define EM_FIXED(tag, size) EM_HEAD((tag) | EM_SHARED, size)\n\nEM_INLINE Word em_make1(Word head, Word a) {\n  Word *p = em_new(2);\n  p[0] = head;\n  p[1] = a;\n  return (Word)p;\n}\nEM_INLINE Word em_make2(Word head, Word a, Word b) {\n  Word *p = em_new(3);\n  p[0] = head;\n  p[1] = a;\n  p[2] = b;\n  return (Word)p;\n}\nEM_INLINE Word em_make3(Word head, Word a, Word b, Word c) {\n  Word *p = em_new(4);\n  p[0] = head;\n  p[1] = a;\n  p[2] = b;\n  p[3] = c;\n  return (Word)p;\n}\nEM_INLINE Word em_make4(Word head, Word a, Word b, Word c, Word d) {\n  Word *p = em_new(5);\n  p[0] = head;\n  p[1] = a;\n  p[2] = b;\n  p[3] = c;\n  p[4] = d;\n  return (Word)p;\n}\n\nEM_INLINE void em_put(Word a, uint32_t i, Word x) { ((Word *)a + 1)[i] = x; }\nEM_INLINE Word em_share_if(Word a, Word x) { return em_marked(a) ? em_share(x) : x; }\n\n/* A call from outside of the circle of tail calls that it leads to. The turns\n   that the circle got do not count for a circle around this call. */\n#define EM_CIRCLE(r, R, call, sp) do { r = call; if (EM_UNLIKELY(r.e == EM_JUMP)) { EM_ROUND(r, R, sp) } } while (0)\n#define EM_ROUND(r, R, sp) do { em_turns = EM_TURNS; r = EM_NEXT(R)(sp); } while (r.e == EM_JUMP); em_turns = 0;\n#define EM_NEXT(R) ((R (*)(Word *))(void (*)(void))em_next_call)\n#define EM_LATER(f) em_next_call = (RWord (*)(Word *))(void (*)(void))(f)\n";
-const s258="\n/* The program. */\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n#pragma GCC diagnostic ignored \"-Wunused-but-set-parameter\"\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n#pragma GCC diagnostic ignored \"-Wunused-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-const-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-function\"\n#pragma GCC diagnostic ignored \"-Wtautological-compare\"\n#pragma GCC diagnostic ignored \"-Wtype-limits\"\n#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF\n#pragma GCC diagnostic ignored \"-Winfinite-recursion\"\n#else\n#pragma GCC diagnostic ignored \"-Wmaybe-uninitialized\"\n#pragma GCC diagnostic ignored \"-Wclobbered\"\n#pragma GCC diagnostic ignored \"-Wbool-compare\"\n#if __GNUC__ >= 7\n#pragma GCC diagnostic ignored \"-Wbool-operation\"\n#endif\n#if __GNUC__ >= 12\n#pragma GCC diagnostic ignored \"-Winfinite-recursion\"\n#endif\n#endif\n";
-const s259="\nstatic struct EmConst em_consts[EM_CONSTS + 1] = {\n";
-const s289="c: three operands are three values";
-const s294="c: an operator with other operands than it has";
-const s300="c: a part of an expression needs a statement";
-const s332="c: a parameter without a variable";
-const s343="c: a loop loses a word that the code at its start takes for stored";
-const s344=" can read a word that it has not set";
-const s345="the program has more than 2000 consts";
-const s347="this instruction has no bytes yet";
-const s348="an expression needs more registers than there are";
-const s374="no register is left for the value of a branch";
-const s392="a call has more than 8 arguments";
-const s394="an item is set with an index and a value";
-const s395="only an Array can be for itself";
-const s408="a slot has no place in the frame";
-const s410="there is no intrinsic function ";
-const s430=" refers to itself while being evaluated";
-const s457="Bytes.hex was given a string that is not hexadecimal: ";
-const s458="Elf.executable only supports Linux targets";
-const s459="  movz x16 2 0\n  svc\n  if hs error\n  ifzero x1 end\n  movz x0 0 0\nend:\n  ret\nerror:\n  sub x0 zr x0\n  ret";
-const s460="  movz x16 7 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s461="  subi sp sp 32\n  str zr sp 0\n  str zr sp 1\n  str zr sp 2\n  str zr sp 3\n  movz x0 17 0\n  addi x1 sp 0\n  movz x2 0 0\n  movz x3 8 0\n  movz x8 134 0\n  svc0\n  addi sp sp 32\n  movz x0 17 0\n  movz x1 0 0\n  movz x2 0 0\n  movz x3 0 0\n  movz x4 0 0\n  movz x8 220 0\n  svc0\n  ret";
-const s462="AArch64 Runtime does not support this target";
-const s463="  enter 2\n  ; The kernel writes the status into half of slot 0. Together with what was in the other half, it\n  ; could look like an address to the next collection.\n  str zr sp 0\n  mov x19 x0\n  call sys_fork\n  ifzero x0 child\n  cmpi x0 0\n  if lt failed\n  mov x19 x0\nwait:\n  mov x0 x19\n  addi x1 sp 0\n  movz x2 0 0\n  movz x3 0 0\n  call sys_wait\n  ; Retry wait4 on EINTR.\n  addi x4 x0 4\n  ifzero x4 wait\n  cmpi x0 0\n  if lt failed\n  ldrh x1 sp 0\n  lsli x0 x1 57\n  lsri x0 x0 57\n  ifzero x0 exited\n  cmpi x0 127\n  if eq wait\n  addi x0 x0 128\n  leave\nexited:\n  lsri x0 x1 8\n  leave\nfailed:\n  movz x0 127 0\n  leave\nchild:\n  ; Walk back from the last NUL. Each earlier NUL starts another argument just after it.\n  addi x0 x19 8\n  ldrw x4 x19 1\n  add x4 x0 x4\n  subi x4 x4 2\n  addi x1 sp 8\n  str zr x1 0\nscan:\n  cmp x4 x0\n  if lo first\n  ldrbpost x5 x4 -1\n  ifnotzero x5 scan\n  addi x5 x4 2\n  subi x1 x1 8\n  str x5 x1 0\n  ; Reserve the next pair of pointers, keeping sp aligned.\n  addi x6 sp 0\n  cmp x1 x6\n  if ne scan\n  subi sp sp 16\n  goto scan\nfirst:\n  subi x1 x1 8\n  str x0 x1 0\n  ; The environment follows the null pointer after the original argv.\n  ldr x2 x27 1\n  ldr x3 x27 0\n  addwords x2 x2 x3\n  addi x2 x2 8\n  call sys_exec\n  movz x0 127 0\n  jump exit";
-const s464="  mov x19 x1\n  movz x16 20 0\n  svc\n  mov x1 x0\n  movz x0 2 0\n  movz x2 11 0\n  movz x3 0 0\n  mov x4 x19\n  movz x5 4096 0\n  movz x16 336 0\n  svc\n  movz x0 0 0\n  if hs end\nbyte:\n  ldrbpost x1 x19 1\n  ifzero x1 end\n  addi x0 x0 1\n  cmppages x0 1\n  if lo byte\nend:\n  ret";
-const s465="  mov x2 x1\n  text x1 /proc/self/exe\n  addi x1 x1 8\n  int x0 -100\n  sxtw x0 x0\n  movz x3 4096 0\n  movz x8 78 0\n  svc0\n  ret";
-const s466="  enter 2\n  str zr sp 0\n  str zr sp 1\n  movz x0 0x1008 0\n  call allocate\n  int x1 -1\n  str x1 x0 0\n  str x0 sp 0\n  addi x1 x0 8\n  call sys_own_path\n  mov x1 x0\n  ldr x0 sp 0\n  ; From 1 to 4095 bytes: a path that takes all the room can be cut off.\n  subi x2 x1 1\n  cmpi x2 4095\n  if hs end\n  int x2 -1\n  lsli x3 x1 32\n  add x2 x2 x3\n  str x2 x0 0\nend:\n  leave";
-const s485="an operation has too many operands";
-const s522="a value that is written down has no fields";
-const s546="codegen: unexpected transient Core node";
-const s566="codegen: unexpected transient pattern";
-const s578="the runtime has an unknown instruction `";
-const s579="\n  ; The stack: 1 GiB, of which only what is touched takes memory.\n  movz x1 0x4000 1\n  call map\n  movz x1 0x4000 1\n  add x25 x0 x1\n  addi sp x25 0\n  ; The consts.\n  movz x1 1 1\n  call map\n  mov x27 x0\n  str x19 x27 0\n  str x20 x27 1\n  ; The heap, with 128 KiB above the limit: objects can go 64 KiB beyond it.\n  movz x23 1026 1\n  mov x1 x23\n  call map\n  mov x24 x0\n  mov x28 x0\n  movz x1 1024 1\n  add x26 x24 x1";
-const s580="  enter 0\n  call sys_map\n  cmpi x0 0\n  if lt failed\n  leave\nfailed:\n  text x0 out of memory\n  jump Prelude.panic";
-const s581="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  ; The size: three times the words in use, the room, and 1026 times 64 KiB.\n  sub x1 x28 x24\n  add x2 x1 x1\n  add x1 x1 x2\n  add x1 x1 x0\n  movz x2 1026 1\n  add x1 x1 x2\n  lsri x1 x1 16\n  lsli x1 x1 16\n  mov x19 x1\n  call map\n  ; x20 start of the new heap, x21 its next free word. The words from x22 up to x6 are looked at:\n  ; those of the stack, the consts, and then the fields of each object in the new heap, in order,\n  ; until it stops growing.\n  mov x20 x0\n  mov x21 x0\n  movz x5 0x8000 3\n  sub x7 x28 x24\n  addi x22 sp 0\n  mov x6 x25\n  call move\n  addi x22 x27 24\n  int x6 consts\n  addwords x6 x22 x6\n  int x0 consts\n  addwords x6 x6 x0\n  call move\n  mov x22 x20\nobject:\n  cmp x22 x21\n  if hs copied\n  ldrpost x1 x22 8\n  lsri x6 x1 32\n  cmpwi x1 0\n  if lt string\n  addwords x6 x22 x6\n  call move\n  goto object\nstring:\n  addi x6 x6 7\n  lsri x6 x6 3\n  addwords x22 x22 x6\n  goto object\n  ; The old heap goes back to the system.\ncopied:\n  mov x0 x24\n  mov x1 x23\n  call sys_unmap\n  mov x24 x20\n  mov x23 x19\n  mov x28 x21\n  ; The limit: three times what is alive, the room, and 64 MiB.\n  sub x1 x28 x24\n  add x2 x1 x1\n  add x1 x1 x2\n  ldr x0 sp 0\n  add x1 x1 x0\n  movz x2 1024 1\n  add x1 x1 x2\n  add x26 x24 x1\n  ; Below the stack pointer, until 64 KiB of zeros: more than any frame.\n  addi x1 sp 0\nmore:\n  movz x2 0 0\nclear:\n  subi x1 x1 8\n  ldr x3 x1 0\n  ifzero x3 zero\n  str zr x1 0\n  goto more\nzero:\n  addi x2 x2 8\n  cmppages x2 16\n  if lo clear\n  leave";
-const s582="word:\n  cmp x22 x6\n  if hs end\n  ldrpost x0 x22 8\n  sub x1 x0 x24\n  cmp x1 x7\n  if hs word\n  ldr x1 x0 0\n  cmpi x1 0\n  if lt moved\n  lsri x3 x1 32\n  cmpwi x1 0\n  if ge fields\n  addi x3 x3 7\n  lsri x3 x3 3\n  ; The end of the new object.\nfields:\n  addwords x3 x21 x3\n  addi x3 x3 8\n  strnear x21 x22 -8\n  eor x2 x21 x5\n  mov x4 x0\ncopy:\n  ldpqpost v0 x4 32\n  stpqpost v0 x21 32\n  cmp x21 x3\n  if lo copy\n  str x2 x0 0\n  mov x21 x3\n  goto word\nmoved:\n  eor x1 x1 x5\n  strnear x1 x22 -8\n  goto word\nend:\n  ret";
-const s583="  enter 2\n  addi x0 x0 7\n  lsri x0 x0 3\n  lsli x0 x0 3\n  add x1 x28 x0\n  cmp x1 x26\n  if ls ready\n  str x0 sp 0\n  call collect\n  ldr x0 sp 0\nready:\n  mov x1 x28\n  add x28 x28 x0\n  mov x0 x1\n  leave";
-const s584="  enter 4\nstart:\n  cmp x0 x1\n  if eq equal\n  lsri x2 x0 32\n  lsri x3 x1 32\n  ifzero x2 left\n  ifzero x3 right\n  lsri x4 x0 48\n  ifnotzero x4 floats\n  ldrw x4 x0 0\n  cmpwi x4 0\n  if lt raw\n  ldrh x4 x0 0\n  ldrh x5 x1 0\n  cmpw x4 x5\n  if ne order\n  str x0 sp 0\n  str x1 sp 1\n  str zr sp 2\n  str zr sp 3\nfield:\n  ldr x0 sp 0\n  ldr x1 sp 1\n  ldr x9 sp 2\n  ldrw x6 x0 1\n  ldrw x7 x1 1\n  sub x6 x6 x9\n  sub x7 x7 x9\n  ifzero x6 sizes\n  ifzero x7 sizes\n  addi x9 x9 1\n  str x9 sp 2\n  ldrindex x0 x0 x9\n  ldrindex x1 x1 x9\n  cmpi x6 1\n  if ne inner\n  cmpi x7 1\n  if eq start\ninner:\n  call compare\n  ifzero x0 field\n  leave\n  ; At least one is not an object: Ints, or tags.\nleft:\n  ifzero x3 words\n  ldrh x1 x1 0\n  goto words\nright:\n  ldrh x0 x0 0\nwords:\n  cmpw x0 x1\norder:\n  if lt less\n  if gt greater\nequal:\n  movz x0 0 0\n  leave\nless:\n  int x0 -1\n  leave\ngreater:\n  movz x0 1 0\n  leave\nraw:\n  int x8 -1\n  cmpw x4 x8\n  if eq strings\n  int x8 -3\n  cmpw x4 x8\n  if eq i64s\n  ldr x2 x0 1\n  ldr x3 x1 1\n  cmp x2 x3\n  if lo less\n  if hi greater\n  goto equal\ni64s:\n  ldr x2 x0 1\n  ldr x3 x1 1\n  cmp x2 x3\n  goto order\nfloats:\n  eorfloat x2 x0\n  eorfloat x3 x1\n  fmovdx x0 x2\n  fmovdx x1 x3\n  fcmpd x0 x1\n  if vs float_nan\n  if mi less\n  if gt greater\n  goto equal\nfloat_nan:\n  fcmpd x0 x0\n  if vs left_nan\n  goto less\nleft_nan:\n  fcmpd x1 x1\n  if vs equal\n  goto greater\n  ; By bytes, then by size.\nstrings:\n  ldrw x6 x0 1\n  ldrw x7 x1 1\n  addi x0 x0 8\n  addi x1 x1 8\nbyte:\n  ifzero x6 sizes\n  ifzero x7 sizes\n  ldrbpost x2 x0 1\n  ldrbpost x3 x1 1\n  cmpw x2 x3\n  if ne order\n  subi x6 x6 1\n  subi x7 x7 1\n  goto byte\nsizes:\n  cmp x6 x7\n  goto order";
-const s585="  fmovdx x29 x0\n  fmovhighx x29 x1\n  fmovdx x30 x2\n  ldrw x0 x16 1\n  addi x16 x16 8\n  addi x17 x17 8\nword:\n  cmpi x0 8\n  if ls last\n  ldrpost x1 x16 8\n  ldrpost x2 x17 8\n  subi x0 x0 8\n  cmp x1 x2\n  if eq word\n  goto end\n  ; Of the last word, the bytes after the text can be anything. They are the upper ones.\nlast:\n  cmpi x0 0\n  if eq end\n  ldr x1 x16 0\n  ldr x2 x17 0\n  eor x1 x1 x2\n  lsli x0 x0 3\n  sub x0 zr x0\n  lslv x1 x1 x0\n  cmpi x1 0\nend:\n  fmovxd x0 x29\n  fmovxhigh x1 x29\n  fmovxd x2 x30\n  ret";
-const s586="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  movz x1 0 0\n  mov x2 x0\nsize:\n  ifzero x2 sized\n  ldr x3 x2 1\n  ldrw x3 x3 1\n  add x1 x1 x3\n  ldr x2 x2 2\n  goto size\nsized:\n  str x1 sp 1\n  addi x0 x1 8\n  call allocate\n  ldr x1 sp 1\n  ldr x5 sp 0\n  str x0 sp 1\n  int x2 -1\n  lsli x1 x1 32\n  add x2 x2 x1\n  strpost x2 x0 8\npart:\n  ifzero x5 end\n  ldr x1 x5 1\n  ldr x5 x5 2\n  ldrw x3 x1 1\n  addi x1 x1 8\nwords:\n  cmpi x3 8\n  if lo bytes\n  ldrpost x2 x1 8\n  strpost x2 x0 8\n  subi x3 x3 8\n  goto words\nbytes:\n  ifzero x3 part\n  ldrbpost x2 x1 1\n  strbpost x2 x0 1\n  subi x3 x3 1\n  goto bytes\nend:\n  ldr x0 sp 1\n  leave";
-const s587="  enter 4\n  sub x2 x2 x1\n  str x0 sp 0\n  str x1 sp 1\n  str x2 sp 2\n  str zr sp 3\n  addi x0 x2 8\n  call allocate\n  str x0 sp 3\n  ldr x3 sp 2\n  int x2 -1\n  lsli x4 x3 32\n  add x2 x2 x4\n  strpost x2 x0 8\n  ldr x1 sp 0\n  ldr x2 sp 1\n  add x1 x1 x2\n  addi x1 x1 8\n  add x4 x0 x3\ncopy:\n  cmp x0 x4\n  if hs end\n  ldrpost x2 x1 8\n  strpost x2 x0 8\n  goto copy\nend:\n  ldr x0 sp 3\n  leave";
-const s588="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  movz x1 0 0\n  mov x2 x0\ncount:\n  ifzero x2 counted\n  addi x1 x1 1\n  ldr x2 x2 2\n  goto count\ncounted:\n  str x1 sp 1\n  addi x0 x1 8\n  call allocate\n  ldr x1 sp 1\n  ldr x5 sp 0\n  int x2 -1\n  lsli x1 x1 32\n  add x2 x2 x1\n  str x2 x0 0\n  addi x1 x0 8\nbyte:\n  ifzero x5 end\n  ldr x2 x5 1\n  ldr x5 x5 2\n  strbpost x2 x1 1\n  goto byte\nend:\n  leave";
-const s589="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  movz x1 0 0\n  mov x2 x0\ncount:\n  ifzero x2 counted\n  addi x1 x1 1\n  ldr x2 x2 2\n  goto count\ncounted:\n  lsli x1 x1 2\n  str x1 sp 1\n  addi x0 x1 8\n  call allocate\n  ldr x1 sp 1\n  ldr x5 sp 0\n  int x2 -1\n  lsli x3 x1 32\n  add x2 x2 x3\n  str x2 x0 0\n  addi x3 x0 8\n  add x3 x3 x1\nword:\n  ifzero x5 end\n  ldr x2 x5 1\n  ldr x5 x5 2\n  subi x3 x3 4\n  strw x2 x3 0\n  goto word\nend:\n  leave";
-const s590="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  movz x1 0 0\n  mov x2 x0\nouter_count:\n  ifzero x2 counted\n  ldr x3 x2 1\n  ldr x2 x2 2\ninner_count:\n  ifzero x3 outer_count\n  addi x1 x1 1\n  ldr x3 x3 2\n  goto inner_count\ncounted:\n  str x1 sp 1\n  addi x0 x1 8\n  call allocate\n  ldr x1 sp 1\n  ldr x5 sp 0\n  int x2 -1\n  lsli x3 x1 32\n  add x2 x2 x3\n  str x2 x0 0\n  addi x1 x0 8\nouter_copy:\n  ifzero x5 end\n  ldr x3 x5 1\n  ldr x5 x5 2\ninner_copy:\n  ifzero x3 outer_copy\n  ldr x2 x3 1\n  ldr x3 x3 2\n  strbpost x2 x1 1\n  goto inner_copy\nend:\n  leave";
-const s591="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  movz x1 0 0\n  mov x2 x0\ncount:\n  ifzero x2 counted\n  addi x1 x1 1\n  ldr x2 x2 2\n  goto count\ncounted:\n  str x1 sp 1\n  lsli x0 x1 3\n  addi x0 x0 8\n  call allocate\n  ldr x1 sp 1\n  ldr x5 sp 0\n  lsli x1 x1 32\n  str x1 x0 0\n  addi x1 x0 8\nitem:\n  ifzero x5 end\n  ldr x2 x5 1\n  ldr x5 x5 2\n  strpost x2 x1 8\n  goto item\nend:\n  leave";
-const s592="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  lsli x0 x0 3\n  addi x0 x0 8\n  call allocate\n  ldr x2 sp 0\n  lsli x3 x2 32\n  mov x1 x0\n  strpost x3 x1 8\n  cmpi x2 4\n  if lo tail\n  dupq v0 zr\n  dupq v1 zr\nblock:\n  stpqpost v0 x1 32\n  subi x2 x2 4\n  cmpi x2 4\n  if hs block\ntail:\n  ifzero x2 end\nitem:\n  strpost zr x1 8\n  subi x2 x2 1\n  ifnotzero x2 item\nend:\n  leave";
-const s593="  enter 4\n  sub x2 x2 x1\n  str x0 sp 0\n  str x1 sp 1\n  str x2 sp 2\n  str zr sp 3\n  lsli x0 x2 3\n  addi x0 x0 8\n  call allocate\n  ldr x1 sp 0\n  ldr x3 sp 1\n  ldr x2 sp 2\n  addwords x1 x1 x3\n  addi x1 x1 8\n  lsli x3 x2 32\n  mov x4 x0\n  strpost x3 x4 8\n  cmpi x2 4\n  if lo tail\nblock:\n  ldpqpost v0 x1 32\n  stpqpost v0 x4 32\n  subi x2 x2 4\n  cmpi x2 4\n  if hs block\ntail:\n  ifzero x2 end\nitem:\n  ldrpost x3 x1 8\n  strpost x3 x4 8\n  subi x2 x2 1\n  ifnotzero x2 item\nend:\n  leave";
-const s594="  enter 4\n  str x0 sp 0\n  str x1 sp 1\n  ldrw x2 x0 1\n  ldrw x3 x1 1\n  add x4 x2 x3\n  str x4 sp 2\n  str zr sp 3\n  lsli x0 x4 3\n  addi x0 x0 8\n  call allocate\n  ldr x2 sp 2\n  lsli x3 x2 32\n  mov x4 x0\n  strpost x3 x4 8\n  ldr x1 sp 0\n  ldrw x2 x1 1\n  addi x1 x1 8\n  cmpi x2 4\n  if lo tail_a\nblock_a:\n  ldpqpost v0 x1 32\n  stpqpost v0 x4 32\n  subi x2 x2 4\n  cmpi x2 4\n  if hs block_a\ntail_a:\n  ifzero x2 copy_b\nitem_a:\n  ldrpost x3 x1 8\n  strpost x3 x4 8\n  subi x2 x2 1\n  ifnotzero x2 item_a\ncopy_b:\n  ldr x1 sp 1\n  ldrw x2 x1 1\n  addi x1 x1 8\n  cmpi x2 4\n  if lo tail_b\nblock_b:\n  ldpqpost v0 x1 32\n  stpqpost v0 x4 32\n  subi x2 x2 4\n  cmpi x2 4\n  if hs block_b\ntail_b:\n  ifzero x2 end\nitem_b:\n  ldrpost x3 x1 8\n  strpost x3 x4 8\n  subi x2 x2 1\n  ifnotzero x2 item_b\nend:\n  leave";
-const s595="  ldrw x2 x0 1\n  ldrw x3 x1 1\n  cmp x2 x3\n  if ne different\n  ifzero x2 same\n  cmp x0 x1\n  if eq same\n  addi x0 x0 8\n  addi x1 x1 8\n  cmpi x2 4\n  if lo tail\nblock:\n  ldrpost x3 x0 8\n  ldrpost x4 x1 8\n  eor x3 x3 x4\n  ldrpost x4 x0 8\n  ldrpost x5 x1 8\n  eor x4 x4 x5\n  orr x3 x3 x4\n  ldrpost x4 x0 8\n  ldrpost x5 x1 8\n  eor x4 x4 x5\n  orr x3 x3 x4\n  ldrpost x4 x0 8\n  ldrpost x5 x1 8\n  eor x4 x4 x5\n  orr x3 x3 x4\n  ifnotzero x3 different\n  subi x2 x2 4\n  cmpi x2 4\n  if hs block\ntail:\n  ifzero x2 same\nitem:\n  ldrpost x3 x0 8\n  ldrpost x4 x1 8\n  cmp x3 x4\n  if ne different\n  subi x2 x2 1\n  ifnotzero x2 item\nsame:\n  int x0 1\n  ret\ndifferent:\n  int x0 0\n  ret";
-const s596="  ldrw x2 x0 1\n  ifzero x2 missing\n  addi x0 x0 8\n  int x3 0\nitem:\n  ldrpost x4 x0 8\n  cmp x4 x1\n  if eq found\n  addi x3 x3 1\n  cmp x3 x2\n  if ne item\nmissing:\n  int x0 -1\n  ret\nfound:\n  mov x0 x3\n  ret";
-const s597="  enter 2\n  cmpwi x1 0\n  if ge sized\n  movz x1 0 0\nsized:\n  str x0 sp 0\n  str x1 sp 1\n  lsli x0 x1 3\n  addi x0 x0 8\n  call allocate\n  ldr x2 sp 0\n  ldr x3 sp 1\n  lsli x4 x3 32\n  mov x1 x0\n  strpost x4 x1 8\n  addwords x3 x1 x3\n  ; Four words at a time. What is written after the end is free there.\n  dupq v0 x2\n  dupq v1 x2\nitem:\n  cmp x1 x3\n  if hs end\n  stpqpost v0 x1 32\n  goto item\nend:\n  leave";
-const s598="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  ldrw x1 x0 1\n  lsli x0 x1 3\n  addi x0 x0 8\n  call allocate\n  ldr x1 sp 0\n  ldrw x3 x1 1\n  addwords x5 x0 x3\n  mov x4 x0\n  ; Four words at a time, the header first. What is written after the end is free there.\ncopy:\n  ldpqpost v0 x1 32\n  stpqpost v0 x4 32\n  cmp x4 x5\n  if ls copy\n  lsli x3 x3 32\n  str x3 x0 0\n  leave";
-const s599="  enter 2\n  str x1 sp 0\n  str zr sp 1\n  movz x3 0 0\n  ifzero x1 sized\nsize:\n  ldrbpost x2 x1 1\n  ifzero x2 sized\n  addi x3 x3 1\n  goto size\nsized:\n  str x3 sp 1\n  addi x0 x3 8\n  call allocate\n  ldr x3 sp 1\n  ldr x1 sp 0\n  int x2 -1\n  lsli x4 x3 32\n  add x2 x2 x4\n  str x2 x0 0\n  addi x4 x0 8\n  ; Byte by byte: what follows the C string is not ours to read.\nbyte:\n  ifzero x3 end\n  ldrbpost x2 x1 1\n  strbpost x2 x4 1\n  subi x3 x3 1\n  goto byte\nend:\n  leave";
-const s600="  ldr x1 x27 1\n  addi x0 x0 1\n  ldrindex x1 x1 x0\n  jump from_cstr";
-const s601="  ldr x1 x27 1\n  ldr x1 x1 0\n  jump from_cstr";
-const s602="  enter 4\n  str x0 sp 0\n  str x1 sp 1\n  str zr sp 2\n  str zr sp 3\nmore:\n  ldr x0 sp 0\n  ldr x1 sp 1\n  ldr x3 sp 2\n  ldrw x2 x1 1\n  sub x2 x2 x3\n  ifzero x2 end\n  add x1 x1 x3\n  addi x1 x1 8\n  call sys_write\n  ; EINTR\n  addi x3 x0 4\n  ifzero x3 more\n  cmpi x0 0\n  if le end\n  ldr x3 sp 2\n  add x3 x3 x0\n  str x3 sp 2\n  goto more\nend:\n  movz x0 0 0\n  leave";
-const s603="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  ldrw x1 x0 1\n  addi x1 x1 1\n  str x1 sp 1\n  addi x0 x1 8\n  call allocate\n  ldr x1 sp 1\n  ldr x2 sp 0\n  int x3 -1\n  lsli x4 x1 32\n  add x3 x3 x4\n  str x3 x0 0\n  addi x4 x0 8\n  addi x2 x2 8\n  subi x1 x1 1\nbyte:\n  ifzero x1 end\n  ldrbpost x3 x2 1\n  ifzero x3 no_path\n  strbpost x3 x4 1\n  subi x1 x1 1\n  goto byte\nno_path:\n  addi x4 x0 8\nend:\n  strbpost zr x4 1\n  leave";
-const s604="  enter 4\n  str zr sp 0\n  str zr sp 1\n  str zr sp 2\n  str zr sp 3\n  call cstr\n  addi x0 x0 8\n  call sys_open_ro\n  cmpi x0 0\n  if lt fail\n  str x0 sp 0\nnext:\n  movz x0 0x8008 0\n  call allocate\n  int x1 -1\n  str x1 x0 0\n  str x0 sp 2\nagain:\n  ldr x0 sp 0\n  ldr x1 sp 2\n  addi x1 x1 8\n  movz x2 0x8000 0\n  call sys_read\n  addi x3 x0 4\n  ifzero x3 again\n  cmpi x0 0\n  if lt read_fail\n  ifzero x0 eof\n  ldr x1 sp 2\n  int x2 -1\n  lsli x3 x0 32\n  add x2 x2 x3\n  str x2 x1 0\n  movz x0 24 0\n  call allocate\n  movz x1 1 0\n  movz x2 2 2\n  add x1 x1 x2\n  str x1 x0 0\n  ldr x2 sp 2\n  str x2 x0 1\n  ldr x2 sp 1\n  str x2 x0 2\n  str x0 sp 1\n  str zr sp 2\n  goto next\neof:\n  str zr sp 2\n  ldr x0 sp 0\n  call sys_close\n  movz x0 16 0\n  call allocate\n  movz x1 1 0\n  movz x2 1 2\n  add x1 x1 x2\n  str x1 x0 0\n  ldr x2 sp 1\n  str x2 x0 1\n  leave\nread_fail:\n  ldr x0 sp 0\n  call sys_close\nfail:\n  movz x0 0 0\n  leave";
-const s605="  enter 4\n  str x0 sp 0\n  str zr sp 1\n  str zr sp 2\n  str zr sp 3\n  ; 8-byte Bytes object for macOS getdirentries64 basep so GC never treats it as a pointer.\n  movz x0 16 0\n  call allocate\n  int x1 -1\n  movz x2 8 2\n  add x1 x1 x2\n  str x1 x0 0\n  str zr x0 1\n  str x0 sp 3\n  ldr x0 sp 0\n  str zr sp 0\n  call cstr\n  addi x0 x0 8\n  call sys_open_dir\n  cmpi x0 0\n  if lt fail\n  str x0 sp 0\nnext:\n  movz x0 0x8008 0\n  call allocate\n  int x1 -1\n  str x1 x0 0\n  str x0 sp 2\nagain:\n  ldr x0 sp 0\n  ldr x1 sp 2\n  addi x1 x1 8\n  movz x2 0x8000 0\n  ldr x3 sp 3\n  addi x3 x3 8\n  call sys_getdirents\n  addi x3 x0 4\n  ifzero x3 again\n  cmpi x0 0\n  if lt read_fail\n  ifzero x0 eof\n  ldr x1 sp 2\n  int x2 -1\n  lsli x3 x0 32\n  add x2 x2 x3\n  str x2 x1 0\n  movz x0 24 0\n  call allocate\n  movz x1 1 0\n  movz x2 2 2\n  add x1 x1 x2\n  str x1 x0 0\n  ldr x2 sp 2\n  str x2 x0 1\n  ldr x2 sp 1\n  str x2 x0 2\n  str x0 sp 1\n  str zr sp 2\n  goto next\neof:\n  str zr sp 2\n  str zr sp 3\n  ldr x0 sp 0\n  call sys_close\n  movz x0 16 0\n  call allocate\n  movz x1 1 0\n  movz x2 1 2\n  add x1 x1 x2\n  str x1 x0 0\n  ldr x2 sp 1\n  str x2 x0 1\n  leave\nread_fail:\n  ldr x0 sp 0\n  call sys_close\nfail:\n  movz x0 0 0\n  leave";
-const s606="  enter 4\n  str x1 sp 0\n  str x2 sp 1\n  str zr sp 2\n  str zr sp 3\n  call cstr\n  addi x0 x0 8\n  ldr x1 sp 1\n  call sys_open_create\n  cmpi x0 0\n  if lt fail\n  str x0 sp 2\nmore:\n  ldr x0 sp 2\n  ldr x1 sp 0\n  ldr x3 sp 3\n  ldrw x2 x1 1\n  sub x2 x2 x3\n  ifzero x2 ok\n  add x1 x1 x3\n  addi x1 x1 8\n  call sys_write\n  addi x3 x0 4\n  ifzero x3 more\n  cmpi x0 0\n  if le write_fail\n  ldr x3 sp 3\n  add x3 x3 x0\n  str x3 sp 3\n  goto more\nok:\n  ldr x0 sp 2\n  call sys_close\n  movz x0 1 0\n  leave\nwrite_fail:\n  ldr x0 sp 2\n  call sys_close\nfail:\n  movz x0 0 0\n  leave";
-const s607="  enter 0\n  call cstr\n  addi x0 x0 8\n  call sys_access\n  ifzero x0 yes\n  movz x0 0 0\n  leave\nyes:\n  movz x0 1 0\n  leave";
-const s608="  enter 0\n  call cstr\n  addi x0 x0 8\n  call sys_open_dir\n  cmpi x0 0\n  if lt no\n  call sys_close\n  movz x0 1 0\n  leave\nno:\n  movz x0 0 0\n  leave";
-const s609="  enter 0\n  call cstr\n  addi x0 x0 8\n  movz x1 493 0\n  call sys_mkdir\n  ifzero x0 yes\n  movz x0 0 0\n  leave\nyes:\n  movz x0 1 0\n  leave";
-const s610="  enter 0\n  call cstr\n  addi x0 x0 8\n  call sys_unlink\n  ifzero x0 yes\n  movz x0 0 0\n  leave\nyes:\n  movz x0 1 0\n  leave";
-const s611="  text x0 division by zero\n  jump Prelude.panic";
-const s612="  enter 22\n  str x16 sp 20\n  str zr sp 21\n  mov x1 x17\n  addi x2 sp 0\n  addi x4 sp 160\nsave:\n  ldrpost x5 x1 8\n  lsli x6 x16 63\n  ifnotzero x6 saved\n  movz x5 0 0\nsaved:\n  strpost x5 x2 8\n  lsri x16 x16 1\n  cmp x2 x4\n  if lo save\n  movz x0 0 0\n  call collect\n  addpages x17 x27 consts\n  ldr x3 sp 20\n  mov x1 x17\n  addi x2 sp 0\nback:\n  ldrpost x5 x2 8\n  lsli x6 x3 63\n  ifzero x6 next\n  str x5 x1 0\nnext:\n  addi x1 x1 8\n  lsri x3 x3 1\n  ifnotzero x3 back";
-const s625="` does not do what its calls were changed for";
-const s626="missing or invalidated proof of `";
-const s627="live standard contract proof without an adopted plan";
-const s629="missing or duplicate concat site";
-const s632="missing or duplicate array_zero site";
-const s634="missing or duplicate array_slice site";
-const s636="missing or duplicate array_append site";
-const s638="missing or duplicate array_same site";
-const s642="invalid fact table at backend boundary";
-const s643="unresolved representation proof or inconsistent fact counters";
-const s646="Use the standard library that comes with the compiler: `--lib` has another body for this function";
-const s647="Write the callback in the call, as `|x| ...`, to make its body a part of the loop";
-const s648="Move this loop to a function of its own: with it, this one would need too much of the stack";
-const s649="Use a profile with a larger loop budget or keep the callback in a separate function";
-const s650="Give the operands that have an effect a name before the text or Bytes is joined";
-const s651="Use balanced or speed for larger guarded joins";
-const s654="Hoist invariant grapheme counts. Use String.byte_size only if you need bytes";
-const s655="Every turn of the loop copies the whole array, because something still uses the array from before `Array.set`. Read what you need from it before the call, and go on only with the new one";
-const s656="the arrays in a List and call `Array.concat`";
-const s657="the pieces in a List and call `Bytes.concat`";
-const s658="the elements with `[x, ..acc]` and call `List.reverse`";
-const s659="the pieces in a List and call `String.concat`";
-const s675="Check the element type, bounds and profile budget for this operation";
-const s677="structured_for_interrupt_points";
-const s678="Keep the structured Loop: #155 conservative lowering retains n+1 InterruptPoints; Kernel.StructuredFor is reserved";
-const s679="Give every local and loop of the home function its own number: a reused binder can alias out, iv, item or acc";
-const s681="Keep the loop as it is: only lowered Repeat + Branch(i < size, ...) array loops are classified";
-const s687="in_place_map_unsupported_phase1";
-const s688="Kernel.InPlaceMap is unsupported in Phase 1: keep the canonical scalar loop and never rewrite in place";
-const s695="predicate is Quiet and has no interrupt, raise, rescue, Apply or back-edge";
-const s696="predicate has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue";
-const s697="predicate reads only immutable inputs as a non-allocating pure scalar body; no loop-carried memory write";
-const s698="predicate has allocation, a non-scalar or captured local, a closure, an index read, or a call";
-const s699="effectful predicate may write memory across iterations";
-const s700="Branch(pred, Some(iv), Again(iv + 1)) with IrContract.some_shape(): the first true predicate returns Some(iv) and later elements are never evaluated";
-const s701="loop state is only (iv, 0), stepped only by iv + 1; no other carried SSA value";
-const s702="Use a pure Quiet callback body with no calls, interrupts, raises or observable effects inside the loop";
-const s703="Build the output with a dominating fresh Array allocation; do not alias or reuse an input";
-const s704="Write only into a fresh output buffer disjoint from every source array";
-const s705="Do not read or write loop-mutated memory besides the fresh output element at the induction index";
-const s706="Carry only the affine induction variable and, for folds, the single accumulator";
-const s707="Keep the predicate and the first-match return in short-circuit order";
-const s708="Lower the loop to Repeat with iv from 0, step iv + 1 and guard iv < size(array)";
-const s709="Prove item_at(array, iv) and array_put(out, iv, ...) under 0 <= iv < size(array)";
-const s710="Use a function of Std.Array whose call the optimizer replaced by this loop: only such a loop has a verified contract";
-const s714="fold callback body is Quiet and has no interrupt, raise, rescue, Apply or back-edge";
-const s715="fold callback body has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue";
-const s716="the accumulator is not proved to be a non-allocating scalar: both acc_ty and init have to be one";
-const s717="fold reads only the immutable input at iv and carries acc as a non-allocating pure scalar value";
-const s718="fold callback has allocation, a non-scalar or captured local, a closure, an index read, or a call";
-const s719="effectful body may read or write memory across iterations";
-const s720="strict normal form acc_next = op(acc, g(...)) with one allowed wrapping same-width 32-bit Int op; g does not mention acc and is Int-proven; acc used once; acc_ty is Int.Int and init is a proved Int atom (Local/Num); unit(";
-const s721=") starts partial lanes and init applies once";
-const s722="ordered fold only: strict left-to-right scalar order; never reassociate";
-const s723="loop carrier is exactly (iv, 0) and (acc, init) in that positional order; Again args are (iv + 1, acc_next); acc is the single allowed accumulator phi";
-const s727=", an adopted FastPathPlan and a re-proved fact";
-const s728=") needs the record of this very loop in ";
-const s729=", an adopted FastPathPlan and a re-proved VerifiedStdContract fact";
-const s730=" has no verified contract that it is from, so v1 never adopts it";
-const s731="no caller-supplied verified origin: VerifiedStdContract(contract) with the record of the loop, meta and facts is required";
-const s732="ReservedStructuredFor is never adopted";
-const s733="iv starts at 0, steps iv + 1, guard is iv < Std.Array.size(array)";
-const s734="item_at(array, iv) and the loop write use 0 <= iv < size(array)";
-const s786="callback body is Quiet and has no interrupt, raise, rescue, Apply or back-edge";
-const s787="callback body has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue";
-const s788="writes go only to the fresh output at iv; callback is a non-allocating pure scalar body over the immutable input";
-const s789="callback has allocation, a non-scalar or captured local, a closure, an index read, or a call";
-const s790="callback reads or aliases the output buffer mutated by earlier iterations";
-const s791="explicit fresh-output proof: out is bound once to $ir.array_fill(0, size(array)), distinct from source/size/iv, and never escapes or aliases";
-const s792="out is a dominating fresh allocation distinct from the source array and has no other uses";
-const s793="loop state is only (iv, 0), stepped only by iv + 1";
-const s797="Keep the fresh output disjoint from every source; vectorize or outline the closed Kernel.IndependentMap loop";
-const s798="Reassociate lanes starting from the unit identity, combine lanes, then apply init once";
-const s799="Keep strict left-to-right IEEE-754 binary64 scalar order; never reassociate";
-const s800="Keep strict left-to-right scalar fold order; never reassociate";
-const s801="Keep the short-circuit first-match order; never speculate elements after the match";
-const s802="Reserved; always downgraded under #155";
-const s803="Kernel.InPlaceMap is unsupported in Phase 1: keep the canonical scalar loop; never rewrite in place";
-const s815="two locals or loops have the same number";
-const s817=" without a proof that its pieces fit";
-const s818=" without a join that rests on it";
-const s828=" without a bound and two pieces that have run";
-const s830=" without a proof that it is safe";
-const s893=": inconsistent lowered operation count";
-const s937="empty fact table has live sites, plans or nonzero counters";
-const s938="unresolved representation at stage exit";
-const s939="missing or invalid consumed plan evidence";
-const s961="Preserve scalar order. Phase 1 requires a Num init and a supported Int operation";
-const s962="Recheck the required kernel facts";
-const s966="Check the original call and loop";
-const s967="Require a recorded map or fold with equal concrete types";
-const s968="proof remap or withdrawals disagree with the final IR";
-const s976="bulk proof binding count changed";
-const s977="wrong operation, owner or ordinal";
-const s978="duplicate or invalid bulk proof binding";
-const s980=": missing or stale proof of a join";
-const s992="$ir.array_scan without a valid site";
-const s997=": incomplete proof bindings for $ir.array_scan";
-const s1012="scan lowering differs from typed loop replay";
-const s1075="a match on a value without a local";
-const s1076="a way that is not only an object";
-const s1077="a step that is not only a value";
-const s1113="an expression without its operands";
-const s1136=" is used, but is not in the program";
-const s1149="internal error: an expression of the checker is left in the program";
-const s1175="internal error: a value is taken that `IrTakes` says is only read";
-const s1180="internal error: a function that is called is not in a local";
-const s1183="internal error: a function value keeps what `IrTakes` says is only read";
-const s1188="internal error: `IrClasses` has to know what ";
-const s1192=": missing or stale proof of array_same";
-const s1193=": incomplete proof bindings for $ir.array_same";
-const s1198="$ir.array_same without a valid site";
-const s1202=": missing or stale proof of array_append";
-const s1203=": incomplete proof bindings for $ir.array_append";
-const s1208="$ir.array_append without a proof that its length fits";
-const s1220="a list has no last element to begin with";
-const s1294=": missing or stale proof of array_slice";
-const s1295=": incomplete proof bindings for $ir.array_slice";
-const s1300="$ir.array_slice without a proof that it is safe";
-const s1305=": missing or stale proof of array_zero";
-const s1306=": incomplete proof bindings for $ir.array_zero";
-const s1328="an element is read at an index that may be out of range";
-const s1329="an operation on an array without a plan for it";
-const s1341="invalid or residual concat primitive";
-const s1414="internal error: unresolved type parameter ";
-const s1415="type recursion depth limit exceeded during Show lowering";
-const s1416="type recursion depth limit exceeded during Show lowering for `";
-const s1421="type recursion depth limit exceeded during Ord lowering";
-const s1422="type recursion depth limit exceeded during Eq lowering";
-const s1425="monomorphization limit exceeded for `";
-const s1426="polymorphic recursion / specialization depth limit exceeded for `";
-const s1427="internal error: bad Eq.eq arity";
-const s1428="internal error: bad Ord.compare arity";
-const s1429="internal error: bad Show.show arity";
-const s1430="internal error: missing impl method `";
-const s1431="internal error: non-concrete Self in CallTrait during monomorphization";
-const s1448="a `@test` function takes no parameters";
-const s1449="a `@test` function cannot have type parameters";
-const s1460="polymorphic recursion is not supported in `";
-const s1478="failing function cannot be passed where a parameter expects an arbitrary error set";
-const s1479="distinct function parameter error sets cannot be equated or flow into each other";
-const s1483="constant values cannot use effect `Io`";
-const s1484="effectful function cannot be passed where a parameter expects an arbitrary effect set";
-const s1485="function parameter with arbitrary effects cannot be used where a pure function is required";
-const s1486="distinct function parameter effect sets cannot be equated or flow into each other";
-const s1489="`@test` cannot be used on an `@intrinsic` function";
-const s1490="`@intrinsic` is only for the modules of the library";
-const s1492="missing required method(s) in `impl ";
-const s1493="` must take `self` as its first parameter";
-const s1497="internal error: unexpected promotion";
-const s1498="cannot infer type for `Self` in `";
-const s1517="the integer is out of the range of Int";
-const s1518="the integer is out of the range of Int64";
-const s1519="the integer is out of the range of UInt";
-const s1520="the integer is out of the range of UInt64";
-const s1521="the integer is out of the range of UInt8";
-const s1526="the name of a loop can only be called";
-const s1527="`self` can only be used inside a trait or impl method that takes `self`";
-const s1534="a loop is called only in the tail position of its body";
-const s1535="a function value takes positional arguments only";
-const s1537="internal error: missing built-in trait fn `";
-const s1539="`..` is only for a type with one constructor";
-const s1543="the type of the value before `.";
-const s1544="the match does not cover every value";
-const s1545="a const pattern is the name of an Int literal";
-const s1547="the pattern does not have the fields of `";
-const s1549="an arm of `escape` is an error or `_`";
-const s1552="a local function cannot be the last statement of its block";
-const s1553="unhandled error in local function `";
-const s1556="the effect is outside the supported subset";
-const s1557="the pattern does not match every value";
-const s1558="functions with `uses {}` cannot use effect `Io`";
-const s1559="functions with `fails {}` cannot fail";
-const s1561="function raises an error outside its `fails` clause";
-const s1562="`Self` can only be used inside a `trait` or `impl`";
-const s1566="function types with non-empty `uses` are outside the supported subset";
-const s1567="local functions cannot have type parameters";
-const s1572="non-empty `uses` clauses are outside the supported subset";
-const s1573="only the handlers of the process are in the supported subset";
-const s1575="`self` cannot be used in `by` delegation here";
-const s1579="`self` cannot be used in `by` delegation to an operation";
-const s1580="`self` cannot be used in a function value in `by` delegation";
-const s1581="`self` cannot be used in `by` delegation except as the receiver of a method reference";
-const s1586="`@test` cannot be used on an `@external` function";
-const s1587="` has no declaration for target `";
-const s1588="unknown `@external` target language `";
-const s1589="invalid `@external` arguments for `";
-const s1590="duplicate `@external` attribute for target `";
-const s1591="unsupported `@external` declaration";
-const s1593="internal error: missing external `";
-const s1598="internal error: missing function `";
-const s1601="unhandled error in default method `";
-const s1611="internal error: duplicate promotion edge";
-const s1612="type mismatch: type parameter `";
-const s1613="` was unified with another type parameter";
-const s1620="`; add a return type annotation";
-const s1639="constants refer to each other: ";
-const s1654="` does not implement supertrait `";
-const s1659="non-regular recursive data type `";
-const s1661="` requires `Eq` under `Ord` type parameter bounds";
-const s1698="functions inside type declarations cannot use effect `Io`";
-const s1699="functions inside type declarations cannot fail";
-const s1700="functions in const type annotations cannot use effect `Io`";
-const s1701="functions in const type annotations cannot fail";
-const s1708="cannot manually implement built-in trait `";
-const s1709="`impl` head cannot specialize with concrete type `";
-const s1710="`; cannot also write manual `impl`";
-const s1711="functions inside trait method signatures cannot use effect `Io`";
-const s1712="functions inside trait method signatures cannot fail";
-const s1724="`effect` is outside the supported subset";
-const s1725="`handler` is outside the supported subset";
-const s1726="`layer` is outside the supported subset";
-const s1727="`suspend fn` is outside the supported subset";
-const s1729="an `@external` type is outside the supported subset";
-const s1733=": only an enum without contents and a type with one field can be keys";
-const s1735="fn to_dynamic(self) {\nDerived_.object([";
-const s1736=", Dynamic_.Encode.to_field(self.";
-const s1737="fn to_dynamic(self) {\nself match {\n";
-const s1739=" -> Dynamic_.field(value, \"value\", |value| {\n";
-const s1740="fn from_dynamic(value) {\nDerived_.tag(value) match {\n";
-const s1742=" -> Dynamic_.field_all(value, \"value\", |value| {\n";
-const s1743="fn from_dynamic_all(value) {\nDerived_.tag_all(value) match {\n";
-const s1744="fn to_key(self) {\nDynamic_.ObjectKey.to_key(self.";
-const s1745="fn to_key(self) {\nself match {\n";
-const s1747="Dynamic_.ObjectKey.from_key(key)";
-const s1748=": Dynamic_.ObjectKey.from_key(key)";
-const s1749="fn from_key(key) {\nkey match {\n";
-const s1751="Shape_.Variants(name:, variants: [";
-const s1752="fn shape_in(proxy, visiting) {\nname = ";
-const s1753="\nShape_.visit(name, visiting, |visiting| {\n";
-const s1754="fn shape_in(proxy, visiting) {\n";
-const s1755="])\nShape_.visit(name, visiting, |visiting| {\n";
-const s1758="`@test` does not take arguments";
-const s1759="`pure` can only be written on an `@external` function";
-const s1760="invalid modifier or attribute on `trait`";
-const s1762="invalid modifier or attribute on `impl`";
-const s1764="`@test` can only be attached to a `fn` declaration";
-const s1765="a declaration of the supported subset";
-const s1766="a string argument in `@external`";
-const s1768="a `pure fn` cannot have a `uses` clause";
-const s1769="this anonymous function is never used; to go on with `||` from the line before, put the expression in parentheses";
-const s1772="comparison operators do not associate";
-const s1774="`Self` does not take type arguments";
-const s1776="`..` is only for the arguments of a constructor";
-const s1777="a positional argument cannot follow a named one";
-const s1778="a loop parameter is written `name: value`";
-const s1783="`self` can only be the first parameter of a trait or impl method";
-const s1784="traits cannot have type parameters";
-const s1785="`pub` cannot be written on a trait method";
-const s1786="derive rules in traits are not supported yet";
-const s1787="`self` does not take a type annotation";
-const s1788="write type parameters after the type: `impl Type[Params]: Trait`";
-const s1789="write `impl Type: Trait` instead of `impl Trait for Type`";
-const s1790="`where` clauses are not supported; put bounds on type parameters";
-const s1791="`pub` cannot be written on an impl method";
-const s1792="impl methods cannot declare type parameters";
-const s1793="impl methods do not write a return type";
-const s1794="`self` can only be the first parameter";
-const s1795="every field of a type or an error has a name";
-const s1796="`@key` can only be used on a named field";
-const s1799="the line is indented less than the closing `\"\"\"`";
-const s1800="this subset has no escapes in a string of several lines";
-const s1801="the string is not closed on its line";
-const s1804=", only macos-arm64, linux-arm64, linux-x86_64, native, c, js, and wasm";
-const s1805="` has neither Pome.toml nor src/";
-const s1809=": key-value pair outside any section";
-const s1810=": replacement is missing `path = \"...\"`";
-const s1811=": expected a double-quoted string";
-const s1812=": unterminated escape in string";
-const s1813=": unsupported escape sequence in string";
-const s1814=": unexpected quote inside string";
-const s1817=": dependency is missing `version` or `path`";
-const s1818=": expected a version or a table such as `{ path = \"...\" }`";
-const s1821="` has no path: this compiler does not fetch Pomes, so give it one in [replace]";
-const s1822="d:c1d2b1dB1aO5dA2a9l1a3d1l1aAE2o@7aCA1o7aG@1oM2a1o1a1o2a1o2a1o1aH3g6a:o;a1d1aN2oE1a@1o1a\nE6o7g1a1o6a2o2a1o4aA2g1a1o1aN1oK1aK5o;aJ3o9a9o1aH1o4a1o9a1o3a1o5aK2o3aD3g2a5o9aJ2oH1g1o@\n2h1aA1mE2o1h1o1a1h3o8h4n1h2a1o7m8a2o2aD1m8a1o1h2aA1mD1a1m7a1m1a3m4a2o1a1o1h2o4a2h2a2h2n1\na9o1a4m2a1m1a2o2a<m2a<o1a2o2h1aH3o1a1h3o2a4o2a2o3a3o1aN1o2a3o1a;o2h1aA1mD1a1m7a1m2a1m5a2\no1a1h3o5a1o2h1a1h2n1aD1o2aE1m1o6a1o1h2aA1mD1a1m7a1m2a1m5a2o1a1o2h1o4a2h2a2h2n1a7o3a4m2a1\nm1a2o2a=m1a@1o1aK3o1h1o1h2a3h3a1h3o1a9o1aH2o1h3o1a@1mD1a1m@1a2o1a1o3h4a1o3a1o3n1a7o2a1m3\na7o2aM1o1h2aH3o1a1h1o2h1o1h2a1o3a1o4a7o2a;o2a?h1a<o2h2aA1mF2o2a1o1h2o4a1h3a1h3n1g1a8o1a:\no2aM1o1h2aF4o1a4o1h2o3a1o1a1h7o1aB1h2aM3o1a1h1o7a<o8aB6o1a1h1o9a;o7aI4o2aK1o1a1o1a1o1a4h\n2aA3o>h1o5a1o2a5o;a1oD2a9o1aI3mK2a2o4h1o6a1n1o1h2o2m1a@1m6h2o2m4o3m1a3m2a7m3o4m=o1a1h1o2\na6o1m1a>o1aB6i@6jH4kH5aME1o3aBK3o4aL1o3aM1o2aN1o2a<mD3o2h1o7h8o1h2o9n1o1a9o1aM2o3d1o1aE7\no2aB2o1aF7o3h4o2h3a4h2o1h6o3aK=o2h2o1a4mE3h1o1h1o7a1n1a1o1a2o8h6o:a2o1a@3oN2a2o<aD1o4h1a\n6m2a6mA2o:h4o2n1m8aN1o9a<o2h1mN1h1o4h2o3n1o2m2a;m3aH2o1h1o2h3o1h1o5a@3h8o8h2o2aH9o3a1o=h\n1o7a4o1a6o1a2h1o2aF<o@4aK@2d1e1p1d2aH1d7a=l1a<l1aF1d@1a@6oA2aA3l1aF1l1aJ5l6a?l2aOF1l2a<l\n1aF:l1aI1l;a4l3aG<l1aG>l2a:l1a9l1aJ3l4a1l5a9l1a2l1a2l2a2l1a4l1a2l1a1l2a2l1a3l1a3l2a8l3a5\nl1a1l1a5l<a;l2a2l1a1l2a1l1aB1l1a2l2aB1l6a1l1a1l2a3l2a5l1a2l2a4l2a;l2a5l2a2l1a5l2a1l1a1l2\naD1l2a5l6a1l4a2l1a4l1a2l1a2l6a1l1a2l1a1l1a1l1a6l1a3l1a6l1a:l2a?l1a2l1a4l1a1l1a4l3a1l1a;l\n2a@3l3a9l1a>l1a>l1aDG1l2aOL1l3aC1l2aC3l1a4l1aII1o3aM8o1a@6o@2aJB2o6l1a<l1aK5o2aLO1l1a1l1\naEMC7o4a1o:a@2o2a@5o2a@A1o1a3o1a4o1aG1h2o2h1a4o1aC5h2aB3h@1o2aJ1oB1a=o1aF2o8aI1o;h1o1a<i\nM1a3o3h1a5m3a3mD2o1h2o4h2o2h2n1aO1m5o1a1m9a:m5aJ2o6h2o2h2o2a<o1a8o1h1aB1m@1a1m3a6m1a1o1a\n1m2a@3o1a1o3a2o2a5o2a1o1aN1m;h1o2h2a5h1n1aI<mK1a8h2o1h2o1h2a1h1o1aBLK2jG1a4kA3aBBC2o1aAN\n2o@1a@1o@1aO<d1aN9o2a@5d<aA@2o1aB>o1aE9o5aEH6m1o3a1o2a5o4m4a1m3a1mM1a2o3a4n1aE:o2aMC2o4a\nA4o5aMC1o2aM4o6aF4o;aA3o4aJ7h1o1h1aE3o?aI2o1a2o2a:o3h1aM2h3o4h2o2a2g1a4o1a:g1aB3o3mD2o5h\n1o6n1o1a?m1h2m1aK2o1a<o2h1a@3h3o9h1o1a1g2a5o4a1h1o1aL5h3o3h2o4a6o1a2o1aM9o1h3o8aE1o2h2aG\n3o2a1o1h1o1h4a2h2a2h2o1a9o1a:h2a2o7a3o5a;m:a1m1a2m1a1mF2a2o1h2o6a1o1a2o1a1o3h1a1h2o2n1g1\no1a>o2aB5h3o8h2o3h1o1aG1o1aA5o1h2o6h1o1h2o1h1o2h1o2aK>o1h2o4a2h4o2h1o2aK1o2aB5h3o8h2o1h1\no2aJ6o1h1o1h2o8aE6o1h1o1a2o4h1o5a@@1h3o9h1o2aE<m7a2m1a2m8a1m2a1mH1o1h5a1h2a2o3n1g1h1g1h1\no1aM8h3o4a2o2h4o1a3h1aK1m1o:mH2o6h1a1o4a8n1a8m1o6h2o3mH2g6o=h1o1n1aF<o1h1o3h1o1h1aG<h1o7\na1o6h1o1aB5oF1a1h1o7h1o2h1o2aJ7o6a3o1a1o2a1o7g1o1aB4h5a1o2a1h2o1h1o1aKE1o2h2a9o2g1h1m=a1\nmB2h2o5a3h2o2n1aG1o1aEMD1d@1o1a6o?aHLL2o<h3o3a@L9o5aK3o7aLB2j1a3j4aDN1o1a1hG3a7o4aA5o1a;\no2aKJL4o2a1d4aLEB1oN2a2oG1aNA2o5a3o6d8o8a2o7aN1o4aD9o3aKK7oG3a4oB3a8o1a>o1aF1o5a1o?a@E5o\n7a1oA1a2o7a1o2a1o5aD6o1a@:o7aGG1o1aM3o4aLO1o4aN?o2aC?o1a2o1a7o2a5o1aJM1o7aM6o7aIK6l1aG2l\n4aD6l<a?l2a?l1a>l2aE2l:a@7l2a<l2a>l1a2l:aC1lH3fJ1a1l?a:l1aD1l1a2l9a1l4a9lG1a6lL;a2l@7a2l\n2a1l3a2lC5a2l3a1l4o5lN?a1lO3a;l6a1lH1a7l2a2l8a<l1a2l4a2l1a4l2a=l2a2l1a8l2a9l1a5l3a<l3a8l\n3a2l1a1l1a4l1a6l1a3l1a6lF5a@3lF4a5l8a2lA1a3l1a1l6a2l=aJ=lF2a<l4aH3l8a:l6aH2l8aN1l2a<l4a2\nl>a9lG2a<lO2a1l:a1lI;aH5l8a>lB9a@@1lNO3aB@@@<d@2o@6d@8o@?d@A>a@@@O2";
-const s1823="  TOP 0xFFFF0000 & p=\n  p i32@4 q:= not if\n    0x10000 0xFFFF find() q:= not if out_of_memory() end\n    0x10000 taken()\n    p q i32!4\n    q 0 i32!4\n  end\n  q TOP i32!0\n  q 8 +";
-const s1824="a:i64 b:i64 -> i32 | p:i32 q:i32 s:i32 t:i32 n:i32 m:i32 i:i32 x:f64 y:f64 v:i64 w:i64";
-const s1825="  loop:again\n    a b ==L if 0 return end\n    a 48L >>uL notL not if\n      a INVERTED ^L bits_to_f64 x=\n      b INVERTED ^L bits_to_f64 y=\n      x y <F if -1 return end\n      x y >F if 1 return end\n      x y ==F if 0 return end\n      ; One of them is NaN, which is the greatest.\n      1 -1 x x !=F select return\n    end\n    a wrap p=\n    b wrap q=\n    a 32L >>uL wrap if:i32 p s16@0 else p end s=\n    b 32L >>uL wrap if:i32 q s16@0 else q end t=\n    s t != if -1 1 s t < select return end\n    p i32@4 n=\n    q i32@4 m=\n    s -3 == if\n      p i64@8 v=\n      q i64@8 w=\n      v w >L v w <L - return\n    end\n    s -4 == if\n      p i64@8 v=\n      q i64@8 w=\n      v w >uL v w <uL - return\n    end\n    s -1 == if\n      n m n m <u select i=\n      block:differs\n        loop:words\n          i 8 >=u if\n            p i64@8 q i64@8 !=L br_if:differs\n            p 8 + p=\n            q 8 + q=\n            i 8 - i=\n            br:words\n          end\n        end\n      end\n      loop:bytes\n        i if\n          p u8@8 s=\n          q u8@8 t=\n          s t != if -1 1 s t < select return end\n          p 1 + p=\n          q 1 + q=\n          i 1 - i=\n          br:bytes\n        end\n      end\n      n m >u n m <u - return\n    end\n    n m n m <u select i=\n    loop:fields\n      i if\n        p i64@8 a=\n        q i64@8 b=\n        p 8 + p=\n        q 8 + q=\n        i 1 - i:= not n m == & br_if:again\n        a b !=L if a b compare() s:= if s return end end\n        br:fields\n      end\n    end\n  end\n  n m >u n m <u -";
-const s1826="a:i64 b:i64 -> i32 | p:i32 q:i32 n:i32";
-const s1827="  a b ==L if 1 return end\n  a wrap p=\n  b wrap q=\n  p i32@4 n:= q i32@4 != if 0 return end\n  loop:words\n    n 8 >=u if\n      p i64@8 q i64@8 !=L if 0 return end\n      p 8 + p=\n      q 8 + q=\n      n 8 - n=\n      br:words\n    end\n  end\n  n not if 1 return end\n  p i64@8 q i64@8 ^L 8 n - 3 << wide <<L notL";
-const s1828="list:i64 -> i64 | c:i32 p:i32 at:i32 total:i64";
-const s1829="  list wrap c=\n  loop:count\n    c if\n      total c i32@8 i32@4 wide +L total=\n      c i32@16 c=\n      br:count\n    end\n  end\n  total list 0L 0L 0L new_text() p:= 8 + at=\n  list wrap c=\n  loop:copy\n    c if\n      at c i32@8 8 + c i32@8 i32@4 copy_bytes() at=\n      c i32@16 c=\n      br:copy\n    end\n  end\n  p word";
-const s1830="a:i64 b:i64 c:i64 d:i64 -> i64 | p:i32";
-const s1831="  a wrap i32@4 wide b wrap i32@4 wide +L c wrap i32@4 wide +L d wrap i32@4 wide +L\n  a b c d new_text() p=\n  p 8 + a wrap 8 + a wrap i32@4 copy_bytes()\n  b wrap 8 + b wrap i32@4 copy_bytes()\n  c wrap 8 + c wrap i32@4 copy_bytes()\n  d wrap 8 + d wrap i32@4 copy_bytes() drop\n  p word";
-const s1832="b:i64 from:i32 to:i32 -> i64 | p:i32 n:i32";
-const s1833="  to from - n:= wide b 0L 0L 0L new_text() p=\n  p 8 + b wrap from + 8 + n copy_bytes() drop\n  p word";
-const s1834="list:i64 -> i64 | c:i32 p:i32 at:i32 n:i32";
-const s1835="  list wrap c=\n  loop:count\n    c if\n      n 1 + n=\n      c i32@16 c=\n      br:count\n    end\n  end\n  n wide list 0L 0L 0L new_text() p:= 8 + at=\n  list wrap c=\n  loop:bytes\n    c if\n      at c i32@8 u8!0\n      at 1 + at=\n      c i32@16 c=\n      br:bytes\n    end\n  end\n  p word";
-const s1836="  list wrap c=\n  loop:count\n    c if\n      n 4 + n=\n      c i32@16 c=\n      br:count\n    end\n  end\n  n wide list 0L 0L 0L new_text() p:= 8 + n + at=\n  list wrap c=\n  loop:words\n    c if\n      at 4 - at:= c i32@8 i32!0\n      c i32@16 c=\n      br:words\n    end\n  end\n  p word";
-const s1837="lists:i64 -> i64 | c:i32 d:i32 p:i32 at:i32 n:i32";
-const s1838="  lists wrap c=\n  loop:count\n    c if\n      c i32@8 d=\n      loop:bytes\n        d if\n          n 1 + n=\n          d i32@16 d=\n          br:bytes\n        end\n      end\n      c i32@16 c=\n      br:count\n    end\n  end\n  n wide lists 0L 0L 0L new_text() p:= 8 + at=\n  lists wrap c=\n  loop:chunks\n    c if\n      c i32@8 d=\n      loop:bytes\n        d if\n          at d i32@8 u8!0\n          at 1 + at=\n          d i32@16 d=\n          br:bytes\n        end\n      end\n      c i32@16 c=\n      br:chunks\n    end\n  end\n  p word";
-const s1839="  list wrap c=\n  loop:count\n    c if\n      n 1 + n=\n      c i32@16 c=\n      br:count\n    end\n  end\n  n 3 << 8 + list 0L 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  p at=\n  list wrap c=\n  loop:items\n    c if\n      at c i64@8 i64!8\n      at 8 + at=\n      c i32@16 c=\n      br:items\n    end\n  end\n  p word";
-const s1840="value:i64 n:i32 -> i64 | p:i32 at:i32 end_at:i32";
-const s1841="  n 0 < if 0 n= end\n  n 0x1FFFFFFF >=u if out_of_memory() end\n  n 3 << 8 + value 0L 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  value notL if\n    p 8 + 0 n 3 << fill\n  else\n    p at=\n    p n 3 << + end_at=\n    loop:items\n      at end_at != if\n        at value i64!8\n        at 8 + at=\n        br:items\n      end\n    end\n  end\n  p word";
-const s1842="  a wrap i32@4 n:= 3 << 8 + a 0L 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  p 8 + a wrap 8 + n 3 << copy\n  p word";
-const s1843="fd:i32 text:i64 -> | p:i32 n:i32 at:i32";
-const s1844="  text wrap p:= i32@4 n=\n  loop:next\n    at n < if\n      0 p 8 + at + i32!0\n      0 n at - i32!4\n      fd 0 1 8 fd_write() not if\n        0 i32@8 0 > if\n          at 0 i32@8 + at=\n          br:next\n        end\n      end\n    end\n  end";
-const s1845="  ARGC 1 > if:i32 ARGC 1 - else 0 end";
-const s1846="  i 1 + ARGC <u if:i64 ARGV i 1 + 2 << + i32@0 text_at() else TEXT0 end";
-const s1847="  ARGC 0 > if:i64 ARGV i32@0 text_at() else TEXT0 end";
-const s1848="  v 32L >>uL 1L ==L if\n    v wrap p:= i32@0 0 >= if p 1 u8!2 end\n  end\n  v";
-const s1849="  cell i32@8 not if\n    cell 1 i32!8\n    0 return\n  end\n  cell i32@8 1 == if\n    TEXT5 name TEXT6 TEXT0 join() WHAT=\n    3 FAILED=\n  end\n  cell i32@8 3 == if\n    cell i64@0 WHAT=\n    2 FAILED=\n  end\n  1";
-const s1850="  FAILED 3 == if\n    cell 0 i32!8\n    return\n  end\n  prefix WHAT TEXT0 TEXT0 join() v:= WHAT=\n  cell v i64!0\n  cell 3 i32!8";
-const s1851="  n 3 << 8 + 0L 0L 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  p 8 + 0 n 3 << fill\n  p word";
-const s1852="a:i64 lo:i32 hi:i32 -> i64 | p:i32 n:i32";
-const s1853="  hi lo - n:= 3 << 8 + a 0L 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  p 8 + a wrap 8 + lo 3 << + n 3 << copy\n  p word";
-const s1854="  list wrap c=\n  loop:count\n    c if\n      total c i32@8 i32@4 wide +L total=\n      c i32@16 c=\n      br:count\n    end\n  end\n  total wrap 15 + -8 & list 0L 0L 0L take() p:= -1 i32!0\n  p total wrap i32!4\n  p 8 + at=\n  list wrap c=\n  loop:copy\n    c if\n      at c i32@8 8 + c i32@8 i32@4 copy_bytes() at=\n      c i32@16 c=\n      br:copy\n    end\n  end\n  p word";
-const s1855="a:i64 b:i64 -> i64 | p:i32 na:i32 nb:i32 n:i32";
-const s1856="  a wrap i32@4 na=\n  b wrap i32@4 nb=\n  na nb + n=\n  na 0x1FFFFFFF >=u nb 0x1FFFFFFF >=u | n 0x1FFFFFFF >=u | if out_of_memory() end\n  n 3 << 8 + a b 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  na if p 8 + a wrap 8 + na 3 << copy end\n  nb if p 8 + na 3 << + b wrap 8 + nb 3 << copy end\n  p word";
-const s1857="to:i32 -> i32 | need:i32 have:i32 step:i32";
-const s1858="  to 0xF8000000 >u if 0 return end\n  to to 6 >>u + 0x1FFFF + 16 >>u need:= pages have:= <=u if 1 return end\n  need have - need=\n  have 3 >>u step=\n  step 1024 >u if 1024 step= end\n  step 16 <u if 16 step= end\n  step need <u if need step= end\n  step grow -1 != if 1 return end\n  need grow -1 !=";
-const s1859="  USED size + USED=\n  USED BUDGET >=u if 1 DUE= end";
-const s1860="size:i32 mask:i32 -> i32 | p:i32";
-const s1861="  size 0x10000 <u if\n    24 size mask carve() p:= if p return end\n  end\n  32 size mask carve() p:= if p return end\n  LIMIT mask + mask -1 ^ & p=\n  p size + p <u if 0 return end\n  p size + ensure() not if 0 return end\n  p size + LIMIT=\n  p";
-const s1862="list:i32 size:i32 mask:i32 -> i32 | p:i32 from:i32 to:i32 run_end:i32 next:i32";
-const s1863="  loop:runs\n    list i32@0 p:= not if 0 return end\n    p mask + mask -1 ^ & from=\n    from size + to=\n    p p i32@4 + run_end=\n    to run_end >u to from <u | if\n      p list=\n      br:runs\n    end\n  end\n  p i32@0 next=\n  run_end to - 0x1000 >=u if\n    to next i32!0\n    to run_end to - i32!4\n    to next=\n  else\n    run_end to - 24 >=u if\n      to 16 i32@0 i32!0\n      to run_end to - i32!4\n      16 to i32!0\n    end\n  end\n  from p - 0x1000 >=u if\n    p next i32!0\n    p from p - i32!4\n    p next=\n  end\n  list next i32!0\n  from";
-const s1864="size:i32 a:i64 b:i64 c:i64 d:i64 -> i32 | p:i32";
-const s1865="  DUE if a b c d collect_with() end\n  size 2048 <=u if size alloc() return end\n  size 7 find() p:= not if\n    a b c d collect_with()\n    size 7 find() p:= not if out_of_memory() end\n  end\n  size taken()\n  p";
-const s1866="  TOP a i64!0\n  TOP b i64!8\n  TOP c i64!16\n  TOP d i64!24\n  TOP 32 + TOP=\n  collect()\n  TOP 32 - TOP=";
-const s1867="size:i64 a:i64 b:i64 c:i64 d:i64 -> i32 | p:i32";
-const s1868="  size 0x7FFFFFF0L >uL if out_of_memory() end\n  size wrap 15 + -8 & a b c d take() p:= -1 i32!0\n  p size wrap i32!4\n  p";
-const s1869="to:i32 p:i32 n:i32 -> i32 | end_at:i32";
-const s1870="  to n + end_at=\n  n 64 >u if\n    to p n copy\n    end_at return\n  end\n  n 8 >=u if\n    loop:words\n      to p i64@0 i64!0\n      to 8 + to=\n      p 8 + p=\n      to 8 + end_at <u br_if:words\n    end\n    end_at 8 - p end_at + to - 8 - i64@0 i64!0\n    end_at return\n  end\n  loop:bytes\n    to end_at <u if\n      to p u8@0 u8!0\n      to 1 + to=\n      p 1 + p=\n      br:bytes\n    end\n  end\n  end_at";
-const s1871="  loop:count\n    p n + u8@0 if\n      n 1 + n=\n      br:count\n    end\n  end\n  n wide 0L 0L 0L 0L new_text() q=\n  q 8 + p n copy_bytes() drop\n  q word";
-const s1872="from:i32 to:i32 -> | sp:i32 v:i64 p:i32 n:i32 at:i32 bit:i64 bits:i64 tag:i32";
-const s1873="  MARKS sp=\n  loop:objects\n    loop:words\n      from to <u if\n        to 8 - to:= i64@0 v:= 32L >>uL 1L ==L if\n          v wrap p:= HEAP >=u if\n            p HEAP - 3 >>u n:= 3 >>u LIMIT + at=\n            n 7 & wide bit=\n            at i64@0 bits:= bit >>uL 1L &L notL if\n              p i32@0 tag:= 0 < if:i32 p i32@4 7 + 3 >>u else p i32@4 end 1 + n=\n              n 56 <=u if\n                at 1L n wide <<L 1L -L bit <<L bits |L i64!0\n              else\n                at bit n set_bits()\n              end\n              tag 0 >= p i32@4 0 != & if\n                sp MARKS_END == if grow_marks() end\n                sp p i32!0\n                sp 4 + sp=\n              end\n            end\n          end\n        end\n        br:words\n      end\n    end\n    sp MARKS != if\n      sp 4 - sp:= i32@0 p:= 8 + from=\n      from p i32@4 3 << + to=\n      br:objects\n    end\n  end";
-const s1874="  loop:next\n    at 1L n 56 n 56 <u select wide <<L 1L -L bit <<L at i64@0 |L i64!0\n    n 56 >u if\n      at 7 + at=\n      n 56 - n=\n      br:next\n    end\n  end";
-const s1875="  p HEAP >=u if\n    p HEAP - 3 >>u i=\n    i 3 >>u LIMIT + i 7 & wide 0x2000 set_bits()\n  end";
-const s1876="i:i32 to:i32 flip:i64 -> i32 | w:i64";
-const s1877="  loop:next\n    i to >=u if to return end\n    LIMIT i 6 >>u 3 << + i64@0 flip ^L i 63 & wide >>uL w:= notL if\n      i 63 | 1 + i=\n      br:next\n    end\n  end\n  i w ctzL wrap + i=\n  i to i to <u select";
-const s1878="-> | at:i32 from:i32 to:i32 live:i32 size:i32 small:i32 middle:i32 big:i32 p:i32 limit:i32";
-const s1879="  LIMIT limit=\n  LIMIT HEAP - 3 >>u to=\n  16 small=\n  24 middle=\n  32 big=\n  loop:runs\n    at to 0L next_bit() from=\n    from at != if\n      HEAP at 3 << + p=\n      from at - 3 << size=\n      STRESS if p 0xFF size fill end\n      from to == if\n        p limit=\n      else\n        p size i32!4\n        size 0x10000 >=u if\n          big p i32!0\n          p big=\n        else\n          size 0x1000 >=u if\n            middle p i32!0\n            p middle=\n          else\n            size 24 >=u if\n              small p i32!0\n              p small=\n            end\n          end\n        end\n      end\n    end\n    from to != if\n      from to -1L next_bit() at=\n      live at from - + live=\n      br:runs\n    end\n  end\n  small 0 i32!0\n  middle 0 i32!0\n  big 0 i32!0\n  limit LIMIT=\n  live 3 << BUDGET=\n  BUDGET LEAST_BUDGET <u if LEAST_BUDGET BUDGET= end\n  0 USED=\n  STRESS live 4096 <u & DUE=\n  STRESS if live 1 >>u BUDGET= end";
-const s1880="  pages 3 >>u step=\n  step 16 <u if 16 step= end\n  step grow -1 == if\n    1 grow -1 == if out_of_memory() end\n  end\n  pages 16 << 8 - MARKS_END=";
-const s1881="  2 TEXT3 write()\n  101 proc_exit()\n  trap";
-const s1883="  HEAP heap=\n  0 4 args_sizes_get() not if\n    0 i32@0 ARGC=\n    HEAP ARGV=\n    HEAP ARGC 2 << + 0 i32@4 + 7 + -8 & heap=\n  end\n  heap ensure() not if out_of_memory() end\n  heap HEAP=\n  heap LIMIT=\n  ARGC if ARGV ARGV ARGC 2 << + args_get() drop end\n  MAIN\n  FAILED 2 >= if\n    2 TEXT1 write()\n    2 WHAT write()\n    2 TEXT2 write()\n    101 proc_exit()\n  end\n  FINISH";
-const s1884="  LIMIT LIMIT HEAP - 6 >>u 23 + -8 & + MARKS=\n  pages 16 << 8 - MARKS_END=\n  LIMIT 0 MARKS LIMIT - fill\n  0 NEXT=\n  0 END=\n  40 WHAT i64!0\n  40 48 mark()\n  CONSTS CONSTS_END mark()\n  TOP t=\n  loop:parts\n    t 0xFFFF0000 & p=\n    p mark_part()\n    p 8 + t mark()\n    p i32@0 t:= br_if:parts\n  end\n  TOP 0xFFFF0000 & p=\n  loop:spare\n    p i32@4 t:= if\n      n 8 == if\n        p 0 i32!4\n      else\n        n 1 + n=\n        t mark_part()\n        t p=\n        br:spare\n      end\n    end\n  end\n  sweep()";
-const s1885="  NEXT p:= size + q:= END >u if size refill() return end\n  q NEXT=\n  p";
-const s1886="  block:found\n    loop:holes\n      16 i32@0 p:= if\n        16 p i32@0 i32!0\n        p i32@4 n:= size >=u br_if:found\n        br:holes\n      end\n    end\n    24 i32@0 p:= if\n      p i32@4 n:= size >=u if\n        24 p i32@0 i32!0\n        br:found\n      end\n    end\n    0x10000 n=\n    32 n 7 carve() p:= br_if:found\n    LIMIT 0x100000 + ensure() not if 1 DUE= end\n    n 7 find() p:= br_if:found\n    out_of_memory()\n  end\n  p size + NEXT=\n  p n + END=\n  n taken()\n  p";
-const s1887="bits:i64 tag:i32 -> i64 | p:i32";
-const s1888="  NEXT p:= 16 + END >u if 16 refill() p= else p 16 + NEXT= end\n  p tag i32!0\n  p 8 i32!4\n  p bits i64!8\n  p word";
-const s1889="  TOP p:= 0xFFFF & last >=u if more() p= end\n  p";
-const s1899="00000000000000000000000000000000";
-const s1900="  movz x0 0 0\n  movz x2 3 0\n  movz x3 0x1042 0\n  int x4 -1\n  sxtw x4 x4\n  movz x5 0 0\n  movz x16 197 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1901="  movz x16 73 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1902="  movz x16 4 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1903="  movz x1 0 0\n  movz x2 0 0\n  movz x16 5 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1904="  movz x1 0x10 1\n  movz x2 0 0\n  movz x16 5 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1905="  mov x2 x1\n  movz x1 0x601 0\n  movz x16 5 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1906="  movz x16 3 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1907="  movz x16 6 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1908="  movz x16 10 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1909="  movz x16 136 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1910="  movz x1 0 0\n  movz x16 33 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1911="  movz x16 344 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
-const s1912="  movz x0 0 0\n  movz x2 3 0\n  movz x3 0x4022 0\n  int x4 -1\n  sxtw x4 x4\n  movz x5 0 0\n  movz x8 222 0\n  svc0\n  ret";
-const s1913="  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x2 0 0\n  movz x3 0 0\n  movz x8 56 0\n  svc0\n  ret";
-const s1914="  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x2 0x4000 0\n  movz x3 0 0\n  movz x8 56 0\n  svc0\n  ret";
-const s1915="  mov x3 x1\n  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x2 0x241 0\n  movz x8 56 0\n  svc0\n  ret";
-const s1916="  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x2 0 0\n  movz x8 35 0\n  svc0\n  ret";
-const s1917="  mov x2 x1\n  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x8 34 0\n  svc0\n  ret";
-const s1918="  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x2 0 0\n  movz x3 0 0\n  movz x8 48 0\n  svc0\n  ret";
-const s1919="428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2";
+const s82="import { spawnSync as $spawnSync } from \"node:child_process\";\nimport { constants as $os } from \"node:os\";\nfunction $run_program(s) {\n  const [file, ...args] = $path(s).toString(\"utf8\").slice(0, -1).split(String.fromCharCode(0));\n  // A slash keeps spawnSync from searching PATH for a relative file name.\n  const path = file.includes(\"/\") ? file : \"./\" + file;\n  try {\n    const r = $spawnSync(path, args, { argv0: file, stdio: \"inherit\" });\n    if (r.error) return 127;\n    if (r.signal) return 128 + $os.signals[r.signal];\n    return r.status ?? 127;\n  } catch { return 127; }\n}";
+const s83="#!/usr/bin/env node\nimport * as $fs from \"node:fs\";\nclass $Fail { constructor(v) { this.v = v; } }\nclass $Defect { constructor(m, c) { this.m = m; this.c = c; } }\nfunction $panic(m) { throw new $Defect(m, false); }\nfunction $panic_neg_shift(b) { $panic(\"negative shift amount: \" + b); }\nfunction $panic_cycle(n) { throw new $Defect(\"const \" + n + \" refers to itself while being evaluated\", true); }\n// The defect in what a `catch` got. V8 has errors of its own for a text or an array that is too long.\nfunction $caught(e) {\n  if (e instanceof $Defect) return e;\n  if (e instanceof RangeError ? /^Invalid (string|array|typed array) length|allocation failed/.test(e.message)\n    : e instanceof Error && e.code === \"ERR_STRING_TOO_LONG\") return new $Defect(\"out of memory\", false);\n  throw e;\n}\n// A function returns `$TC` when it leaves its last call to `$run`, because too many tail calls are on\n// the stack. `$depth` counts them since `$run` made the last one.\nconst $TC = {};\nlet $callee = null, $args = null, $depth = 0;\nfunction $later(f, args) { $callee = f; $args = args; return $TC; }\nfunction $run(r) { return r === $TC ? $calls() : r; }\nfunction $calls() {\n  let r;\n  do {\n    const f = $callee, args = $args;\n    $callee = $args = null;\n    $depth = 0;\n    r = f(...args);\n  } while (r === $TC);\n  // Nobody knows any more how many calls the function around this one has left on the stack.\n  $depth = 500;\n  return r;\n}\n// About how many bytes of the stack are in use by functions that call themselves.\nlet $used = 0;\n// The value of an error that a `catch` got, and the message of a defect. `used` is from before the `try`.\nfunction $error(e, used) {\n  if (!(e instanceof $Fail)) throw e;\n  $used = used;\n  $depth = 500;\n  return e.v;\n}\nfunction $defect(e, used) {\n  const m = $caught(e).m;\n  $used = used;\n  $depth = 500;\n  return m;\n}\n// The function that gives the value of a const. Its first use evaluates it. A defect comes again at\n// every use after that.\nfunction $const(name, make) {\n  let state = 0, value = 0;\n  function get() {\n    if (state === 3) $panic(value);\n    if (state === 1) $panic_cycle(name);\n    state = 1;\n    try {\n      value = make();\n      state = 2;\n      return value;\n    } catch (e) {\n      state = 0;\n      const defect = $caught(e);\n      if (defect.c) throw defect;\n      value = \"while evaluating const \" + name + \": \" + defect.m;\n      state = 3;\n      $panic(value);\n    }\n  }\n  return () => state === 2 ? value : get();\n}\nconst $letters = \"abcdeghijklmnopqrsuvwxyz\";\nfunction $div(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a / b | 0;\n}\nfunction $rem(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a % b | 0;\n}\nfunction $udiv(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a / b >>> 0;\n}\nfunction $urem(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a % b >>> 0;\n}\nfunction $shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a << b;\n}\nfunction $shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return a >> (b >= 32 ? 31 : b);\n}\nfunction $shru(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a >>> b | 0;\n}\nfunction $ushl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a << b >>> 0;\n}\nfunction $ushr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a >>> b;\n}\nfunction $order(a, b) { return a < b ? 0 : a > b ? 2 : 1; }\n// V8 computes with 64-bit integers in registers where `asIntN` or `asUintN` is around every operation.\nfunction $i64div(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asIntN(64, a / b);\n}\nfunction $i64rem(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asIntN(64, a % b);\n}\nfunction $u64div(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asUintN(64, a / b);\n}\nfunction $u64rem(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asUintN(64, a % b);\n}\nfunction $i64shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asIntN(64, a << BigInt(b));\n}\nfunction $i64shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return BigInt.asIntN(64, a >> BigInt(b >= 64 ? 63 : b));\n}\nfunction $i64shru(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asIntN(64, BigInt.asUintN(64, a) >> BigInt(b));\n}\nfunction $u64shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asUintN(64, a << BigInt(b));\n}\nfunction $u64shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asUintN(64, a >> BigInt(b));\n}\n// The same 8 bytes, for the bits of a number.\nconst $float = new Float64Array(1), $bits = new BigUint64Array($float.buffer);\n// Every NaN has the same bits.\nfunction $bits_of_float(x) { if (x !== x) return 0x7ff8000000000000n; $float[0] = x; return $bits[0]; }\nfunction $float_of_bits(b) { $bits[0] = b; return $float[0]; }\nfunction $float_min(a, b) { return a !== a ? b : (a > b ? b : a); }\nfunction $float_max(a, b) { return b !== b ? b : (a < b ? b : a); }\n// `x` as a whole number. The modes are those of `Float.float_to_int_mode`: the next one towards zero,\n// the next one down, the next one up, or the nearest one. The last takes the greater of two that are\n// as near, without their signs.\nfunction $whole(x, mode) {\n  if (mode === 1) return Math.floor(x);\n  if (mode === 2) return Math.ceil(x);\n  const n = Math.trunc(x);\n  return mode === 0 || Math.abs(x - n) < 0.5 ? n : n + Math.sign(x);\n}\nfunction $field(i) { return i < $letters.length ? $letters[i] : $letters[i % $letters.length] + (i / $letters.length | 0); }\n// -1 if `a` comes first, 0 if they are the same, or 1. A number is also a constructor without fields.\n// The last part is left to the loop, because the rest of a list is one.\nfunction $cmp(a, b) {\n  for (;;) {\n    if (a === b) return 0;\n    if (typeof a === \"string\" || typeof a === \"bigint\") return a < b ? -1 : 1;\n    if (typeof a === \"number\" || typeof b === \"number\") {\n      if (typeof a !== \"number\") a = a.t & 65535;\n      if (typeof b !== \"number\") b = b.t & 65535;\n      if (a !== a) return b !== b ? 0 : 1;\n      return a < b || b !== b ? -1 : a > b ? 1 : 0;\n    }\n    const s = a.t & 65535, t = b.t & 65535;\n    if (s !== t) return s < t ? -1 : 1;\n    let c = 0, i = 0;\n    if (a.f !== undefined) {\n      const x = a.f, y = b.f, n = Math.min(x.length, y.length) - 1;\n      while (i < n) if ((c = $cmp(x[i], y[i++])) !== 0) return c;\n      if (x.length !== y.length) return n >= 0 && (c = $cmp(x[n], y[n])) !== 0 ? c : x.length < y.length ? -1 : 1;\n      if (n < 0) return 0;\n      a = x[n]; b = y[n];\n    } else if (a.b === undefined) {\n      a = a.a; b = b.a;\n    } else {\n      if ((c = $cmp(a.a, b.a)) !== 0) return c;\n      if (a.c === undefined) {\n        a = a.b; b = b.b;\n      } else {\n        if ((c = $cmp(a.b, b.b)) !== 0) return c;\n        let last = \"c\";\n        for (i = 3; a[$field(i)] !== undefined; i++) {\n          if ((c = $cmp(a[last], b[last])) !== 0) return c;\n          last = $field(i);\n        }\n        a = a[last]; b = b[last];\n      }\n    }\n  }\n}\n// A text is a string with one character, 0 to 255, for each of its bytes.\nfunction $text(s) { return Buffer.from(s, \"utf8\").toString(\"latin1\"); }\nfunction $concat(xs) {\n  let s = \"\";\n  while (typeof xs !== \"number\") { s += xs.a; xs = xs.b; }\n  return s;\n}\nfunction $size_of(xs) {\n  let n = 0;\n  while (typeof xs !== \"number\") { n++; xs = xs.b; }\n  return n;\n}\nfunction $of_bytes(xs) {\n  if (typeof xs !== \"number\" && xs.b === 0) return String.fromCharCode(xs.a & 255);\n  const out = Buffer.allocUnsafe($size_of(xs));\n  for (let i = 0; typeof xs !== \"number\"; xs = xs.b) out[i++] = xs.a;\n  return out.toString(\"latin1\");\n}\n// The last word comes first.\nfunction $of_u32_le_rev(xs) {\n  let at = $size_of(xs) * 4;\n  const out = Buffer.allocUnsafe(at);\n  for (; typeof xs !== \"number\"; xs = xs.b) {\n    const w = xs.a;\n    out[--at] = w >>> 24;\n    out[--at] = w >>> 16;\n    out[--at] = w >>> 8;\n    out[--at] = w;\n  }\n  return out.toString(\"latin1\");\n}\nfunction $of_byte_chunks(xss) {\n  let n = 0, i = 0;\n  for (let l = xss; typeof l !== \"number\"; l = l.b) n += $size_of(l.a);\n  const out = Buffer.allocUnsafe(n);\n  for (; typeof xss !== \"number\"; xss = xss.b) {\n    for (let l = xss.a; typeof l !== \"number\"; l = l.b) out[i++] = l.a;\n  }\n  return out.toString(\"latin1\");\n}\n// V8 remembers for every place in the code what its arrays held, and gives later ones the same form.\n// An array that starts as a copy of this one gets the form for its own elements.\nconst $no_elements = [];\nfunction $array_from_list(xs) {\n  const f = $no_elements.slice();\n  while (typeof xs !== \"number\") { f.push(xs.a); xs = xs.b; }\n  return { t: 0, f };\n}\nfunction $array_fill(v, n) {\n  if (n <= 0) return { t: 0, f: $no_elements.slice() };\n  // `Array(n)` with more is a hash table.\n  if (n <= 33554432) return { t: 0, f: Reflect.construct(Array, [n]).fill(v) };\n  // V8 has no longer arrays.\n  if (n > 134217728) $panic(\"out of memory\");\n  const f = $no_elements.slice();\n  for (let i = 0; i < n; i++) f.push(v);\n  return { t: 0, f };\n}\n// Bit 16 of a tag is a mark: others can have this object too.\nfunction $share(v) {\n  if (typeof v === \"object\") v.t |= 65536;\n  return v;\n}\nfunction $share_if(object, v) { return object.t > 65535 ? $share(v) : v; }\nfunction $array_unique(a) { return a.t > 65535 ? { t: 0, f: a.f.slice() } : a; }\nfunction $array_append(a, b) {\n  const x = a.f, y = b.f;\n  if (x.length + y.length > 134217728) $panic(\"out of memory\");\n  return { t: 0, f: x.concat(y) };\n}\nfunction $array_set(a, i, v) {\n  if (a.t > 65535) a = { t: 0, f: a.f.slice() };\n  a.f[i] = v;\n  return a;\n}\nfunction $write(fd, s) {\n  const b = Buffer.from(s, \"latin1\");\n  let off = 0;\n  while (off < b.length) {\n    try {\n      const n = $fs.writeSync(fd, b, off, b.length - off);\n      if (n <= 0) break;\n      off += n;\n    } catch (e) {\n      if (e && (e.code === \"EINTR\" || e.code === \"EAGAIN\")) continue;\n      break;\n    }\n  }\n  return 0;\n}\nfunction $arg_count() { return Math.max(process.argv.length - 2, 0); }\nfunction $arg_at(i) { return $text(process.argv[i + 2] || \"\"); }\nfunction $program_path() { return $text(process.argv[1] || \"\"); }\nfunction $path(p) { return Buffer.from(p, \"latin1\"); }\nfunction $one_chunk(b) { return { t: 1, a: { t: 1, a: b.toString(\"latin1\"), b: 0 } }; }\nfunction $fs_read_chunks(p) {\n  let b;\n  try { b = $fs.readFileSync($path(p)); } catch { return 0; }\n  return $one_chunk(b);\n}\n// The records of the system call that lists a folder, as `Std.Fs` reads them.\nfunction $fs_read_dir_chunks(p) {\n  let names;\n  try { names = $fs.readdirSync($path(p), \"buffer\"); } catch { return 0; }\n  const start = process.platform === \"linux\" ? 19 : 21;\n  const size = (name) => start + name.length + 8 & ~7;\n  const out = Buffer.alloc(names.reduce((n, name) => n + size(name), 0));\n  let off = 0;\n  for (const name of names) {\n    out[off] = 1;\n    out.writeUInt16LE(size(name), off + 16);\n    if (start === 21) out.writeUInt16LE(name.length, off + 18);\n    out.set(name, off + start);\n    off += size(name);\n  }\n  return $one_chunk(out);\n}\nfunction $fs_write_file(p, data, mode) {\n  try { $fs.writeFileSync($path(p), Buffer.from(data, \"latin1\"), { mode }); return 1; } catch { return 0; }\n}\nfunction $fs_exists(p) {\n  try { $fs.accessSync($path(p)); return 1; } catch { return 0; }\n}\nfunction $fs_is_dir(p) {\n  try { return $fs.statSync($path(p)).isDirectory() ? 1 : 0; } catch { return 0; }\n}\nfunction $fs_mkdir(p) {\n  try { $fs.mkdirSync($path(p), 0o755); return 1; } catch { return 0; }\n}\nfunction $fs_remove(p) {\n  try { $fs.unlinkSync($path(p)); return 1; } catch { return 0; }\n}\n// The name of the module is that of a link with `--preserve-symlinks-main`. From stdin there is no such file.\nlet $own = \"\";\ntry { $own = $text($fs.realpathSync(import.meta.filename)); } catch {}\nfunction $own_path() { return $own; }\n";
+const s84="#!/usr/bin/env node\nimport * as $fs from \"node:fs\";\nclass $Fail { constructor(v) { this.v = v; } }\nclass $Defect { constructor(m, c) { this.m = m; this.c = c; } }\nfunction $panic(m) { throw new $Defect(m, false); }\nfunction $panic_neg_shift(b) { $panic(\"negative shift amount: \" + b); }\nfunction $panic_cycle(n) { throw new $Defect(\"const \" + n + \" refers to itself while being evaluated\", true); }\n// The defect in what a `catch` got. V8 has errors of its own for a text or an array that is too long.\nfunction $caught(e) {\n  if (e instanceof $Defect) return e;\n  if (e instanceof RangeError ? /^Invalid (string|array|typed array) length|allocation failed/.test(e.message)\n    : e instanceof Error && e.code === \"ERR_STRING_TOO_LONG\") return new $Defect(\"out of memory\", false);\n  throw e;\n}\n// A function returns `$TC` when it leaves its last call to `$run`, because too many tail calls are on\n// the stack. `$depth` counts them since `$run` made the last one.\nconst $TC = {};\nlet $callee = null, $args = null, $depth = 0;\nfunction $later(f, args) { $callee = f; $args = args; return $TC; }\nfunction $run(r) { return r === $TC ? $calls() : r; }\nfunction $calls() {\n  let r;\n  do {\n    const f = $callee, args = $args;\n    $callee = $args = null;\n    $depth = 0;\n    r = f(...args);\n  } while (r === $TC);\n  // Nobody knows any more how many calls the function around this one has left on the stack.\n  $depth = 500;\n  return r;\n}\n// About how many bytes of the stack are in use by functions that call themselves.\nlet $used = 0;\n// The value of an error that a `catch` got, and the message of a defect. `used` is from before the `try`.\nfunction $error(e, used) {\n  if (!(e instanceof $Fail)) throw e;\n  $used = used;\n  $depth = 500;\n  return e.v;\n}\nfunction $defect(e, used) {\n  const m = $caught(e).m;\n  $used = used;\n  $depth = 500;\n  return m;\n}\n// The function that gives the value of a const. Its first use evaluates it. A defect comes again at\n// every use after that.\nfunction $const(name, make) {\n  let state = 0, value = 0;\n  function get() {\n    if (state === 3) $panic(value);\n    if (state === 1) $panic_cycle(name);\n    state = 1;\n    try {\n      value = make();\n      state = 2;\n      return value;\n    } catch (e) {\n      state = 0;\n      const defect = $caught(e);\n      if (defect.c) throw defect;\n      value = \"while evaluating const \" + name + \": \" + defect.m;\n      state = 3;\n      $panic(value);\n    }\n  }\n  return () => state === 2 ? value : get();\n}\nconst $letters = \"abcdeghijklmnopqrsuvwxyz\";\nfunction $div(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a / b | 0;\n}\nfunction $rem(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a % b | 0;\n}\nfunction $udiv(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a / b >>> 0;\n}\nfunction $urem(a, b) {\n  if (b === 0) $panic(\"division by zero\");\n  return a % b >>> 0;\n}\nfunction $shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a << b;\n}\nfunction $shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return a >> (b >= 32 ? 31 : b);\n}\nfunction $shru(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a >>> b | 0;\n}\nfunction $ushl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a << b >>> 0;\n}\nfunction $ushr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 32 ? 0 : a >>> b;\n}\nfunction $order(a, b) { return a < b ? 0 : a > b ? 2 : 1; }\n// V8 computes with 64-bit integers in registers where `asIntN` or `asUintN` is around every operation.\nfunction $i64div(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asIntN(64, a / b);\n}\nfunction $i64rem(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asIntN(64, a % b);\n}\nfunction $u64div(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asUintN(64, a / b);\n}\nfunction $u64rem(a, b) {\n  if (b === 0n) $panic(\"division by zero\");\n  return BigInt.asUintN(64, a % b);\n}\nfunction $i64shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asIntN(64, a << BigInt(b));\n}\nfunction $i64shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return BigInt.asIntN(64, a >> BigInt(b >= 64 ? 63 : b));\n}\nfunction $i64shru(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asIntN(64, BigInt.asUintN(64, a) >> BigInt(b));\n}\nfunction $u64shl(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asUintN(64, a << BigInt(b));\n}\nfunction $u64shr(a, b) {\n  if (b < 0) $panic_neg_shift(b);\n  return b >= 64 ? 0n : BigInt.asUintN(64, a >> BigInt(b));\n}\n// The same 8 bytes, for the bits of a number.\nconst $float = new Float64Array(1), $bits = new BigUint64Array($float.buffer);\n// Every NaN has the same bits.\nfunction $bits_of_float(x) { if (x !== x) return 0x7ff8000000000000n; $float[0] = x; return $bits[0]; }\nfunction $float_of_bits(b) { $bits[0] = b; return $float[0]; }\nfunction $float_min(a, b) { return a !== a ? b : (a > b ? b : a); }\nfunction $float_max(a, b) { return b !== b ? b : (a < b ? b : a); }\n// `x` as a whole number. The modes are those of `Float.float_to_int_mode`: the next one towards zero,\n// the next one down, the next one up, or the nearest one. The last takes the greater of two that are\n// as near, without their signs.\nfunction $whole(x, mode) {\n  if (mode === 1) return Math.floor(x);\n  if (mode === 2) return Math.ceil(x);\n  const n = Math.trunc(x);\n  return mode === 0 || Math.abs(x - n) < 0.5 ? n : n + Math.sign(x);\n}\nfunction $field(i) { return i < $letters.length ? $letters[i] : $letters[i % $letters.length] + (i / $letters.length | 0); }\n// -1 if `a` comes first, 0 if they are the same, or 1. A number is also a constructor without fields.\n// The last part is left to the loop, because the rest of a list is one.\nfunction $cmp(a, b) {\n  for (;;) {\n    if (a === b) return 0;\n    if (typeof a === \"string\" || typeof a === \"bigint\") return a < b ? -1 : 1;\n    if (typeof a === \"number\" || typeof b === \"number\") {\n      if (typeof a !== \"number\") a = a.t & 65535;\n      if (typeof b !== \"number\") b = b.t & 65535;\n      if (a !== a) return b !== b ? 0 : 1;\n      return a < b || b !== b ? -1 : a > b ? 1 : 0;\n    }\n    const s = a.t & 65535, t = b.t & 65535;\n    if (s !== t) return s < t ? -1 : 1;\n    let c = 0, i = 0;\n    if (a.f !== undefined) {\n      const x = a.f, y = b.f, n = Math.min(x.length, y.length) - 1;\n      while (i < n) if ((c = $cmp(x[i], y[i++])) !== 0) return c;\n      if (x.length !== y.length) return n >= 0 && (c = $cmp(x[n], y[n])) !== 0 ? c : x.length < y.length ? -1 : 1;\n      if (n < 0) return 0;\n      a = x[n]; b = y[n];\n    } else if (a.b === undefined) {\n      a = a.a; b = b.a;\n    } else {\n      if ((c = $cmp(a.a, b.a)) !== 0) return c;\n      if (a.c === undefined) {\n        a = a.b; b = b.b;\n      } else {\n        if ((c = $cmp(a.b, b.b)) !== 0) return c;\n        let last = \"c\";\n        for (i = 3; a[$field(i)] !== undefined; i++) {\n          if ((c = $cmp(a[last], b[last])) !== 0) return c;\n          last = $field(i);\n        }\n        a = a[last]; b = b[last];\n      }\n    }\n  }\n}\n// A text is a string with one character, 0 to 255, for each of its bytes.\nfunction $text(s) { return Buffer.from(s, \"utf8\").toString(\"latin1\"); }\nfunction $concat(xs) {\n  let s = \"\";\n  while (typeof xs !== \"number\") { s += xs.a; xs = xs.b; }\n  return s;\n}\nfunction $size_of(xs) {\n  let n = 0;\n  while (typeof xs !== \"number\") { n++; xs = xs.b; }\n  return n;\n}\nfunction $of_bytes(xs) {\n  if (typeof xs !== \"number\" && xs.b === 0) return String.fromCharCode(xs.a & 255);\n  const out = Buffer.allocUnsafe($size_of(xs));\n  for (let i = 0; typeof xs !== \"number\"; xs = xs.b) out[i++] = xs.a;\n  return out.toString(\"latin1\");\n}\n// The last word comes first.\nfunction $of_u32_le_rev(xs) {\n  let at = $size_of(xs) * 4;\n  const out = Buffer.allocUnsafe(at);\n  for (; typeof xs !== \"number\"; xs = xs.b) {\n    const w = xs.a;\n    out[--at] = w >>> 24;\n    out[--at] = w >>> 16;\n    out[--at] = w >>> 8;\n    out[--at] = w;\n  }\n  return out.toString(\"latin1\");\n}\nfunction $of_byte_chunks(xss) {\n  let n = 0, i = 0;\n  for (let l = xss; typeof l !== \"number\"; l = l.b) n += $size_of(l.a);\n  const out = Buffer.allocUnsafe(n);\n  for (; typeof xss !== \"number\"; xss = xss.b) {\n    for (let l = xss.a; typeof l !== \"number\"; l = l.b) out[i++] = l.a;\n  }\n  return out.toString(\"latin1\");\n}\n// V8 remembers for every place in the code what its arrays held, and gives later ones the same form.\n// An array that starts as a copy of this one gets the form for its own elements.\nconst $no_elements = [];\nfunction $array_from_list(xs) {\n  const f = $no_elements.slice();\n  while (typeof xs !== \"number\") { f.push(xs.a); xs = xs.b; }\n  return { t: 0, f };\n}\nfunction $array_fill(v, n) {\n  if (n <= 0) return { t: 0, f: $no_elements.slice() };\n  // `Array(n)` with more is a hash table.\n  if (n <= 33554432) return { t: 0, f: Reflect.construct(Array, [n]).fill(v) };\n  // V8 has no longer arrays.\n  if (n > 134217728) $panic(\"out of memory\");\n  const f = $no_elements.slice();\n  for (let i = 0; i < n; i++) f.push(v);\n  return { t: 0, f };\n}\n// Bit 16 of a tag is a mark: others can have this object too.\nfunction $share(v) {\n  if (typeof v === \"object\") v.t |= 65536;\n  return v;\n}\nfunction $share_if(object, v) { return object.t > 65535 ? $share(v) : v; }\nfunction $array_unique(a) { return a.t > 65535 ? { t: 0, f: a.f.slice() } : a; }\nfunction $array_append(a, b) {\n  const x = a.f, y = b.f;\n  if (x.length + y.length > 134217728) $panic(\"out of memory\");\n  return { t: 0, f: x.concat(y) };\n}\nfunction $array_set(a, i, v) {\n  if (a.t > 65535) a = { t: 0, f: a.f.slice() };\n  a.f[i] = v;\n  return a;\n}\nfunction $write(fd, s) {\n  const b = Buffer.from(s, \"latin1\");\n  let off = 0;\n  while (off < b.length) {\n    try {\n      const n = $fs.writeSync(fd, b, off, b.length - off);\n      if (n <= 0) break;\n      off += n;\n    } catch (e) {\n      if (e && (e.code === \"EINTR\" || e.code === \"EAGAIN\")) continue;\n      break;\n    }\n  }\n  return 0;\n}\nfunction $arg_count() { return Math.max(process.argv.length - 2, 0); }\nfunction $arg_at(i) { return $text(process.argv[i + 2] || \"\"); }\nfunction $program_path() { return $text(process.argv[1] || \"\"); }\nfunction $path(p) { return Buffer.from(p, \"latin1\"); }\nfunction $one_chunk(b) { return { t: 1, a: { t: 1, a: b.toString(\"latin1\"), b: 0 } }; }\nfunction $fs_read_chunks(p) {\n  let b;\n  try { b = $fs.readFileSync($path(p)); } catch { return 0; }\n  return $one_chunk(b);\n}\n// The records of the system call that lists a folder, as `Std.Fs` reads them.\nfunction $fs_read_dir_chunks(p) {\n  let names;\n  try { names = $fs.readdirSync($path(p), \"buffer\"); } catch { return 0; }\n  const start = process.platform === \"linux\" ? 19 : 21;\n  const size = (name) => start + name.length + 8 & ~7;\n  const out = Buffer.alloc(names.reduce((n, name) => n + size(name), 0));\n  let off = 0;\n  for (const name of names) {\n    out[off] = 1;\n    out.writeUInt16LE(size(name), off + 16);\n    if (start === 21) out.writeUInt16LE(name.length, off + 18);\n    out.set(name, off + start);\n    off += size(name);\n  }\n  return $one_chunk(out);\n}\nfunction $fs_write_file(p, data, mode) {\n  try { $fs.writeFileSync($path(p), Buffer.from(data, \"latin1\"), { mode }); return 1; } catch { return 0; }\n}\nfunction $fs_exists(p) {\n  try { $fs.accessSync($path(p)); return 1; } catch { return 0; }\n}\nfunction $fs_is_dir(p) {\n  try { return $fs.statSync($path(p)).isDirectory() ? 1 : 0; } catch { return 0; }\n}\nfunction $fs_mkdir(p) {\n  try { $fs.mkdirSync($path(p), 0o755); return 1; } catch { return 0; }\n}\nfunction $fs_remove(p) {\n  try { $fs.unlinkSync($path(p)); return 1; } catch { return 0; }\n}\n";
+const s85="}catch(e){\n$write(2,\"defect: \"+$caught(e).m+\"\\n\");\nprocess.exit(101);\n}\n";
+const s86=");\nif(whole>=-2147483648&&whole<=2147483647)return whole|0;\n";
+const s114="the js target does not know the intrinsic ";
+const s140="}\nif(stack.length===0)return result;\nstate=stack.pop();\n}\n";
+const s148="wasm: a loop loses a word that the code at its start takes for stored";
+const s149=" values at the same time, which is too many";
+const s150=" fails, which its callers do not know";
+const s151=" collects, which its callers do not know";
+const s152="wasm: a loop needs a word that is not known to be needed";
+const s175="wasm: a value that is not fixed";
+const s178="wasm: a jump to an unknown loop";
+const s180="wasm: an expression that is not for a backend";
+const s183="wasm: a parameter without a local";
+const s188="no target with kinds knows the intrinsic ";
+const s216="wasm: a pattern that is not for a backend";
+const s217="wasm: a field of a value that is no word";
+const s227="wasm: a saved value without a local";
+const s256="static int em_main(Word *sp) {\n  ";
+const s257="/* Made by emelac. To compile it: cc ";
+const s258="#define _GNU_SOURCE 1\n#define _DARWIN_C_SOURCE 1\n#include <dirent.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <math.h>\n#include <pthread.h>\n#include <setjmp.h>\n#include <signal.h>\n#include <spawn.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <sys/wait.h>\n#include <unistd.h>\n#ifdef __APPLE__\n#include <libproc.h>\n#endif\n\n#if defined __FAST_MATH__ || __FINITE_MATH_ONLY__\n#error Emela needs IEEE floating point\n#endif\n#if UINTPTR_MAX != UINT64_MAX || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n#error Emela needs a 64-bit little-endian system\n#endif\n\n/* A program can use any subset of the runtime. */\n#define EM_LOCAL static __attribute__((unused))\n#define EM_INLINE EM_LOCAL inline\n#define EM_LIKELY(x) __builtin_expect(!!(x), 1)\n#define EM_UNLIKELY(x) __builtin_expect(!!(x), 0)\n#define EM_JUMP 1\n#define EM_TURNS 256\n#define EM_HEAD(tag, size) (((uint64_t)(size) << 32) | (uint32_t)(tag))\n#define EM_SMALL(n) ((UINT64_C(1) << 48) | (uint32_t)(n))\n#define EM_INVERT UINT64_C(0xffff000000000000)\n#define EM_SHARED 65536u\n#define EM_TEXT_LIMIT 2147483639u\n#define EM_ARRAY_LIMIT 268435454u\n\ntypedef uint64_t Word;\ntypedef struct { Word v; Word e; } RWord;\ntypedef struct { uint32_t v; Word e; } RSmall;\ntypedef struct { double v; Word e; } RReal;\ntypedef struct { uint64_t v; Word e; } RLong;\nstruct EmGuard { struct EmGuard *before; int32_t turns; jmp_buf at; };\nstruct EmConst { Word value; Word name; Word (*make)(Word *sp); uint32_t state; };\n\nstatic struct EmConst em_consts[EM_CONSTS + 1];\nstatic int em_main(Word *sp);\nstatic struct EmGuard *em_guard;\n/* The message of a defect. Who catches it reads this first: a collection does not keep it. */\nstatic Word em_what;\nstatic int32_t em_turns = EM_TURNS;\nEM_LOCAL Word em_words[EM_ARGS];\nEM_LOCAL uint64_t em_longs[EM_ARGS];\nEM_LOCAL double em_reals[EM_ARGS];\nEM_LOCAL RWord (*em_next_call)(Word *sp);\n\nEM_INLINE Word em_small(uint32_t n) { return EM_SMALL(n); }\nEM_INLINE int em_is_object(Word v) { return !(v & EM_INVERT); }\nEM_INLINE uint32_t em_tag(Word v) { return *(const Word *)v & 65535u; }\nEM_INLINE uint32_t em_size(Word v) { return *(const Word *)v >> 32; }\nEM_INLINE int em_marked(Word v) { return ((uint32_t)*(const Word *)v >> 16) == 1; }\nEM_INLINE Word em_field(Word v, uint32_t i) { return ((const Word *)v + 1)[i]; }\nEM_INLINE uint64_t em_long(Word v) { return em_field(v, 0); }\nEM_INLINE const unsigned char *em_bytes(Word v) { return (const unsigned char *)v + 8; }\nEM_INLINE uint32_t em_byte(Word v, uint32_t i) { return em_bytes(v)[i]; }\n\nEM_INLINE uint64_t em_bits(double x) {\n  uint64_t bits;\n  memcpy(&bits, &x, sizeof bits);\n  return isnan(x) ? UINT64_C(0x7ff8000000000000) : bits;\n}\n\nEM_INLINE double em_from_bits(uint64_t bits) {\n  double x;\n  memcpy(&x, &bits, sizeof x);\n  return x;\n}\n\nEM_INLINE Word em_of_real(double x) { return em_bits(x) ^ EM_INVERT; }\nEM_INLINE double em_real(Word v) { return em_from_bits(v ^ EM_INVERT); }\n\n/* Float.compare puts NaN last. Both operations keep the left argument on a tie. */\nEM_INLINE double em_float_min(double a, double b) { return isnan(a) || a > b ? b : a; }\nEM_INLINE double em_float_max(double a, double b) { return isnan(b) || a < b ? b : a; }\nEM_INLINE uint32_t em_order(uint32_t a, uint32_t b) { return (a >= b) + (a > b); }\n\nEM_LOCAL Word em_share(Word v) {\n  if (em_is_object(v) && (uint32_t)*(const Word *)v < EM_SHARED && em_tag(v) != 0xfffe)\n    *(Word *)v |= EM_SHARED;\n  return v;\n}\n\nstatic int em_write_all(int fd, const unsigned char *data, size_t n) {\n  while (n) {\n    ssize_t done = write(fd, data, n);\n    if (done < 0 && errno == EINTR) continue;\n    if (done <= 0) return 0;\n    data += done;\n    n -= (size_t)done;\n  }\n  return 1;\n}\n\nEM_LOCAL void em_write(uint32_t fd, Word text) {\n  em_write_all((int)fd, em_bytes(text), em_size(text));\n}\n\nEM_LOCAL _Noreturn void em_exit(uint32_t code) { exit((int)code); }\n\nstatic _Noreturn void em_fatal(const unsigned char *message, size_t n) {\n  static const unsigned char newline = 10;\n  em_write_all(2, (const unsigned char *)\"defect: \", 8);\n  em_write_all(2, message, n);\n  em_write_all(2, &newline, 1);\n  em_exit(101);\n}\n\nstatic _Noreturn void em_oom(void) {\n  em_fatal((const unsigned char *)\"out of memory\", 13);\n}\n\nstatic void *em_resize(void *p, size_t bytes) {\n  void *q = realloc(p, bytes);\n  if (!q) em_oom();\n  return q;\n}\n\nEM_INLINE void em_open(struct EmGuard *g) {\n  g->before = em_guard;\n  g->turns = em_turns;\n  em_guard = g;\n}\n\nEM_INLINE void em_close(struct EmGuard *g) {\n  em_guard = g->before;\n  em_turns = g->turns;\n}\n\n/* Keep a const cycle distinct until every enclosing const has unwound. */\nstatic int em_cycle;\n\nstatic _Noreturn void em_raise(Word message, int cycle) {\n  struct EmGuard *g = em_guard;\n  if (!g) em_fatal(em_bytes(message), em_size(message));\n  em_what = message;\n  em_cycle = cycle;\n  em_close(g);\n  _longjmp(g->at, 1);\n}\n\nEM_LOCAL _Noreturn void em_panic(Word message) { em_raise(message, 0); }\n\n#define EM_TEXT(name, s) static const struct { Word head; char text[sizeof(s)]; } name = { EM_HEAD(-1, sizeof(s) - 1), s }\n\nEM_LOCAL _Noreturn void em_panic_zero(void) {\n  EM_TEXT(em_zero, \"division by zero\");\n  em_panic((Word)&em_zero);\n}\n\n/* Heap sizes and the budget count words. The heap has addresses for em_capacity words, and the system\n   gave memory for em_writable. It does not get larger than em_limit, which is less than the capacity if\n   the system refused more. */\n#define EM_LEAST_BUDGET (64u * 1024 * 1024 / 8)\n#define EM_RUN 8192u\nstatic Word *em_heap, *em_stack, *em_stack_end, *em_next, *em_end;\nstatic size_t em_capacity, em_limit, em_writable, em_top, em_used, em_budget = EM_LEAST_BUDGET;\nstatic int em_full;\n#ifdef EM_GC_STRESS\n/* -DEM_GC_STRESS=99 collects at each of the first 99 places that ask, and then at every 99th. */\nstatic unsigned em_asked;\n#define em_due (++em_asked <= EM_GC_STRESS || em_asked % EM_GC_STRESS == 0 || em_full)\n#else\n#define em_due em_full\n#endif\n\n/* Holes of less than 16 words have a list for each size. Larger sizes share a list by top bit.\n   A hole holds the link and its length in its first two words. The sweep makes the lists in the\n   order of the addresses.\n   When there is little room left, a list of several sizes becomes a tree before it is used. The bit\n   after the top bit of a size says on which side of the root it is, the next one on which side of the\n   node there, and so on. So no way through a tree is longer than a size has bits. The two words after\n   the length are the sides of a node, and the link leads to others of the same length. */\nstatic Word em_holes[64], em_nonempty, em_sorted;\n\n/* The largest free part is used last: what is behind the last object, or the hole em_last if that is\n   larger. When less than em_half of it is left, there is a collection. So there is room for what is\n   made until the next poll, whatever its size. */\nstatic Word *em_last;\nstatic size_t em_last_size, em_half;\n\nstatic unsigned em_bin(size_t n) {\n  return n < 16 ? (unsigned)n : 16u + (63 - __builtin_clzll(n)) - 4;\n}\n\nstatic void em_add_to_tree(Word *link, Word *p) {\n  size_t n = p[1];\n  unsigned bit = 63 - __builtin_clzll(n);\n  while (*link) {\n    Word *at = (Word *)*link;\n    if (at[1] == n) {\n      p[0] = at[0];\n      at[0] = (Word)p;\n      return;\n    }\n    link = &at[2 + (n >> --bit & 1)];\n  }\n  p[0] = p[2] = p[3] = 0;\n  *link = (Word)p;\n}\n\n/* Takes the smallest hole with `need` words out of a tree for sizes from `least` on. */\nstatic Word *em_take_from_tree(Word *link, size_t least, size_t need) {\n  Word *best = NULL, *larger = NULL;\n  if (need < least) need = least;\n  while (*link) {\n    Word *at = (Word *)*link;\n    if (at[1] >= need && (!best || at[1] < ((Word *)*best)[1])) best = link;\n    least >>= 1;\n    if (at[1] == need) break;\n    if (!(need & least) && at[3]) larger = &at[3];\n    link = &at[need & least ? 3 : 2];\n  }\n  /* The smallest one on the larger side of the last node that has one there. */\n  for (link = larger; link && *link; link = &((Word *)*link)[((Word *)*link)[2] ? 2 : 3])\n    if (!best || ((Word *)*link)[1] < ((Word *)*best)[1]) best = link;\n  if (!best) return NULL;\n  Word *p = (Word *)*best, *other = (Word *)p[0];\n  if (!other) {\n    /* A node without sides can have any place above its own. */\n    link = best;\n    for (Word *at = p; at[2] || at[3]; at = (Word *)*link) link = &at[at[2] ? 2 : 3];\n    other = (Word *)*link;\n    *link = 0;\n  }\n  if (other != p) {\n    other[2] = p[2];\n    other[3] = p[3];\n    *best = (Word)other;\n  }\n  return p;\n}\n\n/* In the list that has `need` between its sizes some holes are too short: only a few are tried. */\nstatic Word *em_take_from_list(Word *link, size_t need) {\n  for (int i = 0; *link && i < 16; ++i) {\n    Word *p = (Word *)*link;\n    if (p[1] >= need) {\n      *link = p[0];\n      return p;\n    }\n    link = p;\n  }\n  return NULL;\n}\n\nstatic void em_free_run(Word *p, size_t n) {\n  if (n < 2) return;\n  unsigned bin = em_bin(n);\n  p[1] = n;\n  em_nonempty |= UINT64_C(1) << bin;\n  if (em_sorted >> bin & 1) {\n    em_add_to_tree(&em_holes[bin], p);\n  } else {\n    p[0] = em_holes[bin];\n    em_holes[bin] = (Word)p;\n  }\n}\n\n/* Takes the start of a hole. */\nstatic Word *em_take_hole(size_t need, size_t *length) {\n  Word lists = em_nonempty & (UINT64_MAX << em_bin(need));\n  /* A small hole has room for an object or two, so any other is better. */\n  if (lists >> 16) lists &= UINT64_MAX << 16;\n  for (; lists; lists &= lists - 1) {\n    unsigned bin = __builtin_ctzll(lists);\n    Word *link = &em_holes[bin];\n    int is_tree = em_sorted >> bin & 1;\n    Word *p = is_tree ? em_take_from_tree(link, (size_t)16 << (bin - 16), need) : em_take_from_list(link, need);\n    if (!p) continue;\n    if (!*link) em_nonempty &= ~(UINT64_C(1) << bin);\n    size_t n = p[1];\n    if (n < *length) *length = n;\n    em_free_run(p + *length, n - *length);\n    return p;\n  }\n  return NULL;\n}\n\nstatic void em_sort_holes(unsigned bin) {\n  if (bin < 16 || em_sorted >> bin & 1) return;\n  Word *p = (Word *)em_holes[bin];\n  em_holes[bin] = 0;\n  em_sorted |= UINT64_C(1) << bin;\n  while (p) {\n    Word *next = (Word *)p[0];\n    em_add_to_tree(&em_holes[bin], p);\n    p = next;\n  }\n}\n\n/* Asks the system for the memory up to `end`, which is made a multiple of `step`. */\nstatic int em_ask(size_t end, size_t step) {\n  end = (end + step - 1) & ~(step - 1);\n  if (end > em_capacity) end = em_capacity;\n  if (end <= em_writable) return 1;\n  if (mprotect(em_heap + em_writable, (end - em_writable) * 8, PROT_READ | PROT_WRITE)) return 0;\n  em_writable = end;\n  return 1;\n}\n\n/* Gets memory up to `end`, and 1 MiB more. If the system refuses that, it may still have less. */\nstatic int em_reach(size_t end) {\n  size_t step = 1024 * 1024 / sizeof(Word);\n  if (em_ask(end + step, step)) {\n    /* It refused before, and now there is more again. */\n    if (em_writable > em_limit) em_limit = em_capacity;\n    return 1;\n  }\n  const size_t page = (size_t)sysconf(_SC_PAGESIZE) / sizeof(Word);\n  do step /= 2;\n  while (step >= page && !em_ask(end + step, step));\n  int has_all = em_ask(end, page);\n  em_limit = em_writable;\n  return has_all;\n}\n\nstatic Word *em_grow(size_t limit, size_t need, size_t *length) {\n  size_t room = limit - em_top, n = *length > room ? need : *length;\n  if (need > room) return NULL;\n  if (!em_reach(em_top + n)) {\n    if (n == need || !em_reach(em_top + need)) return NULL;\n    n = need;\n  }\n  Word *p = em_heap + em_top;\n  em_top += n;\n  *length = n;\n  return p;\n}\n\nstatic Word *em_take_last(size_t need, size_t *length) {\n  if (need > em_last_size) return NULL;\n  if (*length > em_last_size) *length = need;\n  Word *p = em_last;\n  em_last += *length;\n  em_last_size -= *length;\n  return p;\n}\n\nstatic Word *em_reserve_run(size_t need, size_t *length) {\n  if (need > em_capacity) return NULL;\n  /* What is behind the last object is not enough, or more than half of the largest part would be gone. */\n  if (em_limit - em_top < *length + (em_last ? 0 : em_half)) em_sort_holes(em_bin(need));\n  Word *p = em_take_hole(need, length);\n  if (!p) p = em_grow(em_limit, need, length);\n  if (!p) {\n    /* The system can have refused what seemed to be there, and then only some holes were tried. */\n    em_sort_holes(em_bin(need));\n    p = em_take_hole(need, length);\n  }\n  if (!p) p = em_take_last(need, length);\n  /* By now it can have more. */\n  if (!p) p = em_grow(em_capacity, need, length);\n  if ((em_last ? em_last_size : em_limit - em_top) < em_half) em_full = 1;\n  return p;\n}\n\nstatic void em_charge(size_t n) {\n  em_used += n;\n  if (em_used >= em_budget) em_full = 1;\n}\n\n/* Finds the next run for small objects. Where there is little room it is a short one. */\nstatic int em_next_run(size_t n) {\n  size_t length = em_half / 4 < EM_RUN ? em_half / 4 : EM_RUN;\n  if (length < n) length = n;\n  Word *p = em_reserve_run(n, &length);\n  if (!p) return 0;\n  em_next = p;\n  em_end = p + length;\n  em_charge(length);\n  return 1;\n}\n\n/* Refilling never collects. A caller can still be filling another object. */\nstatic __attribute__((noinline)) Word *em_refill(size_t n) {\n  if (!em_next_run(n)) em_oom();\n  Word *p = em_next;\n  em_next = p + n;\n  return p;\n}\n\nEM_INLINE Word *em_new(size_t n) {\n  Word *p = em_next;\n  if (EM_UNLIKELY(n > (size_t)(em_end - p))) return em_refill(n);\n  em_next = p + n;\n  return p;\n}\n\nEM_INLINE Word em_box(uint32_t tag, uint64_t bits) {\n  Word *p = em_new(2);\n  p[0] = EM_HEAD(tag, 8);\n  p[1] = bits;\n  return (Word)p;\n}\n\nEM_INLINE Word em_int64(uint64_t bits) { return em_box(-3, bits); }\nEM_INLINE Word em_uint64(uint64_t bits) { return em_box(-4, bits); }\n\nEM_LOCAL _Noreturn void em_panic_shift(uint32_t by) {\n  char text[48];\n  int n = snprintf(text, sizeof text, \"negative shift amount: %d\", (int32_t)by);\n  if (n < 0 || (size_t)n >= sizeof text) em_oom();\n  Word *p = em_new(1 + (n + 7) / 8);\n  p[0] = EM_HEAD(-1, n);\n  memcpy(p + 1, text, (size_t)n);\n  em_panic((Word)p);\n}\n\n/* One bit for each word, including heads and the padding of texts. */\nstatic Word *em_map;\nstatic size_t em_map_size;\n\nstatic void em_set_bits(size_t i, size_t n) {\n  Word *p = em_map + i / 64;\n  unsigned offset = i % 64;\n  size_t first = 64 - offset;\n  if (n < first) {\n    *p |= ((UINT64_C(1) << n) - 1) << offset;\n    return;\n  }\n  *p++ |= UINT64_MAX << offset;\n  n -= first;\n  if (n >= 64) memset(p, 255, n / 64 * sizeof(Word));\n  if (n % 64) p[n / 64] |= (UINT64_C(1) << (n % 64)) - 1;\n}\n\n/* An object that was found waits in a ring, so that the memory of several is fetched at the same time.\n   When the ring is full, the rest of the words is saved for later. A long list or a flat array\n   takes constant space. */\n#define EM_RING 256u\nstruct EmRange { const Word *p; size_t n; };\nstatic struct EmRange *em_pending;\nstatic size_t em_slots;\n\nstatic size_t em_mark(const Word *p, size_t n) {\n  const Word *ring[EM_RING];\n  const Word base = (Word)em_heap, size = em_top * 8;\n  size_t in = 0, out = 0, depth = 0, live = 0;\n  for (;;) {\n    for (; n && in - out < EM_RING; --n) {\n      Word at = *p++ - base;\n      if (at >= size) continue;\n      Word *bits = &em_map[at / 512], bit = UINT64_C(1) << (at / 8 % 64);\n      if (*bits & bit) continue;\n      *bits |= bit;\n      __builtin_prefetch((const void *)(base + at));\n      ring[in++ % EM_RING] = (const Word *)(base + at);\n    }\n    if (n) {\n      if (depth == em_slots) {\n        em_slots = em_slots ? em_slots * 2 : 256;\n        em_pending = em_resize(em_pending, em_slots * sizeof *em_pending);\n      }\n      em_pending[depth++] = (struct EmRange){p, n};\n    }\n    if (depth && in - out < EM_RING / 4) {\n      struct EmRange rest = em_pending[--depth];\n      p = rest.p;\n      n = rest.n;\n      continue;\n    }\n    if (in == out) return live;\n    const Word *obj = ring[out++ % EM_RING];\n    uint32_t tag = (uint32_t)obj[0];\n    size_t fields = obj[0] >> 32;\n    int raw = (int32_t)tag < 0;\n    size_t words = 1 + (raw ? (fields + 7) / 8 : fields);\n    em_set_bits(obj - em_heap, words);\n    live += words;\n    /* The address at the start of a closure is code. */\n    size_t skip = (tag & 65535u) == 0xfffe;\n    p = obj + 1 + skip;\n    n = raw ? 0 : fields - skip;\n  }\n}\n\n/* Find the next bit different from the bits in fill. */\nstatic size_t em_find_bit(size_t at, Word fill) {\n  while (at < em_top) {\n    Word bits = (em_map[at / 64] ^ fill) >> (at % 64);\n    if (bits) {\n      at += __builtin_ctzll(bits);\n      return at < em_top ? at : em_top;\n    }\n    at = (at | 63) + 1;\n  }\n  return em_top;\n}\n\nstatic void em_sweep(void) {\n  Word *last[64];\n  for (unsigned i = 0; i < 64; ++i) last[i] = &em_holes[i];\n  em_nonempty = em_sorted = 0;\n  em_next = em_end = em_heap;\n  size_t at = 0;\n  while (at < em_top) {\n    size_t from = em_find_bit(at, UINT64_MAX);\n    size_t to = em_find_bit(from, 0);\n#ifdef EM_GC_STRESS\n    if (to > from) memset(em_heap + from, 0xff, (to - from) * 8);\n#endif\n    if (to == em_top) {\n      em_top = from;\n      break;\n    }\n    if (to - from > 1) {\n      Word *p = em_heap + from;\n      unsigned bin = em_bin(to - from);\n      p[1] = to - from;\n      *last[bin] = (Word)p;\n      last[bin] = p;\n      em_nonempty |= UINT64_C(1) << bin;\n    }\n    at = to;\n  }\n  for (unsigned i = 0; i < 64; ++i) *last[i] = 0;\n}\n\n/* Takes the largest hole out of its list if it is larger than what is free behind the last object. */\nstatic void em_find_last(void) {\n  size_t size = em_limit - em_top;\n  Word *link = NULL;\n  unsigned bin = em_nonempty ? 63 - __builtin_clzll(em_nonempty) : 0;\n  /* No hole in the last list has as many words as this. */\n  if (size < UINT64_C(1) << (bin > 15 ? bin - 11 : 4))\n    for (Word *at = &em_holes[bin]; *at; at = (Word *)*at)\n      if (((Word *)*at)[1] > size) size = ((Word *)*(link = at))[1];\n  em_half = size - size / 2;\n  em_last = link ? (Word *)*link : NULL;\n  em_last_size = link ? size : 0;\n  if (link) *link = em_last[0];\n  if (!em_holes[bin]) em_nonempty &= ~(UINT64_C(1) << bin);\n}\n\nstatic void em_collect_with(Word *sp, const Word *roots, size_t count) {\n  if ((Word)sp < (Word)em_stack || (Word)sp > (Word)em_stack_end) em_oom();\n  size_t words = (em_top + 63) / 64;\n  if (words > em_map_size) {\n    em_map_size = words + 1024;\n    em_map = em_resize(em_map, em_map_size * sizeof(Word));\n  }\n  if (words) memset(em_map, 0, words * sizeof(Word));\n  size_t live = em_mark(em_stack, sp - em_stack);\n  live += em_mark(roots, count);\n  for (size_t i = 0; i < EM_CONSTS + 1; ++i) live += em_mark(&em_consts[i].value, 1);\n  em_sweep();\n  /* The system may have more by now. */\n  if (em_limit < em_capacity) em_reach(em_limit);\n  em_find_last();\n  /* Small objects can also have most of their room in small holes. */\n  size_t room = em_limit - live;\n  em_budget = 2 * live + EM_LEAST_BUDGET;\n  if (em_budget > room / 2) em_budget = room / 2;\n  em_used = 0;\n  em_full = 0;\n}\n\nEM_LOCAL void em_collect(Word *sp) { em_collect_with(sp, NULL, 0); }\n\n/* Large objects get their own run. If there is none, a collection can make one: all arguments are\n   still alive. */\nstatic Word *em_take(Word *sp, size_t n, const Word *roots, size_t count) {\n  if (EM_UNLIKELY(em_due)) em_collect_with(sp, roots, count);\n  if (n <= 256) {\n    if (n > (size_t)(em_end - em_next) && !em_next_run(n)) em_collect_with(sp, roots, count);\n    return em_new(n);\n  }\n  Word *p = em_reserve_run(n, &n);\n  if (!p) {\n    em_collect_with(sp, roots, count);\n    p = em_reserve_run(n, &n);\n    if (!p) em_oom();\n  }\n  em_charge(n);\n  return p;\n}\n\nEM_LOCAL uint32_t em_same_text(Word a, Word b) {\n  return a == b || (em_size(a) == em_size(b) &&\n                    !memcmp(em_bytes(a), em_bytes(b), em_size(a)));\n}\n\n/* Compare fields in order. The last pair in a list stays in this frame. */\nEM_LOCAL int32_t em_compare(Word a, Word b) {\n  while (a != b) {\n    if ((a >> 48) > 1) {\n      double x = em_real(a), y = em_real(b);\n      if (isnan(x) || isnan(y)) return !!isnan(x) - !!isnan(y);\n      return (x > y) - (x < y);\n    }\n    if (!em_is_object(a) || !em_is_object(b)) {\n      int32_t x = em_is_object(a) ? (int32_t)em_tag(a) : (int32_t)a;\n      int32_t y = em_is_object(b) ? (int32_t)em_tag(b) : (int32_t)b;\n      return (x > y) - (x < y);\n    }\n    uint32_t n = em_size(a), m = em_size(b), k = n < m ? n : m;\n    int32_t tag = (int32_t)*(const Word *)a;\n    if (tag == -1) {\n      int d = memcmp(em_bytes(a), em_bytes(b), k);\n      return d ? (d > 0) - (d < 0) : (n > m) - (n < m);\n    }\n    if (tag == -3 || tag == -4) {\n      Word sign = tag == -3 ? UINT64_C(1) << 63 : 0;\n      Word x = em_long(a) ^ sign, y = em_long(b) ^ sign;\n      return (x > y) - (x < y);\n    }\n    if (em_tag(a) != em_tag(b)) return em_tag(a) < em_tag(b) ? -1 : 1;\n    for (uint32_t i = 0; i < k; ++i) {\n      Word x = em_field(a, i), y = em_field(b, i);\n      if (i + 1 == k && n == m) {\n        a = x;\n        b = y;\n        break;\n      }\n      if (x != y) {\n        int32_t d = em_compare(x, y);\n        if (d) return d;\n      }\n    }\n    if (!k || n != m) return (n > m) - (n < m);\n  }\n  return 0;\n}\n\nstatic Word *em_new_text(Word *sp, size_t n, const Word *roots, size_t count) {\n  if (n > EM_TEXT_LIMIT) em_oom();\n  Word *p = em_take(sp, 1 + (n + 7) / 8, roots, count);\n  p[0] = EM_HEAD(-1, n);\n  return p;\n}\n\nstatic Word em_copy_text(Word *sp, const void *data, size_t n, Word root) {\n  Word *p = em_new_text(sp, n, &root, 1);\n  if (n) memcpy(p + 1, data, n);\n  return (Word)p;\n}\n\nstatic unsigned char *em_put_text(unsigned char *to, Word text) {\n  size_t n = em_size(text);\n  if (n) memcpy(to, em_bytes(text), n);\n  return to + n;\n}\n\nEM_LOCAL Word em_join(Word *sp, uint32_t n, const Word *texts) {\n  size_t bytes = 0;\n  for (uint32_t i = 0; i < n; ++i) bytes += em_size(texts[i]);\n  Word *p = em_new_text(sp, bytes, texts, n);\n  unsigned char *at = (unsigned char *)(p + 1);\n  for (uint32_t i = 0; i < n; ++i) at = em_put_text(at, texts[i]);\n  return (Word)p;\n}\n\n#define EM_FOR_LIST(c, list) for (Word c = (list); c != EM_SMALL(0); c = em_field(c, 1))\n\nstatic size_t em_length(Word list) {\n  size_t n = 0;\n  EM_FOR_LIST(c, list) ++n;\n  return n;\n}\n\nEM_LOCAL Word em_concat(Word *sp, Word list) {\n  size_t n = 0;\n  EM_FOR_LIST(c, list) {\n    n += em_size(em_field(c, 0));\n    if (n > EM_TEXT_LIMIT) em_oom();\n  }\n  Word *p = em_new_text(sp, n, &list, 1);\n  unsigned char *at = (unsigned char *)(p + 1);\n  EM_FOR_LIST(c, list) at = em_put_text(at, em_field(c, 0));\n  return (Word)p;\n}\n\nEM_LOCAL Word em_slice(Word *sp, Word text, uint32_t from, uint32_t to) {\n  if (to < from || to > em_size(text)) em_oom();\n  return em_copy_text(sp, em_bytes(text) + from, to - from, text);\n}\n\nstatic unsigned char *em_put_bytes(unsigned char *to, Word list) {\n  EM_FOR_LIST(c, list) *to++ = (unsigned char)em_field(c, 0);\n  return to;\n}\n\nEM_LOCAL Word em_of_bytes(Word *sp, Word list) {\n  Word *p = em_new_text(sp, em_length(list), &list, 1);\n  em_put_bytes((unsigned char *)(p + 1), list);\n  return (Word)p;\n}\n\nEM_LOCAL Word em_of_words_rev(Word *sp, Word list) {\n  size_t n = em_length(list) * 4;\n  Word *p = em_new_text(sp, n, &list, 1);\n  unsigned char *at = (unsigned char *)(p + 1) + n;\n  EM_FOR_LIST(c, list) {\n    uint32_t x = (uint32_t)em_field(c, 0);\n    at -= 4;\n    memcpy(at, &x, 4);\n  }\n  return (Word)p;\n}\n\nEM_LOCAL Word em_of_chunks(Word *sp, Word lists) {\n  size_t n = 0;\n  EM_FOR_LIST(c, lists) {\n    n += em_length(em_field(c, 0));\n    if (n > EM_TEXT_LIMIT) em_oom();\n  }\n  Word *p = em_new_text(sp, n, &lists, 1);\n  unsigned char *at = (unsigned char *)(p + 1);\n  EM_FOR_LIST(c, lists) at = em_put_bytes(at, em_field(c, 0));\n  return (Word)p;\n}\n\nstatic Word *em_new_array(Word *sp, size_t n, Word a, Word b) {\n  if (n > EM_ARRAY_LIMIT) em_oom();\n  Word *p = em_take(sp, n + 1, (Word[]){a, b}, 2);\n  p[0] = EM_HEAD(0, n);\n  return p;\n}\n\nEM_LOCAL Word em_array_from_list(Word *sp, Word list) {\n  Word *p = em_new_array(sp, em_length(list), list, 0);\n  Word *at = p + 1;\n  EM_FOR_LIST(c, list) *at++ = em_field(c, 0);\n  return (Word)p;\n}\n\nEM_LOCAL Word em_array_fill(Word *sp, Word value, uint32_t n) {\n  if ((int32_t)n < 0) n = 0;\n  Word *p = em_new_array(sp, n, value, 0);\n  for (uint32_t i = 0; i < n; ++i) p[i + 1] = value;\n  return (Word)p;\n}\n\nEM_LOCAL Word em_array_zero(Word *sp, uint32_t n) {\n  return em_array_fill(sp, EM_SMALL(0), n);\n}\n\nEM_LOCAL Word em_array_slice(Word *sp, Word a, uint32_t from, uint32_t to) {\n  if (to < from || to > em_size(a)) em_oom();\n  size_t n = to - from;\n  Word *p = em_new_array(sp, n, a, 0);\n  if (n) memcpy(p + 1, (const Word *)a + 1 + from, n * 8);\n  return (Word)p;\n}\n\nEM_LOCAL Word em_array_copy(Word *sp, Word a) {\n  return em_array_slice(sp, a, 0, em_size(a));\n}\n\nEM_LOCAL Word em_array_append(Word *sp, Word a, Word b) {\n  size_t n = em_size(a), m = em_size(b);\n  Word *p = em_new_array(sp, n + m, a, b);\n  if (n) memcpy(p + 1, (const Word *)a + 1, n * 8);\n  if (m) memcpy(p + 1 + n, (const Word *)b + 1, m * 8);\n  return (Word)p;\n}\n\nEM_LOCAL uint32_t em_array_same(Word a, Word b) {\n  size_t n = em_size(a);\n  return a == b || (n == em_size(b) &&\n                    !memcmp((const Word *)a + 1, (const Word *)b + 1, n * 8));\n}\n\nEM_LOCAL uint32_t em_array_scan(Word a, Word x) {\n  for (uint32_t i = 0; i < em_size(a); ++i)\n    if (em_field(a, i) == x) return i;\n  return UINT32_MAX;\n}\n\nEM_LOCAL uint32_t em_dense_sum32(Word a, uint32_t x) {\n  for (uint32_t i = 0; i < em_size(a); ++i) x += (uint32_t)em_field(a, i);\n  return x;\n}\n\nEM_LOCAL uint32_t em_dense_and32(Word a, uint32_t x) {\n  for (uint32_t i = 0; i < em_size(a); ++i) x &= (uint32_t)em_field(a, i);\n  return x;\n}\n\nEM_LOCAL uint32_t em_dense_or32(Word a, uint32_t x) {\n  for (uint32_t i = 0; i < em_size(a); ++i) x |= (uint32_t)em_field(a, i);\n  return x;\n}\n\nEM_LOCAL uint32_t em_dense_xor32(Word a, uint32_t x) {\n  for (uint32_t i = 0; i < em_size(a); ++i) x ^= (uint32_t)em_field(a, i);\n  return x;\n}\n\nEM_LOCAL Word em_dense_copy_words(Word a, Word to) {\n  if (a != to) memcpy((Word *)to + 1, (const Word *)a + 1, (size_t)em_size(a) * 8);\n  return to;\n}\n\nEM_LOCAL Word em_dense_inc32(Word a, Word to) {\n  uint32_t n = em_size(a);\n  for (uint32_t i = 0; i < n; ++i) ((Word *)to)[i + 1] = em_small((uint32_t)em_field(a, i) + 1);\n  return to;\n}\n\nEM_LOCAL Word em_dense_not_bool(Word a, Word to) {\n  uint32_t n = em_size(a);\n  for (uint32_t i = 0; i < n; ++i) ((Word *)to)[i + 1] = em_field(a, i) ^ 1;\n  return to;\n}\n\n/* Only the evaluation of the const and the message of a defect can collect. */\nEM_LOCAL Word em_const(Word *sp, uint32_t i) {\n  EM_TEXT(em_prefix, \"const \");\n  EM_TEXT(em_suffix, \" refers to itself while being evaluated\");\n  EM_TEXT(em_while, \"while evaluating const \");\n  EM_TEXT(em_colon, \": \");\n  struct EmConst *c = &em_consts[i];\n  if (c->state == 2) return c->value;\n  if (c->state == 3) em_panic(c->value);\n  if (c->state == 1) {\n    Word parts[] = {(Word)&em_prefix, c->name, (Word)&em_suffix};\n    em_raise(em_join(sp, 3, parts), 1);\n  }\n\n  c->state = 1;\n  struct EmGuard g;\n  em_open(&g);\n  if (_setjmp(g.at) == 0) {\n    c->value = c->make(sp);\n    em_close(&g);\n    c->state = 2;\n    return c->value;\n  }\n  if (em_cycle) {\n    c->state = 0;\n    em_raise(em_what, 1);\n  }\n  Word parts[] = {(Word)&em_while, c->name, (Word)&em_colon, em_what};\n  c->value = em_join(sp, 4, parts);\n  c->state = 3;\n  em_panic(c->value);\n}\n\n/* For a const whose evaluation can neither collect nor fail. */\nEM_INLINE Word em_quiet_const(uint32_t i) {\n  struct EmConst *c = &em_consts[i];\n  if (EM_UNLIKELY(c->state != 2)) {\n    c->value = c->make(NULL);\n    c->state = 2;\n  }\n  return c->value;\n}\n\nstatic int em_argc;\nstatic char **em_argv;\n\nEM_LOCAL uint32_t em_arg_count(void) { return em_argc > 0 ? em_argc - 1 : 0; }\n\nEM_LOCAL Word em_arg_at(Word *sp, uint32_t i) {\n  const char *s = i < em_arg_count() ? em_argv[i + 1] : \"\";\n  return em_copy_text(sp, s, strlen(s), 0);\n}\n\nEM_LOCAL Word em_program_path(Word *sp) {\n  const char *s = em_argc ? em_argv[0] : \"\";\n  return em_copy_text(sp, s, strlen(s), 0);\n}\n\n/* The path of the file that runs, or the empty text if the system does not tell. One that takes all the\n   room can be cut off. */\nEM_LOCAL Word em_own_path(Word *sp) {\n  char path[4096];\n#ifdef __APPLE__\n  ssize_t n = proc_pidpath(getpid(), path, sizeof path);\n#else\n  ssize_t n = readlink(\"/proc/self/exe\", path, sizeof path);\n#endif\n  return em_copy_text(sp, path, n > 0 && (size_t)n < sizeof path ? (size_t)n : 0, 0);\n}\n\nextern char **environ;\n\n/* Each argument ends in a zero byte, including the last one. */\nEM_LOCAL uint32_t em_run(Word args) {\n  const unsigned char *p = em_bytes(args);\n  size_t n = em_size(args);\n  if (!n || !p[0] || p[n - 1]) return 127;\n  size_t argc = 0;\n  for (size_t i = 0; i < n; ++i) argc += p[i] == 0;\n  char **argv = em_resize(NULL, (argc + 1) * sizeof *argv);\n  size_t k = 0;\n  for (size_t i = 0; i < n; ++i)\n    if (!i || !p[i - 1]) argv[k++] = (char *)(p + i);\n  argv[k] = NULL;\n  /* A parent can leave it to us to ignore SIGCHLD. Then Linux keeps no exit codes. */\n  signal(SIGCHLD, SIG_DFL);\n  pid_t pid;\n  int error = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);\n  free(argv);\n  if (error) return 127;\n  int status;\n  while (waitpid(pid, &status, 0) < 0)\n    if (errno != EINTR) return 127;\n  if (WIFEXITED(status)) return WEXITSTATUS(status);\n  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);\n  return 127;\n}\n\nEM_LOCAL uint32_t em_is_linux(void) {\n#ifdef __linux__\n  return 1;\n#else\n  return 0;\n#endif\n}\n\n/* The system would only see what is before a zero byte, which can be another file. There is no file\n   with an empty path, so that is what such a path becomes. */\nstatic char *em_path(Word path) {\n  size_t n = em_size(path);\n  if (memchr(em_bytes(path), 0, n)) n = 0;\n  char *s = em_resize(NULL, n + 1);\n  memcpy(s, em_bytes(path), n);\n  s[n] = 0;\n  return s;\n}\n\nEM_LOCAL uint32_t em_exists(Word path) {\n  char *s = em_path(path);\n  int rc = access(s, F_OK);\n  free(s);\n  return rc == 0;\n}\n\nEM_LOCAL uint32_t em_mkdir(Word path) {\n  char *s = em_path(path);\n  int rc = mkdir(s, 0755);\n  free(s);\n  return rc == 0;\n}\n\nEM_LOCAL uint32_t em_remove(Word path) {\n  char *s = em_path(path);\n  int rc = unlink(s);\n  free(s);\n  return rc == 0;\n}\n\nstatic DIR *em_open_dir(Word path) {\n  char *s = em_path(path);\n  DIR *dir;\n  do dir = opendir(s);\n  while (!dir && errno == EINTR);\n  free(s);\n  return dir;\n}\n\nEM_LOCAL uint32_t em_is_dir(Word path) {\n  DIR *dir = em_open_dir(path);\n  if (!dir) return 0;\n  closedir(dir);\n  return 1;\n}\n\nstatic int em_open_file(Word path, int flags, uint32_t mode) {\n  char *s = em_path(path);\n  int fd;\n  do fd = open(s, flags, (mode_t)mode);\n  while (fd < 0 && errno == EINTR);\n  free(s);\n  return fd;\n}\n\n/* It can be that the system only says at the end that the data did not arrive. */\nEM_LOCAL uint32_t em_write_file(Word path, Word data, uint32_t mode) {\n  int fd = em_open_file(path, O_WRONLY | O_CREAT | O_TRUNC, mode);\n  if (fd < 0) return 0;\n  int ok = em_write_all(fd, em_bytes(data), em_size(data));\n  return (!close(fd) || errno == EINTR) && ok;\n}\n\n/* Std.Fs reverses the list before joining the chunks. */\nstatic Word em_push_chunk(Word *sp, Word list, const unsigned char *data, size_t n) {\n  Word chunk = em_copy_text(sp, data, n, list);\n  Word *p = em_new(3);\n  p[0] = EM_HEAD(1, 2);\n  p[1] = chunk;\n  p[2] = list;\n  return (Word)p;\n}\n\nstatic Word em_some(Word list) {\n  Word *p = em_new(2);\n  p[0] = EM_HEAD(1, 1);\n  p[1] = list;\n  return (Word)p;\n}\n\nEM_LOCAL Word em_read_chunks(Word *sp, Word path) {\n  if (EM_UNLIKELY(em_due)) em_collect_with(sp, &path, 1);\n  int fd = em_open_file(path, O_RDONLY, 0);\n  if (fd < 0) return EM_SMALL(0);\n  Word list = EM_SMALL(0);\n  unsigned char buf[32768];\n  for (;;) {\n    ssize_t n = read(fd, buf, sizeof buf);\n    if (n < 0 && errno == EINTR) continue;\n    if (n <= 0) {\n      close(fd);\n      return n ? EM_SMALL(0) : em_some(list);\n    }\n    list = em_push_chunk(sp, list, buf, (size_t)n);\n  }\n}\n\n/* Encode just the fields read by Std.Fs.parse_dirents. The name follows\n   the type on Linux, and the name length and type on macOS. */\nEM_LOCAL Word em_read_dir_chunks(Word *sp, Word path) {\n  if (EM_UNLIKELY(em_due)) em_collect_with(sp, &path, 1);\n  DIR *dir = em_open_dir(path);\n  if (!dir) return EM_SMALL(0);\n  Word list = EM_SMALL(0);\n  unsigned char buf[32768];\n  size_t used = 0, start = em_is_linux() ? 19 : 21;\n  for (;;) {\n    errno = 0;\n    struct dirent *entry = readdir(dir);\n    if (!entry) {\n      if (errno == EINTR) continue;\n      int error = errno;\n      closedir(dir);\n      if (error) return EM_SMALL(0);\n      if (used) list = em_push_chunk(sp, list, buf, used);\n      return em_some(list);\n    }\n    size_t n = strlen(entry->d_name);\n    size_t len = (start + n + 8) & ~(size_t)7;\n    if (len > sizeof buf) {\n      closedir(dir);\n      return EM_SMALL(0);\n    }\n    if (used + len > sizeof buf) {\n      list = em_push_chunk(sp, list, buf, used);\n      used = 0;\n    }\n    unsigned char *p = buf + used;\n    memset(p, 0, len);\n    p[0] = 1;\n    p[16] = (unsigned char)len;\n    p[17] = (unsigned char)(len >> 8);\n    if (!em_is_linux()) {\n      p[18] = (unsigned char)n;\n      p[19] = (unsigned char)(n >> 8);\n    }\n    memcpy(p + start, entry->d_name, n);\n    used += len;\n  }\n}\n\n/* How many bytes to reserve for the heap if the system allows it. macOS needs 0.1 s for 64 TiB. */\n#ifndef EM_HEAP_LIMIT\n#define EM_HEAP_LIMIT (UINT64_C(1) << 40)\n#endif\n\n/* Reserve both stacks before the heap. Under a low address space limit\n   retry with smaller stacks. Leave a protected region above the word stack. */\nstatic void *em_start(void *arg) {\n  size_t stack = *(size_t *)arg;\n  int flags = MAP_PRIVATE | MAP_ANONYMOUS;\n  void *base = mmap(NULL, stack * 2, PROT_NONE, flags, -1, 0);\n  if (base == MAP_FAILED) return NULL;\n  if (!mprotect(base, stack, PROT_READ | PROT_WRITE)) {\n    em_stack = base;\n    em_stack_end = em_stack + stack / 8;\n    for (size_t bytes = EM_HEAP_LIMIT; bytes >= 2 * stack; bytes /= 2) {\n      void *heap = mmap(NULL, bytes, PROT_NONE, flags, -1, 0);\n      if (heap == MAP_FAILED) continue;\n      if (!heap || (Word)heap > (UINT64_C(1) << 48) - bytes) {\n        munmap(heap, bytes);\n        continue;\n      }\n      em_heap = em_next = em_end = heap;\n      em_capacity = em_limit = bytes / 8;\n      em_half = em_limit / 2;\n      exit(em_main(em_stack));\n    }\n  }\n  munmap(base, stack * 2);\n  return NULL;\n}\n\nint main(int argc, char **argv) {\n  em_argc = argc;\n  em_argv = argv;\n  pthread_attr_t attr;\n  if (pthread_attr_init(&attr)) em_oom();\n  for (size_t n = 1u << 30; n >= 1u << 20; n /= 2) {\n    pthread_t thread;\n    if (!pthread_attr_setstacksize(&attr, n) &&\n        !pthread_create(&thread, &attr, em_start, &n)) {\n      if (pthread_join(thread, NULL)) em_oom();\n    }\n  }\n  em_oom();\n}\n\n/* What only the code of the program needs. The least number divided by -1 is\n   itself, with the rest 0, and C has no result for it. */\nEM_INLINE uint32_t em_div(uint32_t a, uint32_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return b == UINT32_MAX ? -a : (uint32_t)((int32_t)a / (int32_t)b);\n}\nEM_INLINE uint32_t em_rem(uint32_t a, uint32_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return b == UINT32_MAX ? 0 : (uint32_t)((int32_t)a % (int32_t)b);\n}\nEM_INLINE uint32_t em_udiv(uint32_t a, uint32_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return a / b;\n}\nEM_INLINE uint32_t em_urem(uint32_t a, uint32_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return a % b;\n}\nEM_INLINE uint64_t em_div64(uint64_t a, uint64_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return b == UINT64_MAX ? -a : (uint64_t)((int64_t)a / (int64_t)b);\n}\nEM_INLINE uint64_t em_rem64(uint64_t a, uint64_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return b == UINT64_MAX ? 0 : (uint64_t)((int64_t)a % (int64_t)b);\n}\nEM_INLINE uint64_t em_udiv64(uint64_t a, uint64_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return a / b;\n}\nEM_INLINE uint64_t em_urem64(uint64_t a, uint64_t b) {\n  if (EM_UNLIKELY(!b)) em_panic_zero();\n  return a % b;\n}\n\n/* From the width of the type on, all bits are shifted out. */\nEM_INLINE int em_shift(uint32_t by, uint32_t width) {\n  if (EM_LIKELY(by < width)) return 1;\n  if ((int32_t)by < 0) em_panic_shift(by);\n  return 0;\n}\nEM_INLINE uint32_t em_shl(uint32_t a, uint32_t by) {\n  return em_shift(by, 32) ? a << by : 0;\n}\nEM_INLINE uint32_t em_shr(uint32_t a, uint32_t by) {\n  return (uint32_t)((int32_t)a >> (em_shift(by, 32) ? by : 31));\n}\nEM_INLINE uint32_t em_ushr(uint32_t a, uint32_t by) {\n  return em_shift(by, 32) ? a >> by : 0;\n}\nEM_INLINE uint64_t em_shl64(uint64_t a, uint32_t by) {\n  return em_shift(by, 64) ? a << by : 0;\n}\nEM_INLINE uint64_t em_shr64(uint64_t a, uint32_t by) {\n  return (uint64_t)((int64_t)a >> (em_shift(by, 64) ? by : 63));\n}\nEM_INLINE uint64_t em_ushr64(uint64_t a, uint32_t by) {\n  return em_shift(by, 64) ? a >> by : 0;\n}\n\nEM_INLINE uint32_t em_order_int(uint32_t a, uint32_t b) {\n  return ((int32_t)a >= (int32_t)b) + ((int32_t)a > (int32_t)b);\n}\nEM_INLINE uint32_t em_order_long(uint64_t a, uint64_t b) {\n  return ((int64_t)a >= (int64_t)b) + ((int64_t)a > (int64_t)b);\n}\nEM_INLINE uint32_t em_order_ulong(uint64_t a, uint64_t b) { return (a >= b) + (a > b); }\n\n/* The head of an object that nobody may change. */\n#define EM_FIXED(tag, size) EM_HEAD((tag) | EM_SHARED, size)\n\nEM_INLINE Word em_make1(Word head, Word a) {\n  Word *p = em_new(2);\n  p[0] = head;\n  p[1] = a;\n  return (Word)p;\n}\nEM_INLINE Word em_make2(Word head, Word a, Word b) {\n  Word *p = em_new(3);\n  p[0] = head;\n  p[1] = a;\n  p[2] = b;\n  return (Word)p;\n}\nEM_INLINE Word em_make3(Word head, Word a, Word b, Word c) {\n  Word *p = em_new(4);\n  p[0] = head;\n  p[1] = a;\n  p[2] = b;\n  p[3] = c;\n  return (Word)p;\n}\nEM_INLINE Word em_make4(Word head, Word a, Word b, Word c, Word d) {\n  Word *p = em_new(5);\n  p[0] = head;\n  p[1] = a;\n  p[2] = b;\n  p[3] = c;\n  p[4] = d;\n  return (Word)p;\n}\n\nEM_INLINE void em_put(Word a, uint32_t i, Word x) { ((Word *)a + 1)[i] = x; }\nEM_INLINE Word em_share_if(Word a, Word x) { return em_marked(a) ? em_share(x) : x; }\n\n/* A call from outside of the circle of tail calls that it leads to. The turns\n   that the circle got do not count for a circle around this call. */\n#define EM_CIRCLE(r, R, call, sp) do { r = call; if (EM_UNLIKELY(r.e == EM_JUMP)) { EM_ROUND(r, R, sp) } } while (0)\n#define EM_ROUND(r, R, sp) do { em_turns = EM_TURNS; r = EM_NEXT(R)(sp); } while (r.e == EM_JUMP); em_turns = 0;\n#define EM_NEXT(R) ((R (*)(Word *))(void (*)(void))em_next_call)\n#define EM_LATER(f) em_next_call = (RWord (*)(Word *))(void (*)(void))(f)\n";
+const s259="\n/* The program. */\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n#pragma GCC diagnostic ignored \"-Wunused-but-set-parameter\"\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n#pragma GCC diagnostic ignored \"-Wunused-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-const-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-function\"\n#pragma GCC diagnostic ignored \"-Wtautological-compare\"\n#pragma GCC diagnostic ignored \"-Wtype-limits\"\n#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF\n#pragma GCC diagnostic ignored \"-Winfinite-recursion\"\n#else\n#pragma GCC diagnostic ignored \"-Wmaybe-uninitialized\"\n#pragma GCC diagnostic ignored \"-Wclobbered\"\n#pragma GCC diagnostic ignored \"-Wbool-compare\"\n#if __GNUC__ >= 7\n#pragma GCC diagnostic ignored \"-Wbool-operation\"\n#endif\n#if __GNUC__ >= 12\n#pragma GCC diagnostic ignored \"-Winfinite-recursion\"\n#endif\n#endif\n";
+const s260="\nstatic struct EmConst em_consts[EM_CONSTS + 1] = {\n";
+const s290="c: three operands are three values";
+const s295="c: an operator with other operands than it has";
+const s301="c: a part of an expression needs a statement";
+const s333="c: a parameter without a variable";
+const s344="c: a loop loses a word that the code at its start takes for stored";
+const s345=" can read a word that it has not set";
+const s346="the program has more than 2000 consts";
+const s348="this instruction has no bytes yet";
+const s349="an expression needs more registers than there are";
+const s375="no register is left for the value of a branch";
+const s393="a call has more than 8 arguments";
+const s395="an item is set with an index and a value";
+const s396="only an Array can be for itself";
+const s409="a slot has no place in the frame";
+const s411="there is no intrinsic function ";
+const s431=" refers to itself while being evaluated";
+const s458="Bytes.hex was given a string that is not hexadecimal: ";
+const s459="Elf.executable only supports Linux targets";
+const s460="  movz x16 2 0\n  svc\n  if hs error\n  ifzero x1 end\n  movz x0 0 0\nend:\n  ret\nerror:\n  sub x0 zr x0\n  ret";
+const s461="  movz x16 7 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s462="  subi sp sp 32\n  str zr sp 0\n  str zr sp 1\n  str zr sp 2\n  str zr sp 3\n  movz x0 17 0\n  addi x1 sp 0\n  movz x2 0 0\n  movz x3 8 0\n  movz x8 134 0\n  svc0\n  addi sp sp 32\n  movz x0 17 0\n  movz x1 0 0\n  movz x2 0 0\n  movz x3 0 0\n  movz x4 0 0\n  movz x8 220 0\n  svc0\n  ret";
+const s463="AArch64 Runtime does not support this target";
+const s464="  enter 2\n  ; The kernel writes the status into half of slot 0. Together with what was in the other half, it\n  ; could look like an address to the next collection.\n  str zr sp 0\n  mov x19 x0\n  call sys_fork\n  ifzero x0 child\n  cmpi x0 0\n  if lt failed\n  mov x19 x0\nwait:\n  mov x0 x19\n  addi x1 sp 0\n  movz x2 0 0\n  movz x3 0 0\n  call sys_wait\n  ; Retry wait4 on EINTR.\n  addi x4 x0 4\n  ifzero x4 wait\n  cmpi x0 0\n  if lt failed\n  ldrh x1 sp 0\n  lsli x0 x1 57\n  lsri x0 x0 57\n  ifzero x0 exited\n  cmpi x0 127\n  if eq wait\n  addi x0 x0 128\n  leave\nexited:\n  lsri x0 x1 8\n  leave\nfailed:\n  movz x0 127 0\n  leave\nchild:\n  ; Walk back from the last NUL. Each earlier NUL starts another argument just after it.\n  addi x0 x19 8\n  ldrw x4 x19 1\n  add x4 x0 x4\n  subi x4 x4 2\n  addi x1 sp 8\n  str zr x1 0\nscan:\n  cmp x4 x0\n  if lo first\n  ldrbpost x5 x4 -1\n  ifnotzero x5 scan\n  addi x5 x4 2\n  subi x1 x1 8\n  str x5 x1 0\n  ; Reserve the next pair of pointers, keeping sp aligned.\n  addi x6 sp 0\n  cmp x1 x6\n  if ne scan\n  subi sp sp 16\n  goto scan\nfirst:\n  subi x1 x1 8\n  str x0 x1 0\n  ; The environment follows the null pointer after the original argv.\n  ldr x2 x27 1\n  ldr x3 x27 0\n  addwords x2 x2 x3\n  addi x2 x2 8\n  call sys_exec\n  movz x0 127 0\n  jump exit";
+const s465="  mov x19 x1\n  movz x16 20 0\n  svc\n  mov x1 x0\n  movz x0 2 0\n  movz x2 11 0\n  movz x3 0 0\n  mov x4 x19\n  movz x5 4096 0\n  movz x16 336 0\n  svc\n  movz x0 0 0\n  if hs end\nbyte:\n  ldrbpost x1 x19 1\n  ifzero x1 end\n  addi x0 x0 1\n  cmppages x0 1\n  if lo byte\nend:\n  ret";
+const s466="  mov x2 x1\n  text x1 /proc/self/exe\n  addi x1 x1 8\n  int x0 -100\n  sxtw x0 x0\n  movz x3 4096 0\n  movz x8 78 0\n  svc0\n  ret";
+const s467="  enter 2\n  str zr sp 0\n  str zr sp 1\n  movz x0 0x1008 0\n  call allocate\n  int x1 -1\n  str x1 x0 0\n  str x0 sp 0\n  addi x1 x0 8\n  call sys_own_path\n  mov x1 x0\n  ldr x0 sp 0\n  ; From 1 to 4095 bytes: a path that takes all the room can be cut off.\n  subi x2 x1 1\n  cmpi x2 4095\n  if hs end\n  int x2 -1\n  lsli x3 x1 32\n  add x2 x2 x3\n  str x2 x0 0\nend:\n  leave";
+const s486="an operation has too many operands";
+const s523="a value that is written down has no fields";
+const s547="codegen: unexpected transient Core node";
+const s567="codegen: unexpected transient pattern";
+const s579="the runtime has an unknown instruction `";
+const s580="\n  ; The stack: 1 GiB, of which only what is touched takes memory.\n  movz x1 0x4000 1\n  call map\n  movz x1 0x4000 1\n  add x25 x0 x1\n  addi sp x25 0\n  ; The consts.\n  movz x1 1 1\n  call map\n  mov x27 x0\n  str x19 x27 0\n  str x20 x27 1\n  ; The heap, with 128 KiB above the limit: objects can go 64 KiB beyond it.\n  movz x23 1026 1\n  mov x1 x23\n  call map\n  mov x24 x0\n  mov x28 x0\n  movz x1 1024 1\n  add x26 x24 x1";
+const s581="  enter 0\n  call sys_map\n  cmpi x0 0\n  if lt failed\n  leave\nfailed:\n  text x0 out of memory\n  jump Prelude.panic";
+const s582="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  ; The size: three times the words in use, the room, and 1026 times 64 KiB.\n  sub x1 x28 x24\n  add x2 x1 x1\n  add x1 x1 x2\n  add x1 x1 x0\n  movz x2 1026 1\n  add x1 x1 x2\n  lsri x1 x1 16\n  lsli x1 x1 16\n  mov x19 x1\n  call map\n  ; x20 start of the new heap, x21 its next free word. The words from x22 up to x6 are looked at:\n  ; those of the stack, the consts, and then the fields of each object in the new heap, in order,\n  ; until it stops growing.\n  mov x20 x0\n  mov x21 x0\n  movz x5 0x8000 3\n  sub x7 x28 x24\n  addi x22 sp 0\n  mov x6 x25\n  call move\n  addi x22 x27 24\n  int x6 consts\n  addwords x6 x22 x6\n  int x0 consts\n  addwords x6 x6 x0\n  call move\n  mov x22 x20\nobject:\n  cmp x22 x21\n  if hs copied\n  ldrpost x1 x22 8\n  lsri x6 x1 32\n  cmpwi x1 0\n  if lt string\n  addwords x6 x22 x6\n  call move\n  goto object\nstring:\n  addi x6 x6 7\n  lsri x6 x6 3\n  addwords x22 x22 x6\n  goto object\n  ; The old heap goes back to the system.\ncopied:\n  mov x0 x24\n  mov x1 x23\n  call sys_unmap\n  mov x24 x20\n  mov x23 x19\n  mov x28 x21\n  ; The limit: three times what is alive, the room, and 64 MiB.\n  sub x1 x28 x24\n  add x2 x1 x1\n  add x1 x1 x2\n  ldr x0 sp 0\n  add x1 x1 x0\n  movz x2 1024 1\n  add x1 x1 x2\n  add x26 x24 x1\n  ; Below the stack pointer, until 64 KiB of zeros: more than any frame.\n  addi x1 sp 0\nmore:\n  movz x2 0 0\nclear:\n  subi x1 x1 8\n  ldr x3 x1 0\n  ifzero x3 zero\n  str zr x1 0\n  goto more\nzero:\n  addi x2 x2 8\n  cmppages x2 16\n  if lo clear\n  leave";
+const s583="word:\n  cmp x22 x6\n  if hs end\n  ldrpost x0 x22 8\n  sub x1 x0 x24\n  cmp x1 x7\n  if hs word\n  ldr x1 x0 0\n  cmpi x1 0\n  if lt moved\n  lsri x3 x1 32\n  cmpwi x1 0\n  if ge fields\n  addi x3 x3 7\n  lsri x3 x3 3\n  ; The end of the new object.\nfields:\n  addwords x3 x21 x3\n  addi x3 x3 8\n  strnear x21 x22 -8\n  eor x2 x21 x5\n  mov x4 x0\ncopy:\n  ldpqpost v0 x4 32\n  stpqpost v0 x21 32\n  cmp x21 x3\n  if lo copy\n  str x2 x0 0\n  mov x21 x3\n  goto word\nmoved:\n  eor x1 x1 x5\n  strnear x1 x22 -8\n  goto word\nend:\n  ret";
+const s584="  enter 2\n  addi x0 x0 7\n  lsri x0 x0 3\n  lsli x0 x0 3\n  add x1 x28 x0\n  cmp x1 x26\n  if ls ready\n  str x0 sp 0\n  call collect\n  ldr x0 sp 0\nready:\n  mov x1 x28\n  add x28 x28 x0\n  mov x0 x1\n  leave";
+const s585="  enter 4\nstart:\n  cmp x0 x1\n  if eq equal\n  lsri x2 x0 32\n  lsri x3 x1 32\n  ifzero x2 left\n  ifzero x3 right\n  lsri x4 x0 48\n  ifnotzero x4 floats\n  ldrw x4 x0 0\n  cmpwi x4 0\n  if lt raw\n  ldrh x4 x0 0\n  ldrh x5 x1 0\n  cmpw x4 x5\n  if ne order\n  str x0 sp 0\n  str x1 sp 1\n  str zr sp 2\n  str zr sp 3\nfield:\n  ldr x0 sp 0\n  ldr x1 sp 1\n  ldr x9 sp 2\n  ldrw x6 x0 1\n  ldrw x7 x1 1\n  sub x6 x6 x9\n  sub x7 x7 x9\n  ifzero x6 sizes\n  ifzero x7 sizes\n  addi x9 x9 1\n  str x9 sp 2\n  ldrindex x0 x0 x9\n  ldrindex x1 x1 x9\n  cmpi x6 1\n  if ne inner\n  cmpi x7 1\n  if eq start\ninner:\n  call compare\n  ifzero x0 field\n  leave\n  ; At least one is not an object: Ints, or tags.\nleft:\n  ifzero x3 words\n  ldrh x1 x1 0\n  goto words\nright:\n  ldrh x0 x0 0\nwords:\n  cmpw x0 x1\norder:\n  if lt less\n  if gt greater\nequal:\n  movz x0 0 0\n  leave\nless:\n  int x0 -1\n  leave\ngreater:\n  movz x0 1 0\n  leave\nraw:\n  int x8 -1\n  cmpw x4 x8\n  if eq strings\n  int x8 -3\n  cmpw x4 x8\n  if eq i64s\n  ldr x2 x0 1\n  ldr x3 x1 1\n  cmp x2 x3\n  if lo less\n  if hi greater\n  goto equal\ni64s:\n  ldr x2 x0 1\n  ldr x3 x1 1\n  cmp x2 x3\n  goto order\nfloats:\n  eorfloat x2 x0\n  eorfloat x3 x1\n  fmovdx x0 x2\n  fmovdx x1 x3\n  fcmpd x0 x1\n  if vs float_nan\n  if mi less\n  if gt greater\n  goto equal\nfloat_nan:\n  fcmpd x0 x0\n  if vs left_nan\n  goto less\nleft_nan:\n  fcmpd x1 x1\n  if vs equal\n  goto greater\n  ; By bytes, then by size.\nstrings:\n  ldrw x6 x0 1\n  ldrw x7 x1 1\n  addi x0 x0 8\n  addi x1 x1 8\nbyte:\n  ifzero x6 sizes\n  ifzero x7 sizes\n  ldrbpost x2 x0 1\n  ldrbpost x3 x1 1\n  cmpw x2 x3\n  if ne order\n  subi x6 x6 1\n  subi x7 x7 1\n  goto byte\nsizes:\n  cmp x6 x7\n  goto order";
+const s586="  fmovdx x29 x0\n  fmovhighx x29 x1\n  fmovdx x30 x2\n  ldrw x0 x16 1\n  addi x16 x16 8\n  addi x17 x17 8\nword:\n  cmpi x0 8\n  if ls last\n  ldrpost x1 x16 8\n  ldrpost x2 x17 8\n  subi x0 x0 8\n  cmp x1 x2\n  if eq word\n  goto end\n  ; Of the last word, the bytes after the text can be anything. They are the upper ones.\nlast:\n  cmpi x0 0\n  if eq end\n  ldr x1 x16 0\n  ldr x2 x17 0\n  eor x1 x1 x2\n  lsli x0 x0 3\n  sub x0 zr x0\n  lslv x1 x1 x0\n  cmpi x1 0\nend:\n  fmovxd x0 x29\n  fmovxhigh x1 x29\n  fmovxd x2 x30\n  ret";
+const s587="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  movz x1 0 0\n  mov x2 x0\nsize:\n  ifzero x2 sized\n  ldr x3 x2 1\n  ldrw x3 x3 1\n  add x1 x1 x3\n  ldr x2 x2 2\n  goto size\nsized:\n  str x1 sp 1\n  addi x0 x1 8\n  call allocate\n  ldr x1 sp 1\n  ldr x5 sp 0\n  str x0 sp 1\n  int x2 -1\n  lsli x1 x1 32\n  add x2 x2 x1\n  strpost x2 x0 8\npart:\n  ifzero x5 end\n  ldr x1 x5 1\n  ldr x5 x5 2\n  ldrw x3 x1 1\n  addi x1 x1 8\nwords:\n  cmpi x3 8\n  if lo bytes\n  ldrpost x2 x1 8\n  strpost x2 x0 8\n  subi x3 x3 8\n  goto words\nbytes:\n  ifzero x3 part\n  ldrbpost x2 x1 1\n  strbpost x2 x0 1\n  subi x3 x3 1\n  goto bytes\nend:\n  ldr x0 sp 1\n  leave";
+const s588="  enter 4\n  sub x2 x2 x1\n  str x0 sp 0\n  str x1 sp 1\n  str x2 sp 2\n  str zr sp 3\n  addi x0 x2 8\n  call allocate\n  str x0 sp 3\n  ldr x3 sp 2\n  int x2 -1\n  lsli x4 x3 32\n  add x2 x2 x4\n  strpost x2 x0 8\n  ldr x1 sp 0\n  ldr x2 sp 1\n  add x1 x1 x2\n  addi x1 x1 8\n  add x4 x0 x3\ncopy:\n  cmp x0 x4\n  if hs end\n  ldrpost x2 x1 8\n  strpost x2 x0 8\n  goto copy\nend:\n  ldr x0 sp 3\n  leave";
+const s589="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  movz x1 0 0\n  mov x2 x0\ncount:\n  ifzero x2 counted\n  addi x1 x1 1\n  ldr x2 x2 2\n  goto count\ncounted:\n  str x1 sp 1\n  addi x0 x1 8\n  call allocate\n  ldr x1 sp 1\n  ldr x5 sp 0\n  int x2 -1\n  lsli x1 x1 32\n  add x2 x2 x1\n  str x2 x0 0\n  addi x1 x0 8\nbyte:\n  ifzero x5 end\n  ldr x2 x5 1\n  ldr x5 x5 2\n  strbpost x2 x1 1\n  goto byte\nend:\n  leave";
+const s590="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  movz x1 0 0\n  mov x2 x0\ncount:\n  ifzero x2 counted\n  addi x1 x1 1\n  ldr x2 x2 2\n  goto count\ncounted:\n  lsli x1 x1 2\n  str x1 sp 1\n  addi x0 x1 8\n  call allocate\n  ldr x1 sp 1\n  ldr x5 sp 0\n  int x2 -1\n  lsli x3 x1 32\n  add x2 x2 x3\n  str x2 x0 0\n  addi x3 x0 8\n  add x3 x3 x1\nword:\n  ifzero x5 end\n  ldr x2 x5 1\n  ldr x5 x5 2\n  subi x3 x3 4\n  strw x2 x3 0\n  goto word\nend:\n  leave";
+const s591="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  movz x1 0 0\n  mov x2 x0\nouter_count:\n  ifzero x2 counted\n  ldr x3 x2 1\n  ldr x2 x2 2\ninner_count:\n  ifzero x3 outer_count\n  addi x1 x1 1\n  ldr x3 x3 2\n  goto inner_count\ncounted:\n  str x1 sp 1\n  addi x0 x1 8\n  call allocate\n  ldr x1 sp 1\n  ldr x5 sp 0\n  int x2 -1\n  lsli x3 x1 32\n  add x2 x2 x3\n  str x2 x0 0\n  addi x1 x0 8\nouter_copy:\n  ifzero x5 end\n  ldr x3 x5 1\n  ldr x5 x5 2\ninner_copy:\n  ifzero x3 outer_copy\n  ldr x2 x3 1\n  ldr x3 x3 2\n  strbpost x2 x1 1\n  goto inner_copy\nend:\n  leave";
+const s592="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  movz x1 0 0\n  mov x2 x0\ncount:\n  ifzero x2 counted\n  addi x1 x1 1\n  ldr x2 x2 2\n  goto count\ncounted:\n  str x1 sp 1\n  lsli x0 x1 3\n  addi x0 x0 8\n  call allocate\n  ldr x1 sp 1\n  ldr x5 sp 0\n  lsli x1 x1 32\n  str x1 x0 0\n  addi x1 x0 8\nitem:\n  ifzero x5 end\n  ldr x2 x5 1\n  ldr x5 x5 2\n  strpost x2 x1 8\n  goto item\nend:\n  leave";
+const s593="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  lsli x0 x0 3\n  addi x0 x0 8\n  call allocate\n  ldr x2 sp 0\n  lsli x3 x2 32\n  mov x1 x0\n  strpost x3 x1 8\n  cmpi x2 4\n  if lo tail\n  dupq v0 zr\n  dupq v1 zr\nblock:\n  stpqpost v0 x1 32\n  subi x2 x2 4\n  cmpi x2 4\n  if hs block\ntail:\n  ifzero x2 end\nitem:\n  strpost zr x1 8\n  subi x2 x2 1\n  ifnotzero x2 item\nend:\n  leave";
+const s594="  enter 4\n  sub x2 x2 x1\n  str x0 sp 0\n  str x1 sp 1\n  str x2 sp 2\n  str zr sp 3\n  lsli x0 x2 3\n  addi x0 x0 8\n  call allocate\n  ldr x1 sp 0\n  ldr x3 sp 1\n  ldr x2 sp 2\n  addwords x1 x1 x3\n  addi x1 x1 8\n  lsli x3 x2 32\n  mov x4 x0\n  strpost x3 x4 8\n  cmpi x2 4\n  if lo tail\nblock:\n  ldpqpost v0 x1 32\n  stpqpost v0 x4 32\n  subi x2 x2 4\n  cmpi x2 4\n  if hs block\ntail:\n  ifzero x2 end\nitem:\n  ldrpost x3 x1 8\n  strpost x3 x4 8\n  subi x2 x2 1\n  ifnotzero x2 item\nend:\n  leave";
+const s595="  enter 4\n  str x0 sp 0\n  str x1 sp 1\n  ldrw x2 x0 1\n  ldrw x3 x1 1\n  add x4 x2 x3\n  str x4 sp 2\n  str zr sp 3\n  lsli x0 x4 3\n  addi x0 x0 8\n  call allocate\n  ldr x2 sp 2\n  lsli x3 x2 32\n  mov x4 x0\n  strpost x3 x4 8\n  ldr x1 sp 0\n  ldrw x2 x1 1\n  addi x1 x1 8\n  cmpi x2 4\n  if lo tail_a\nblock_a:\n  ldpqpost v0 x1 32\n  stpqpost v0 x4 32\n  subi x2 x2 4\n  cmpi x2 4\n  if hs block_a\ntail_a:\n  ifzero x2 copy_b\nitem_a:\n  ldrpost x3 x1 8\n  strpost x3 x4 8\n  subi x2 x2 1\n  ifnotzero x2 item_a\ncopy_b:\n  ldr x1 sp 1\n  ldrw x2 x1 1\n  addi x1 x1 8\n  cmpi x2 4\n  if lo tail_b\nblock_b:\n  ldpqpost v0 x1 32\n  stpqpost v0 x4 32\n  subi x2 x2 4\n  cmpi x2 4\n  if hs block_b\ntail_b:\n  ifzero x2 end\nitem_b:\n  ldrpost x3 x1 8\n  strpost x3 x4 8\n  subi x2 x2 1\n  ifnotzero x2 item_b\nend:\n  leave";
+const s596="  ldrw x2 x0 1\n  ldrw x3 x1 1\n  cmp x2 x3\n  if ne different\n  ifzero x2 same\n  cmp x0 x1\n  if eq same\n  addi x0 x0 8\n  addi x1 x1 8\n  cmpi x2 4\n  if lo tail\nblock:\n  ldrpost x3 x0 8\n  ldrpost x4 x1 8\n  eor x3 x3 x4\n  ldrpost x4 x0 8\n  ldrpost x5 x1 8\n  eor x4 x4 x5\n  orr x3 x3 x4\n  ldrpost x4 x0 8\n  ldrpost x5 x1 8\n  eor x4 x4 x5\n  orr x3 x3 x4\n  ldrpost x4 x0 8\n  ldrpost x5 x1 8\n  eor x4 x4 x5\n  orr x3 x3 x4\n  ifnotzero x3 different\n  subi x2 x2 4\n  cmpi x2 4\n  if hs block\ntail:\n  ifzero x2 same\nitem:\n  ldrpost x3 x0 8\n  ldrpost x4 x1 8\n  cmp x3 x4\n  if ne different\n  subi x2 x2 1\n  ifnotzero x2 item\nsame:\n  int x0 1\n  ret\ndifferent:\n  int x0 0\n  ret";
+const s597="  ldrw x2 x0 1\n  ifzero x2 missing\n  addi x0 x0 8\n  int x3 0\nitem:\n  ldrpost x4 x0 8\n  cmp x4 x1\n  if eq found\n  addi x3 x3 1\n  cmp x3 x2\n  if ne item\nmissing:\n  int x0 -1\n  ret\nfound:\n  mov x0 x3\n  ret";
+const s598="  enter 2\n  cmpwi x1 0\n  if ge sized\n  movz x1 0 0\nsized:\n  str x0 sp 0\n  str x1 sp 1\n  lsli x0 x1 3\n  addi x0 x0 8\n  call allocate\n  ldr x2 sp 0\n  ldr x3 sp 1\n  lsli x4 x3 32\n  mov x1 x0\n  strpost x4 x1 8\n  addwords x3 x1 x3\n  ; Four words at a time. What is written after the end is free there.\n  dupq v0 x2\n  dupq v1 x2\nitem:\n  cmp x1 x3\n  if hs end\n  stpqpost v0 x1 32\n  goto item\nend:\n  leave";
+const s599="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  ldrw x1 x0 1\n  lsli x0 x1 3\n  addi x0 x0 8\n  call allocate\n  ldr x1 sp 0\n  ldrw x3 x1 1\n  addwords x5 x0 x3\n  mov x4 x0\n  ; Four words at a time, the header first. What is written after the end is free there.\ncopy:\n  ldpqpost v0 x1 32\n  stpqpost v0 x4 32\n  cmp x4 x5\n  if ls copy\n  lsli x3 x3 32\n  str x3 x0 0\n  leave";
+const s600="  enter 2\n  str x1 sp 0\n  str zr sp 1\n  movz x3 0 0\n  ifzero x1 sized\nsize:\n  ldrbpost x2 x1 1\n  ifzero x2 sized\n  addi x3 x3 1\n  goto size\nsized:\n  str x3 sp 1\n  addi x0 x3 8\n  call allocate\n  ldr x3 sp 1\n  ldr x1 sp 0\n  int x2 -1\n  lsli x4 x3 32\n  add x2 x2 x4\n  str x2 x0 0\n  addi x4 x0 8\n  ; Byte by byte: what follows the C string is not ours to read.\nbyte:\n  ifzero x3 end\n  ldrbpost x2 x1 1\n  strbpost x2 x4 1\n  subi x3 x3 1\n  goto byte\nend:\n  leave";
+const s601="  ldr x1 x27 1\n  addi x0 x0 1\n  ldrindex x1 x1 x0\n  jump from_cstr";
+const s602="  ldr x1 x27 1\n  ldr x1 x1 0\n  jump from_cstr";
+const s603="  enter 4\n  str x0 sp 0\n  str x1 sp 1\n  str zr sp 2\n  str zr sp 3\nmore:\n  ldr x0 sp 0\n  ldr x1 sp 1\n  ldr x3 sp 2\n  ldrw x2 x1 1\n  sub x2 x2 x3\n  ifzero x2 end\n  add x1 x1 x3\n  addi x1 x1 8\n  call sys_write\n  ; EINTR\n  addi x3 x0 4\n  ifzero x3 more\n  cmpi x0 0\n  if le end\n  ldr x3 sp 2\n  add x3 x3 x0\n  str x3 sp 2\n  goto more\nend:\n  movz x0 0 0\n  leave";
+const s604="  enter 2\n  str x0 sp 0\n  str zr sp 1\n  ldrw x1 x0 1\n  addi x1 x1 1\n  str x1 sp 1\n  addi x0 x1 8\n  call allocate\n  ldr x1 sp 1\n  ldr x2 sp 0\n  int x3 -1\n  lsli x4 x1 32\n  add x3 x3 x4\n  str x3 x0 0\n  addi x4 x0 8\n  addi x2 x2 8\n  subi x1 x1 1\nbyte:\n  ifzero x1 end\n  ldrbpost x3 x2 1\n  ifzero x3 no_path\n  strbpost x3 x4 1\n  subi x1 x1 1\n  goto byte\nno_path:\n  addi x4 x0 8\nend:\n  strbpost zr x4 1\n  leave";
+const s605="  enter 4\n  str zr sp 0\n  str zr sp 1\n  str zr sp 2\n  str zr sp 3\n  call cstr\n  addi x0 x0 8\n  call sys_open_ro\n  cmpi x0 0\n  if lt fail\n  str x0 sp 0\nnext:\n  movz x0 0x8008 0\n  call allocate\n  int x1 -1\n  str x1 x0 0\n  str x0 sp 2\nagain:\n  ldr x0 sp 0\n  ldr x1 sp 2\n  addi x1 x1 8\n  movz x2 0x8000 0\n  call sys_read\n  addi x3 x0 4\n  ifzero x3 again\n  cmpi x0 0\n  if lt read_fail\n  ifzero x0 eof\n  ldr x1 sp 2\n  int x2 -1\n  lsli x3 x0 32\n  add x2 x2 x3\n  str x2 x1 0\n  movz x0 24 0\n  call allocate\n  movz x1 1 0\n  movz x2 2 2\n  add x1 x1 x2\n  str x1 x0 0\n  ldr x2 sp 2\n  str x2 x0 1\n  ldr x2 sp 1\n  str x2 x0 2\n  str x0 sp 1\n  str zr sp 2\n  goto next\neof:\n  str zr sp 2\n  ldr x0 sp 0\n  call sys_close\n  movz x0 16 0\n  call allocate\n  movz x1 1 0\n  movz x2 1 2\n  add x1 x1 x2\n  str x1 x0 0\n  ldr x2 sp 1\n  str x2 x0 1\n  leave\nread_fail:\n  ldr x0 sp 0\n  call sys_close\nfail:\n  movz x0 0 0\n  leave";
+const s606="  enter 4\n  str x0 sp 0\n  str zr sp 1\n  str zr sp 2\n  str zr sp 3\n  ; 8-byte Bytes object for macOS getdirentries64 basep so GC never treats it as a pointer.\n  movz x0 16 0\n  call allocate\n  int x1 -1\n  movz x2 8 2\n  add x1 x1 x2\n  str x1 x0 0\n  str zr x0 1\n  str x0 sp 3\n  ldr x0 sp 0\n  str zr sp 0\n  call cstr\n  addi x0 x0 8\n  call sys_open_dir\n  cmpi x0 0\n  if lt fail\n  str x0 sp 0\nnext:\n  movz x0 0x8008 0\n  call allocate\n  int x1 -1\n  str x1 x0 0\n  str x0 sp 2\nagain:\n  ldr x0 sp 0\n  ldr x1 sp 2\n  addi x1 x1 8\n  movz x2 0x8000 0\n  ldr x3 sp 3\n  addi x3 x3 8\n  call sys_getdirents\n  addi x3 x0 4\n  ifzero x3 again\n  cmpi x0 0\n  if lt read_fail\n  ifzero x0 eof\n  ldr x1 sp 2\n  int x2 -1\n  lsli x3 x0 32\n  add x2 x2 x3\n  str x2 x1 0\n  movz x0 24 0\n  call allocate\n  movz x1 1 0\n  movz x2 2 2\n  add x1 x1 x2\n  str x1 x0 0\n  ldr x2 sp 2\n  str x2 x0 1\n  ldr x2 sp 1\n  str x2 x0 2\n  str x0 sp 1\n  str zr sp 2\n  goto next\neof:\n  str zr sp 2\n  str zr sp 3\n  ldr x0 sp 0\n  call sys_close\n  movz x0 16 0\n  call allocate\n  movz x1 1 0\n  movz x2 1 2\n  add x1 x1 x2\n  str x1 x0 0\n  ldr x2 sp 1\n  str x2 x0 1\n  leave\nread_fail:\n  ldr x0 sp 0\n  call sys_close\nfail:\n  movz x0 0 0\n  leave";
+const s607="  enter 4\n  str x1 sp 0\n  str x2 sp 1\n  str zr sp 2\n  str zr sp 3\n  call cstr\n  addi x0 x0 8\n  ldr x1 sp 1\n  call sys_open_create\n  cmpi x0 0\n  if lt fail\n  str x0 sp 2\nmore:\n  ldr x0 sp 2\n  ldr x1 sp 0\n  ldr x3 sp 3\n  ldrw x2 x1 1\n  sub x2 x2 x3\n  ifzero x2 ok\n  add x1 x1 x3\n  addi x1 x1 8\n  call sys_write\n  addi x3 x0 4\n  ifzero x3 more\n  cmpi x0 0\n  if le write_fail\n  ldr x3 sp 3\n  add x3 x3 x0\n  str x3 sp 3\n  goto more\nok:\n  ldr x0 sp 2\n  call sys_close\n  movz x0 1 0\n  leave\nwrite_fail:\n  ldr x0 sp 2\n  call sys_close\nfail:\n  movz x0 0 0\n  leave";
+const s608="  enter 0\n  call cstr\n  addi x0 x0 8\n  call sys_access\n  ifzero x0 yes\n  movz x0 0 0\n  leave\nyes:\n  movz x0 1 0\n  leave";
+const s609="  enter 0\n  call cstr\n  addi x0 x0 8\n  call sys_open_dir\n  cmpi x0 0\n  if lt no\n  call sys_close\n  movz x0 1 0\n  leave\nno:\n  movz x0 0 0\n  leave";
+const s610="  enter 0\n  call cstr\n  addi x0 x0 8\n  movz x1 493 0\n  call sys_mkdir\n  ifzero x0 yes\n  movz x0 0 0\n  leave\nyes:\n  movz x0 1 0\n  leave";
+const s611="  enter 0\n  call cstr\n  addi x0 x0 8\n  call sys_unlink\n  ifzero x0 yes\n  movz x0 0 0\n  leave\nyes:\n  movz x0 1 0\n  leave";
+const s612="  text x0 division by zero\n  jump Prelude.panic";
+const s613="  enter 22\n  str x16 sp 20\n  str zr sp 21\n  mov x1 x17\n  addi x2 sp 0\n  addi x4 sp 160\nsave:\n  ldrpost x5 x1 8\n  lsli x6 x16 63\n  ifnotzero x6 saved\n  movz x5 0 0\nsaved:\n  strpost x5 x2 8\n  lsri x16 x16 1\n  cmp x2 x4\n  if lo save\n  movz x0 0 0\n  call collect\n  addpages x17 x27 consts\n  ldr x3 sp 20\n  mov x1 x17\n  addi x2 sp 0\nback:\n  ldrpost x5 x2 8\n  lsli x6 x3 63\n  ifzero x6 next\n  str x5 x1 0\nnext:\n  addi x1 x1 8\n  lsri x3 x3 1\n  ifnotzero x3 back";
+const s626="` does not do what its calls were changed for";
+const s627="missing or invalidated proof of `";
+const s628="live standard contract proof without an adopted plan";
+const s630="missing or duplicate concat site";
+const s633="missing or duplicate array_zero site";
+const s635="missing or duplicate array_slice site";
+const s637="missing or duplicate array_append site";
+const s639="missing or duplicate array_same site";
+const s643="invalid fact table at backend boundary";
+const s644="unresolved representation proof or inconsistent fact counters";
+const s647="Use the standard library that comes with the compiler: `--lib` has another body for this function";
+const s648="Write the callback in the call, as `|x| ...`, to make its body a part of the loop";
+const s649="Move this loop to a function of its own: with it, this one would need too much of the stack";
+const s650="Use a profile with a larger loop budget or keep the callback in a separate function";
+const s651="Give the operands that have an effect a name before the text or Bytes is joined";
+const s652="Use balanced or speed for larger guarded joins";
+const s655="Hoist invariant grapheme counts. Use String.byte_size only if you need bytes";
+const s656="Every turn of the loop copies the whole array, because something still uses the array from before `Array.set`. Read what you need from it before the call, and go on only with the new one";
+const s657="the arrays in a List and call `Array.concat`";
+const s658="the pieces in a List and call `Bytes.concat`";
+const s659="the elements with `[x, ..acc]` and call `List.reverse`";
+const s660="the pieces in a List and call `String.concat`";
+const s676="Check the element type, bounds and profile budget for this operation";
+const s678="structured_for_interrupt_points";
+const s679="Keep the structured Loop: #155 conservative lowering retains n+1 InterruptPoints; Kernel.StructuredFor is reserved";
+const s680="Give every local and loop of the home function its own number: a reused binder can alias out, iv, item or acc";
+const s682="Keep the loop as it is: only lowered Repeat + Branch(i < size, ...) array loops are classified";
+const s688="in_place_map_unsupported_phase1";
+const s689="Kernel.InPlaceMap is unsupported in Phase 1: keep the canonical scalar loop and never rewrite in place";
+const s696="predicate is Quiet and has no interrupt, raise, rescue, Apply or back-edge";
+const s697="predicate has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue";
+const s698="predicate reads only immutable inputs as a non-allocating pure scalar body; no loop-carried memory write";
+const s699="predicate has allocation, a non-scalar or captured local, a closure, an index read, or a call";
+const s700="effectful predicate may write memory across iterations";
+const s701="Branch(pred, Some(iv), Again(iv + 1)) with IrContract.some_shape(): the first true predicate returns Some(iv) and later elements are never evaluated";
+const s702="loop state is only (iv, 0), stepped only by iv + 1; no other carried SSA value";
+const s703="Use a pure Quiet callback body with no calls, interrupts, raises or observable effects inside the loop";
+const s704="Build the output with a dominating fresh Array allocation; do not alias or reuse an input";
+const s705="Write only into a fresh output buffer disjoint from every source array";
+const s706="Do not read or write loop-mutated memory besides the fresh output element at the induction index";
+const s707="Carry only the affine induction variable and, for folds, the single accumulator";
+const s708="Keep the predicate and the first-match return in short-circuit order";
+const s709="Lower the loop to Repeat with iv from 0, step iv + 1 and guard iv < size(array)";
+const s710="Prove item_at(array, iv) and array_put(out, iv, ...) under 0 <= iv < size(array)";
+const s711="Use a function of Std.Array whose call the optimizer replaced by this loop: only such a loop has a verified contract";
+const s715="fold callback body is Quiet and has no interrupt, raise, rescue, Apply or back-edge";
+const s716="fold callback body has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue";
+const s717="the accumulator is not proved to be a non-allocating scalar: both acc_ty and init have to be one";
+const s718="fold reads only the immutable input at iv and carries acc as a non-allocating pure scalar value";
+const s719="fold callback has allocation, a non-scalar or captured local, a closure, an index read, or a call";
+const s720="effectful body may read or write memory across iterations";
+const s721="strict normal form acc_next = op(acc, g(...)) with one allowed wrapping same-width 32-bit Int op; g does not mention acc and is Int-proven; acc used once; acc_ty is Int.Int and init is a proved Int atom (Local/Num); unit(";
+const s722=") starts partial lanes and init applies once";
+const s723="ordered fold only: strict left-to-right scalar order; never reassociate";
+const s724="loop carrier is exactly (iv, 0) and (acc, init) in that positional order; Again args are (iv + 1, acc_next); acc is the single allowed accumulator phi";
+const s728=", an adopted FastPathPlan and a re-proved fact";
+const s729=") needs the record of this very loop in ";
+const s730=", an adopted FastPathPlan and a re-proved VerifiedStdContract fact";
+const s731=" has no verified contract that it is from, so v1 never adopts it";
+const s732="no caller-supplied verified origin: VerifiedStdContract(contract) with the record of the loop, meta and facts is required";
+const s733="ReservedStructuredFor is never adopted";
+const s734="iv starts at 0, steps iv + 1, guard is iv < Std.Array.size(array)";
+const s735="item_at(array, iv) and the loop write use 0 <= iv < size(array)";
+const s787="callback body is Quiet and has no interrupt, raise, rescue, Apply or back-edge";
+const s788="callback body has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue";
+const s789="writes go only to the fresh output at iv; callback is a non-allocating pure scalar body over the immutable input";
+const s790="callback has allocation, a non-scalar or captured local, a closure, an index read, or a call";
+const s791="callback reads or aliases the output buffer mutated by earlier iterations";
+const s792="explicit fresh-output proof: out is bound once to $ir.array_fill(0, size(array)), distinct from source/size/iv, and never escapes or aliases";
+const s793="out is a dominating fresh allocation distinct from the source array and has no other uses";
+const s794="loop state is only (iv, 0), stepped only by iv + 1";
+const s798="Keep the fresh output disjoint from every source; vectorize or outline the closed Kernel.IndependentMap loop";
+const s799="Reassociate lanes starting from the unit identity, combine lanes, then apply init once";
+const s800="Keep strict left-to-right IEEE-754 binary64 scalar order; never reassociate";
+const s801="Keep strict left-to-right scalar fold order; never reassociate";
+const s802="Keep the short-circuit first-match order; never speculate elements after the match";
+const s803="Reserved; always downgraded under #155";
+const s804="Kernel.InPlaceMap is unsupported in Phase 1: keep the canonical scalar loop; never rewrite in place";
+const s816="two locals or loops have the same number";
+const s818=" without a proof that its pieces fit";
+const s819=" without a join that rests on it";
+const s829=" without a bound and two pieces that have run";
+const s831=" without a proof that it is safe";
+const s894=": inconsistent lowered operation count";
+const s938="empty fact table has live sites, plans or nonzero counters";
+const s939="unresolved representation at stage exit";
+const s940="missing or invalid consumed plan evidence";
+const s962="Preserve scalar order. Phase 1 requires a Num init and a supported Int operation";
+const s963="Recheck the required kernel facts";
+const s967="Check the original call and loop";
+const s968="Require a recorded map or fold with equal concrete types";
+const s969="proof remap or withdrawals disagree with the final IR";
+const s977="bulk proof binding count changed";
+const s978="wrong operation, owner or ordinal";
+const s979="duplicate or invalid bulk proof binding";
+const s981=": missing or stale proof of a join";
+const s993="$ir.array_scan without a valid site";
+const s998=": incomplete proof bindings for $ir.array_scan";
+const s1013="scan lowering differs from typed loop replay";
+const s1076="a match on a value without a local";
+const s1077="a way that is not only an object";
+const s1078="a step that is not only a value";
+const s1114="an expression without its operands";
+const s1137=" is used, but is not in the program";
+const s1150="internal error: an expression of the checker is left in the program";
+const s1176="internal error: a value is taken that `IrTakes` says is only read";
+const s1181="internal error: a function that is called is not in a local";
+const s1184="internal error: a function value keeps what `IrTakes` says is only read";
+const s1189="internal error: `IrClasses` has to know what ";
+const s1193=": missing or stale proof of array_same";
+const s1194=": incomplete proof bindings for $ir.array_same";
+const s1199="$ir.array_same without a valid site";
+const s1203=": missing or stale proof of array_append";
+const s1204=": incomplete proof bindings for $ir.array_append";
+const s1209="$ir.array_append without a proof that its length fits";
+const s1221="a list has no last element to begin with";
+const s1295=": missing or stale proof of array_slice";
+const s1296=": incomplete proof bindings for $ir.array_slice";
+const s1301="$ir.array_slice without a proof that it is safe";
+const s1306=": missing or stale proof of array_zero";
+const s1307=": incomplete proof bindings for $ir.array_zero";
+const s1329="an element is read at an index that may be out of range";
+const s1330="an operation on an array without a plan for it";
+const s1342="invalid or residual concat primitive";
+const s1415="internal error: unresolved type parameter ";
+const s1416="type recursion depth limit exceeded during Show lowering";
+const s1417="type recursion depth limit exceeded during Show lowering for `";
+const s1422="type recursion depth limit exceeded during Ord lowering";
+const s1423="type recursion depth limit exceeded during Eq lowering";
+const s1426="monomorphization limit exceeded for `";
+const s1427="polymorphic recursion / specialization depth limit exceeded for `";
+const s1428="internal error: bad Eq.eq arity";
+const s1429="internal error: bad Ord.compare arity";
+const s1430="internal error: bad Show.show arity";
+const s1431="internal error: missing impl method `";
+const s1432="internal error: non-concrete Self in CallTrait during monomorphization";
+const s1449="a `@test` function takes no parameters";
+const s1450="a `@test` function cannot have type parameters";
+const s1461="polymorphic recursion is not supported in `";
+const s1479="failing function cannot be passed where a parameter expects an arbitrary error set";
+const s1480="distinct function parameter error sets cannot be equated or flow into each other";
+const s1484="constant values cannot use effect `Io`";
+const s1485="effectful function cannot be passed where a parameter expects an arbitrary effect set";
+const s1486="function parameter with arbitrary effects cannot be used where a pure function is required";
+const s1487="distinct function parameter effect sets cannot be equated or flow into each other";
+const s1490="`@test` cannot be used on an `@intrinsic` function";
+const s1491="`@intrinsic` is only for the modules of the library";
+const s1493="missing required method(s) in `impl ";
+const s1494="` must take `self` as its first parameter";
+const s1498="internal error: unexpected promotion";
+const s1499="cannot infer type for `Self` in `";
+const s1518="the integer is out of the range of Int";
+const s1519="the integer is out of the range of Int64";
+const s1520="the integer is out of the range of UInt";
+const s1521="the integer is out of the range of UInt64";
+const s1522="the integer is out of the range of UInt8";
+const s1527="the name of a loop can only be called";
+const s1528="`self` can only be used inside a trait or impl method that takes `self`";
+const s1535="a loop is called only in the tail position of its body";
+const s1536="a function value takes positional arguments only";
+const s1538="internal error: missing built-in trait fn `";
+const s1540="`..` is only for a type with one constructor";
+const s1544="the type of the value before `.";
+const s1545="the match does not cover every value";
+const s1546="a const pattern is the name of an Int literal";
+const s1548="the pattern does not have the fields of `";
+const s1550="an arm of `escape` is an error or `_`";
+const s1553="a local function cannot be the last statement of its block";
+const s1554="unhandled error in local function `";
+const s1557="the effect is outside the supported subset";
+const s1558="the pattern does not match every value";
+const s1559="functions with `uses {}` cannot use effect `Io`";
+const s1560="functions with `fails {}` cannot fail";
+const s1562="function raises an error outside its `fails` clause";
+const s1563="`Self` can only be used inside a `trait` or `impl`";
+const s1567="function types with non-empty `uses` are outside the supported subset";
+const s1568="local functions cannot have type parameters";
+const s1573="non-empty `uses` clauses are outside the supported subset";
+const s1574="only the handlers of the process are in the supported subset";
+const s1576="`self` cannot be used in `by` delegation here";
+const s1580="`self` cannot be used in `by` delegation to an operation";
+const s1581="`self` cannot be used in a function value in `by` delegation";
+const s1582="`self` cannot be used in `by` delegation except as the receiver of a method reference";
+const s1587="`@test` cannot be used on an `@external` function";
+const s1588="` has no declaration for target `";
+const s1589="unknown `@external` target language `";
+const s1590="invalid `@external` arguments for `";
+const s1591="duplicate `@external` attribute for target `";
+const s1592="unsupported `@external` declaration";
+const s1594="internal error: missing external `";
+const s1599="internal error: missing function `";
+const s1602="unhandled error in default method `";
+const s1612="internal error: duplicate promotion edge";
+const s1613="type mismatch: type parameter `";
+const s1614="` was unified with another type parameter";
+const s1621="`; add a return type annotation";
+const s1640="constants refer to each other: ";
+const s1655="` does not implement supertrait `";
+const s1660="non-regular recursive data type `";
+const s1662="` requires `Eq` under `Ord` type parameter bounds";
+const s1699="functions inside type declarations cannot use effect `Io`";
+const s1700="functions inside type declarations cannot fail";
+const s1701="functions in const type annotations cannot use effect `Io`";
+const s1702="functions in const type annotations cannot fail";
+const s1709="cannot manually implement built-in trait `";
+const s1710="`impl` head cannot specialize with concrete type `";
+const s1711="`; cannot also write manual `impl`";
+const s1712="functions inside trait method signatures cannot use effect `Io`";
+const s1713="functions inside trait method signatures cannot fail";
+const s1725="`effect` is outside the supported subset";
+const s1726="`handler` is outside the supported subset";
+const s1727="`layer` is outside the supported subset";
+const s1728="`suspend fn` is outside the supported subset";
+const s1730="an `@external` type is outside the supported subset";
+const s1734=": only an enum without contents and a type with one field can be keys";
+const s1736="fn to_dynamic(self) {\nDerived_.object([";
+const s1737=", Dynamic_.Encode.to_field(self.";
+const s1738="fn to_dynamic(self) {\nself match {\n";
+const s1740=" -> Dynamic_.field(value, \"value\", |value| {\n";
+const s1741="fn from_dynamic(value) {\nDerived_.tag(value) match {\n";
+const s1743=" -> Dynamic_.field_all(value, \"value\", |value| {\n";
+const s1744="fn from_dynamic_all(value) {\nDerived_.tag_all(value) match {\n";
+const s1745="fn to_key(self) {\nDynamic_.ObjectKey.to_key(self.";
+const s1746="fn to_key(self) {\nself match {\n";
+const s1748="Dynamic_.ObjectKey.from_key(key)";
+const s1749=": Dynamic_.ObjectKey.from_key(key)";
+const s1750="fn from_key(key) {\nkey match {\n";
+const s1752="Shape_.Variants(name:, variants: [";
+const s1753="fn shape_in(proxy, visiting) {\nname = ";
+const s1754="\nShape_.visit(name, visiting, |visiting| {\n";
+const s1755="fn shape_in(proxy, visiting) {\n";
+const s1756="])\nShape_.visit(name, visiting, |visiting| {\n";
+const s1759="`@test` does not take arguments";
+const s1760="`pure` can only be written on an `@external` function";
+const s1761="invalid modifier or attribute on `trait`";
+const s1763="invalid modifier or attribute on `impl`";
+const s1765="`@test` can only be attached to a `fn` declaration";
+const s1766="a declaration of the supported subset";
+const s1767="a string argument in `@external`";
+const s1769="a `pure fn` cannot have a `uses` clause";
+const s1770="this anonymous function is never used; to go on with `||` from the line before, put the expression in parentheses";
+const s1773="comparison operators do not associate";
+const s1775="`Self` does not take type arguments";
+const s1777="`..` is only for the arguments of a constructor";
+const s1778="a positional argument cannot follow a named one";
+const s1779="a loop parameter is written `name: value`";
+const s1784="`self` can only be the first parameter of a trait or impl method";
+const s1785="traits cannot have type parameters";
+const s1786="`pub` cannot be written on a trait method";
+const s1787="derive rules in traits are not supported yet";
+const s1788="`self` does not take a type annotation";
+const s1789="write type parameters after the type: `impl Type[Params]: Trait`";
+const s1790="write `impl Type: Trait` instead of `impl Trait for Type`";
+const s1791="`where` clauses are not supported; put bounds on type parameters";
+const s1792="`pub` cannot be written on an impl method";
+const s1793="impl methods cannot declare type parameters";
+const s1794="impl methods do not write a return type";
+const s1795="`self` can only be the first parameter";
+const s1796="every field of a type or an error has a name";
+const s1797="`@key` can only be used on a named field";
+const s1800="the line is indented less than the closing `\"\"\"`";
+const s1801="this subset has no escapes in a string of several lines";
+const s1802="the string is not closed on its line";
+const s1805=", only macos-arm64, linux-arm64, linux-x86_64, native, c, js, and wasm";
+const s1806="` has neither Pome.toml nor src/";
+const s1810=": key-value pair outside any section";
+const s1811=": replacement is missing `path = \"...\"`";
+const s1812=": expected a double-quoted string";
+const s1813=": unterminated escape in string";
+const s1814=": unsupported escape sequence in string";
+const s1815=": unexpected quote inside string";
+const s1818=": dependency is missing `version` or `path`";
+const s1819=": expected a version or a table such as `{ path = \"...\" }`";
+const s1822="` has no path: this compiler does not fetch Pomes, so give it one in [replace]";
+const s1823="d:c1d2b1dB1aO5dA2a9l1a3d1l1aAE2o@7aCA1o7aG@1oM2a1o1a1o2a1o2a1o1aH3g6a:o;a1d1aN2oE1a@1o1a\nE6o7g1a1o6a2o2a1o4aA2g1a1o1aN1oK1aK5o;aJ3o9a9o1aH1o4a1o9a1o3a1o5aK2o3aD3g2a5o9aJ2oH1g1o@\n2h1aA1mE2o1h1o1a1h3o8h4n1h2a1o7m8a2o2aD1m8a1o1h2aA1mD1a1m7a1m1a3m4a2o1a1o1h2o4a2h2a2h2n1\na9o1a4m2a1m1a2o2a<m2a<o1a2o2h1aH3o1a1h3o2a4o2a2o3a3o1aN1o2a3o1a;o2h1aA1mD1a1m7a1m2a1m5a2\no1a1h3o5a1o2h1a1h2n1aD1o2aE1m1o6a1o1h2aA1mD1a1m7a1m2a1m5a2o1a1o2h1o4a2h2a2h2n1a7o3a4m2a1\nm1a2o2a=m1a@1o1aK3o1h1o1h2a3h3a1h3o1a9o1aH2o1h3o1a@1mD1a1m@1a2o1a1o3h4a1o3a1o3n1a7o2a1m3\na7o2aM1o1h2aH3o1a1h1o2h1o1h2a1o3a1o4a7o2a;o2a?h1a<o2h2aA1mF2o2a1o1h2o4a1h3a1h3n1g1a8o1a:\no2aM1o1h2aF4o1a4o1h2o3a1o1a1h7o1aB1h2aM3o1a1h1o7a<o8aB6o1a1h1o9a;o7aI4o2aK1o1a1o1a1o1a4h\n2aA3o>h1o5a1o2a5o;a1oD2a9o1aI3mK2a2o4h1o6a1n1o1h2o2m1a@1m6h2o2m4o3m1a3m2a7m3o4m=o1a1h1o2\na6o1m1a>o1aB6i@6jH4kH5aME1o3aBK3o4aL1o3aM1o2aN1o2a<mD3o2h1o7h8o1h2o9n1o1a9o1aM2o3d1o1aE7\no2aB2o1aF7o3h4o2h3a4h2o1h6o3aK=o2h2o1a4mE3h1o1h1o7a1n1a1o1a2o8h6o:a2o1a@3oN2a2o<aD1o4h1a\n6m2a6mA2o:h4o2n1m8aN1o9a<o2h1mN1h1o4h2o3n1o2m2a;m3aH2o1h1o2h3o1h1o5a@3h8o8h2o2aH9o3a1o=h\n1o7a4o1a6o1a2h1o2aF<o@4aK@2d1e1p1d2aH1d7a=l1a<l1aF1d@1a@6oA2aA3l1aF1l1aJ5l6a?l2aOF1l2a<l\n1aF:l1aI1l;a4l3aG<l1aG>l2a:l1a9l1aJ3l4a1l5a9l1a2l1a2l2a2l1a4l1a2l1a1l2a2l1a3l1a3l2a8l3a5\nl1a1l1a5l<a;l2a2l1a1l2a1l1aB1l1a2l2aB1l6a1l1a1l2a3l2a5l1a2l2a4l2a;l2a5l2a2l1a5l2a1l1a1l2\naD1l2a5l6a1l4a2l1a4l1a2l1a2l6a1l1a2l1a1l1a1l1a6l1a3l1a6l1a:l2a?l1a2l1a4l1a1l1a4l3a1l1a;l\n2a@3l3a9l1a>l1a>l1aDG1l2aOL1l3aC1l2aC3l1a4l1aII1o3aM8o1a@6o@2aJB2o6l1a<l1aK5o2aLO1l1a1l1\naEMC7o4a1o:a@2o2a@5o2a@A1o1a3o1a4o1aG1h2o2h1a4o1aC5h2aB3h@1o2aJ1oB1a=o1aF2o8aI1o;h1o1a<i\nM1a3o3h1a5m3a3mD2o1h2o4h2o2h2n1aO1m5o1a1m9a:m5aJ2o6h2o2h2o2a<o1a8o1h1aB1m@1a1m3a6m1a1o1a\n1m2a@3o1a1o3a2o2a5o2a1o1aN1m;h1o2h2a5h1n1aI<mK1a8h2o1h2o1h2a1h1o1aBLK2jG1a4kA3aBBC2o1aAN\n2o@1a@1o@1aO<d1aN9o2a@5d<aA@2o1aB>o1aE9o5aEH6m1o3a1o2a5o4m4a1m3a1mM1a2o3a4n1aE:o2aMC2o4a\nA4o5aMC1o2aM4o6aF4o;aA3o4aJ7h1o1h1aE3o?aI2o1a2o2a:o3h1aM2h3o4h2o2a2g1a4o1a:g1aB3o3mD2o5h\n1o6n1o1a?m1h2m1aK2o1a<o2h1a@3h3o9h1o1a1g2a5o4a1h1o1aL5h3o3h2o4a6o1a2o1aM9o1h3o8aE1o2h2aG\n3o2a1o1h1o1h4a2h2a2h2o1a9o1a:h2a2o7a3o5a;m:a1m1a2m1a1mF2a2o1h2o6a1o1a2o1a1o3h1a1h2o2n1g1\no1a>o2aB5h3o8h2o3h1o1aG1o1aA5o1h2o6h1o1h2o1h1o2h1o2aK>o1h2o4a2h4o2h1o2aK1o2aB5h3o8h2o1h1\no2aJ6o1h1o1h2o8aE6o1h1o1a2o4h1o5a@@1h3o9h1o2aE<m7a2m1a2m8a1m2a1mH1o1h5a1h2a2o3n1g1h1g1h1\no1aM8h3o4a2o2h4o1a3h1aK1m1o:mH2o6h1a1o4a8n1a8m1o6h2o3mH2g6o=h1o1n1aF<o1h1o3h1o1h1aG<h1o7\na1o6h1o1aB5oF1a1h1o7h1o2h1o2aJ7o6a3o1a1o2a1o7g1o1aB4h5a1o2a1h2o1h1o1aKE1o2h2a9o2g1h1m=a1\nmB2h2o5a3h2o2n1aG1o1aEMD1d@1o1a6o?aHLL2o<h3o3a@L9o5aK3o7aLB2j1a3j4aDN1o1a1hG3a7o4aA5o1a;\no2aKJL4o2a1d4aLEB1oN2a2oG1aNA2o5a3o6d8o8a2o7aN1o4aD9o3aKK7oG3a4oB3a8o1a>o1aF1o5a1o?a@E5o\n7a1oA1a2o7a1o2a1o5aD6o1a@:o7aGG1o1aM3o4aLO1o4aN?o2aC?o1a2o1a7o2a5o1aJM1o7aM6o7aIK6l1aG2l\n4aD6l<a?l2a?l1a>l2aE2l:a@7l2a<l2a>l1a2l:aC1lH3fJ1a1l?a:l1aD1l1a2l9a1l4a9lG1a6lL;a2l@7a2l\n2a1l3a2lC5a2l3a1l4o5lN?a1lO3a;l6a1lH1a7l2a2l8a<l1a2l4a2l1a4l2a=l2a2l1a8l2a9l1a5l3a<l3a8l\n3a2l1a1l1a4l1a6l1a3l1a6lF5a@3lF4a5l8a2lA1a3l1a1l6a2l=aJ=lF2a<l4aH3l8a:l6aH2l8aN1l2a<l4a2\nl>a9lG2a<lO2a1l:a1lI;aH5l8a>lB9a@@1lNO3aB@@@<d@2o@6d@8o@?d@A>a@@@O2";
+const s1824="  TOP 0xFFFF0000 & p=\n  p i32@4 q:= not if\n    0x10000 0xFFFF find() q:= not if out_of_memory() end\n    0x10000 taken()\n    p q i32!4\n    q 0 i32!4\n  end\n  q TOP i32!0\n  q 8 +";
+const s1825="a:i64 b:i64 -> i32 | p:i32 q:i32 s:i32 t:i32 n:i32 m:i32 i:i32 x:f64 y:f64 v:i64 w:i64";
+const s1826="  loop:again\n    a b ==L if 0 return end\n    a 48L >>uL notL not if\n      a INVERTED ^L bits_to_f64 x=\n      b INVERTED ^L bits_to_f64 y=\n      x y <F if -1 return end\n      x y >F if 1 return end\n      x y ==F if 0 return end\n      ; One of them is NaN, which is the greatest.\n      1 -1 x x !=F select return\n    end\n    a wrap p=\n    b wrap q=\n    a 32L >>uL wrap if:i32 p s16@0 else p end s=\n    b 32L >>uL wrap if:i32 q s16@0 else q end t=\n    s t != if -1 1 s t < select return end\n    p i32@4 n=\n    q i32@4 m=\n    s -3 == if\n      p i64@8 v=\n      q i64@8 w=\n      v w >L v w <L - return\n    end\n    s -4 == if\n      p i64@8 v=\n      q i64@8 w=\n      v w >uL v w <uL - return\n    end\n    s -1 == if\n      n m n m <u select i=\n      block:differs\n        loop:words\n          i 8 >=u if\n            p i64@8 q i64@8 !=L br_if:differs\n            p 8 + p=\n            q 8 + q=\n            i 8 - i=\n            br:words\n          end\n        end\n      end\n      loop:bytes\n        i if\n          p u8@8 s=\n          q u8@8 t=\n          s t != if -1 1 s t < select return end\n          p 1 + p=\n          q 1 + q=\n          i 1 - i=\n          br:bytes\n        end\n      end\n      n m >u n m <u - return\n    end\n    n m n m <u select i=\n    loop:fields\n      i if\n        p i64@8 a=\n        q i64@8 b=\n        p 8 + p=\n        q 8 + q=\n        i 1 - i:= not n m == & br_if:again\n        a b !=L if a b compare() s:= if s return end end\n        br:fields\n      end\n    end\n  end\n  n m >u n m <u -";
+const s1827="a:i64 b:i64 -> i32 | p:i32 q:i32 n:i32";
+const s1828="  a b ==L if 1 return end\n  a wrap p=\n  b wrap q=\n  p i32@4 n:= q i32@4 != if 0 return end\n  loop:words\n    n 8 >=u if\n      p i64@8 q i64@8 !=L if 0 return end\n      p 8 + p=\n      q 8 + q=\n      n 8 - n=\n      br:words\n    end\n  end\n  n not if 1 return end\n  p i64@8 q i64@8 ^L 8 n - 3 << wide <<L notL";
+const s1829="list:i64 -> i64 | c:i32 p:i32 at:i32 total:i64";
+const s1830="  list wrap c=\n  loop:count\n    c if\n      total c i32@8 i32@4 wide +L total=\n      c i32@16 c=\n      br:count\n    end\n  end\n  total list 0L 0L 0L new_text() p:= 8 + at=\n  list wrap c=\n  loop:copy\n    c if\n      at c i32@8 8 + c i32@8 i32@4 copy_bytes() at=\n      c i32@16 c=\n      br:copy\n    end\n  end\n  p word";
+const s1831="a:i64 b:i64 c:i64 d:i64 -> i64 | p:i32";
+const s1832="  a wrap i32@4 wide b wrap i32@4 wide +L c wrap i32@4 wide +L d wrap i32@4 wide +L\n  a b c d new_text() p=\n  p 8 + a wrap 8 + a wrap i32@4 copy_bytes()\n  b wrap 8 + b wrap i32@4 copy_bytes()\n  c wrap 8 + c wrap i32@4 copy_bytes()\n  d wrap 8 + d wrap i32@4 copy_bytes() drop\n  p word";
+const s1833="b:i64 from:i32 to:i32 -> i64 | p:i32 n:i32";
+const s1834="  to from - n:= wide b 0L 0L 0L new_text() p=\n  p 8 + b wrap from + 8 + n copy_bytes() drop\n  p word";
+const s1835="list:i64 -> i64 | c:i32 p:i32 at:i32 n:i32";
+const s1836="  list wrap c=\n  loop:count\n    c if\n      n 1 + n=\n      c i32@16 c=\n      br:count\n    end\n  end\n  n wide list 0L 0L 0L new_text() p:= 8 + at=\n  list wrap c=\n  loop:bytes\n    c if\n      at c i32@8 u8!0\n      at 1 + at=\n      c i32@16 c=\n      br:bytes\n    end\n  end\n  p word";
+const s1837="  list wrap c=\n  loop:count\n    c if\n      n 4 + n=\n      c i32@16 c=\n      br:count\n    end\n  end\n  n wide list 0L 0L 0L new_text() p:= 8 + n + at=\n  list wrap c=\n  loop:words\n    c if\n      at 4 - at:= c i32@8 i32!0\n      c i32@16 c=\n      br:words\n    end\n  end\n  p word";
+const s1838="lists:i64 -> i64 | c:i32 d:i32 p:i32 at:i32 n:i32";
+const s1839="  lists wrap c=\n  loop:count\n    c if\n      c i32@8 d=\n      loop:bytes\n        d if\n          n 1 + n=\n          d i32@16 d=\n          br:bytes\n        end\n      end\n      c i32@16 c=\n      br:count\n    end\n  end\n  n wide lists 0L 0L 0L new_text() p:= 8 + at=\n  lists wrap c=\n  loop:chunks\n    c if\n      c i32@8 d=\n      loop:bytes\n        d if\n          at d i32@8 u8!0\n          at 1 + at=\n          d i32@16 d=\n          br:bytes\n        end\n      end\n      c i32@16 c=\n      br:chunks\n    end\n  end\n  p word";
+const s1840="  list wrap c=\n  loop:count\n    c if\n      n 1 + n=\n      c i32@16 c=\n      br:count\n    end\n  end\n  n 3 << 8 + list 0L 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  p at=\n  list wrap c=\n  loop:items\n    c if\n      at c i64@8 i64!8\n      at 8 + at=\n      c i32@16 c=\n      br:items\n    end\n  end\n  p word";
+const s1841="value:i64 n:i32 -> i64 | p:i32 at:i32 end_at:i32";
+const s1842="  n 0 < if 0 n= end\n  n 0x1FFFFFFF >=u if out_of_memory() end\n  n 3 << 8 + value 0L 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  value notL if\n    p 8 + 0 n 3 << fill\n  else\n    p at=\n    p n 3 << + end_at=\n    loop:items\n      at end_at != if\n        at value i64!8\n        at 8 + at=\n        br:items\n      end\n    end\n  end\n  p word";
+const s1843="  a wrap i32@4 n:= 3 << 8 + a 0L 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  p 8 + a wrap 8 + n 3 << copy\n  p word";
+const s1844="fd:i32 text:i64 -> | p:i32 n:i32 at:i32";
+const s1845="  text wrap p:= i32@4 n=\n  loop:next\n    at n < if\n      0 p 8 + at + i32!0\n      0 n at - i32!4\n      fd 0 1 8 fd_write() not if\n        0 i32@8 0 > if\n          at 0 i32@8 + at=\n          br:next\n        end\n      end\n    end\n  end";
+const s1846="  ARGC 1 > if:i32 ARGC 1 - else 0 end";
+const s1847="  i 1 + ARGC <u if:i64 ARGV i 1 + 2 << + i32@0 text_at() else TEXT0 end";
+const s1848="  ARGC 0 > if:i64 ARGV i32@0 text_at() else TEXT0 end";
+const s1849="  v 32L >>uL 1L ==L if\n    v wrap p:= i32@0 0 >= if p 1 u8!2 end\n  end\n  v";
+const s1850="  cell i32@8 not if\n    cell 1 i32!8\n    0 return\n  end\n  cell i32@8 1 == if\n    TEXT5 name TEXT6 TEXT0 join() WHAT=\n    3 FAILED=\n  end\n  cell i32@8 3 == if\n    cell i64@0 WHAT=\n    2 FAILED=\n  end\n  1";
+const s1851="  FAILED 3 == if\n    cell 0 i32!8\n    return\n  end\n  prefix WHAT TEXT0 TEXT0 join() v:= WHAT=\n  cell v i64!0\n  cell 3 i32!8";
+const s1852="  n 3 << 8 + 0L 0L 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  p 8 + 0 n 3 << fill\n  p word";
+const s1853="a:i64 lo:i32 hi:i32 -> i64 | p:i32 n:i32";
+const s1854="  hi lo - n:= 3 << 8 + a 0L 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  p 8 + a wrap 8 + lo 3 << + n 3 << copy\n  p word";
+const s1855="  list wrap c=\n  loop:count\n    c if\n      total c i32@8 i32@4 wide +L total=\n      c i32@16 c=\n      br:count\n    end\n  end\n  total wrap 15 + -8 & list 0L 0L 0L take() p:= -1 i32!0\n  p total wrap i32!4\n  p 8 + at=\n  list wrap c=\n  loop:copy\n    c if\n      at c i32@8 8 + c i32@8 i32@4 copy_bytes() at=\n      c i32@16 c=\n      br:copy\n    end\n  end\n  p word";
+const s1856="a:i64 b:i64 -> i64 | p:i32 na:i32 nb:i32 n:i32";
+const s1857="  a wrap i32@4 na=\n  b wrap i32@4 nb=\n  na nb + n=\n  na 0x1FFFFFFF >=u nb 0x1FFFFFFF >=u | n 0x1FFFFFFF >=u | if out_of_memory() end\n  n 3 << 8 + a b 0L 0L take() p:= 0 i32!0\n  p n i32!4\n  na if p 8 + a wrap 8 + na 3 << copy end\n  nb if p 8 + na 3 << + b wrap 8 + nb 3 << copy end\n  p word";
+const s1858="to:i32 -> i32 | need:i32 have:i32 step:i32";
+const s1859="  to 0xF8000000 >u if 0 return end\n  to to 6 >>u + 0x1FFFF + 16 >>u need:= pages have:= <=u if 1 return end\n  need have - need=\n  have 3 >>u step=\n  step 1024 >u if 1024 step= end\n  step 16 <u if 16 step= end\n  step need <u if need step= end\n  step grow -1 != if 1 return end\n  need grow -1 !=";
+const s1860="  USED size + USED=\n  USED BUDGET >=u if 1 DUE= end";
+const s1861="size:i32 mask:i32 -> i32 | p:i32";
+const s1862="  size 0x10000 <u if\n    24 size mask carve() p:= if p return end\n  end\n  32 size mask carve() p:= if p return end\n  LIMIT mask + mask -1 ^ & p=\n  p size + p <u if 0 return end\n  p size + ensure() not if 0 return end\n  p size + LIMIT=\n  p";
+const s1863="list:i32 size:i32 mask:i32 -> i32 | p:i32 from:i32 to:i32 run_end:i32 next:i32";
+const s1864="  loop:runs\n    list i32@0 p:= not if 0 return end\n    p mask + mask -1 ^ & from=\n    from size + to=\n    p p i32@4 + run_end=\n    to run_end >u to from <u | if\n      p list=\n      br:runs\n    end\n  end\n  p i32@0 next=\n  run_end to - 0x1000 >=u if\n    to next i32!0\n    to run_end to - i32!4\n    to next=\n  else\n    run_end to - 24 >=u if\n      to 16 i32@0 i32!0\n      to run_end to - i32!4\n      16 to i32!0\n    end\n  end\n  from p - 0x1000 >=u if\n    p next i32!0\n    p from p - i32!4\n    p next=\n  end\n  list next i32!0\n  from";
+const s1865="size:i32 a:i64 b:i64 c:i64 d:i64 -> i32 | p:i32";
+const s1866="  DUE if a b c d collect_with() end\n  size 2048 <=u if size alloc() return end\n  size 7 find() p:= not if\n    a b c d collect_with()\n    size 7 find() p:= not if out_of_memory() end\n  end\n  size taken()\n  p";
+const s1867="  TOP a i64!0\n  TOP b i64!8\n  TOP c i64!16\n  TOP d i64!24\n  TOP 32 + TOP=\n  collect()\n  TOP 32 - TOP=";
+const s1868="size:i64 a:i64 b:i64 c:i64 d:i64 -> i32 | p:i32";
+const s1869="  size 0x7FFFFFF0L >uL if out_of_memory() end\n  size wrap 15 + -8 & a b c d take() p:= -1 i32!0\n  p size wrap i32!4\n  p";
+const s1870="to:i32 p:i32 n:i32 -> i32 | end_at:i32";
+const s1871="  to n + end_at=\n  n 64 >u if\n    to p n copy\n    end_at return\n  end\n  n 8 >=u if\n    loop:words\n      to p i64@0 i64!0\n      to 8 + to=\n      p 8 + p=\n      to 8 + end_at <u br_if:words\n    end\n    end_at 8 - p end_at + to - 8 - i64@0 i64!0\n    end_at return\n  end\n  loop:bytes\n    to end_at <u if\n      to p u8@0 u8!0\n      to 1 + to=\n      p 1 + p=\n      br:bytes\n    end\n  end\n  end_at";
+const s1872="  loop:count\n    p n + u8@0 if\n      n 1 + n=\n      br:count\n    end\n  end\n  n wide 0L 0L 0L 0L new_text() q=\n  q 8 + p n copy_bytes() drop\n  q word";
+const s1873="from:i32 to:i32 -> | sp:i32 v:i64 p:i32 n:i32 at:i32 bit:i64 bits:i64 tag:i32";
+const s1874="  MARKS sp=\n  loop:objects\n    loop:words\n      from to <u if\n        to 8 - to:= i64@0 v:= 32L >>uL 1L ==L if\n          v wrap p:= HEAP >=u if\n            p HEAP - 3 >>u n:= 3 >>u LIMIT + at=\n            n 7 & wide bit=\n            at i64@0 bits:= bit >>uL 1L &L notL if\n              p i32@0 tag:= 0 < if:i32 p i32@4 7 + 3 >>u else p i32@4 end 1 + n=\n              n 56 <=u if\n                at 1L n wide <<L 1L -L bit <<L bits |L i64!0\n              else\n                at bit n set_bits()\n              end\n              tag 0 >= p i32@4 0 != & if\n                sp MARKS_END == if grow_marks() end\n                sp p i32!0\n                sp 4 + sp=\n              end\n            end\n          end\n        end\n        br:words\n      end\n    end\n    sp MARKS != if\n      sp 4 - sp:= i32@0 p:= 8 + from=\n      from p i32@4 3 << + to=\n      br:objects\n    end\n  end";
+const s1875="  loop:next\n    at 1L n 56 n 56 <u select wide <<L 1L -L bit <<L at i64@0 |L i64!0\n    n 56 >u if\n      at 7 + at=\n      n 56 - n=\n      br:next\n    end\n  end";
+const s1876="  p HEAP >=u if\n    p HEAP - 3 >>u i=\n    i 3 >>u LIMIT + i 7 & wide 0x2000 set_bits()\n  end";
+const s1877="i:i32 to:i32 flip:i64 -> i32 | w:i64";
+const s1878="  loop:next\n    i to >=u if to return end\n    LIMIT i 6 >>u 3 << + i64@0 flip ^L i 63 & wide >>uL w:= notL if\n      i 63 | 1 + i=\n      br:next\n    end\n  end\n  i w ctzL wrap + i=\n  i to i to <u select";
+const s1879="-> | at:i32 from:i32 to:i32 live:i32 size:i32 small:i32 middle:i32 big:i32 p:i32 limit:i32";
+const s1880="  LIMIT limit=\n  LIMIT HEAP - 3 >>u to=\n  16 small=\n  24 middle=\n  32 big=\n  loop:runs\n    at to 0L next_bit() from=\n    from at != if\n      HEAP at 3 << + p=\n      from at - 3 << size=\n      STRESS if p 0xFF size fill end\n      from to == if\n        p limit=\n      else\n        p size i32!4\n        size 0x10000 >=u if\n          big p i32!0\n          p big=\n        else\n          size 0x1000 >=u if\n            middle p i32!0\n            p middle=\n          else\n            size 24 >=u if\n              small p i32!0\n              p small=\n            end\n          end\n        end\n      end\n    end\n    from to != if\n      from to -1L next_bit() at=\n      live at from - + live=\n      br:runs\n    end\n  end\n  small 0 i32!0\n  middle 0 i32!0\n  big 0 i32!0\n  limit LIMIT=\n  live 3 << BUDGET=\n  BUDGET LEAST_BUDGET <u if LEAST_BUDGET BUDGET= end\n  0 USED=\n  STRESS live 4096 <u & DUE=\n  STRESS if live 1 >>u BUDGET= end";
+const s1881="  pages 3 >>u step=\n  step 16 <u if 16 step= end\n  step grow -1 == if\n    1 grow -1 == if out_of_memory() end\n  end\n  pages 16 << 8 - MARKS_END=";
+const s1882="  2 TEXT3 write()\n  101 proc_exit()\n  trap";
+const s1884="  HEAP heap=\n  0 4 args_sizes_get() not if\n    0 i32@0 ARGC=\n    HEAP ARGV=\n    HEAP ARGC 2 << + 0 i32@4 + 7 + -8 & heap=\n  end\n  heap ensure() not if out_of_memory() end\n  heap HEAP=\n  heap LIMIT=\n  ARGC if ARGV ARGV ARGC 2 << + args_get() drop end\n  MAIN\n  FAILED 2 >= if\n    2 TEXT1 write()\n    2 WHAT write()\n    2 TEXT2 write()\n    101 proc_exit()\n  end\n  FINISH";
+const s1885="  LIMIT LIMIT HEAP - 6 >>u 23 + -8 & + MARKS=\n  pages 16 << 8 - MARKS_END=\n  LIMIT 0 MARKS LIMIT - fill\n  0 NEXT=\n  0 END=\n  40 WHAT i64!0\n  40 48 mark()\n  CONSTS CONSTS_END mark()\n  TOP t=\n  loop:parts\n    t 0xFFFF0000 & p=\n    p mark_part()\n    p 8 + t mark()\n    p i32@0 t:= br_if:parts\n  end\n  TOP 0xFFFF0000 & p=\n  loop:spare\n    p i32@4 t:= if\n      n 8 == if\n        p 0 i32!4\n      else\n        n 1 + n=\n        t mark_part()\n        t p=\n        br:spare\n      end\n    end\n  end\n  sweep()";
+const s1886="  NEXT p:= size + q:= END >u if size refill() return end\n  q NEXT=\n  p";
+const s1887="  block:found\n    loop:holes\n      16 i32@0 p:= if\n        16 p i32@0 i32!0\n        p i32@4 n:= size >=u br_if:found\n        br:holes\n      end\n    end\n    24 i32@0 p:= if\n      p i32@4 n:= size >=u if\n        24 p i32@0 i32!0\n        br:found\n      end\n    end\n    0x10000 n=\n    32 n 7 carve() p:= br_if:found\n    LIMIT 0x100000 + ensure() not if 1 DUE= end\n    n 7 find() p:= br_if:found\n    out_of_memory()\n  end\n  p size + NEXT=\n  p n + END=\n  n taken()\n  p";
+const s1888="bits:i64 tag:i32 -> i64 | p:i32";
+const s1889="  NEXT p:= 16 + END >u if 16 refill() p= else p 16 + NEXT= end\n  p tag i32!0\n  p 8 i32!4\n  p bits i64!8\n  p word";
+const s1890="  TOP p:= 0xFFFF & last >=u if more() p= end\n  p";
+const s1900="00000000000000000000000000000000";
+const s1901="  movz x0 0 0\n  movz x2 3 0\n  movz x3 0x1042 0\n  int x4 -1\n  sxtw x4 x4\n  movz x5 0 0\n  movz x16 197 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1902="  movz x16 73 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1903="  movz x16 4 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1904="  movz x1 0 0\n  movz x2 0 0\n  movz x16 5 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1905="  movz x1 0x10 1\n  movz x2 0 0\n  movz x16 5 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1906="  mov x2 x1\n  movz x1 0x601 0\n  movz x16 5 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1907="  movz x16 3 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1908="  movz x16 6 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1909="  movz x16 10 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1910="  movz x16 136 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1911="  movz x1 0 0\n  movz x16 33 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1912="  movz x16 344 0\n  svc\n  if lo end\n  sub x0 zr x0\nend:\n  ret";
+const s1913="  movz x0 0 0\n  movz x2 3 0\n  movz x3 0x4022 0\n  int x4 -1\n  sxtw x4 x4\n  movz x5 0 0\n  movz x8 222 0\n  svc0\n  ret";
+const s1914="  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x2 0 0\n  movz x3 0 0\n  movz x8 56 0\n  svc0\n  ret";
+const s1915="  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x2 0x4000 0\n  movz x3 0 0\n  movz x8 56 0\n  svc0\n  ret";
+const s1916="  mov x3 x1\n  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x2 0x241 0\n  movz x8 56 0\n  svc0\n  ret";
+const s1917="  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x2 0 0\n  movz x8 35 0\n  svc0\n  ret";
+const s1918="  mov x2 x1\n  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x8 34 0\n  svc0\n  ret";
+const s1919="  mov x1 x0\n  int x0 -100\n  sxtw x0 x0\n  movz x2 0 0\n  movz x3 0 0\n  movz x8 48 0\n  svc0\n  ret";
+const s1920="428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2";
 // Main.main
 function f0(){
 let v14;
@@ -2027,11 +2031,11 @@ let v20=v18.a;
 let v21=v18.c;
 if(typeof v21!=="number"){
 v16=v19;
-v17=f52(v17,v20,0);
+v17=f54(v17,v20,0);
 continue L15;
 }
 v16=v19;
-v17=f52(v17,v20,1);
+v17=f54(v17,v20,1);
 continue L15;
 }
 break L15;
@@ -2060,7 +2064,7 @@ let v600=f2642(v35.b,v598);
 return typeof v600!=="number"?{t:1,a:v600.a.h}:0;
 };
 let v41=v36.a;
-let v42=f56(v41,"Std.Exit.attempt");
+let v42=f57(v41,"Std.Exit.attempt");
 let v43=$run(v40("Std.Exit.Success"));
 let v44=$run(v40("Std.Exit.Failure"));
 let v141;
@@ -2111,7 +2115,7 @@ let v88;
 let v81=typeof v76!=="number"?v76.a.e:0;
 L80:for(;;){
 if(v81===0){
-v88=f43(v35.g,v75+":Show.Show");
+v88=f45(v35.g,v75+":Show.Show");
 }
 else if(v81.a==="Show"){
 v88=1;
@@ -2263,7 +2267,7 @@ v238={t:0,a:$run(v178(v182,"$test_runner.main",{t:16,a:0,b:{t:0,a:0},c:v216})),b
 else {
 let v224="$test_runner.part"+f3(f102(v183));
 let v229=$run(v178(v182,v224,{t:16,a:0,b:{t:0,a:0},c:f2640(v35,v141,v177,f99(v181,100),0,1)}));
-v181=f50(v181,100);
+v181=f52(v181,100);
 v182=v229;
 v183={t:1,a:v224,b:v183};
 continue L180;
@@ -2290,7 +2294,7 @@ let t60=$used;
 try{
 let v245=!v14?1:0;
 let v246=v244.a;
-let v250=f43(v246,"Std.Array.set")?f2571(v35.a):0;
+let v250=f45(v246,"Std.Array.set")?f2571(v35.a):0;
 let v253=f1134(v246,0);
 let v254=v35;
 let v255=v246;
@@ -2309,7 +2313,7 @@ L264:for(;;){
 if(v265===0){
 let v352;
 if(v245){
-let v269=f56(v267.b,"Main.main");
+let v269=f57(v267.b,"Main.main");
 S62:{
 if(typeof v269!=="number"){
 let v270=v269.a;
@@ -2339,7 +2343,7 @@ let v313;
 let v305=v297.e;
 L304:for(;;){
 if(v305===0){
-v313=f43(v275.g,v297.a+":Show.Show");
+v313=f45(v275.g,v297.a+":Show.Show");
 }
 else if(v305.a==="Show"){
 v313=1;
@@ -2474,7 +2478,7 @@ v447=v435?!v436?1:0:0;
 }
 else {
 let v438=v434.a;
-let v440=f55(v438,v434.b);
+let v440=f43(v438,v434.b);
 if((v438.t&65535)===21){
 v434=v440;
 v435=1;
@@ -2541,7 +2545,7 @@ else if((v488.t&65535)===28){
 t68=0;
 }
 else {
-v486=f55(v488,v486.b);
+v486=f43(v488,v486.b);
 continue L485;
 }
 }
@@ -2718,19 +2722,22 @@ else if(v1==="Prelude.panic_const_cycle"){
 v177="$panic_cycle";
 }
 else {
-let v171=f51(v6,v1);
+let v171=f53(v6,v1);
 v177=typeof v171!=="number"?"f"+f3(v171.a):"f"+f3(0);
 }
 let v178="$run("+v177+"())";
-let v182=f58(f42(v0,{t:1,a:v1,b:0}),"Std.Process.run")?s82:s83;
-let v185={t:1,a:v182,b:{t:1,a:f41(v110),b:0}};
-let v186=f5(v14,0);
-let v187=f5(v105,0);
-return $concat(f39({t:1,a:v185,b:{t:1,a:v186,b:{t:1,a:v187,b:{t:1,a:{t:1,a:"try{\n",b:{t:1,a:v2?"process.exit("+v178+".a);\n":v178+";\n",b:{t:1,a:s84,b:0}}},b:0}}}}));
+let v180=f44(v0,{t:1,a:v1,b:0});
+let v181=f42(v180,"Std.Process.run");
+let v182=f42(v180,"Std.Process.own_path");
+let v183=v181?s82:"";
+let v189={t:1,a:v182?s83+v183:s84+v183,b:{t:1,a:f41(v110),b:0}};
+let v190=f5(v14,0);
+let v191=f5(v105,0);
+return $concat(f39({t:1,a:v189,b:{t:1,a:v190,b:{t:1,a:v191,b:{t:1,a:{t:1,a:"try{\n",b:{t:1,a:v2?"process.exit("+v178+".a);\n":v178+";\n",b:{t:1,a:s85,b:0}}},b:0}}}}));
 }
 let v115=v104.a;
 let v119=v115.a;
-let v120=f51(v8,v119);
+let v120=f53(v8,v119);
 let v123=v115.d;
 let v128=$run(f78(f77(v9,v115,f69(0,v123),{t:0,a:"",b:-1,c:0,d:0,e:0,g:0}),{t:0,a:0,b:1,c:v108,d:v109,e:v110,g:v111,h:v112},v123));
 let v129=v128.a;
@@ -2751,13 +2758,13 @@ let v24=v13.a;
 let v25=v13.b;
 let v26=v24.a;
 if(!(v26==="Prelude.panic"||v26==="Prelude.panic_const_cycle")){
-let v33=f51(v6,v26);
+let v33=f53(v6,v26);
 let v35=typeof v33!=="number"?v33.a:0;
 let v36=v24.c;
 let v37=v24.d;
 let v38=f69(v36,v37);
 let v40=$run(f172(v37,v96=>(v96.t&65535)===10?v96.a===v26?1:0:0));
-let v42=f43(v4.c,v26);
+let v42=f45(v4.c,v26);
 let v43=f169(v38,v36,v40);
 let v44={t:0,a:v26,b:-1,c:v43,d:v40,e:v42,g:0};
 let v47=f60({t:0,a:0,b:1,c:v17,d:v18,e:v19,g:v20,h:v21},{t:1,a:"// "+v26+"\n"});
@@ -2768,7 +2775,7 @@ v81=f262(f77(v9,v24,v38,v44),v47,v24,v35);
 else {
 let v58=$run(f78(f77(v9,v24,v38,v44),{t:0,a:0,b:1,c:v47.c,d:v47.d,e:v47.e,g:v47.g,h:v47.h},v37));
 let v69="f"+f3(v35);
-let v78=v26==="Float.float_to_int_mode"?f62({t:1,a:{t:1,a:"let whole=$whole("},b:{t:1,a:f166(v43),b:{t:1,a:{t:1,a:s85},b:0}}}):0;
+let v78=v26==="Float.float_to_int_mode"?f62({t:1,a:{t:1,a:"let whole=$whole("},b:{t:1,a:f166(v43),b:{t:1,a:{t:1,a:s86},b:0}}}):0;
 v81=f263({t:0,a:v47.a,b:v47.b,c:v58.c,d:v58.d,e:v58.e,g:v58.g,h:v58.h},v69,v43,"",f61(v78,v58.a));
 }
 v13=v25;
@@ -2826,520 +2833,45 @@ v3={t:1,a:v3.a.a,b:v3.b};
 continue L2;
 }
 }
-// CollectFacts.needed
+// CollectFacts.uses
 function f42(v0,v1){
-let v10;
-let v4=v1;
-let v5=0;
-L3:for(;;){
-if(v4===0){
-v10=v5;
+let v2=v16=>{
+let v29;
+let v21={t:1,a:v16.d,b:0};
+L20:for(;;){
+if(v21===0){
+v29=1;
 }
 else {
-v5={t:1,a:{t:0,a:v4.a},b:v5};
-v4=v4.b;
-continue L3;
+let v22=v21.a;
+if((v22.t&65535)===12?v22.a!==v1?1:0:1){
+v21=f43(v22,v21.b);
+continue L20;
+}
+v29=0;
+}
+break L20;
+}
+return !v29?1:0;
+};
+let v5=v0.a;
+L4:for(;;){
+if(v5===0){
+let v11=v0.b;
+L10:for(;;){
+if(v11===0)return 0;
+if($run(v2(v11.a)))return 1;
+v11=v11.b;
+continue L10;
+}
+}
+if($run(v2(v5.a)))return 1;
+v5=v5.b;
+continue L4;
 }
-break L3;
-}
-let v14=f5(v10,0);
-let v15=0;
-let v16=0;
-let v17=0;
-let v18=0;
-let v19=0;
-let v20=0;
-let v22={t:0,a:0,b:0,c:0,d:0};
-L13:for(;;){
-if(v14===0)return {t:0,a:f5(v16,0),b:f5(v17,0),c:v18,d:v19,e:v20};
-if(typeof v14!=="number"&&(v14.a.t&65535)===1){
-let v26=v14.a.a;
-let v28=v14.b;
-let v29=v26.a;
-let v30=f52(v15,v29,0);
-let v31=v22.c;
-let v32=v22.b;
-let v33=f51(v31,v29);
-let v56;
-S86:{
-if(typeof v32!=="number"){
-let v35=v32.b;
-if(typeof v33!=="number"?v32.a===v33.a?1:0:0){
-let v41=0;
-let v42=v22.a;
-let v43=v31;
-L40:for(;;){
-if(typeof v42!=="number"){
-let v44=v42.a;
-if(v44!==v29){
-v41={t:1,a:v44,b:v41};
-v42=v42.b;
-v43=f48(v43,v44,-1);
-continue L40;
-}
-}
-let v49=f48(v43,v29,-1);
-v56={t:0,a:{t:1,a:v29,b:v41},b:{t:0,a:f50(v42,1),b:v35,c:v49,d:v22.d}};
-break L40;
-}
-break S86;
-}
-}
-v56={t:0,a:0,b:v22};
-}
-let v57=v56.a;
-let v58=v56.b;
-let v70;
-S88:{
-if(typeof v57!=="number"&&v57.b===0){
-if(!f43(v18,v29)){
-v70={t:0,a:v16,b:v17,c:v18,d:v19,e:v20};
-break S88;
-}
-}
-let v68;
-let v63=v57;
-let v64=v19;
-L62:for(;;){
-if(v63===0){
-v68=v64;
-}
-else {
-v64=f46(v64,v63.a,v29);
-v63=v63.b;
-continue L62;
-}
-break L62;
-}
-v70={t:0,a:v16,b:v17,c:v18,d:v68,e:v20};
-}
-if(v14.a.b){
-v14=v28;
-v15=v30;
-v16=v70.a;
-v17={t:1,a:v26,b:v70.b};
-v18=v70.c;
-v19=v70.d;
-v20=v70.e;
-v22=v58;
-continue L13;
-}
-v14=v28;
-v15=v30;
-v16={t:1,a:v26,b:v70.a};
-v17=v70.b;
-v18=v70.c;
-v19=v70.d;
-v20=v70.e;
-v22=v58;
-continue L13;
-}
-let v85=v14.a.a;
-let v86=v14.b;
-let v87=f57(v15,v85);
-if(typeof v87!=="number"&&v87.a===1){
-v14=v86;
-v18=f52(v18,v85,1);
-v22=f54(v22,v85);
-continue L13;
-}
-if(typeof v87!=="number"&&v87.a===0){
-v14=v86;
-v22=f54(v22,v85);
-continue L13;
-}
-let v93=f56(v0.a,v85);
-let v102;
-if(typeof v93!=="number"){
-v102={t:1,a:{t:0,a:v93.a,b:0}};
-}
-else {
-let v98=f56(v0.b,v85);
-v102=typeof v98!=="number"?{t:1,a:{t:0,a:v98.a,b:1}}:0;
-}
-if(v102===0){
-v14=v86;
-continue L13;
-}
-let v103=v102.a.a;
-let v104=v102.a.b;
-let v109={t:1,a:v103.d,b:0};
-let v110=0;
-let v111=v20;
-L108:for(;;){
-if(v109===0){
-let v141;
-let v135=v110;
-let v136={t:1,a:{t:1,a:v103,b:v104},b:v86};
-L134:for(;;){
-if(v135===0){
-v141=v136;
-}
-else {
-v136={t:1,a:{t:0,a:v135.a},b:v136};
-v135=v135.b;
-continue L134;
-}
-break L134;
-}
-let v142=f52(v15,v85,1);
-let v146=v22.d;
-v14=v141;
-v15=v142;
-v20=v111;
-v22={t:0,a:{t:1,a:v85,b:v22.a},b:{t:1,a:v146,b:v22.b},c:f48(v22.c,v85,v146),d:v146+1|0};
-continue L13;
-}
-let v113=v109.a;
-let v115=f55(v113,v109.b);
-if((v113.t&65535)===10){
-v109=v115;
-v110={t:1,a:v113.a,b:v110};
-continue L108;
-}
-if((v113.t&65535)===8){
-v109=v115;
-v110={t:1,a:v113.a,b:v110};
-continue L108;
-}
-if((v113.t&65535)===9){
-let v126=v113.a;
-v109=v115;
-v110={t:1,a:v126,b:v110};
-v111=f52(v111,v126,1);
-continue L108;
-}
-v109=v115;
-continue L108;
-}
-}
-}
-// Table.contains
-function f43(v0,v1){
-let v4=v0;
-let v5=f44(v1);
-L3:for(;;){
-if(v4===0)return 0;
-if(v4.a===v1)return 1;
-if((v5&1)===0){
-v4=v4.c;
-v5=v5>>>1|0;
-continue L3;
-}
-v4=v4.d;
-v5=v5>>>1|0;
-continue L3;
-}
-}
-// Table.hash
-function f44(v0){
-let v2=v0.length;
-let v4=0;
-let v5=17;
-L3:for(;;){
-if(v4===v2)return v5^v5>>>15;
-v5=Math.imul(v5^f45(v0,v4),16777619);
-v4=v4+1|0;
-continue L3;
-}
-}
-// IrBytes.byte_at
-function f45(v0,v1){
-let v2=f21(v0,v1);
-return typeof v2!=="number"?v2.a:$panic("IR byte index out of bounds");
-}
-// Table.insert$String.String
-function f46(v0,v1,v2){
-return f47(v0,f44(v1),v1,v2);
-}
-// Table.place$String.String$String.String
-function q47(v0,v1,v2,v3,d){
-if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
-let v15=v0.a;
-let v16=v0.b;
-let v17=v0.c;
-let v18=v0.d;
-let v20=v1>>>1|0;
-return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:r47(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:r47(v18,v20,v2,v3,d)};
-}
-function r47(v0,v1,v2,v3,d){
-if(d>250000)return m47(v0,v1,v2,v3,d);
-d=d+512|0;
-if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
-let v15=v0.a;
-let v16=v0.b;
-let v17=v0.c;
-let v18=v0.d;
-let v20=v1>>>1|0;
-return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:q47(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:q47(v18,v20,v2,v3,d)};
-}
-function m47(v0,v1,v2,v3,d){
-let stack=[],state=0,result,v15,v16,v17,v18,v20,v21,v22;
-S:for(;;){
-W:switch(state){
-case 0:{
-if(v0===0){
-result={t:1,a:v2,b:v3,c:0,d:0};
-break W;
-}
-v15=v0.a;
-v16=v0.b;
-v17=v0.c;
-v18=v0.d;
-v20=v1>>>1|0;
-if(v15===v2){
-result={t:1,a:v2,b:v3,c:v17,d:v18};
-break W;
-}
-if((v1&1)===0){
-stack.push(v16,v18,v15,1);
-v0=v17;
-v1=v20;
-state=0;
-continue S;
-}
-stack.push(v16,v17,v15,2);
-v0=v18;
-v1=v20;
-state=0;
-continue S;
-}
-case 1:{
-v15=stack.pop();
-v18=stack.pop();
-v16=stack.pop();
-v21=result;
-result={t:1,a:v15,b:v16,c:v21,d:v18};
-break W;
-}
-case 2:{
-v15=stack.pop();
-v17=stack.pop();
-v16=stack.pop();
-v22=result;
-result={t:1,a:v15,b:v16,c:v17,d:v22};
-break W;
-}
-}
-if(stack.length===0)return result;
-state=stack.pop();
-}
-}
-function f47(v0,v1,v2,v3){
-return r47(v0,v1,v2,v3,$used);
-}
-// Table.insert$Int.Int
-function f48(v0,v1,v2){
-return f49(v0,f44(v1),v1,v2);
-}
-// Table.place$String.String$Int.Int
-function q49(v0,v1,v2,v3,d){
-if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
-let v15=v0.a;
-let v16=v0.b;
-let v17=v0.c;
-let v18=v0.d;
-let v20=v1>>>1|0;
-return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:r49(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:r49(v18,v20,v2,v3,d)};
-}
-function r49(v0,v1,v2,v3,d){
-if(d>250000)return m49(v0,v1,v2,v3,d);
-d=d+512|0;
-if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
-let v15=v0.a;
-let v16=v0.b;
-let v17=v0.c;
-let v18=v0.d;
-let v20=v1>>>1|0;
-return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:q49(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:q49(v18,v20,v2,v3,d)};
-}
-function m49(v0,v1,v2,v3,d){
-let stack=[],state=0,result,v15,v16,v17,v18,v20,v21,v22;
-S:for(;;){
-W:switch(state){
-case 0:{
-if(v0===0){
-result={t:1,a:v2,b:v3,c:0,d:0};
-break W;
-}
-v15=v0.a;
-v16=v0.b;
-v17=v0.c;
-v18=v0.d;
-v20=v1>>>1|0;
-if(v15===v2){
-result={t:1,a:v2,b:v3,c:v17,d:v18};
-break W;
-}
-if((v1&1)===0){
-stack.push(v16,v18,v15,1);
-v0=v17;
-v1=v20;
-state=0;
-continue S;
-}
-stack.push(v16,v17,v15,2);
-v0=v18;
-v1=v20;
-state=0;
-continue S;
-}
-case 1:{
-v15=stack.pop();
-v18=stack.pop();
-v16=stack.pop();
-v21=result;
-result={t:1,a:v15,b:v16,c:v21,d:v18};
-break W;
-}
-case 2:{
-v15=stack.pop();
-v17=stack.pop();
-v16=stack.pop();
-v22=result;
-result={t:1,a:v15,b:v16,c:v17,d:v22};
-break W;
-}
-}
-if(stack.length===0)return result;
-state=stack.pop();
-}
-}
-function f49(v0,v1,v2,v3){
-return r49(v0,v1,v2,v3,$used);
-}
-// List.drop
-function f50(v0,v1){
-let v3=v0;
-let v4=v1;
-L2:for(;;){
-if(v4<=0)return v3;
-if(v3===0)return 0;
-v3=v3.b;
-v4=v4-1|0;
-continue L2;
-}
-}
-// Table.get$Int.Int
-function f51(v0,v1){
-let v4=v0;
-let v5=f44(v1);
-L3:for(;;){
-if(v4===0)return 0;
-if(v4.a===v1)return {t:1,a:v4.b};
-if((v5&1)===0){
-v4=v4.c;
-v5=v5>>>1|0;
-continue L3;
-}
-v4=v4.d;
-v5=v5>>>1|0;
-continue L3;
-}
-}
-// Table.insert$Bool.Bool
-function f52(v0,v1,v2){
-return f53(v0,f44(v1),v1,v2);
-}
-// Table.place$String.String$Bool.Bool
-function q53(v0,v1,v2,v3,d){
-if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
-let v15=v0.a;
-let v16=v0.b;
-let v17=v0.c;
-let v18=v0.d;
-let v20=v1>>>1|0;
-return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:r53(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:r53(v18,v20,v2,v3,d)};
-}
-function r53(v0,v1,v2,v3,d){
-if(d>250000)return m53(v0,v1,v2,v3,d);
-d=d+512|0;
-if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
-let v15=v0.a;
-let v16=v0.b;
-let v17=v0.c;
-let v18=v0.d;
-let v20=v1>>>1|0;
-return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:q53(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:q53(v18,v20,v2,v3,d)};
-}
-function m53(v0,v1,v2,v3,d){
-let stack=[],state=0,result,v15,v16,v17,v18,v20,v21,v22;
-S:for(;;){
-W:switch(state){
-case 0:{
-if(v0===0){
-result={t:1,a:v2,b:v3,c:0,d:0};
-break W;
-}
-v15=v0.a;
-v16=v0.b;
-v17=v0.c;
-v18=v0.d;
-v20=v1>>>1|0;
-if(v15===v2){
-result={t:1,a:v2,b:v3,c:v17,d:v18};
-break W;
-}
-if((v1&1)===0){
-stack.push(v16,v18,v15,1);
-v0=v17;
-v1=v20;
-state=0;
-continue S;
-}
-stack.push(v16,v17,v15,2);
-v0=v18;
-v1=v20;
-state=0;
-continue S;
-}
-case 1:{
-v15=stack.pop();
-v18=stack.pop();
-v16=stack.pop();
-v21=result;
-result={t:1,a:v15,b:v16,c:v21,d:v18};
-break W;
-}
-case 2:{
-v15=stack.pop();
-v17=stack.pop();
-v16=stack.pop();
-v22=result;
-result={t:1,a:v15,b:v16,c:v17,d:v22};
-break W;
-}
-}
-if(stack.length===0)return result;
-state=stack.pop();
-}
-}
-function f53(v0,v1,v2,v3){
-return r53(v0,v1,v2,v3,$used);
-}
-// CollectFacts.met
-function f54(v0,v1){
-let v2=v0.c;
-let v3=f51(v2,v1);
-if(typeof v3!=="number"){
-let v4=v3.a;
-if(v4>=0){
-let v8=v0.b;
-L7:for(;;){
-if(typeof v8!=="number"){
-if(v8.a>v4){
-v8=v8.b;
-continue L7;
-}
-}
-return {t:0,a:v0.a,b:v8,c:v2,d:v0.d};
-}
-}
-}
-return v0;
 }
 // Core.parts_onto
-function f55(v0,v1){
+function f43(v0,v1){
 let v160;
 switch(v0.t&65535){
 case 5:{
@@ -3590,10 +3122,522 @@ v162=v162.b;
 continue L161;
 }
 }
-// Table.get$Core.CoreFn
-function f56(v0,v1){
+// CollectFacts.needed
+function f44(v0,v1){
+let v10;
+let v4=v1;
+let v5=0;
+L3:for(;;){
+if(v4===0){
+v10=v5;
+}
+else {
+v5={t:1,a:{t:0,a:v4.a},b:v5};
+v4=v4.b;
+continue L3;
+}
+break L3;
+}
+let v14=f5(v10,0);
+let v15=0;
+let v16=0;
+let v17=0;
+let v18=0;
+let v19=0;
+let v20=0;
+let v22={t:0,a:0,b:0,c:0,d:0};
+L13:for(;;){
+if(v14===0)return {t:0,a:f5(v16,0),b:f5(v17,0),c:v18,d:v19,e:v20};
+if(typeof v14!=="number"&&(v14.a.t&65535)===1){
+let v26=v14.a.a;
+let v28=v14.b;
+let v29=v26.a;
+let v30=f54(v15,v29,0);
+let v31=v22.c;
+let v32=v22.b;
+let v33=f53(v31,v29);
+let v56;
+S87:{
+if(typeof v32!=="number"){
+let v35=v32.b;
+if(typeof v33!=="number"?v32.a===v33.a?1:0:0){
+let v41=0;
+let v42=v22.a;
+let v43=v31;
+L40:for(;;){
+if(typeof v42!=="number"){
+let v44=v42.a;
+if(v44!==v29){
+v41={t:1,a:v44,b:v41};
+v42=v42.b;
+v43=f50(v43,v44,-1);
+continue L40;
+}
+}
+let v49=f50(v43,v29,-1);
+v56={t:0,a:{t:1,a:v29,b:v41},b:{t:0,a:f52(v42,1),b:v35,c:v49,d:v22.d}};
+break L40;
+}
+break S87;
+}
+}
+v56={t:0,a:0,b:v22};
+}
+let v57=v56.a;
+let v58=v56.b;
+let v70;
+S89:{
+if(typeof v57!=="number"&&v57.b===0){
+if(!f45(v18,v29)){
+v70={t:0,a:v16,b:v17,c:v18,d:v19,e:v20};
+break S89;
+}
+}
+let v68;
+let v63=v57;
+let v64=v19;
+L62:for(;;){
+if(v63===0){
+v68=v64;
+}
+else {
+v64=f48(v64,v63.a,v29);
+v63=v63.b;
+continue L62;
+}
+break L62;
+}
+v70={t:0,a:v16,b:v17,c:v18,d:v68,e:v20};
+}
+if(v14.a.b){
+v14=v28;
+v15=v30;
+v16=v70.a;
+v17={t:1,a:v26,b:v70.b};
+v18=v70.c;
+v19=v70.d;
+v20=v70.e;
+v22=v58;
+continue L13;
+}
+v14=v28;
+v15=v30;
+v16={t:1,a:v26,b:v70.a};
+v17=v70.b;
+v18=v70.c;
+v19=v70.d;
+v20=v70.e;
+v22=v58;
+continue L13;
+}
+let v85=v14.a.a;
+let v86=v14.b;
+let v87=f58(v15,v85);
+if(typeof v87!=="number"&&v87.a===1){
+v14=v86;
+v18=f54(v18,v85,1);
+v22=f56(v22,v85);
+continue L13;
+}
+if(typeof v87!=="number"&&v87.a===0){
+v14=v86;
+v22=f56(v22,v85);
+continue L13;
+}
+let v93=f57(v0.a,v85);
+let v102;
+if(typeof v93!=="number"){
+v102={t:1,a:{t:0,a:v93.a,b:0}};
+}
+else {
+let v98=f57(v0.b,v85);
+v102=typeof v98!=="number"?{t:1,a:{t:0,a:v98.a,b:1}}:0;
+}
+if(v102===0){
+v14=v86;
+continue L13;
+}
+let v103=v102.a.a;
+let v104=v102.a.b;
+let v109={t:1,a:v103.d,b:0};
+let v110=0;
+let v111=v20;
+L108:for(;;){
+if(v109===0){
+let v141;
+let v135=v110;
+let v136={t:1,a:{t:1,a:v103,b:v104},b:v86};
+L134:for(;;){
+if(v135===0){
+v141=v136;
+}
+else {
+v136={t:1,a:{t:0,a:v135.a},b:v136};
+v135=v135.b;
+continue L134;
+}
+break L134;
+}
+let v142=f54(v15,v85,1);
+let v146=v22.d;
+v14=v141;
+v15=v142;
+v20=v111;
+v22={t:0,a:{t:1,a:v85,b:v22.a},b:{t:1,a:v146,b:v22.b},c:f50(v22.c,v85,v146),d:v146+1|0};
+continue L13;
+}
+let v113=v109.a;
+let v115=f43(v113,v109.b);
+if((v113.t&65535)===10){
+v109=v115;
+v110={t:1,a:v113.a,b:v110};
+continue L108;
+}
+if((v113.t&65535)===8){
+v109=v115;
+v110={t:1,a:v113.a,b:v110};
+continue L108;
+}
+if((v113.t&65535)===9){
+let v126=v113.a;
+v109=v115;
+v110={t:1,a:v126,b:v110};
+v111=f54(v111,v126,1);
+continue L108;
+}
+v109=v115;
+continue L108;
+}
+}
+}
+// Table.contains
+function f45(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
+L3:for(;;){
+if(v4===0)return 0;
+if(v4.a===v1)return 1;
+if((v5&1)===0){
+v4=v4.c;
+v5=v5>>>1|0;
+continue L3;
+}
+v4=v4.d;
+v5=v5>>>1|0;
+continue L3;
+}
+}
+// Table.hash
+function f46(v0){
+let v2=v0.length;
+let v4=0;
+let v5=17;
+L3:for(;;){
+if(v4===v2)return v5^v5>>>15;
+v5=Math.imul(v5^f47(v0,v4),16777619);
+v4=v4+1|0;
+continue L3;
+}
+}
+// IrBytes.byte_at
+function f47(v0,v1){
+let v2=f21(v0,v1);
+return typeof v2!=="number"?v2.a:$panic("IR byte index out of bounds");
+}
+// Table.insert$String.String
+function f48(v0,v1,v2){
+return f49(v0,f46(v1),v1,v2);
+}
+// Table.place$String.String$String.String
+function q49(v0,v1,v2,v3,d){
+if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
+let v15=v0.a;
+let v16=v0.b;
+let v17=v0.c;
+let v18=v0.d;
+let v20=v1>>>1|0;
+return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:r49(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:r49(v18,v20,v2,v3,d)};
+}
+function r49(v0,v1,v2,v3,d){
+if(d>250000)return m49(v0,v1,v2,v3,d);
+d=d+512|0;
+if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
+let v15=v0.a;
+let v16=v0.b;
+let v17=v0.c;
+let v18=v0.d;
+let v20=v1>>>1|0;
+return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:q49(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:q49(v18,v20,v2,v3,d)};
+}
+function m49(v0,v1,v2,v3,d){
+let stack=[],state=0,result,v15,v16,v17,v18,v20,v21,v22;
+S:for(;;){
+W:switch(state){
+case 0:{
+if(v0===0){
+result={t:1,a:v2,b:v3,c:0,d:0};
+break W;
+}
+v15=v0.a;
+v16=v0.b;
+v17=v0.c;
+v18=v0.d;
+v20=v1>>>1|0;
+if(v15===v2){
+result={t:1,a:v2,b:v3,c:v17,d:v18};
+break W;
+}
+if((v1&1)===0){
+stack.push(v16,v18,v15,1);
+v0=v17;
+v1=v20;
+state=0;
+continue S;
+}
+stack.push(v16,v17,v15,2);
+v0=v18;
+v1=v20;
+state=0;
+continue S;
+}
+case 1:{
+v15=stack.pop();
+v18=stack.pop();
+v16=stack.pop();
+v21=result;
+result={t:1,a:v15,b:v16,c:v21,d:v18};
+break W;
+}
+case 2:{
+v15=stack.pop();
+v17=stack.pop();
+v16=stack.pop();
+v22=result;
+result={t:1,a:v15,b:v16,c:v17,d:v22};
+break W;
+}
+}
+if(stack.length===0)return result;
+state=stack.pop();
+}
+}
+function f49(v0,v1,v2,v3){
+return r49(v0,v1,v2,v3,$used);
+}
+// Table.insert$Int.Int
+function f50(v0,v1,v2){
+return f51(v0,f46(v1),v1,v2);
+}
+// Table.place$String.String$Int.Int
+function q51(v0,v1,v2,v3,d){
+if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
+let v15=v0.a;
+let v16=v0.b;
+let v17=v0.c;
+let v18=v0.d;
+let v20=v1>>>1|0;
+return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:r51(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:r51(v18,v20,v2,v3,d)};
+}
+function r51(v0,v1,v2,v3,d){
+if(d>250000)return m51(v0,v1,v2,v3,d);
+d=d+512|0;
+if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
+let v15=v0.a;
+let v16=v0.b;
+let v17=v0.c;
+let v18=v0.d;
+let v20=v1>>>1|0;
+return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:q51(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:q51(v18,v20,v2,v3,d)};
+}
+function m51(v0,v1,v2,v3,d){
+let stack=[],state=0,result,v15,v16,v17,v18,v20,v21,v22;
+S:for(;;){
+W:switch(state){
+case 0:{
+if(v0===0){
+result={t:1,a:v2,b:v3,c:0,d:0};
+break W;
+}
+v15=v0.a;
+v16=v0.b;
+v17=v0.c;
+v18=v0.d;
+v20=v1>>>1|0;
+if(v15===v2){
+result={t:1,a:v2,b:v3,c:v17,d:v18};
+break W;
+}
+if((v1&1)===0){
+stack.push(v16,v18,v15,1);
+v0=v17;
+v1=v20;
+state=0;
+continue S;
+}
+stack.push(v16,v17,v15,2);
+v0=v18;
+v1=v20;
+state=0;
+continue S;
+}
+case 1:{
+v15=stack.pop();
+v18=stack.pop();
+v16=stack.pop();
+v21=result;
+result={t:1,a:v15,b:v16,c:v21,d:v18};
+break W;
+}
+case 2:{
+v15=stack.pop();
+v17=stack.pop();
+v16=stack.pop();
+v22=result;
+result={t:1,a:v15,b:v16,c:v17,d:v22};
+break W;
+}
+}
+if(stack.length===0)return result;
+state=stack.pop();
+}
+}
+function f51(v0,v1,v2,v3){
+return r51(v0,v1,v2,v3,$used);
+}
+// List.drop
+function f52(v0,v1){
+let v3=v0;
+let v4=v1;
+L2:for(;;){
+if(v4<=0)return v3;
+if(v3===0)return 0;
+v3=v3.b;
+v4=v4-1|0;
+continue L2;
+}
+}
+// Table.get$Int.Int
+function f53(v0,v1){
+let v4=v0;
+let v5=f46(v1);
+L3:for(;;){
+if(v4===0)return 0;
+if(v4.a===v1)return {t:1,a:v4.b};
+if((v5&1)===0){
+v4=v4.c;
+v5=v5>>>1|0;
+continue L3;
+}
+v4=v4.d;
+v5=v5>>>1|0;
+continue L3;
+}
+}
+// Table.insert$Bool.Bool
+function f54(v0,v1,v2){
+return f55(v0,f46(v1),v1,v2);
+}
+// Table.place$String.String$Bool.Bool
+function q55(v0,v1,v2,v3,d){
+if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
+let v15=v0.a;
+let v16=v0.b;
+let v17=v0.c;
+let v18=v0.d;
+let v20=v1>>>1|0;
+return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:r55(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:r55(v18,v20,v2,v3,d)};
+}
+function r55(v0,v1,v2,v3,d){
+if(d>250000)return m55(v0,v1,v2,v3,d);
+d=d+512|0;
+if(v0===0)return {t:1,a:v2,b:v3,c:0,d:0};
+let v15=v0.a;
+let v16=v0.b;
+let v17=v0.c;
+let v18=v0.d;
+let v20=v1>>>1|0;
+return v15===v2?{t:1,a:v2,b:v3,c:v17,d:v18}:(v1&1)===0?{t:1,a:v15,b:v16,c:q55(v17,v20,v2,v3,d),d:v18}:{t:1,a:v15,b:v16,c:v17,d:q55(v18,v20,v2,v3,d)};
+}
+function m55(v0,v1,v2,v3,d){
+let stack=[],state=0,result,v15,v16,v17,v18,v20,v21,v22;
+S:for(;;){
+W:switch(state){
+case 0:{
+if(v0===0){
+result={t:1,a:v2,b:v3,c:0,d:0};
+break W;
+}
+v15=v0.a;
+v16=v0.b;
+v17=v0.c;
+v18=v0.d;
+v20=v1>>>1|0;
+if(v15===v2){
+result={t:1,a:v2,b:v3,c:v17,d:v18};
+break W;
+}
+if((v1&1)===0){
+stack.push(v16,v18,v15,1);
+v0=v17;
+v1=v20;
+state=0;
+continue S;
+}
+stack.push(v16,v17,v15,2);
+v0=v18;
+v1=v20;
+state=0;
+continue S;
+}
+case 1:{
+v15=stack.pop();
+v18=stack.pop();
+v16=stack.pop();
+v21=result;
+result={t:1,a:v15,b:v16,c:v21,d:v18};
+break W;
+}
+case 2:{
+v15=stack.pop();
+v17=stack.pop();
+v16=stack.pop();
+v22=result;
+result={t:1,a:v15,b:v16,c:v17,d:v22};
+break W;
+}
+}
+if(stack.length===0)return result;
+state=stack.pop();
+}
+}
+function f55(v0,v1,v2,v3){
+return r55(v0,v1,v2,v3,$used);
+}
+// CollectFacts.met
+function f56(v0,v1){
+let v2=v0.c;
+let v3=f53(v2,v1);
+if(typeof v3!=="number"){
+let v4=v3.a;
+if(v4>=0){
+let v8=v0.b;
+L7:for(;;){
+if(typeof v8!=="number"){
+if(v8.a>v4){
+v8=v8.b;
+continue L7;
+}
+}
+return {t:0,a:v0.a,b:v8,c:v2,d:v0.d};
+}
+}
+}
+return v0;
+}
+// Table.get$Core.CoreFn
+function f57(v0,v1){
+let v4=v0;
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -3608,9 +3652,9 @@ continue L3;
 }
 }
 // Table.get$Bool.Bool
-function f57(v0,v1){
+function f58(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -3622,43 +3666,6 @@ continue L3;
 v4=v4.d;
 v5=v5>>>1|0;
 continue L3;
-}
-}
-// CollectFacts.uses
-function f58(v0,v1){
-let v2=v16=>{
-let v29;
-let v21={t:1,a:v16.d,b:0};
-L20:for(;;){
-if(v21===0){
-v29=1;
-}
-else {
-let v22=v21.a;
-if((v22.t&65535)===12?v22.a!==v1?1:0:1){
-v21=f55(v22,v21.b);
-continue L20;
-}
-v29=0;
-}
-break L20;
-}
-return !v29?1:0;
-};
-let v5=v0.a;
-L4:for(;;){
-if(v5===0){
-let v11=v0.b;
-L10:for(;;){
-if(v11===0)return 0;
-if($run(v2(v11.a)))return 1;
-v11=v11.b;
-continue L10;
-}
-}
-if($run(v2(v5.a)))return 1;
-v5=v5.b;
-continue L4;
 }
 }
 // JsOutput.line
@@ -4464,8 +4471,8 @@ function f78(v0,v1,v2){
 let v3=v0.c;
 if(v3.d){
 let v6=f168(v1,v20=>{
-let t91=f246(v20,v3.c);
-return ++$depth>500?$later(f79,[v0,t91,0,v2]):f79(v0,t91,0,v2);
+let t92=f246(v20,v3.c);
+return ++$depth>500?$later(f79,[v0,t92,0,v2]):f79(v0,t92,0,v2);
 });
 return f84(f60(v6.c,f62({t:1,a:{t:1,a:"S:for(;;){\n"},b:{t:1,a:v6.a,b:{t:1,a:{t:1,a:"}\n"},b:0}}})));
 }
@@ -4510,8 +4517,8 @@ case 19:{
 if(f214(v0,v2,v3))return f213(v0,v1,v2,v3);
 let v33=f212(v1,v2);
 let v36=f110(v0,v3.a);
-let t93=f220(f207(v36,v3.b),v33.b);
-return ++$depth>500?$later(f221,[v0,v33.a,v36,t93]):f221(v0,v33.a,v36,t93);
+let t94=f220(f207(v36,v3.b),v33.b);
+return ++$depth>500?$later(f221,[v0,v33.a,v36,t94]):f221(v0,v33.a,v36,t94);
 }
 case 21:return f245(v0,v1,v2,v3.a,v3.b,v3.c);
 case 22:{
@@ -4618,12 +4625,12 @@ d=d+736|0;
 S:for(;;){
 switch(v2.t&65535){
 case 0:{
-let t94=f3(v2.a);
-return {t:0,a:($used=d,f88(t94)),b:v1};
+let t95=f3(v2.a);
+return {t:0,a:($used=d,f88(t95)),b:v1};
 }
 case 1:{
-let t95=($used=d,f89(0,v2.a));
-return {t:0,a:($used=d,f88(t95)),b:v1};
+let t96=($used=d,f89(0,v2.a));
+return {t:0,a:($used=d,f88(t96)),b:v1};
 }
 case 2:return {t:0,a:($used=d,f94(v2.a,v2.b,v2.c)),b:v1};
 case 3:return {t:0,a:($used=d,f97(v2.a,v2.b)),b:v1};
@@ -4631,14 +4638,14 @@ case 6:return ($used=d,f107(v1,v2.a));
 case 7:return {t:0,a:($used=d,f110(v0,v2.a)),b:v1};
 case 9:return {t:0,a:f108(($used=d,f111(v0.a,v2.a))),b:v1};
 case 8:{
-let v35=($used=d,f51(v0.a.b,v2.a));
+let v35=($used=d,f53(v0.a.b,v2.a));
 let v37=typeof v35!=="number"?v35.a:0;
 return ($used=d,f115(v0,v1,0,v137=>f112("c"+f3(v37),0)));
 }
 case 14:{
 if(v2.b===0){
-let t96=f3(v2.a.a);
-return {t:0,a:($used=d,f88(t96)),b:v1};
+let t97=f3(v2.a.a);
+return {t:0,a:($used=d,f88(t97)),b:v1};
 }
 let v45=v2.a;
 let v47=($used=d,f123(v0,v1,v2.b));
@@ -4649,17 +4656,17 @@ if(v50===0){
 v63={t:1,a:{t:0,a:"f",b:($used=d,f119(v48))},b:0};
 }
 else {
-let t97=($used=d,f120(v48));
-v63=($used=d,f122(t97,v58=>({t:0,a:f121(v58.a),b:v58.b})));
+let t98=($used=d,f120(v48));
+v63=($used=d,f122(t98,v58=>({t:0,a:f121(v58.a),b:v58.b})));
 }
-let t98=f3(v45.a);
-let t99={t:1,a:{t:0,a:"t",b:($used=d,f88(t98))},b:v63};
-return {t:0,a:($used=d,f118(t99)),b:v47.b};
+let t99=f3(v45.a);
+let t100={t:1,a:{t:0,a:"t",b:($used=d,f88(t99))},b:v63};
+return {t:0,a:($used=d,f118(t100)),b:v47.b};
 }
 case 15:{
 let v73=$run(r87(v0,v1,v2.a,d));
-let t100=($used=d,f121(v2.b));
-return {t:0,a:($used=d,f124(v73.a,t100)),b:v73.b};
+let t101=($used=d,f121(v2.b));
+return {t:0,a:($used=d,f124(v73.a,t101)),b:v73.b};
 }
 case 23:{
 let v83=($used=d,f130(v0,v1,v2.c,v2.d));
@@ -4668,8 +4675,8 @@ return {t:0,a:($used=d,f125(v0,v2.a,v2.b,v83.a,v83.b)),b:v83.c};
 case 12:{
 let v90=v2.b;
 let v91=($used=d,f123(v0,v1,v90));
-let t101=($used=d,f131(v90));
-return {t:0,a:($used=d,f132(v2.a,v91.a,t101)),b:v91.b};
+let t102=($used=d,f131(v90));
+return {t:0,a:($used=d,f132(v2.a,v91.a,t102)),b:v91.b};
 }
 case 25:{
 let v98=($used=d,f123(v0,v1,v2.a));
@@ -4712,14 +4719,14 @@ case 0:{
 switch(v2.t&65535){
 case 0:{
 v3=v2.a;
-let t102=f3(v3);
-result={t:0,a:($used=d,f88(t102)),b:v1};
+let t103=f3(v3);
+result={t:0,a:($used=d,f88(t103)),b:v1};
 break W;
 }
 case 1:{
 v7=v2.a;
-let t103=($used=d,f89(0,v7));
-result={t:0,a:($used=d,f88(t103)),b:v1};
+let t104=($used=d,f89(0,v7));
+result={t:0,a:($used=d,f88(t104)),b:v1};
 break W;
 }
 case 2:{
@@ -4752,7 +4759,7 @@ break W;
 }
 case 8:{
 v31=v2.a;
-v35=($used=d,f51(v0.a.b,v31));
+v35=($used=d,f53(v0.a.b,v31));
 v37=typeof v35!=="number"?v35.a:0;
 result=($used=d,f115(v0,v1,0,((v37)=>v137=>f112("c"+f3(v37),0))(v37)));
 break W;
@@ -4760,8 +4767,8 @@ break W;
 case 14:{
 if(v2.b===0){
 v40=v2.a;
-let t104=f3(v40.a);
-result={t:0,a:($used=d,f88(t104)),b:v1};
+let t105=f3(v40.a);
+result={t:0,a:($used=d,f88(t105)),b:v1};
 break W;
 }
 v45=v2.a;
@@ -4774,12 +4781,12 @@ if(v50===0){
 v63={t:1,a:{t:0,a:"f",b:($used=d,f119(v48))},b:0};
 }
 else {
-let t105=($used=d,f120(v48));
-v63=($used=d,f122(t105,v58=>({t:0,a:f121(v58.a),b:v58.b})));
+let t106=($used=d,f120(v48));
+v63=($used=d,f122(t106,v58=>({t:0,a:f121(v58.a),b:v58.b})));
 }
-let t106=f3(v45.a);
-let t107={t:1,a:{t:0,a:"t",b:($used=d,f88(t106))},b:v63};
-result={t:0,a:($used=d,f118(t107)),b:v49};
+let t107=f3(v45.a);
+let t108={t:1,a:{t:0,a:"t",b:($used=d,f88(t107))},b:v63};
+result={t:0,a:($used=d,f118(t108)),b:v49};
 break W;
 }
 case 15:{
@@ -4808,8 +4815,8 @@ v90=v2.b;
 v91=($used=d,f123(v0,v1,v90));
 v92=v91.a;
 v93=v91.b;
-let t108=($used=d,f131(v90));
-result={t:0,a:($used=d,f132(v89,v92,t108)),b:v93};
+let t109=($used=d,f131(v90));
+result={t:0,a:($used=d,f132(v89,v92,t109)),b:v93};
 break W;
 }
 case 25:{
@@ -4883,8 +4890,8 @@ v72=stack.pop();
 v73=result;
 v74=v73.a;
 v75=v73.b;
-let t109=($used=d,f121(v72));
-result={t:0,a:($used=d,f124(v74,t109)),b:v75};
+let t110=($used=d,f121(v72));
+result={t:0,a:($used=d,f124(v74,t110)),b:v75};
 break W;
 }
 }
@@ -5458,11 +5465,11 @@ let v6=v1;
 let v7=0;
 let v8=0;
 L4:for(;;){
-S112:{
+S113:{
 if(v5===0){
 if(v6===0?1:0){
 v36=v7===0?f5(v8,0):f5({t:1,a:v7,b:v8},0);
-break S112;
+break S113;
 }
 }
 if(typeof v5!=="number"){
@@ -5571,13 +5578,13 @@ continue L2;
 // JsOutput.text
 function f107(v0,v1){
 if(v1.length<=30)return {t:0,a:f88(f67(v1)),b:v0};
-let v8=f51(v0.d,v1);
+let v8=f53(v0.d,v1);
 if(typeof v8!=="number")return {t:0,a:f108("s"+f3(v8.a)),b:v0};
 let v14=f109(v0);
 let v15=v14.a;
 let v16=v14.b;
 let v20={t:1,a:"const s"+f3(v15)+"="+f67(v1)+";\n"};
-let v22=f48(v16.d,v1,v15);
+let v22=f50(v16.d,v1,v15);
 let v23=v16.e;
 return {t:0,a:f108("s"+f3(v15)),b:{t:0,a:v16.a,b:v16.b,c:v16.c,d:v22,e:v23===0?v20:{t:2,a:v23,b:v20},g:v16.g,h:v16.h}};
 }
@@ -5599,7 +5606,7 @@ return typeof v3!=="number"?v3.a:v5;
 function f111(v0,v1){
 if(v1==="Prelude.panic")return "$panic";
 if(v1==="Prelude.panic_const_cycle")return "$panic_cycle";
-let v3=f51(v0.a,v1);
+let v3=f53(v0.a,v1);
 return "f"+f3(typeof v3!=="number"?v3.a:0);
 }
 // JsCode.call
@@ -6039,7 +6046,7 @@ return f133(v0);
 }
 // JsPrims.unknown
 function f133(v0){
-return $panic(s113+v0);
+return $panic(s114+v0);
 }
 // JsCode.bits
 function f134(v0,v1){
@@ -6143,8 +6150,8 @@ case "Int64.bit_xor":return f141(f126(v1,"^",v2,5,0));
 case "Int64.shift_left":return ++$depth>500?$later(f154,["$i64shl",v1,"<<",v2,v3,f141]):f154("$i64shl",v1,"<<",v2,v3,f141);
 case "Int64.shift_right":return ++$depth>500?$later(f154,["$i64shr",v1,">>",v2,v3,f141]):f154("$i64shr",v1,">>",v2,v3,f141);
 case "Int64.shift_right_unsigned":{
-let t114=f145(v1);
-return ++$depth>500?$later(f154,["$i64shru",t114,">>",v2,v3,f141]):f154("$i64shru",t114,">>",v2,v3,f141);
+let t115=f145(v1);
+return ++$depth>500?$later(f154,["$i64shru",t115,">>",v2,v3,f141]):f154("$i64shru",t115,">>",v2,v3,f141);
 }
 case "UInt.+":return f150(v1,"+",v2,v174=>({t:2,a:v174}));
 case "UInt.-":return f150(v1,"-",v2,v177=>({t:2,a:v177}));
@@ -6253,8 +6260,8 @@ function f154(v0,v1,v2,v3,v4,v5){
 if(typeof v4!=="number"){
 let v6=v4.a;
 if(v6>=0&&v6<64){
-let t116=f126(v1,v2,f88(f3(v6)+"n"),9,0);
-return ++$depth>500?$later(v5,[t116]):v5(t116);
+let t117=f126(v1,v2,f88(f3(v6)+"n"),9,0);
+return ++$depth>500?$later(v5,[t117]):v5(t117);
 }
 }
 return f147(v0,{t:1,a:v1,b:{t:1,a:v3,b:0}});
@@ -6287,14 +6294,14 @@ let v5=v4.a;
 let v6=v4.b;
 let v7=v0.a;
 let v8=v7.c;
-let v10=f43(v8.c,v2);
+let v10=f45(v8.c,v2);
 let v12=v0.c;
 let v13=v12.g;
 if(typeof v13!=="number"){
 if(v2===v12.a)return {t:0,a:f116(f159(f112(v13.a,f40(v5,{t:1,a:f108("d"),b:0})),v10),2),b:v6};
 }
 let v11=v31=>f159(f112(f111(v7,v2),v31),v10);
-return f43(v8.d,v2)?{t:0,a:f116($run(v11(v5)),2),b:v6}:f115(v0,v6,v5,v11);
+return f45(v8.d,v2)?{t:0,a:f116($run(v11(v5)),2),b:v6}:f115(v0,v6,v5,v11);
 }
 // JsBody.run
 function f159(v0,v1){
@@ -6330,7 +6337,7 @@ let v5=f69(v3,v4);
 let v7=$run(f172(v4,v70=>(v70.t&65535)===13&&(v70.a.t&65535)===7?v70.a.a===v2?1:0:0));
 let v8=f169(v5,v3,v7);
 let v9=v0.a;
-let v13={t:0,a:"",b:v2,c:v8,d:v7,e:f43(v9.c.c,""),g:0};
+let v13={t:0,a:"",b:v2,c:v8,d:v7,e:f45(v9.c.c,""),g:0};
 let v16={t:0,a:v9,b:v0.b,c:v13,d:v5,e:0,g:v0.g,h:0};
 let v18=f168(v1,v67=>++$depth>500?$later(f78,[v16,v67,v4]):f78(v16,v67,v4));
 let v19=v18.a;
@@ -6365,22 +6372,22 @@ v23=v8;
 }
 else {
 let v9=v7.a;
-let v11=f55(v9,v7.b);
+let v11=f43(v9,v7.b);
 let v22;
-S118:{
+S119:{
 if((v9.t&65535)===7){
 let v12=v9.a;
-let t119;
+let t120;
 if(v12!==v1){
 let v14=f73(v3,v12);
-t119=typeof v14!=="number"?1:0;
+t120=typeof v14!=="number"?1:0;
 }
 else {
-t119=0;
+t120=0;
 }
-if(t119){
+if(t120){
 v22=f72(v8,v12,v12,1);
-break S118;
+break S119;
 }
 }
 if((v9.t&65535)===19){
@@ -6388,7 +6395,7 @@ let v17=v9.a;
 let v19=f73(v3,v17);
 if(typeof v19!=="number"?1:0){
 v22=f72(v8,v17,v17,1);
-break S118;
+break S119;
 }
 }
 v22=v8;
@@ -6505,7 +6512,7 @@ v15=1;
 else {
 let v6=v5.a;
 if((v6.t&65535)===7?v6.a!==v1?1:0:(v6.t&65535)===19?v6.a!==v1?1:0:1){
-v5=f55(v6,v5.b);
+v5=f43(v6,v5.b);
 continue L4;
 }
 v15=0;
@@ -6641,16 +6648,16 @@ continue L36;
 }
 break L36;
 }
-let t120=f5(v43,0);
-return ++$depth>500?$later(f196,[v0,v1,v20,t120]):f196(v0,v1,v20,t120);
+let t121=f5(v43,0);
+return ++$depth>500?$later(f196,[v0,v1,v20,t121]):f196(v0,v1,v20,t121);
 }
 return f174(v0,v1,v2);
 }
 // JsBody.gen_condition
 function f176(v0,v1,v2){
 if((v2.t&65535)===12&&v2.a==="not"&&typeof v2.b!=="number"&&v2.b.b===0){
-let t122=v2.b.a;
-return ++$depth>500?$later(f177,[v0,v1,t122,0]):f177(v0,v1,t122,0);
+let t123=v2.b.a;
+return ++$depth>500?$later(f177,[v0,v1,t123,0]):f177(v0,v1,t123,0);
 }
 if((v2.t&65535)===18){
 let v6=v2.b;
@@ -6852,16 +6859,16 @@ case 13:return f193(v0.b,$run(v2(v1,v0.a)),v2);
 case 14:return f193(v0.b,v1,v2);
 case 15:return ++$depth>500?$later(v2,[v1,v0.a]):v2(v1,v0.a);
 case 16:{
-let t124=$run(v2(v1,v0.b));
-return ++$depth>500?$later(v2,[t124,v0.c]):v2(t124,v0.c);
+let t125=$run(v2(v1,v0.b));
+return ++$depth>500?$later(v2,[t125,v0.c]):v2(t125,v0.c);
 }
 case 17:{
-let t125=$run(v2(v1,v0.a));
-return ++$depth>500?$later(v2,[t125,v0.b]):v2(t125,v0.b);
+let t126=$run(v2(v1,v0.a));
+return ++$depth>500?$later(v2,[t126,v0.b]):v2(t126,v0.b);
 }
 case 18:{
-let t126=$run(v2($run(v2(v1,v0.a)),v0.b));
-return ++$depth>500?$later(v2,[t126,v0.c]):v2(t126,v0.c);
+let t127=$run(v2($run(v2(v1,v0.a)),v0.b));
+return ++$depth>500?$later(v2,[t127,v0.c]):v2(t127,v0.c);
 }
 case 19:return f194(v0.b,v1,v2);
 case 20:return ++$depth>500?$later(v2,[v1,v0.c]):v2(v1,v0.c);
@@ -6885,16 +6892,16 @@ return ++$depth>500?$later(v2,[v67,v0.c]):v2(v67,v0.c);
 }
 case 22:return f193(v0.b,v1,v2);
 case 23:{
-let t127=$run(v2(v1,v0.c));
-return ++$depth>500?$later(v2,[t127,v0.d]):v2(t127,v0.d);
+let t128=$run(v2(v1,v0.c));
+return ++$depth>500?$later(v2,[t128,v0.d]):v2(t128,v0.d);
 }
 case 24:return ++$depth>500?$later(v2,[v1,v0.c]):v2(v1,v0.c);
 case 25:return f193(v0.a,v1,v2);
 case 26:return ++$depth>500?$later(v2,[v1,v0.a]):v2(v1,v0.a);
 case 27:return f194(v0.c,$run(v2(v1,v0.a)),v2);
 case 28:{
-let t128=$run(v2(v1,v0.a));
-return ++$depth>500?$later(v2,[t128,v0.c]):v2(t128,v0.c);
+let t129=$run(v2(v1,v0.a));
+return ++$depth>500?$later(v2,[t129,v0.c]):v2(t129,v0.c);
 }
 case 29:return ++$depth>500?$later(v2,[v1,v0.b]):v2(v1,v0.b);
 default:return v1;
@@ -7223,7 +7230,7 @@ return 0;
 }
 // JsBody.is_left
 function f217(v0,v1){
-return v0.c.e?(v1.t&65535)===10?f43(v0.a.c.c,v1.a):(v1.t&65535)===13?f43(v0.a.c.c,""):0:0;
+return v0.c.e?(v1.t&65535)===10?f45(v0.a.c.c,v1.a):(v1.t&65535)===13?f45(v0.a.c.c,""):0:0;
 }
 // JsBody.goes_back
 function f218(v0,v1){
@@ -7257,29 +7264,29 @@ function f221(v0,v1,v2,v3){
 let v4=f244(v3);
 let v6=v4.b;
 let v7=f240(v4.a);
-let t130;
+let t131;
 if(f239(v7)>=4){
 let v11=v6;
 L10:for(;;){
 if(v11===0){
-t130=1;
+t131=1;
 }
 else {
 if(f206(v11.a)){
 v11=v11.b;
 continue L10;
 }
-t130=0;
+t131=0;
 }
 break L10;
 }
 }
 else {
-t130=0;
+t131=0;
 }
-if(t130)return f231(v0,v1,v2,v7,f204(v6,1));
-let t129=f204(v3,1);
-return ++$depth>500?$later(f222,[v0,v1,v2,t129]):f222(v0,v1,v2,t129);
+if(t131)return f231(v0,v1,v2,v7,f204(v6,1));
+let t130=f204(v3,1);
+return ++$depth>500?$later(f222,[v0,v1,v2,t130]):f222(v0,v1,v2,t130);
 }
 // JsBody.gen_ways
 function f222(v0,v1,v2,v3){
@@ -7374,16 +7381,16 @@ let v12=v24=>{
 let v25=v9.a;
 let v26=v25.d;
 if(v26===0){
-let t131=$run(f224(v0,v24,v9));
-return ++$depth>500?$later(v11,[t131]):v11(t131);
+let t132=$run(f224(v0,v24,v9));
+return ++$depth>500?$later(v11,[t132]):v11(t132);
 }
 let v29=v26.a;
 let v31=f225(v0,v24,v25.c);
 let v32=v31.a;
 let v34=v9.b;
 return f184(v31.b,(v46,v47)=>++$depth>500?$later(f177,[v32,v46,v29,v47]):f177(v32,v46,v29,v47),v42=>{
-let t132=$run(v34(v32,v42));
-return ++$depth>500?$later(v11,[t132]):v11(t132);
+let t133=$run(v34(v32,v42));
+return ++$depth>500?$later(v11,[t133]):v11(t133);
 },v40=>v40);
 };
 let v14=f197(v2,v9.a);
@@ -7683,7 +7690,7 @@ return f238(v51);
 // Table.get$JsBody.Group
 function f241(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -7699,7 +7706,7 @@ continue L3;
 }
 // Table.insert$JsBody.Group
 function f242(v0,v1,v2){
-return f243(v0,f44(v1),v1,v2);
+return f243(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$JsBody.Group
 function q243(v0,v1,v2,v3,d){
@@ -7851,8 +7858,8 @@ break L34;
 let v47=f72(v0.e,v3,v3,v33);
 let v54={t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v47,g:v0.g,h:v0.h};
 let v56=f168(v45,v84=>{
-let t134=f246(v84,v33);
-return ++$depth>500?$later(f79,[v54,t134,v8,v5]):f79(v54,t134,v8,v5);
+let t135=f246(v84,v33);
+return ++$depth>500?$later(f79,[v54,t135,v8,v5]):f79(v54,t135,v8,v5);
 });
 let v58=v56.b;
 let v63=v58?{t:1,a:"break L"+f3(v3)+";\n"}:0;
@@ -8103,12 +8110,12 @@ let v19=f108("t"+f3(v15));
 let v20=v0.c;
 let v25={t:0,a:v20.a,b:v20.b,c:v20.c,d:0,e:0,g:v20.g};
 let v27=f168(v14.b,v67=>{
-let t136={t:0,a:v0.a,b:v0.b,c:v25,d:v0.d,e:v0.e,g:v0.g,h:v0.h};
-return ++$depth>500?$later(f79,[t136,v67,v9,v3]):f79(t136,v67,v9,v3);
+let t137={t:0,a:v0.a,b:v0.b,c:v25,d:v0.d,e:v0.e,g:v0.g,h:v0.h};
+return ++$depth>500?$later(f79,[t137,v67,v9,v3]):f79(t137,v67,v9,v3);
 });
 let v32=f168(v27.c,v58=>{
-let t137=f82(v58,{t:3,a:f81(v5)},f112(v4,{t:1,a:v19,b:{t:1,a:v12,b:0}}));
-return ++$depth>500?$later(v6,[v0,t137,v9,v19]):v6(v0,t137,v9,v19);
+let t138=f82(v58,{t:3,a:f81(v5)},f112(v4,{t:1,a:v19,b:{t:1,a:v12,b:0}}));
+return ++$depth>500?$later(v6,[v0,t138,v9,v19]):v6(v0,t138,v9,v19);
 });
 let v47=f60(v32.c,f62({t:1,a:{t:1,a:"try{\n"},b:{t:1,a:v27.a,b:{t:1,a:{t:1,a:"}catch(t"+f3(v15)+"){\n"},b:{t:1,a:v32.a,b:{t:1,a:{t:1,a:"}\n"},b:0}}}}}));
 return {t:0,a:v47.a,b:v47.b?v27.b?1:v32.b:0,c:v47.c,d:v47.d,e:v47.e,g:v47.g,h:v47.h};
@@ -8363,7 +8370,7 @@ L3:for(;;){
 if(v4===0)return 1;
 let v5=v4.a;
 if($run(v1(v5))){
-v4=f55(v5,v4.b);
+v4=f43(v5,v4.b);
 continue L3;
 }
 return 0;
@@ -8396,7 +8403,7 @@ if(v10===0){
 v17=v11<=100?1:0;
 }
 else {
-v10=f55(v10.a,v10.b);
+v10=f43(v10.a,v10.b);
 v11=v11+1|0;
 continue L9;
 }
@@ -8513,7 +8520,7 @@ continue L137;
 }
 break L137;
 }
-let v203=f60({t:0,a:v129.a,b:v129.b,c:v187.c,d:v187.d,e:v187.e,g:v187.g,h:v187.h},f62({t:1,a:{t:1,a:"S:for(;;){\nW:switch(state){\n"},b:{t:1,a:v187.a,b:{t:1,a:{t:1,a:s139},b:0}}}));
+let v203=f60({t:0,a:v129.a,b:v129.b,c:v187.c,d:v187.d,e:v187.e,g:v187.g,h:v187.h},f62({t:1,a:{t:1,a:"S:for(;;){\nW:switch(state){\n"},b:{t:1,a:v187.a,b:{t:1,a:{t:1,a:s140},b:0}}}));
 let v217=f263({t:0,a:v74.a,b:v74.b,c:v203.c,d:v203.d,e:v203.e,g:v203.g,h:v203.h},"m"+f3(v3),v5,",d",v203.a);
 let v219="f"+f3(v3);
 let v237=v217.h?f62({t:1,a:{t:1,a:"let d=$used,x=r"+f3(v3)+"("},b:{t:1,a:v6,b:{t:1,a:{t:1,a:",d);\n$used=d;\nreturn x;\n"},b:0}}}):f62({t:1,a:{t:1,a:"return r"+f3(v3)+"("},b:{t:1,a:v6,b:{t:1,a:{t:1,a:",$used);\n"},b:0}}});
@@ -8613,8 +8620,8 @@ continue L79;
 }
 break L79;
 }
-let t140=f203(v95);
-return ++$depth>500?$later(f221,[v0,v1,v65,t140]):f221(v0,v1,v65,t140);
+let t141=f203(v95);
+return ++$depth>500?$later(f221,[v0,v1,v65,t141]):f221(v0,v1,v65,t141);
 }
 }
 }
@@ -8947,7 +8954,7 @@ let v6=v1;
 L4:for(;;){
 if(v5===0)return v6;
 let v7=v5.a;
-let v9=f55(v7,v5.b);
+let v9=f43(v7,v5.b);
 let v64;
 switch(v7.t&65535){
 case 7:{
@@ -9179,7 +9186,7 @@ let v6=v1;
 L4:for(;;){
 if(v5===0)return v6;
 let v7=v5.a;
-let v9=f55(v7,v5.b);
+let v9=f43(v7,v5.b);
 let v15=(v7.t&65535)===7?f72(v6,v7.a,v7.a,1):(v7.t&65535)===19?f72(v6,v7.a,v7.a,1):v6;
 v5=v9;
 v6=v15;
@@ -9268,7 +9275,7 @@ let v3=v0;
 let v4=0;
 L1:for(;;){
 if(v3===0)return v4;
-v4=f48(v4,v3.a.a,v2);
+v4=f50(v4,v3.a.a,v2);
 v2=v2+1|0;
 v3=v3.b;
 continue L1;
@@ -9307,7 +9314,7 @@ v30=v23;
 else {
 let v24=v22.a;
 v22=v22.b;
-v23=f52(f52(v23,v24.a,1),v24.b,1);
+v23=f54(f54(v23,v24.a,1),v24.b,1);
 continue L21;
 }
 break L21;
@@ -9321,7 +9328,7 @@ v41=0;
 else {
 let v33=v32.a;
 let v35=v33.a;
-if(v35===""&&(f43(v30,v35)||f43(v30,v33.b))){
+if(v35===""&&(f45(v30,v35)||f45(v30,v33.b))){
 v41=1;
 }
 else {
@@ -9335,18 +9342,18 @@ return {t:0,a:f5(v6.a,0),b:f5(v6.b,0),c:v30,d:v6.d,e:v41};
 }
 let v48=v4.a;
 let v49=v4.b;
-if(f43(v5,v48)){
+if(f45(v5,v48)){
 v4=v49;
 continue L3;
 }
 let v52={t:0,a:v49,b:v6.c,c:1};
-let v54=f56(v0.a,v48);
-let v56=f56(v0.b,v48);
+let v54=f57(v0.a,v48);
+let v56=f57(v0.b,v48);
 let v82;
 if(typeof v54!=="number"){
 let v57=v54.a;
 let v58=f291(v57,0,v52);
-let v63=v58.c?f52(v6.d,v48,1):v6.d;
+let v63=v58.c?f54(v6.d,v48,1):v6.d;
 v82={t:0,a:v58.a,b:{t:0,a:{t:1,a:v57,b:v6.a},b:v6.b,c:v58.b,d:v63}};
 }
 else if(typeof v56!=="number"){
@@ -9358,7 +9365,7 @@ else {
 v82={t:0,a:v49,b:v6};
 }
 v4=v82.a;
-v5=f52(v5,v48,1);
+v5=f54(v5,v48,1);
 v6=v82.b;
 continue L3;
 }
@@ -9380,7 +9387,7 @@ v31=v25;
 else {
 let v26=v24.a;
 let v27=v24.b;
-if(!f43(v4,v26)){
+if(!f45(v4,v26)){
 v24=v27;
 v25={t:1,a:v26,b:v25};
 continue L23;
@@ -9408,15 +9415,15 @@ L43:for(;;){
 if(v44===0){
 v34=v45;
 v35=v46;
-v36=f52(v36,v37,1);
+v36=f54(v36,v37,1);
 continue L33;
 }
 let v48=v44.a;
-let v50=f51(v46,v48);
+let v50=f53(v46,v48);
 let v53=(typeof v50!=="number"?v50.a:0)-1|0;
 v44=v44.b;
 v45=v53===0?{t:1,a:v48,b:v45}:v45;
-v46=f48(v46,v48,v53);
+v46=f50(v46,v48,v53);
 continue L43;
 }
 }
@@ -9432,7 +9439,7 @@ v71=v63;
 else {
 let v64=v62.a;
 let v65=v62.b;
-if(!f43(v60,v64.b)){
+if(!f45(v60,v64.b)){
 v62=v65;
 v63={t:1,a:v64,b:v63};
 continue L61;
@@ -9447,10 +9454,10 @@ return f5(v71,0);
 let v7=v3.a;
 let v9=v7.a;
 let v10=v7.b;
-let v11=f51(v4,v9);
+let v11=f53(v4,v9);
 let v14=f288(v5,v10);
 v3=v3.b;
-v4=f48(v4,v9,(typeof v11!=="number"?v11.a:0)+1|0);
+v4=f50(v4,v9,(typeof v11!=="number"?v11.a:0)+1|0);
 v5=f289(v5,v10,{t:1,a:v9,b:typeof v14!=="number"?v14.a:0});
 continue L2;
 }
@@ -9458,7 +9465,7 @@ continue L2;
 // Table.get$List.List[String.String]
 function f288(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -9474,7 +9481,7 @@ continue L3;
 }
 // Table.insert$List.List[String.String]
 function f289(v0,v1,v2){
-return f290(v0,f44(v1),v1,v2);
+return f290(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$List.List[String.String]
 function q290(v0,v1,v2,v3,d){
@@ -9664,23 +9671,23 @@ break;
 }
 let v106=f293(v18,v0.a,v12);
 let v131;
-S143:{
+S144:{
 if((v18.t&65535)===10){
 let v107=v18.a;
 if(v107!==v19){
 v131={t:0,a:v106.a,b:{t:1,a:{t:0,a:v19,b:v107},b:v106.b},c:v106.c};
-break S143;
+break S144;
 }
 }
 if((v18.t&65535)===13&&(v18.a.t&65535)===7){
 if(v18.a.a===v20){
 v131=v106;
-break S143;
+break S144;
 }
 }
 if((v18.t&65535)===13){
 v131={t:0,a:v106.a,b:{t:1,a:{t:0,a:v19,b:""},b:v106.b},c:v106.c};
-break S143;
+break S144;
 }
 v131=v106;
 }
@@ -9861,7 +9868,7 @@ v14=v8;
 else {
 let v9=v7.a;
 let v10=v7.b;
-if(f43(v0.a,v9)){
+if(f45(v0.a,v9)){
 v7=v10;
 v8={t:1,a:v9,b:v8};
 continue L6;
@@ -9871,7 +9878,7 @@ continue L6;
 }
 break L6;
 }
-let v16=f42(v0,f5(v14,0));
+let v16=f44(v0,f5(v14,0));
 let v17=v16.a;
 let v33;
 let v19=v17;
@@ -9924,7 +9931,7 @@ if(typeof v55!=="number"){
 let v60={t:0,a:v46+v49|0,b:v55.a.e,c:$run(v47(v54))};
 v49=v49+1|0;
 v50=v50.b;
-v51=f545(v51,f44(v54),v54,v60);
+v51=f545(v51,f46(v54),v54,v60);
 continue L48;
 }
 v65=$panic("wasm: no signature of "+v54);
@@ -9948,7 +9955,7 @@ let v78=v72.a;
 let v83={t:0,a:131072+Math.imul(v69,16)|0,b:v67+v69|0,c:$run(v47(v78)),d:v77};
 v69=v69+1|0;
 v70=v70.b;
-v71=f544(v71,f44(v78),v78,v83);
+v71=f544(v71,f46(v78),v78,v83);
 continue L68;
 }
 break L68;
@@ -10517,11 +10524,11 @@ break L13;
 let v23=v12+":"+f19(f5(v20,0)," ");
 let v24=v0.g;
 let v25=v24.a;
-let v26=f51(v25,v23);
+let v26=f53(v25,v23);
 if(typeof v26!=="number")return {t:0,a:v26.a,b:v0};
 let v40=f298(f39({t:1,a:{t:1,a:96,b:0},b:{t:1,a:f297(f102(v1)),b:{t:1,a:v1,b:{t:1,a:f297(f102(v2)),b:{t:1,a:v2,b:0}}}}}));
 let v41=v24.c;
-let v46={t:0,a:f48(v25,v23,v41),b:{t:1,a:v40,b:v24.b},c:v41+1|0};
+let v46={t:0,a:f50(v25,v23,v41),b:{t:1,a:v40,b:v24.b},c:v41+1|0};
 return {t:0,a:v41,b:{t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v46,h:v0.h,i:v0.i,j:v0.j,k:v0.k}};
 }
 // WasmText.routine
@@ -10763,10 +10770,10 @@ let v21;
 let v3=v0;
 let v4=0;
 L2:for(;;){
-S145:{
+S146:{
 if(v3===0){
 v21=f5(v4,0);
-break S145;
+break S146;
 }
 if(typeof v3!=="number"){
 if(typeof v4!=="number"?v3.a===v4.a.b?1:0:0){
@@ -10803,7 +10810,7 @@ return $concat({t:1,a:f298(f297(v42.length)),b:{t:1,a:v42,b:0}});
 // Table.get$List.List[Int.Int]
 function f307(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -10999,7 +11006,7 @@ continue L2;
 }
 // Table.insert$List.List[Int.Int]
 function f326(v0,v1,v2){
-return f327(v0,f44(v1),v1,v2);
+return f327(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$List.List[Int.Int]
 function q327(v0,v1,v2,v3,d){
@@ -11091,7 +11098,7 @@ return {t:1,a:16,b:f297(v0)};
 }
 // WasmModule.text
 function f331(v0,v1){
-let v4=f51(v0.e.a,v1);
+let v4=f53(v0.e.a,v1);
 if(typeof v4!=="number")return {t:0,a:v4.a,b:v0};
 let v8=v1.length;
 let v17;
@@ -11110,7 +11117,7 @@ let v27=f333(v0,$concat({t:1,a:f298(f40(f332(-1),f332(v8))),b:{t:1,a:v1,b:{t:1,a
 let v28=v27.a;
 let v29=v27.b;
 let v30=v29.e;
-let v36={t:0,a:f48(v30.a,v1,v28),b:v30.b,c:v30.c,d:v30.d};
+let v36={t:0,a:f50(v30.a,v1,v28),b:v30.b,c:v30.c,d:v30.d};
 return {t:0,a:v28,b:{t:0,a:v29.a,b:v29.b,c:v29.c,d:v29.d,e:v36,g:v29.g,h:v29.h,i:v29.i,j:v29.j,k:v29.k}};
 }
 // WasmCode.u32_le
@@ -11135,7 +11142,7 @@ return typeof v4!=="number"?v4.a:$panic("wasm: there is no function "+v1);
 // Table.get$WasmModule.Callee
 function f336(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -11152,7 +11159,7 @@ continue L3;
 // Table.get$WasmModule.ConstAt
 function f337(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -11695,7 +11702,7 @@ let v9=v3.c;
 L8:for(;;){
 if(!(v9===0)){
 if(!f359(v0.b.c,v9.a)){
-$panic(s147);
+$panic(s148);
 }
 else {
 v9=v9.b;
@@ -11984,7 +11991,7 @@ return $panic("a jump to the label "+f3(v1)+" from outside");
 }
 // WasmCodegen.finish.end2
 function f366(v24){
-return $panic("a function needs "+f3(v24)+s148);
+return $panic("a function needs "+f3(v24)+s149);
 }
 // WasmCodegen.zero_of
 function f367(v0){
@@ -11997,11 +12004,11 @@ return {t:1,a:68,b:f40(f332(v1),f332(v0))};
 }
 // WasmCodegen.finish.end1
 function f369(v1){
-return $panic("wasm: the function "+f3(v1)+s149);
+return $panic("wasm: the function "+f3(v1)+s150);
 }
 // WasmCodegen.finish.end0
 function f370(v1){
-return $panic("wasm: the function "+f3(v1)+s150);
+return $panic("wasm: the function "+f3(v1)+s151);
 }
 // CollectFacts.may_collect
 function f371(v0){
@@ -12089,7 +12096,7 @@ let v162=v155.a;
 L161:for(;;){
 if(!(v162===0)){
 if(!f364(v154,v162.a)){
-$panic(s151);
+$panic(s152);
 }
 else {
 v162=v162.b;
@@ -12327,8 +12334,8 @@ if($cmp(v1,v2)===0)return v0;
 if(v2===6)return ($used=d,f338(v0,{t:1,a:26,b:0}));
 switch(v1){
 case 0:{
-let t161=($used=d,f390(v2));
-return ($used=d,f338(v0,t161));
+let t162=($used=d,f390(v2));
+return ($used=d,f338(v0,t162));
 }
 case 1:{
 if(v2===0?1:0)return ($used=d,f338(v0,{t:1,a:173,b:0}));
@@ -12337,19 +12344,19 @@ break;
 }
 case 5:{
 if(v2===0?1:0){
-let t162=($used=d,c9());
-let t163={t:1,a:173,b:($used=d,f40(t162,{t:1,a:132,b:0}))};
-return ($used=d,f338(v0,t163));
+let t163=($used=d,c9());
+let t164={t:1,a:173,b:($used=d,f40(t163,{t:1,a:132,b:0}))};
+return ($used=d,f338(v0,t164));
 }
 if(v2===1?1:0)return v0;
 break;
 }
 case 2:{
 if(v2===0?1:0){
-let t165=($used=d,f391(v0));
-let t164=($used=d,f319(-65536,0));
-let t166=($used=d,f40(t164,{t:1,a:133,b:0}));
-return ($used=d,f338(t165,t166));
+let t166=($used=d,f391(v0));
+let t165=($used=d,f319(-65536,0));
+let t167=($used=d,f40(t165,{t:1,a:133,b:0}));
+return ($used=d,f338(t166,t167));
 }
 break;
 }
@@ -12378,8 +12385,8 @@ if($cmp(v1,v2)===0)return v0;
 if(v2===6)return ($used=d,f338(v0,{t:1,a:26,b:0}));
 switch(v1){
 case 0:{
-let t154=($used=d,f390(v2));
-return ($used=d,f338(v0,t154));
+let t155=($used=d,f390(v2));
+return ($used=d,f338(v0,t155));
 }
 case 1:{
 if(v2===0?1:0)return ($used=d,f338(v0,{t:1,a:173,b:0}));
@@ -12388,19 +12395,19 @@ break;
 }
 case 5:{
 if(v2===0?1:0){
-let t155=($used=d,c9());
-let t156={t:1,a:173,b:($used=d,f40(t155,{t:1,a:132,b:0}))};
-return ($used=d,f338(v0,t156));
+let t156=($used=d,c9());
+let t157={t:1,a:173,b:($used=d,f40(t156,{t:1,a:132,b:0}))};
+return ($used=d,f338(v0,t157));
 }
 if(v2===1?1:0)return v0;
 break;
 }
 case 2:{
 if(v2===0?1:0){
-let t158=($used=d,f391(v0));
-let t157=($used=d,f319(-65536,0));
-let t159=($used=d,f40(t157,{t:1,a:133,b:0}));
-return ($used=d,f338(t158,t159));
+let t159=($used=d,f391(v0));
+let t158=($used=d,f319(-65536,0));
+let t160=($used=d,f40(t158,{t:1,a:133,b:0}));
+return ($used=d,f338(t159,t160));
 }
 break;
 }
@@ -12436,8 +12443,8 @@ break W;
 }
 switch(v1){
 case 0:{
-let t168=($used=d,f390(v2));
-result=($used=d,f338(v0,t168));
+let t169=($used=d,f390(v2));
+result=($used=d,f338(v0,t169));
 break W;
 }
 case 1:{
@@ -12453,9 +12460,9 @@ break;
 }
 case 5:{
 if(v2===0?1:0){
-let t169=($used=d,c9());
-let t170={t:1,a:173,b:($used=d,f40(t169,{t:1,a:132,b:0}))};
-result=($used=d,f338(v0,t170));
+let t170=($used=d,c9());
+let t171={t:1,a:173,b:($used=d,f40(t170,{t:1,a:132,b:0}))};
+result=($used=d,f338(v0,t171));
 break W;
 }
 if(v2===1?1:0){
@@ -12466,10 +12473,10 @@ break;
 }
 case 2:{
 if(v2===0?1:0){
-let t172=($used=d,f391(v0));
-let t171=($used=d,f319(-65536,0));
-let t173=($used=d,f40(t171,{t:1,a:133,b:0}));
-result=($used=d,f338(t172,t173));
+let t173=($used=d,f391(v0));
+let t172=($used=d,f319(-65536,0));
+let t174=($used=d,f40(t172,{t:1,a:133,b:0}));
+result=($used=d,f338(t173,t174));
 break W;
 }
 break;
@@ -12575,7 +12582,7 @@ case 14:{
 if(v1.b===0)return {t:0,a:{t:0,a:0,b:v1.a.a},b:v0};
 return f402(v0,v1.a,v1.b);
 }
-default:return $panic(s174);
+default:return $panic(s175);
 }
 }
 // WasmModule.real_word
@@ -12584,19 +12591,19 @@ return (v0&2146435072)===2146435072&&((v0&1048575)!==0||v1!==0)?{t:0,a:-21470248
 }
 // WasmModule.shared
 function f396(v0,v1,v2){
-let v5=f51(v0.e.b,v1);
+let v5=f53(v0.e.b,v1);
 if(typeof v5!=="number")return {t:0,a:v5.a,b:v0};
 let v8=f333(v0,v2);
 let v9=v8.a;
 let v10=v8.b;
 let v11=v10.e;
-let v13=f48(v11.b,v1,v9);
+let v13=f50(v11.b,v1,v9);
 return {t:0,a:v9,b:{t:0,a:v10.a,b:v10.b,c:v10.c,d:v10.d,e:{t:0,a:v11.a,b:v13,c:v11.c,d:v11.d},g:v10.g,h:v10.h,i:v10.i,j:v10.j,k:v10.k}};
 }
 // WasmModule.function_value
 function f397(v0,v1){
 let v2="fn "+v1;
-let v5=f51(v0.e.b,v2);
+let v5=f53(v0.e.b,v2);
 if(typeof v5!=="number")return {t:0,a:v5.a,b:v0};
 let v9=f336(v0.a,v1);
 if(typeof v9!=="number"){
@@ -12728,7 +12735,7 @@ return typeof v7!=="number"?{t:0,a:v1,b:v7.a,c:v3,d:v2,e:0,g:-1,h:0,i:0,j:v5.b,k
 // Table.get$ValueKinds.Found
 function f406(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -12750,7 +12757,7 @@ return typeof v4!=="number"?v4.a:$panic("wasm: no polls of "+v1);
 // Table.get$CollectFacts.Polls
 function f408(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -12794,12 +12801,12 @@ v62={t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:v49,j:v0.j,k:v0.k,l:
 else {
 v62=v0;
 }
-let t175=f480(v62,v1,v39,v40);
-return ++$depth>500?$later(f409,[v62,t175,v2.c,v3,v4]):f409(v62,t175,v2.c,v3,v4);
+let t176=f480(v62,v1,v39,v40);
+return ++$depth>500?$later(f409,[v62,t176,v2.c,v3,v4]):f409(v62,t176,v2.c,v3,v4);
 }
 case 17:{
-let t176=$run(f409(v0,v1,v2.a,6,0));
-return ++$depth>500?$later(f409,[v0,t176,v2.b,v3,v4]):f409(v0,t176,v2.b,v3,v4);
+let t177=$run(f409(v0,v1,v2.a,6,0));
+return ++$depth>500?$later(f409,[v0,t177,v2.b,v3,v4]):f409(v0,t177,v2.b,v3,v4);
 }
 case 18:return f483(v0,v1,v2.a,v2.b,v2.c,v3,v4);
 case 19:return f495(v0,v1,v2.a,v2.b,v3,v4);
@@ -12807,7 +12814,7 @@ case 20:return f415(f508(v0,v1,v2.a,v2.b,v2.c,v3),v3,v3,v4);
 case 21:return f514(v0,v1,v2.a,v2.b,v2.c,v3,v4);
 case 22:{
 let v89=f73(v0.h,v2.a);
-return typeof v89!=="number"?f431(v0,v1,v89.a.a,v89.a.b,v2.b):$panic(s177);
+return typeof v89!=="number"?f431(v0,v1,v89.a.a,v89.a.b,v2.b):$panic(s178);
 }
 case 23:return f415(f491(v0,v1,v2.a,v2.b,v2.c,v2.d),1,v3,v4);
 case 24:return ++$depth>500?$later(f409,[v0,v1,v2.c,v3,v4]):f409(v0,v1,v2.c,v3,v4);
@@ -12826,11 +12833,11 @@ case 28:{
 let v116=v2.b;
 let v117=v2.c;
 return f519(v0,v1,v2.a,v3,v4,{t:1,a:70,b:0},(v136,v137)=>{
-let t178=f469(f338(v136,f328(3)),v116,0);
-return ++$depth>500?$later(f409,[v0,t178,v117,v3,v4]):f409(v0,t178,v117,v3,v4);
+let t179=f469(f338(v136,f328(3)),v116,0);
+return ++$depth>500?$later(f409,[v0,t179,v117,v3,v4]):f409(v0,t179,v117,v3,v4);
 });
 }
-default:return f426(v2)?f415(f386(v1,v2,v3),v3,v3,v4):$panic(s179);
+default:return f426(v2)?f415(f386(v1,v2,v3),v3,v3,v4):$panic(s180);
 }
 }
 // WasmCodegen.place_of
@@ -12874,7 +12881,7 @@ let v5=v4.d;
 if(typeof v5!=="number"&&(v5.a.t&65535)===14&&typeof v5.a.b!=="number"){
 let v9=v1.h;
 let v12="const "+v2;
-let v15=f51(v9.e.b,v12);
+let v15=f53(v9.e.b,v12);
 let v40;
 if(typeof v15!=="number"){
 v40={t:0,a:v15.a,b:v9};
@@ -12884,7 +12891,7 @@ let v18=f394(v9,{t:14,a:v5.a.a,b:{t:1,a:v5.a.b.a,b:v5.a.b.b}});
 let v20=v18.b;
 let v21=v20.e;
 let v22=v18.a.b;
-let v24=f48(v21.b,v12,v22);
+let v24=f50(v21.b,v12,v22);
 v40={t:0,a:v22,b:{t:0,a:v20.a,b:v20.b,c:v20.c,d:v20.d,e:{t:0,a:v21.a,b:v24,c:v21.c,d:v21.d},g:v20.g,h:v20.h,i:v20.i,j:v20.j,k:v20.k}};
 }
 let v41=f403(v1,v40);
@@ -12943,14 +12950,14 @@ let v36=v32===0?$cmp(v28.b,v0.c)===0?1:0:0;
 if(v5&&v0.e===0&&v36)return f383(v31,f421(v27.a,v27.c));
 let v45=v0.l;
 let v71;
-S180:{
+S181:{
 if(typeof v45!=="number"){
 let v47=v45.a.b;
 if(v2===v0.a){
 let v50=f300(1);
 let v57=v32===0?0:f39({t:1,a:v50,b:{t:1,a:{t:1,a:106,b:0},b:{t:1,a:f323(v47),b:0}}});
 v71={t:0,a:f338(v31,f39({t:1,a:f322(v47),b:{t:1,a:v50,b:{t:1,a:{t:1,a:107,b:0},b:0}}})),b:f40(f330(v45.a.a),v57)};
-break S180;
+break S181;
 }
 }
 v71={t:0,a:v31,b:f330(v27.a)};
@@ -13174,7 +13181,7 @@ default:return 0;
 // ValueKinds.simple
 function f429(v0){
 let v4=c11();
-let v5=f44(v0);
+let v5=f46(v0);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v0)return {t:1,a:v4.b};
@@ -13342,7 +13349,7 @@ v4=v4.b;
 v5=f433(v5,v8.a,v8.b);
 continue L3;
 }
-return $panic(s182);
+return $panic(s183);
 }
 }
 // WasmCodegen.set_local
@@ -13795,7 +13802,7 @@ case "Std.Fs.is_dir":return {t:0,a:{t:1,a:0,b:0},b:1};
 case "Std.Fs.mkdir":return {t:0,a:{t:1,a:0,b:0},b:1};
 case "Std.Fs.remove":return {t:0,a:{t:1,a:0,b:0},b:1};
 case "Std.Fs.write_file":return {t:0,a:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:1,b:0}}},b:1};
-default:return $panic(s187+v0);
+default:return $panic(s188+v0);
 }
 }
 // WasmCodegen.comparison
@@ -13859,8 +13866,8 @@ continue L9;
 }
 break L9;
 }
-let t188={t:12,a:"String.concat",b:{t:1,a:v18,b:0}};
-return ++$depth>500?$later(f409,[v0,v1,t188,v3,v4]):f409(v0,v1,t188,v3,v4);
+let t189={t:12,a:"String.concat",b:{t:1,a:v18,b:0}};
+return ++$depth>500?$later(f409,[v0,v1,t189,v3,v4]):f409(v0,v1,t189,v3,v4);
 }
 let v30;
 let v23=4;
@@ -13955,7 +13962,7 @@ function f463(v0){
 let v1=f429(v0);
 let v17;
 let v5=c14();
-let v6=f44(v0);
+let v6=f46(v0);
 L4:for(;;){
 if(v5===0){
 v17=0;
@@ -14095,15 +14102,15 @@ let v43=v42.a;
 let v44=v42.b;
 let v55=typeof v9!=="number"?{t:0,a:v44,b:f330(v9.a),c:f401(v9.a)}:{t:0,a:f338($run(f409(v0,v44,v25,5,0)),f314(8)),b:f466(v43),c:f467(v43)};
 let v56=v55.a;
-let t191;
+let t192;
 if(v5&&v0.e===0&&$cmp(v0.c,0)===0){
 let v65=v56.i;
-t191=v65===0?1:0;
+t192=v65===0?1:0;
 }
 else {
-t191=0;
+t192=0;
 }
-return t191?f383(v56,{t:16,a:v55.c,b:1,c:0}):f415(f418(v0,v56,v55.b,c15()),0,v4,v5);
+return t192?f383(v56,{t:16,a:v55.c,b:1,c:0}):f415(f418(v0,v56,v55.b,c15()),0,v4,v5);
 }
 // WasmCode.call_value
 function f466(v0){
@@ -14137,22 +14144,22 @@ L8:for(;;){
 if(f426(v10)){
 if(typeof v9!=="number"){
 let v12=v9.a;
-let t193;
+let t194;
 let v16=v12.b;
 L15:for(;;){
 if(v16===0){
-t193=1;
+t194=1;
 }
 else {
 if(f426(v16.a)){
 v16=v16.b;
 continue L15;
 }
-t193=0;
+t194=0;
 }
 break L15;
 }
-if(t193){
+if(t194){
 v9=v9.b;
 v10={t:14,a:v12.a,b:f40(v12.b,{t:1,a:v10,b:0})};
 continue L8;
@@ -14254,7 +14261,7 @@ break L27;
 }
 let v52=v51.a;
 let v53=v51.b;
-let v56=f50(v7,64);
+let v56=f52(v7,64);
 if(v56===0)return f473(v0,v53,v52,v4);
 v6=v53;
 v7=v56;
@@ -14593,8 +14600,8 @@ let v20=($used=d,f335(v0,v1.a));
 return $cmp(v20.b.b,0)===0?1:v20.c.d;
 }
 case 12:{
-let t199=($used=d,c10());
-return $cmp(($used=d,f453(t199,v1.a)).b,0)===0?1:0;
+let t200=($used=d,c10());
+return $cmp(($used=d,f453(t200,v1.a)).b,0)===0?1:0;
 }
 case 18:{
 if(r482(v0,v1.b,d)){
@@ -14626,8 +14633,8 @@ let v20=($used=d,f335(v0,v1.a));
 return $cmp(v20.b.b,0)===0?1:v20.c.d;
 }
 case 12:{
-let t198=($used=d,c10());
-return $cmp(($used=d,f453(t198,v1.a)).b,0)===0?1:0;
+let t199=($used=d,c10());
+return $cmp(($used=d,f453(t199,v1.a)).b,0)===0?1:0;
 }
 case 18:{
 if(q482(v0,v1.b,d)){
@@ -14688,8 +14695,8 @@ break W;
 }
 case 12:{
 v26=v1.a;
-let t200=($used=d,c10());
-result=$cmp(($used=d,f453(t200,v26)).b,0)===0?1:0;
+let t201=($used=d,c10());
+result=$cmp(($used=d,f453(t201,v26)).b,0)===0?1:0;
 break W;
 }
 case 18:{
@@ -14767,8 +14774,8 @@ let v21=($used=d,f486(v16,v17));
 if(typeof v21!=="number")return ($used=d,f485(v0,v1,v21.a.a,v21.a.b,v3,v4?73:79));
 if(v4){
 let v26=f404(v1);
-let t202=r484(v0,r484(v0,($used=d,f383(v26.b,{t:6,a:v26.a,b:64,c:0})),v16,v26.a,0,d),v17,v3,1,d);
-return ($used=d,f385(t202,v26.a));
+let t203=r484(v0,r484(v0,($used=d,f383(v26.b,{t:6,a:v26.a,b:64,c:0})),v16,v26.a,0,d),v17,v3,1,d);
+return ($used=d,f385(t203,v26.a));
 }
 v1=r484(v0,v1,v16,v3,0,d);
 v2=v17;
@@ -14789,16 +14796,16 @@ v4=1;
 continue S;
 }
 let v48=f404(v1);
-let t203=r484(v0,r484(v0,($used=d,f383(v48.b,{t:6,a:v48.a,b:64,c:0})),v36,v48.a,1,d),v38,v3,0,d);
-return ($used=d,f385(t203,v48.a));
+let t204=r484(v0,r484(v0,($used=d,f383(v48.b,{t:6,a:v48.a,b:64,c:0})),v36,v48.a,1,d),v38,v3,0,d);
+return ($used=d,f385(t204,v48.a));
 }
 }
 if((v2.t&65535)===23){
 let v57=v2.b;
 if(!v4&&$cmp(($used=d,f492(v57)),2)!==0){
-let t204=f490(v2.a);
-let t205=($used=d,f491(v0,v1,t204,v57,v2.c,v2.d));
-return ($used=d,f383(t205,{t:13,a:v3}));
+let t205=f490(v2.a);
+let t206=($used=d,f491(v0,v1,t205,v57,v2.c,v2.d));
+return ($used=d,f383(t206,{t:13,a:v3}));
 }
 }
 let v67=($used=d,$run(f409(v0,v1,v2,1,0)));
@@ -14901,9 +14908,9 @@ v57=v2.b;
 v58=v2.c;
 v59=v2.d;
 if(!v4&&$cmp(($used=d,f492(v57)),2)!==0){
-let t207=f490(v56);
-let t208=($used=d,f491(v0,v1,t207,v57,v58,v59));
-result=($used=d,f383(t208,{t:13,a:v3}));
+let t208=f490(v56);
+let t209=($used=d,f491(v0,v1,t208,v57,v58,v59));
+result=($used=d,f383(t209,{t:13,a:v3}));
 break W;
 }
 }
@@ -15112,15 +15119,15 @@ if(v49){
 v76=$run(f409(v0,f498(v41,v0,v9,v43.a,-1,v50),v43.c,v5,v6));
 }
 else {
-let t211;
+let t212;
 if(v42){
 let v56=f497(v43.a);
-t211=typeof v56!=="number"?1:0;
+t212=typeof v56!=="number"?1:0;
 }
 else {
-t211=0;
+t212=0;
 }
-let v60=t211?f503(v43,v44,v45):v44;
+let v60=t212?f503(v43,v44,v45):v44;
 let v63=v38?v41:f383(v41,{t:6,a:v44,b:64,c:0});
 let v65=f498(v63,v0,v9,v43.a,v60,v50);
 let v66=v43.b;
@@ -15175,14 +15182,14 @@ let v40=v3.b;
 let v41=v5.a;
 let v45=v41||v5.b?v0:f501(v0,v2,v3.a,v4,v5);
 let v46=f425(v2);
-let t213;
+let t214;
 if(v46<0){
-t213=!(v40===0?1:0)?1:0;
+t214=!(v40===0?1:0)?1:0;
 }
 else {
-t213=0;
+t214=0;
 }
-let v52=t213?f383(v45,17):v45;
+let v52=t214?f383(v45,17):v45;
 let v54=0;
 let v55=v40;
 let v56=v52;
@@ -15190,28 +15197,28 @@ L53:for(;;){
 if(v55===0)return v56;
 let v57=v55.a;
 let v71;
-S214:{
+S215:{
 switch(typeof v57!=="number"?v57.t&65535:v57){
 case 1:{
 v71=f434(v1.b,v57.a);
-break S214;
+break S215;
 }
 case 2:{
 v71=1;
-break S214;
+break S215;
 }
 case 3:{
 v71=1;
-break S214;
+break S215;
 }
 case 4:{
 v71=3;
-break S214;
+break S215;
 }
 case 7:{
 if(f500(v57.a)){
 v71=1;
-break S214;
+break S215;
 }
 break;
 }
@@ -15232,12 +15239,12 @@ v56=v83;
 continue L53;
 }
 }
-default:return $panic(s215);
+default:return $panic(s216);
 }
 }
 // WasmCodegen.field
 function f499(v0,v1,v2,v3){
-if(v1<0)return $panic(s216);
+if(v1<0)return $panic(s217);
 if($cmp(v3,1)===0){
 let v14=f440(f338(f383(v0,{t:1,a:v1}),f39({t:1,a:{t:1,a:167,b:0},b:{t:1,a:f314(v2),b:0}})),1);
 return {t:0,a:{t:0,a:1,b:v14.a,c:-1},b:v14.b};
@@ -15561,7 +15568,7 @@ v74=v16;
 }
 else {
 let v17=v15.a;
-let v19=f55(v17,v15.b);
+let v19=f43(v17,v15.b);
 let v20=v16.a;
 let v21=v16.b;
 let v73;
@@ -16045,19 +16052,19 @@ let v15=v0.l;
 let v16={t:0,a:v5,b:v6,c:v7,d:v8,e:v9,g:v10,h:v11,i:v12,j:v13,k:v14,l:v15,m:0};
 if(!v4||!f522(v2,v5))return ++$depth>500?$later(f410,[v16,v1,v2,v3,v4]):f410(v16,v1,v2,v3,v4);
 let v22=v0.m;
-let t223;
+let t224;
 if(v22>1){
 if((v2.t&65535)===18){
-t223=f478(v2.a);
+t224=f478(v2.a);
 }
 else if((v2.t&65535)===16){
-t223=f478(v2.b);
+t224=f478(v2.b);
 }
 else if((v2.t&65535)===19){
 let v35=v2.b;
 L34:for(;;){
 if(v35===0){
-t223=1;
+t224=1;
 }
 else {
 let v38=v35.a.b;
@@ -16066,24 +16073,24 @@ if(v41){
 v35=v35.b;
 continue L34;
 }
-t223=0;
+t224=0;
 }
 break L34;
 }
 }
 else {
-t223=0;
+t224=0;
 }
 }
 else {
-t223=0;
+t224=0;
 }
-if(t223){
-let t221={t:0,a:v5,b:v6,c:v7,d:v8,e:v9,g:v10,h:v11,i:v12,j:v13,k:v14,l:v15,m:v22-1|0};
-return ++$depth>500?$later(f410,[t221,v1,v2,v3,v4]):f410(t221,v1,v2,v3,v4);
+if(t224){
+let t222={t:0,a:v5,b:v6,c:v7,d:v8,e:v9,g:v10,h:v11,i:v12,j:v13,k:v14,l:v15,m:v22-1|0};
+return ++$depth>500?$later(f410,[t222,v1,v2,v3,v4]):f410(t222,v1,v2,v3,v4);
 }
-let t222=f521(v0,v1);
-return ++$depth>500?$later(f410,[v16,t222,v2,v3,v4]):f410(v16,t222,v2,v3,v4);
+let t223=f521(v0,v1);
+return ++$depth>500?$later(f410,[v16,t223,v2,v3,v4]):f410(v16,t223,v2,v3,v4);
 }
 // WasmCodegen.check_depth
 function f521(v0,v1){
@@ -16115,7 +16122,7 @@ let v63=0;
 L61:for(;;){
 if(v62===0)return v63;
 let v64=v62.a;
-let v66=f55(v64,v62.b);
+let v66=f43(v64,v62.b);
 v62=v66;
 v63=v63?1:(v64.t&65535)===10?v64.a===v1?1:0:0;
 continue L61;
@@ -16310,7 +16317,7 @@ let v36=f5(v35,0);
 let v39=f345(v26,v6.a,v36,v19,0,-1,v6.c);
 return v39.b.h;
 }
-if(f43(v0.d.c,v4)){
+if(f45(v0.d.c,v4)){
 let v46=v6.b;
 let v47=v1.c;
 let v48=f102(v47);
@@ -16374,7 +16381,7 @@ let v158=f405(v157,v4,v47,v55,1);
 let v159=f267(v1);
 return f528(v157,v159,v6,v158,v53,v75?{t:1,a:65,b:{t:1,a:0,b:0}}:0);
 }
-let v170=f526(v0,v1,v6,f405(v0,v4,v1.c,v6.b.b,f43(v2,v4)),v6.a);
+let v170=f526(v0,v1,v6,f405(v0,v4,v1.c,v6.b.b,f45(v2,v4)),v6.a);
 return f523(v170.b);
 }
 return $panic("wasm: there is no function "+v4);
@@ -16413,19 +16420,19 @@ v84=f322(v17);
 else {
 let v25=v24.a;
 let v26=v24.b;
-S225:{
+S226:{
 switch(v25.t&65535){
 case 10:{
 let v27=v25.a;
 if(v27!==v21&&v27!=="Prelude.panic"){
 v84=0;
-break S225;
+break S226;
 }
 break;
 }
 case 13:{
 v84=0;
-break S225;
+break S226;
 }
 case 16:{
 v24={t:1,a:v25.c,b:v26};
@@ -16756,7 +16763,7 @@ v232=v232.b;
 v233=v233+f529(v236.a)|0;
 continue L231;
 }
-v242=$panic(s226);
+v242=$panic(s227);
 }
 break L231;
 }
@@ -16979,7 +16986,7 @@ return f383(f338(v0,f39({t:1,a:f300(v2),b:{t:1,a:f323(v1.c),b:0}})),{t:12,a:v1.e
 // WasmCodegen.kind_at
 function f533(v0,v1){
 let v2=f411(v0,v1);
-return (v2.t&65535)===0?{t:0,a:v2.a,b:v2.b}:$panic(s226);
+return (v2.t&65535)===0?{t:0,a:v2.a,b:v2.b}:$panic(s227);
 }
 // WasmCodegen.save_local
 function f534(v0,v1,v2,v3){
@@ -17022,11 +17029,11 @@ if(typeof v9!=="number"&&(v9.a.t&65535)===0){
 let v10=v9.a.a;
 let v11=v9.a.b;
 let v12=f411(v5,v6);
-S227:{
+S228:{
 if((v12.t&65535)===0){
 if(v12.b===v11){
 v21=v5;
-break S227;
+break S228;
 }
 }
 v21=f470(f433(f413(v5,v12,v10),v10,v11),v6,{t:0,a:v10,b:v11,c:-1});
@@ -17318,7 +17325,7 @@ return r545(v0,v1,v2,v3,$used);
 // Table.get$CollectFacts.Facts
 function f546(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -17346,7 +17353,7 @@ v15=v8;
 }
 else {
 let v9=v7.a;
-let v14=f256(v9)?f52(v8,v9.a,1):v8;
+let v14=f256(v9)?f54(v8,v9.a,1):v8;
 v7=v7.b;
 v8=v14;
 continue L6;
@@ -17368,7 +17375,7 @@ if(v71===0){
 v77=v72;
 }
 else {
-v72=f52(v72,v71.a.a,1);
+v72=f54(v72,v71.a.a,1);
 v71=v71.b;
 continue L70;
 }
@@ -17392,9 +17399,9 @@ else {
 let v86=v82.a;
 let v87=v82.b;
 let v88=v86.a;
-if(!f43(v83,v88)&&f558(v86.b,v83)){
+if(!f45(v83,v88)&&f558(v86.b,v83)){
 v82=v87;
-v83=f52(v83,v88,1);
+v83=f54(v83,v88,1);
 v84=1;
 continue L81;
 }
@@ -17414,7 +17421,7 @@ v109=v103;
 }
 else {
 let v104=v102.a;
-let v108=f43(v97,v104)?f52(v103,v104,1):v103;
+let v108=f45(v97,v104)?f54(v103,v104,1):v103;
 v102=v102.b;
 v103=v108;
 continue L101;
@@ -17431,8 +17438,8 @@ v125=v113;
 else {
 let v114=v112.a;
 let v116=v114.a;
-let v118=f43(v21,v116);
-let v119=f43(v97,v116);
+let v118=f45(v21,v116);
+let v119=f45(v97,v116);
 v112=v112.b;
 v113=f556(v113,v116,{t:0,a:c16(),b:c16(),c:0,d:v118,e:0,g:v119,h:0});
 continue L111;
@@ -17455,7 +17462,7 @@ let v134=v131.a;
 let v136=v132.a;
 let v138=f551(v1,v136,v132.b,v134);
 let v139=v138.a;
-let v141=f43(v21,v136);
+let v141=f45(v21,v136);
 let v142=v139.a;
 let v143=v139.b;
 let v144=v139.c;
@@ -17463,13 +17470,13 @@ let v145=v139.e;
 let v146=v139.g;
 let v147=v139.h;
 let v155;
-if(f43(v109,v136)){
+if(f45(v109,v136)){
 v155={t:0,a:{t:0,a:0,b:v142.b?1:v142.a?1:v145},b:v143,c:v144,d:v141,e:0,g:v146,h:v147};
 }
 else {
 v155={t:0,a:v142,b:v143,c:v144,d:v141,e:v145,g:v146,h:v147};
 }
-let v172=f43(v77,v136)&&(v155.c||f43(v1.d,v136))?{t:0,a:v155.a,b:{t:0,a:v155.b.a,b:1},c:1,d:v155.d,e:v155.e,g:v155.g,h:v155.h}:v155;
+let v172=f45(v77,v136)&&(v155.c||f45(v1.d,v136))?{t:0,a:v155.a,b:{t:0,a:v155.b.a,b:1},c:1,d:v155.d,e:v155.e,g:v155.g,h:v155.h}:v155;
 let v179=$cmp(f546(v134,v136),{t:1,a:v172})===0?{t:0,a:v134,b:v131.b}:{t:0,a:f556(v134,v136,v172),b:1};
 v130=v130.b;
 v131=v179;
@@ -17496,7 +17503,7 @@ else {
 let v187=v185.a;
 let v189=v187.a;
 let v191=f551(v1,v189,v187.b,v183);
-let v196=f43(v109,v189)?f550(v191.a):0;
+let v196=f45(v109,v189)?f550(v191.a):0;
 v185=v185.b;
 v186=f548(v186,v189,{t:0,a:v196,b:v191.b});
 continue L184;
@@ -17532,8 +17539,8 @@ let v40=v27.e.b;
 let v44=f559({t:0,a:v0,b:v25,c:v40,d:v27,e:v2,g:v21,h:0,i:0,j:0,k:0,l:c17(),m:0},v23.d,v40);
 v50={t:0,a:v44.l,b:v44.m,c:v44.j};
 }
-let v53=v50.c?f52(v21,v25,1):v21;
-let v54=f43(v15,v25);
+let v53=v50.c?f54(v21,v25,1):v21;
+let v54=f45(v15,v25);
 let v55=v50.a;
 v18=v18.b;
 v19={t:1,a:{t:0,a:v25,b:{t:0,a:v55.a,b:v55.b,c:v55.c,d:v55.d,e:v55.e,g:v54,h:v55.h,i:v55.i}},b:v19};
@@ -17546,7 +17553,7 @@ return $panic("nothing is known of "+v25);
 }
 // Table.insert$CollectFacts.Polls
 function f548(v0,v1,v2){
-return f549(v0,f44(v1),v1,v2);
+return f549(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$CollectFacts.Polls
 function q549(v0,v1,v2,v3,d){
@@ -17740,7 +17747,7 @@ return {t:0,a:0,b:v0.a?1:v0.b};
 // Table.get$String.String
 function f555(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -17756,7 +17763,7 @@ continue L3;
 }
 // Table.insert$CollectFacts.Facts
 function f556(v0,v1,v2){
-return f557(v0,f44(v1),v1,v2);
+return f557(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$CollectFacts.Facts
 function q557(v0,v1,v2,v3,d){
@@ -17844,7 +17851,7 @@ v10=0;
 }
 else {
 let v5=v4.a;
-if(f43(v1,v5.a)){
+if(f45(v1,v5.a)){
 v10=1;
 }
 else {
@@ -17883,8 +17890,8 @@ let v13=v0.m;
 let v14={t:0,a:v3,b:v4,c:v5,d:v6,e:v7,g:v8,h:v9,i:v10,j:0,k:v11,l:v12,m:v13};
 switch(v1.t&65535){
 case 7:{
-let t229=($used=d,f434(v6,v1.a));
-return ($used=d,f560(v14,t229,v2));
+let t230=($used=d,f434(v6,v1.a));
+return ($used=d,f560(v14,t230,v2));
 }
 case 8:return ($used=d,f563(v14,v1.a));
 case 10:{
@@ -17894,14 +17901,14 @@ let v25=($used=d,f406(v7,v21));
 let v30=typeof v25!=="number"?($used=d,f560(v14,v25.a.e.b,v2)):v14;
 let v31=($used=d,f563(v30,v21));
 let v32=v31.g;
-let v46=($used=d,f43(v32,v21))?f568({t:0,a:v31.a,b:v31.b,c:v31.c,d:v31.d,e:v31.e,g:v32,h:v31.h,i:v31.i,j:1,k:v31.k,l:v31.l,m:v31.m}):v31;
+let v46=($used=d,f45(v32,v21))?f568({t:0,a:v31.a,b:v31.b,c:v31.c,d:v31.d,e:v31.e,g:v32,h:v31.h,i:v31.i,j:1,k:v31.k,l:v31.l,m:v31.m}):v31;
 let v48=($used=d,f406(v46.e,v21));
 return typeof v48!=="number"?($used=d,f565(v46,v23,v48.a.e.a)):($used=d,f565(v46,v23,0));
 }
 case 12:return ($used=d,f569(v14,v1.a,v1.b,v2));
 case 13:{
-let t230=f568(v14);
-let v62=($used=d,f562(t230,{t:0,a:1,b:1}));
+let t231=f568(v14);
+let v62=($used=d,f562(t231,{t:0,a:1,b:1}));
 let v63=v62.l;
 return ($used=d,f565({t:0,a:v62.a,b:v62.b,c:v62.c,d:v62.d,e:v62.e,g:v62.g,h:v62.h,i:v62.i,j:v62.j,k:v62.k,l:{t:0,a:v63.a,b:v63.b,c:v63.c,d:v63.d?1:v62.h?!v62.i?1:0:0,e:1,g:v63.g,h:v63.h,i:v63.i},m:v62.m},{t:1,a:v1.a,b:v1.b},0));
 }
@@ -17911,13 +17918,13 @@ return ($used=d,f572(v14,v1.b));
 }
 case 15:return ($used=d,f566(v14,v1.a,5));
 case 16:{
-let t231=r559(v14,v1.c,v2,d);
-let t232=($used=d,f434(v6,v1.a));
-return ($used=d,f566(t231,v1.b,t232));
+let t232=r559(v14,v1.c,v2,d);
+let t233=($used=d,f434(v6,v1.a));
+return ($used=d,f566(t232,v1.b,t233));
 }
 case 17:{
-let t233=r559(v14,v1.b,v2,d);
-return ($used=d,f566(t233,v1.a,6));
+let t234=r559(v14,v1.b,v2,d);
+return ($used=d,f566(t234,v1.a,6));
 }
 case 18:{
 let v110=r559(v14,v1.b,v2,d);
@@ -17932,13 +17939,13 @@ let v137=v1.b;
 let v145=r559({t:0,a:v3,b:v4,c:v5,d:v6,e:v7,g:v8,h:v9,i:v10,j:0,k:f72(v11,v136,v136,($used=d,f122(v137,v235=>v235.a))),l:($used=d,c17()),m:v13},v1.c,v2,d);
 let v150={t:1,a:{t:0,a:v136,b:f564(v145),c:v145.l},b:v12.i};
 let v169={t:0,a:v145.a,b:v145.b,c:v145.c,d:v145.d,e:v145.e,g:v145.g,h:v145.h,i:v145.i,j:v145.j,k:v11,l:{t:0,a:v12.a,b:v12.b,c:v12.c,d:v12.d,e:v12.e,g:v12.g,h:v12.h,i:v150},m:v145.m};
-let t234=f5(v137,0);
-return ($used=d,f193(t234,v169,(v227,v228)=>f566(v227,v228.b,f434(v227.d,v228.a))));
+let t235=f5(v137,0);
+return ($used=d,f193(t235,v169,(v227,v228)=>f566(v227,v228.b,f434(v227.d,v228.a))));
 }
 case 22:{
 let v175=f73(v11,v1.a);
-let t235=($used=d,f122(typeof v175!=="number"?v175.a:0,v239=>f434(v6,v239)));
-return ($used=d,f565(v14,v1.b,t235));
+let t236=($used=d,f122(typeof v175!=="number"?v175.a:0,v239=>f434(v6,v239)));
+return ($used=d,f565(v14,v1.b,t236));
 }
 case 23:{
 let v185=($used=d,f492(v1.b));
@@ -17950,22 +17957,22 @@ v1=v1.c;
 continue S;
 }
 case 25:{
-let t236=($used=d,f561(v14));
-let t237=($used=d,f571(t236));
-return ($used=d,f565(t237,v1.a,0));
+let t237=($used=d,f561(v14));
+let t238=($used=d,f571(t237));
+return ($used=d,f565(t238,v1.a,0));
 }
 case 26:{
 let v200=f568(v14);
 return ($used=d,f566({t:0,a:v200.a,b:v200.b,c:v200.c,d:v200.d,e:v200.e,g:v200.g,h:v200.h,i:v200.i,j:1,k:v200.k,l:v200.l,m:v200.m},v1.a,0));
 }
 case 27:{
-let t238=f568(v14);
-let t239=($used=d,f573(t238,v1.c,v2));
-return ($used=d,f575(t239,v1.a,v2));
+let t239=f568(v14);
+let t240=($used=d,f573(t239,v1.c,v2));
+return ($used=d,f575(t240,v1.a,v2));
 }
 case 28:{
-let t240=r559(f568(v14),v1.c,v2,d);
-return ($used=d,f575(t240,v1.a,v2));
+let t241=r559(f568(v14),v1.c,v2,d);
+return ($used=d,f575(t241,v1.a,v2));
 }
 default:return v14;
 }
@@ -17991,8 +17998,8 @@ v14={t:0,a:v3,b:v4,c:v5,d:v6,e:v7,g:v8,h:v9,i:v10,j:0,k:v11,l:v12,m:v13};
 switch(v1.t&65535){
 case 7:{
 v15=v1.a;
-let t241=($used=d,f434(v6,v15));
-result=($used=d,f560(v14,t241,v2));
+let t242=($used=d,f434(v6,v15));
+result=($used=d,f560(v14,t242,v2));
 break W;
 }
 case 8:{
@@ -18007,7 +18014,7 @@ v25=($used=d,f406(v7,v21));
 v30=typeof v25!=="number"?($used=d,f560(v14,v25.a.e.b,v2)):v14;
 v31=($used=d,f563(v30,v21));
 v32=v31.g;
-v46=($used=d,f43(v32,v21))?f568({t:0,a:v31.a,b:v31.b,c:v31.c,d:v31.d,e:v31.e,g:v32,h:v31.h,i:v31.i,j:1,k:v31.k,l:v31.l,m:v31.m}):v31;
+v46=($used=d,f45(v32,v21))?f568({t:0,a:v31.a,b:v31.b,c:v31.c,d:v31.d,e:v31.e,g:v32,h:v31.h,i:v31.i,j:1,k:v31.k,l:v31.l,m:v31.m}):v31;
 v48=($used=d,f406(v46.e,v21));
 if(typeof v48!=="number"){
 v49=v48.a;
@@ -18026,8 +18033,8 @@ break W;
 case 13:{
 v57=v1.a;
 v58=v1.b;
-let t242=f568(v14);
-v62=($used=d,f562(t242,{t:0,a:1,b:1}));
+let t243=f568(v14);
+v62=($used=d,f562(t243,{t:0,a:1,b:1}));
 v63=v62.l;
 v68=v63.d?1:v62.h?!v62.i?1:0:0;
 result=($used=d,f565({t:0,a:v62.a,b:v62.b,c:v62.c,d:v62.d,e:v62.e,g:v62.g,h:v62.h,i:v62.i,j:v62.j,k:v62.k,l:{t:0,a:v63.a,b:v63.b,c:v63.c,d:v68,e:1,g:v63.g,h:v63.h,i:v63.i},m:v62.m},{t:1,a:v57,b:v58},0));
@@ -18103,8 +18110,8 @@ v173=v1.a;
 v174=v1.b;
 v175=f73(v11,v173);
 v177=typeof v175!=="number"?v175.a:0;
-let t243=($used=d,f122(v177,((v6)=>v239=>f434(v6,v239))(v6)));
-result=($used=d,f565(v14,v174,t243));
+let t244=($used=d,f122(v177,((v6)=>v239=>f434(v6,v239))(v6)));
+result=($used=d,f565(v14,v174,t244));
 break W;
 }
 case 23:{
@@ -18124,9 +18131,9 @@ continue S;
 }
 case 25:{
 v195=v1.a;
-let t244=($used=d,f561(v14));
-let t245=($used=d,f571(t244));
-result=($used=d,f565(t245,v195,0));
+let t245=($used=d,f561(v14));
+let t246=($used=d,f571(t245));
+result=($used=d,f565(t246,v195,0));
 break W;
 }
 case 26:{
@@ -18138,9 +18145,9 @@ break W;
 case 27:{
 v214=v1.a;
 v216=v1.c;
-let t246=f568(v14);
-let t247=($used=d,f573(t246,v216,v2));
-result=($used=d,f575(t247,v214,v2));
+let t247=f568(v14);
+let t248=($used=d,f573(t247,v216,v2));
+result=($used=d,f575(t248,v214,v2));
 break W;
 }
 case 28:{
@@ -18163,8 +18170,8 @@ v97=stack.pop();
 v6=stack.pop();
 v98=stack.pop();
 v240=result;
-let t248=($used=d,f434(v6,v97));
-result=($used=d,f566(v240,v98,t248));
+let t249=($used=d,f434(v6,v97));
+result=($used=d,f566(v240,v98,t249));
 break W;
 }
 case 2:{
@@ -18201,8 +18208,8 @@ v136=stack.pop();
 v145=result;
 v150={t:1,a:{t:0,a:v136,b:f564(v145),c:v145.l},b:v12.i};
 v169={t:0,a:v145.a,b:v145.b,c:v145.c,d:v145.d,e:v145.e,g:v145.g,h:v145.h,i:v145.i,j:v145.j,k:v11,l:{t:0,a:v12.a,b:v12.b,c:v12.c,d:v12.d,e:v12.e,g:v12.g,h:v12.h,i:v150},m:v145.m};
-let t249=f5(v137,0);
-result=($used=d,f193(t249,v169,(v227,v228)=>f566(v227,v228.b,f434(v227.d,v228.a))));
+let t250=f5(v137,0);
+result=($used=d,f193(t250,v169,(v227,v228)=>f566(v227,v228.b,f434(v227.d,v228.a))));
 break W;
 }
 case 6:{
@@ -18308,12 +18315,12 @@ if(typeof v12!=="number"){
 v16=0;
 }
 else {
-v7=f55(v8,v9);
+v7=f43(v8,v9);
 continue L6;
 }
 }
 else {
-v7=f55(v8,v9);
+v7=f43(v8,v9);
 continue L6;
 }
 }
@@ -18491,7 +18498,7 @@ else {
 let v34=v32.a;
 let v36=v34.a;
 let v48;
-if(f43(v3,v36)&&f581(v0,"",v36)){
+if(f45(v3,v36)&&f581(v0,"",v36)){
 v48=f578(v33,v36);
 }
 else {
@@ -18582,7 +18589,7 @@ return v0;
 }
 // Table.insert$ValueKinds.Found
 function f579(v0,v1,v2){
-return f580(v0,f44(v1),v1,v2);
+return f580(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$ValueKinds.Found
 function q580(v0,v1,v2,v3,d){
@@ -18663,7 +18670,7 @@ return r580(v0,v1,v2,v3,$used);
 // ValueKinds.goes_in_place
 function f581(v0,v1,v2){
 let v10=v0.c;
-return v10===0?1:f43(v10.a,v1)?f43(v10.a,v2):0;
+return v10===0?1:f45(v10.a,v1)?f45(v10.a,v2):0;
 }
 // ValueKinds.once
 function f582(v0,v1,v2){
@@ -19004,7 +19011,7 @@ return {t:0,a:1,b:v15.b};
 }
 }
 let v20=f453(v0.a,v1);
-let v26=v1==="Prelude.exit"?0:f43(c18(),v1)?1:f594(v20.b);
+let v26=v1==="Prelude.exit"?0:f45(c18(),v1)?1:f594(v20.b);
 if(v1==="not")return {t:0,a:v26,b:f590(v0,v2,{t:1,a:2,b:0})};
 let v37;
 let v31=v20.a;
@@ -19096,7 +19103,7 @@ return v0;
 // CCodegen.generate
 function f598(v0,v1,v2){
 let v3=v0.a;
-let v4=f56(v3,"Prelude.panic");
+let v4=f57(v3,"Prelude.panic");
 let v19;
 if(typeof v4!=="number"){
 let v5=v4.a;
@@ -19110,7 +19117,7 @@ v19=v0;
 }
 let v22=f286(v19,{t:1,a:v1,b:0}).c;
 let v24={t:0,a:1,b:0,c:{t:1,a:v22}};
-let v26=f42(v19,{t:1,a:v1,b:0});
+let v26=f44(v19,{t:1,a:v1,b:0});
 let v27=v26.a;
 let v28=v26.b;
 let v29=v26.e;
@@ -19126,7 +19133,7 @@ v40=v34;
 else {
 let v35=v33.a;
 let v36=v33.b;
-if(f43(v29,v35.a)){
+if(f45(v29,v35.a)){
 v33=v36;
 v34={t:1,a:v35,b:v34};
 continue L32;
@@ -19148,14 +19155,14 @@ v67=v45;
 else {
 let v46=v44.a;
 let v48=v46.a;
-let v49=f43(v22,v48);
+let v49=f45(v22,v48);
 let v51=f610(v30,v48).e;
 let v54=f3(v43)+"_"+f671(v48);
 let v55=v46.e;
 let v58=f823(v31,v48);
 v43=v43+1|0;
 v44=v44.b;
-v45=f826(v45,f44(v48),v48,{t:0,a:"f"+v54,b:"v"+v54,c:"j"+v54,d:v51,e:v58,g:{t:0,a:v51.b,b:v55?1:v49},h:v55,i:v49});
+v45=f826(v45,f46(v48),v48,{t:0,a:"f"+v54,b:"v"+v54,c:"j"+v54,d:v51,e:v58,g:{t:0,a:v51.b,b:v55?1:v49},h:v55,i:v49});
 continue L42;
 }
 break L42;
@@ -19167,7 +19174,7 @@ let v72=0;
 L69:for(;;){
 if(v70===0){
 let v94=v27;
-let v95={t:0,a:v67,b:v71,c:v30,d:v31,e:f43(v22,""),g:0,h:1,i:1,j:0,k:0,l:0};
+let v95={t:0,a:v67,b:v71,c:v30,d:v31,e:f45(v22,""),g:0,h:1,i:1,j:0,k:0,l:0};
 L93:for(;;){
 if(v94===0){
 v108=v95;
@@ -19407,7 +19414,7 @@ let v328=f371(v324.e)?"sp":"";
 let v329=v324.a+"("+v328+")";
 let v330=v324.g;
 let v331=f603(v330);
-return f602(f599({t:1,a:{t:1,a:s256+f19(c2()," ")+" FILE.c "+f19(c3()," ")+" */\n#define EM_CONSTS "+f3(f102(v322))+"\n#define EM_ARGS "+f3(v323.i)+"\n\n"},b:{t:1,a:{t:1,a:s257},b:{t:1,a:{t:1,a:s258},b:{t:1,a:f599(f5(v323.j,0)),b:{t:1,a:{t:1,a:"\n"},b:{t:1,a:f599(f5(v323.k,0)),b:{t:1,a:{t:1,a:s259},b:{t:1,a:f599(f5(v322,0)),b:{t:1,a:{t:1,a:"  { 0, 0, 0, 0 }\n};\n\n"},b:{t:1,a:f601(f5(v323.l,0),"\n"),b:{t:1,a:{t:1,a:"\n"},b:{t:1,a:{t:1,a:s255+(v324.i?v331+" r;\n  EM_CIRCLE(r, "+v331+", "+v329+", sp);":v331+" r = "+v329+";")+"\n  return "+(v2?"(int)(uint32_t)em_field("+(v330.b?"r.v":"r")+", 0)":"0")+";\n}\n"},b:0}}}}}}}}}}}}));
+return f602(f599({t:1,a:{t:1,a:s257+f19(c2()," ")+" FILE.c "+f19(c3()," ")+" */\n#define EM_CONSTS "+f3(f102(v322))+"\n#define EM_ARGS "+f3(v323.i)+"\n\n"},b:{t:1,a:{t:1,a:s258},b:{t:1,a:{t:1,a:s259},b:{t:1,a:f599(f5(v323.j,0)),b:{t:1,a:{t:1,a:"\n"},b:{t:1,a:f599(f5(v323.k,0)),b:{t:1,a:{t:1,a:s260},b:{t:1,a:f599(f5(v322,0)),b:{t:1,a:{t:1,a:"  { 0, 0, 0, 0 }\n};\n\n"},b:{t:1,a:f601(f5(v323.l,0),"\n"),b:{t:1,a:{t:1,a:"\n"},b:{t:1,a:{t:1,a:s256+(v324.i?v331+" r;\n  EM_CIRCLE(r, "+v331+", "+v329+", sp);":v331+" r = "+v329+";")+"\n  return "+(v2?"(int)(uint32_t)em_field("+(v330.b?"r.v":"r")+", 0)":"0")+";\n}\n"},b:0}}}}}}}}}}}}));
 }
 // CCode.all
 function f599(v0){
@@ -19483,7 +19490,7 @@ default:return "RWord";
 // CModule.callee_of
 function f606(v0,v1){
 let v5=v0.a;
-let v6=f44(v1);
+let v6=f46(v1);
 L4:for(;;){
 if(v5===0)return $panic("c: there is no function "+v1);
 if(v5.a===v1)return v5.b;
@@ -19500,7 +19507,7 @@ continue L4;
 // CModule.const_of
 function f607(v0,v1){
 let v5=v0.b;
-let v6=f44(v1);
+let v6=f46(v1);
 L4:for(;;){
 if(v5===0)return $panic("c: there is no const "+v1);
 if(v5.a===v1)return v5.b;
@@ -19556,8 +19563,8 @@ v2=v2.c;
 continue S;
 }
 case 19:{
-let t261=($used=d,c24());
-return ($used=d,f755(t261,v0,v1,v2.a,v2.b,v3));
+let t262=($used=d,c24());
+return ($used=d,f755(t262,v0,v1,v2.a,v2.b,v3));
 }
 case 21:return ($used=d,f771(v0,v1,v2.a,v2.b,v2.c,v3));
 case 22:{
@@ -19590,8 +19597,8 @@ if($cmp(v3,2)===0){
 $used=d;
 return ++$depth>500?$later(f787,[v0,v1,v2]):f787(v0,v1,v2);
 }
-let t262=f790(v0,v3);
-let v71=($used=d,f672(v0,v1,v2,t262));
+let t263=f790(v0,v3);
+let v71=($used=d,f672(v0,v1,v2,t263));
 return ($used=d,f789(v0,v71.b,v71.a,v3));
 }
 }
@@ -19636,8 +19643,8 @@ continue S;
 case 19:{
 v21=v2.a;
 v22=v2.b;
-let t264=($used=d,c24());
-result=($used=d,f755(t264,v0,v1,v21,v22,v3));
+let t265=($used=d,c24());
+result=($used=d,f755(t265,v0,v1,v21,v22,v3));
 break W;
 }
 case 21:{
@@ -19719,8 +19726,8 @@ if(stack.length===0)return $later(f787,[v0,v1,v2]);
 result=$run(f787(v0,v1,v2));
 break W;
 }
-let t265=f790(v0,v3);
-v71=($used=d,f672(v0,v1,v2,t265));
+let t266=f790(v0,v3);
+v71=($used=d,f672(v0,v1,v2,t266));
 v72=v71.a;
 v73=v71.b;
 result=($used=d,f789(v0,v73,v72,v3));
@@ -19994,7 +20001,7 @@ let v85=v75;
 L82:for(;;){
 if(v83===0){
 let v97={t:1,a:f638(v50),b:f5(v84,0)};
-let v98=f50(v97,4);
+let v98=f52(v97,4);
 let v107=v98===0?{t:0,a:f641(65534,v97),b:v85}:f646(v85,{t:1,a:{t:0,a:{t:0,a:65534,b:0,c:0},b:f102(v97)-1|0},b:0},v97);
 return {t:0,a:v50,b:v107.a,c:v107.b};
 }
@@ -20183,7 +20190,7 @@ let v45=f5(v44,0);
 let v53=v47<v15?f638("(p + "+f3(v47)+")"):f648(v21);
 v19=v19.b;
 v20={t:1,a:f599({t:1,a:v31,b:{t:1,a:f599(v45),b:{t:1,a:$run(v16(v47-1|0,v53)),b:0}}}),b:v20};
-v21=f50(v21,v27);
+v21=f52(v21,v27);
 v22=v47;
 continue L18;
 }
@@ -20502,13 +20509,13 @@ return {t:0,a:f638("o"+f3(v2.a)),b:f637(v2.b,"o"+f3(v2.a),f601(v1,", "))};
 // CModule.once
 function f664(v0,v1,v2){
 let v6=v0.g;
-let v7=f44(v1);
+let v7=f46(v1);
 L5:for(;;){
 if(v6===0){
 let v18=$run(v2(v0));
 let v19=v18.a;
 let v20=v18.b;
-let v23=f665(v20.g,f44(v1),v1,v19);
+let v23=f665(v20.g,f46(v1),v1,v19);
 return {t:0,a:v19,b:{t:0,a:v20.a,b:v20.b,c:v20.c,d:v20.d,e:v20.e,g:v23,h:v20.h,i:v20.i,j:v20.j,k:v20.k,l:v20.l}};
 }
 if(v6.a===v1)return {t:0,a:v6.b,b:v0};
@@ -20786,8 +20793,8 @@ let v3=p3;
 if(v1.a.b)return {t:0,a:($used=d,f649(0,v3)),b:v1};
 switch(v2.t&65535){
 case 7:{
-let t274=($used=d,f614(v1,v2.a));
-return ($used=d,f655(v1,t274,v3));
+let t275=($used=d,f614(v1,v2.a));
+return ($used=d,f655(v1,t275,v3));
 }
 case 8:return ($used=d,f673(v1,v2.a,v3));
 case 10:return ($used=d,f676(v0,v1,v2.a,v2.c,v3));
@@ -20802,9 +20809,9 @@ return {t:0,a:($used=d,f657(v34.a,1,v3)),b:v34.b};
 }
 case 15:{
 let v41=r672(v0,v1,v2.a,0,d);
-let t275={t:1,a:v41.a,b:{t:1,a:f623(f3(v2.b)),b:0}};
-let t276=($used=d,f643("em_field",t275));
-return {t:0,a:($used=d,f657(t276,0,v3)),b:v41.b};
+let t276={t:1,a:v41.a,b:{t:1,a:f623(f3(v2.b)),b:0}};
+let t277=($used=d,f643("em_field",t276));
+return {t:0,a:($used=d,f657(t277,0,v3)),b:v41.b};
 }
 case 16:{
 let v54=($used=d,f613(v0,v1,v2.a,v2.b));
@@ -20859,8 +20866,8 @@ break W;
 switch(v2.t&65535){
 case 7:{
 v8=v2.a;
-let t278=($used=d,f614(v1,v8));
-result=($used=d,f655(v1,t278,v3));
+let t279=($used=d,f614(v1,v8));
+result=($used=d,f655(v1,t279,v3));
 break W;
 }
 case 8:{
@@ -20992,9 +20999,9 @@ v40=stack.pop();
 v41=result;
 v42=v41.a;
 v43=v41.b;
-let t279={t:1,a:v42,b:{t:1,a:f623(f3(v40)),b:0}};
-let t280=($used=d,f643("em_field",t279));
-result={t:0,a:($used=d,f657(t280,0,v3)),b:v43};
+let t280={t:1,a:v42,b:{t:1,a:f623(f3(v40)),b:0}};
+let t281=($used=d,f643("em_field",t280));
+result={t:0,a:($used=d,f657(t281,0,v3)),b:v43};
 break W;
 }
 }
@@ -21017,13 +21024,13 @@ let v10={t:14,a:v5.a.a,b:{t:1,a:v5.a.b.a,b:v5.a.b.b}};
 let v11="const "+v1;
 let v45;
 let v15=v3.g;
-let v16=f44(v11);
+let v16=f46(v11);
 L14:for(;;){
 if(v15===0){
 let v17=f660(v3,v10);
 let v18=v17.a;
 let v19=v17.b;
-let v22=f665(v19.g,f44(v11),v11,v18);
+let v22=f665(v19.g,f46(v11),v11,v18);
 v45={t:0,a:v18,b:{t:0,a:v19.a,b:v19.b,c:v19.c,d:v19.d,e:v19.e,g:v22,h:v19.h,i:v19.i,j:v19.j,k:v19.k,l:v19.l}};
 }
 else if(v15.a===v11){
@@ -21144,13 +21151,13 @@ else {
 let v70=v0.h;
 v71=v70===0?1:0;
 }
-S281:{
+S282:{
 if(typeof v68!=="number"){
 let v72=v68.a;
 if(f102(v72.c)===f102(v0.h)){
 let v78=v72.b;
 v110=f625(f624(v60,0,v78,f623(v51+".e")),{t:11,a:{t:1,a:"EM_UNLIKELY("+f620(0,v78)+")"},b:{t:1,a:v78,b:0},c:v72.a});
-break S281;
+break S282;
 }
 }
 let v92=f625(v60,{t:2,a:{t:1,a:"EM_UNLIKELY("+v51+".e)"},b:0});
@@ -21192,26 +21199,26 @@ continue L16;
 break L16;
 }
 let v25=f601(f5(v23,0),", ");
-let t282;
+let t283;
 if(v8){
-t282=!(v3===0?1:0)?1:0;
+t283=!(v3===0?1:0)?1:0;
 }
 else {
-t282=0;
+t283=0;
 }
-let v31=t282?f600({t:1,a:", "},v25):v25;
+let v31=t283?f600({t:1,a:", "},v25):v25;
 let v34=f40(v2.b,f647(v3));
 let v36=v2.g!==""?1:0;
 let v40=f600(v31,{t:1,a:v36?v5+", ":v5});
 if(v8){
 let v53=v0.g;
 let v60;
-S283:{
+S284:{
 if(typeof v53!=="number"){
 let v54=v53.a;
 if(v2.e){
 v60={t:0,a:v54.a,b:v54.b};
-break S283;
+break S284;
 }
 }
 v60={t:0,a:0,b:-1};
@@ -21390,7 +21397,7 @@ return -1;
 // CPrims.routine
 function f690(v0){
 let v4=c20();
-let v5=f44(v0);
+let v5=f46(v0);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v0)return {t:1,a:v4.b};
@@ -21406,7 +21413,7 @@ continue L3;
 }
 // Table.insert$CPrims.Routine
 function f691(v0,v1,v2){
-return f692(v0,f44(v1),v1,v2);
+return f692(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$CPrims.Routine
 function q692(v0,v1,v2,v3,d){
@@ -21507,22 +21514,22 @@ let v25=v14;
 L23:for(;;){
 if(typeof v24!=="number"){
 let v26=v24.a;
-let t287;
+let t288;
 let v30=v26.b;
 L29:for(;;){
 if(v30===0){
-t287=1;
+t288=1;
 }
 else {
 if(f426(v30.a)){
 v30=v30.b;
 continue L29;
 }
-t287=0;
+t288=0;
 }
 break L29;
 }
-if(t287){
+if(t288){
 v24=v24.b;
 v25={t:14,a:v26.a,b:f40(v26.b,{t:1,a:v25,b:0})};
 continue L23;
@@ -21544,12 +21551,12 @@ return $panic("c: an object without fields");
 // CBody.is_short
 function f694(v0){
 let v1=v0.a;
-let v2=f50(v1,2);
+let v2=f52(v1,2);
 if(v2===0){
 let v4=v1;
 L3:for(;;){
 if(v4===0)return 1;
-let v8=f50(v4.a.b,3);
+let v8=f52(v4.a.b,3);
 if(v8===0){
 v4=v4.b;
 continue L3;
@@ -21570,7 +21577,7 @@ let v5=0;
 L3:for(;;){
 if(v4===0)return v5;
 if(v5>=v1)return v1;
-v4=f55(v4.a,v4.b);
+v4=f43(v4.a,v4.b);
 v5=v5+1|0;
 continue L3;
 }
@@ -21617,7 +21624,7 @@ return "em_words["+f3(v1)+"]";
 // CModule.land
 function f699(v0,v1,v2,v3,v4){
 let v9=v0.g;
-let v10=f44(v1);
+let v10=f46(v1);
 L8:for(;;){
 if(v9===0){
 let v11=f669(v1,v2,1,0);
@@ -21625,7 +21632,7 @@ let v13="static "+f603(v2)+" "+v1+"(Word *sp) {\n";
 let v17=f700(f670(v0,v11),{t:1,a:v13+"  return "+v4+";\n}\n"});
 let v18=f623(v1);
 let v20=f18(v17.i,v3);
-return {t:0,a:v1,b:{t:0,a:v17.a,b:v17.b,c:v17.c,d:v17.d,e:v17.e,g:f665(v17.g,f44(v1),v1,v18),h:v17.h,i:v20,j:v17.j,k:v17.k,l:v17.l}};
+return {t:0,a:v1,b:{t:0,a:v17.a,b:v17.b,c:v17.c,d:v17.d,e:v17.e,g:f665(v17.g,f46(v1),v1,v18),h:v17.h,i:v20,j:v17.j,k:v17.k,l:v17.l}};
 }
 if(v9.a===v1)return {t:0,a:v1,b:v0};
 if((v10&1)===0){
@@ -21717,7 +21724,7 @@ return f699(v2.b,"a"+f3(v1),c19(),v5,v18);
 function f704(v0,v1){
 let v3="p"+f3(v1);
 let v8=v0.g;
-let v9=f44(v3);
+let v9=f46(v3);
 L7:for(;;){
 if(v8===0){
 let v19;
@@ -21737,7 +21744,7 @@ break L12;
 let v22=f19({t:1,a:"Word *",b:f5(v19,0)},", ");
 let v23=f623(v3);
 let v26=f670(v0,{t:1,a:"typedef RWord (*"+v3+")("+v22+")"});
-let v30=f665(v26.g,f44(v3),v3,v23);
+let v30=f665(v26.g,f46(v3),v3,v23);
 return {t:0,a:v3,b:{t:0,a:v26.a,b:v26.b,c:v26.c,d:v26.d,e:v26.e,g:v30,h:v26.h,i:v26.i,j:v26.j,k:v26.k,l:v26.l}};
 }
 if(v8.a===v3)return {t:0,a:v3,b:v0};
@@ -21781,7 +21788,7 @@ let v44=f705(v38.b,v39.b.b.a,0);
 let v47=f718(v44.b,v39.a);
 return {t:0,a:f657(v47.a,0,v4),b:f717(v47.b,v47.a,v39.b.a,v44.a)};
 }
-return $panic(s289);
+return $panic(s290);
 }
 break;
 }
@@ -22015,47 +22022,47 @@ return {t:0,a:f657(v29,v22,v4),b:v23.b};
 // CPrims.simple
 function f723(v0,v1){
 let v5=c23();
-let v6=f44(v0);
+let v6=f46(v0);
 L4:for(;;){
 if(v5===0)return $panic("c: no operator for "+v0);
 let v8=v5.b;
 if(v5.a===v0){
 let v18=v8.a;
 let v79;
-S293:{
+S294:{
 switch(typeof v18!=="number"?v18.t&65535:v18){
 case 0:{
 if(typeof v1!=="number"&&typeof v1.b!=="number"&&v1.b.b===0?1:0){
 v79=f715(v1.a,v18.a,v1.b.a);
-break S293;
+break S294;
 }
 break;
 }
 case 1:{
 if(typeof v1!=="number"&&typeof v1.b!=="number"&&v1.b.b===0?1:0){
 v79=f724(v1.a,v18.a,v1.b.a);
-break S293;
+break S294;
 }
 break;
 }
 case 2:{
 if(typeof v1!=="number"&&typeof v1.b!=="number"&&v1.b.b===0?1:0){
 v79=f725(v1.a,v18.a,v1.b.a);
-break S293;
+break S294;
 }
 break;
 }
 case 3:{
 if(typeof v1!=="number"&&typeof v1.b!=="number"&&v1.b.b===0?1:0){
 v79=f726(v1.a,v18.a,v1.b.a);
-break S293;
+break S294;
 }
 break;
 }
 case 4:{
 if(typeof v1!=="number"&&typeof v1.b!=="number"&&v1.b.b===0?1:0){
 v79=f708(v1.a,v18.a,v1.b.a);
-break S293;
+break S294;
 }
 break;
 }
@@ -22065,7 +22072,7 @@ if(typeof v1!=="number"&&typeof v1.b!=="number"&&v1.b.b===0?1:0){
 let v47=v1.b.a;
 let v48=f658("int32_t",v1.a);
 v79=v44===">>"?f658("uint32_t",f726(v48,v44,v47)):f658("uint32_t",f724(v48,v44,f658("int32_t",v47)));
-break S293;
+break S294;
 }
 break;
 }
@@ -22073,7 +22080,7 @@ case 5:{
 if(typeof v1!=="number"&&v1.b===0?1:0){
 let v58=f709(v1.a);
 v79=f645(f600({t:1,a:v18.a},f659(v58,13)),12,{t:1,a:v58,b:0});
-break S293;
+break S294;
 }
 break;
 }
@@ -22082,30 +22089,30 @@ let v64=v18.a;
 let v65=v18.b;
 if(typeof v1!=="number"&&v1.b===0?1:0){
 v79=v65===""?f658(v64,v1.a):f658(v64,f658(v65,v1.a));
-break S293;
+break S294;
 }
 break;
 }
 case 8:{
 if(typeof v1!=="number"&&v1.b===0?1:0){
 v79=f727(v1.a);
-break S293;
+break S294;
 }
 break;
 }
 case 9:{
 if(typeof v1!=="number"&&v1.b===0?1:0){
 v79=v1.a;
-break S293;
+break S294;
 }
 break;
 }
 case 7:{
 v79=f643(v18.a,v1);
-break S293;
+break S294;
 }
 }
-v79=$panic(s294);
+v79=$panic(s295);
 }
 if(v8.b){
 let v81=f623("255u");
@@ -22176,7 +22183,7 @@ return {t:0,a:v5.a,b:v5.b,c:v5.c,d:v5.d,e:v5.e,g:1};
 }
 // Table.insert$CPrims.Simple
 function f729(v0,v1,v2){
-return f730(v0,f44(v1),v1,v2);
+return f730(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$CPrims.Simple
 function q730(v0,v1,v2,v3,d){
@@ -22314,14 +22321,14 @@ return v2==="=="?{t:0,a:v22,b:v12}:{t:0,a:f728(v22),b:v12};
 let v27=f643("em_compare",{t:1,a:v10,b:{t:1,a:v11,b:0}});
 return (v3.t&65535)===0&&v3.a==="String.String"?{t:0,a:f708(v27,v2,f710(0)),b:v12}:{t:0,a:f708(f674(v27,1),v2,f710(0)),b:v12};
 }
-let t296;
+let t297;
 if(v15&&$cmp(v6,1)===0){
-t296=!((v3.t&65535)===0&&v3.a==="UInt.UInt"?1:0)?1:0;
+t297=!((v3.t&65535)===0&&v3.a==="UInt.UInt"?1:0)?1:0;
 }
 else {
-t296=0;
+t297=0;
 }
-return t296?{t:0,a:f708(f734(v12,v4,v10),v2,f734(v12,v5,v11)),b:v12}:v15&&$cmp(v6,3)===0?{t:0,a:f708(f658("int64_t",v10),v2,f658("int64_t",v11)),b:v12}:{t:0,a:f708(v10,v2,v11),b:v12};
+return t297?{t:0,a:f708(f734(v12,v4,v10),v2,f734(v12,v5,v11)),b:v12}:v15&&$cmp(v6,3)===0?{t:0,a:f708(f658("int64_t",v10),v2,f658("int64_t",v11)),b:v12}:{t:0,a:f708(v10,v2,v11),b:v12};
 }
 // CBody.with_sign
 function f734(v0,v1,v2){
@@ -22475,7 +22482,7 @@ return 0;
 // CBody.inline
 function f747(v0,v1,v2){
 let v15=$run(v2({t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:v0.i,j:v0.j,k:v0.k,l:v0.l,m:1}));
-return v15.b.b===v1.b?{t:0,a:v15.a,b:v15.b}:$panic(s300);
+return v15.b.b===v1.b?{t:0,a:v15.a,b:v15.b}:$panic(s301);
 }
 // CBody.make
 function f748(v0,v1,v2,v3){
@@ -22577,7 +22584,7 @@ break L46;
 }
 let v58=f646(v24,f5(v44,0),f5(f99(v23,v54),0));
 v22=v31;
-v23={t:1,a:v58.a,b:f50(v23,v54)};
+v23={t:1,a:v58.a,b:f52(v23,v54)};
 v24=v58.b;
 continue L21;
 }
@@ -22595,20 +22602,20 @@ continue L4;
 function q750(v0,v1,d){
 if(v0===0)return ($used=d,f648(v1));
 let v4=v0.a.b;
-let v7=r750(v0.b,f50(v1,v4),d);
-let t304=($used=d,f99(v1,v4));
-let t305=($used=d,f40(t304,{t:1,a:v7,b:0}));
-return ($used=d,f641(v0.a.a.a,t305));
+let v7=r750(v0.b,f52(v1,v4),d);
+let t305=($used=d,f99(v1,v4));
+let t306=($used=d,f40(t305,{t:1,a:v7,b:0}));
+return ($used=d,f641(v0.a.a.a,t306));
 }
 function r750(v0,v1,d){
 if(d>250000)return m750(v0,v1,d);
 d=d+432|0;
 if(v0===0)return ($used=d,f648(v1));
 let v4=v0.a.b;
-let v7=q750(v0.b,f50(v1,v4),d);
-let t302=($used=d,f99(v1,v4));
-let t303=($used=d,f40(t302,{t:1,a:v7,b:0}));
-return ($used=d,f641(v0.a.a.a,t303));
+let v7=q750(v0.b,f52(v1,v4),d);
+let t303=($used=d,f99(v1,v4));
+let t304=($used=d,f40(t303,{t:1,a:v7,b:0}));
+return ($used=d,f641(v0.a.a.a,t304));
 }
 function m750(v0,v1,d){
 let stack=[],state=0,result,v3,v4,v5,v7;
@@ -22624,7 +22631,7 @@ v4=v0.a.b;
 v5=v0.b;
 stack.push(v4,v1,v3,1);
 v0=v5;
-v1=f50(v1,v4);
+v1=f52(v1,v4);
 state=0;
 continue S;
 }
@@ -22633,9 +22640,9 @@ v3=stack.pop();
 v1=stack.pop();
 v4=stack.pop();
 v7=result;
-let t306=($used=d,f99(v1,v4));
-let t307=($used=d,f40(t306,{t:1,a:v7,b:0}));
-result=($used=d,f641(v3.a,t307));
+let t307=($used=d,f99(v1,v4));
+let t308=($used=d,f40(t307,{t:1,a:v7,b:0}));
+result=($used=d,f641(v3.a,t308));
 break W;
 }
 }
@@ -22667,8 +22674,8 @@ case 15:return 1;
 case 13:return 1;
 case 10:return $cmp(($used=d,f606(v0.j,v1.a)).d.b,0)===0?1:0;
 case 12:{
-let t309=($used=d,c22());
-return $cmp(($used=d,f453(t309,v1.a)).b,0)===0?1:0;
+let t310=($used=d,c22());
+return $cmp(($used=d,f453(t310,v1.a)).b,0)===0?1:0;
 }
 case 18:{
 if(r752(v0,v1.b,d)){
@@ -22695,8 +22702,8 @@ case 15:return 1;
 case 13:return 1;
 case 10:return $cmp(($used=d,f606(v0.j,v1.a)).d.b,0)===0?1:0;
 case 12:{
-let t308=($used=d,c22());
-return $cmp(($used=d,f453(t308,v1.a)).b,0)===0?1:0;
+let t309=($used=d,c22());
+return $cmp(($used=d,f453(t309,v1.a)).b,0)===0?1:0;
 }
 case 18:{
 if(q752(v0,v1.b,d)){
@@ -22744,8 +22751,8 @@ break W;
 }
 case 12:{
 v22=v1.a;
-let t310=($used=d,c22());
-result=$cmp(($used=d,f453(t310,v22)).b,0)===0?1:0;
+let t311=($used=d,c22());
+result=$cmp(($used=d,f453(t311,v22)).b,0)===0?1:0;
 break W;
 }
 case 18:{
@@ -22801,10 +22808,10 @@ let v21=f754(v1);
 let v22=v21.a;
 let v24=f754(v21.b);
 let v25=v24.a;
-let t316=r753(v0,r753(v0,v24.b,v2.a,v22,0,d),v2.b,v3,v4,d);
-let t317=($used=d,f625(t316,{t:10,a:v25}));
-let t318=r753(v0,($used=d,f625(t317,{t:7,a:v22})),v2.c,v3,v4,d);
-return ($used=d,f625(t318,{t:7,a:v25}));
+let t317=r753(v0,r753(v0,v24.b,v2.a,v22,0,d),v2.b,v3,v4,d);
+let t318=($used=d,f625(t317,{t:10,a:v25}));
+let t319=r753(v0,($used=d,f625(t318,{t:7,a:v22})),v2.c,v3,v4,d);
+return ($used=d,f625(t319,{t:7,a:v25}));
 }
 }
 let v36=($used=d,f740(v0,v1,v2,v4));
@@ -22829,10 +22836,10 @@ let v21=f754(v1);
 let v22=v21.a;
 let v24=f754(v21.b);
 let v25=v24.a;
-let t312=q753(v0,q753(v0,v24.b,v2.a,v22,0,d),v2.b,v3,v4,d);
-let t313=($used=d,f625(t312,{t:10,a:v25}));
-let t314=q753(v0,($used=d,f625(t313,{t:7,a:v22})),v2.c,v3,v4,d);
-return ($used=d,f625(t314,{t:7,a:v25}));
+let t313=q753(v0,q753(v0,v24.b,v2.a,v22,0,d),v2.b,v3,v4,d);
+let t314=($used=d,f625(t313,{t:10,a:v25}));
+let t315=q753(v0,($used=d,f625(t314,{t:7,a:v22})),v2.c,v3,v4,d);
+return ($used=d,f625(t315,{t:7,a:v25}));
 }
 }
 let v36=($used=d,f740(v0,v1,v2,v4));
@@ -22988,7 +22995,7 @@ continue L25;
 break L25;
 }
 let v38=f5(v37,0);
-S321:{
+S322:{
 if((v22.t&65535)===0&&v22.a===0){
 if(typeof v38!=="number"&&typeof v38.b!=="number"&&typeof v38.b.b!=="number"?!f500(v38.a)?1:0:0){
 let v45=f622(0,v22.b);
@@ -23013,7 +23020,7 @@ break L49;
 }
 let v61=f633(v23,1);
 v67={t:0,a:v61.a,b:f624(v61.b,1,v61.a,v60)};
-break S321;
+break S322;
 }
 }
 v67={t:0,a:-1,b:v23};
@@ -23027,13 +23034,13 @@ L71:for(;;){
 if(v72===0){
 let v84=f5(v73,0);
 let v85={t:0,a:v0,b:v1,c:v22,d:v68,e:v7,g:v5,h:v6};
-let t323;
+let t324;
 if(!v7){
 let v88=v84;
 let v89=0;
 L87:for(;;){
 if(v88===0){
-t323=f102(f164(v89,0))>=4?1:0;
+t324=f102(f164(v89,0))>=4?1:0;
 }
 else {
 let v93=v88.a;
@@ -23052,9 +23059,9 @@ break L87;
 }
 }
 else {
-t323=0;
+t324=0;
 }
-if(t323){
+if(t324){
 let v102=f754(v74);
 let v103=v102.a;
 let v104=v102.b;
@@ -23135,8 +23142,8 @@ let v10=v6.b;
 let v11=f768(v0,v6);
 let v14={t:0,a:v11,b:v7,c:v0.e,d:v0.d};
 if(v11){
-let t324=f760(v0.b,v5,v0.c,v8.a,v9,1);
-return ++$depth>500?$later(f758,[v0,t324,v8]):f758(v0,t324,v8);
+let t325=f760(v0.b,v5,v0.c,v8.a,v9,1);
+return ++$depth>500?$later(f758,[v0,t325,v8]):f758(v0,t325,v8);
 }
 if(!v7&&f769(v8)&&!f770(v5))return ++$depth>500?$later(f767,[v0,v5,v8,v14,v10]):f767(v0,v5,v8,v14,v10);
 let v30;
@@ -23160,8 +23167,8 @@ continue L4;
 }
 // CMatch.body
 function f758(v0,v1,v2){
-let t325=v0.a.a;
-return ++$depth>500?$later(t325,[v0.b,v1,v2.c,v0.g]):t325(v0.b,v1,v2.c,v0.g);
+let t326=v0.a.a;
+return ++$depth>500?$later(t326,[v0.b,v1,v2.c,v0.g]):t326(v0.b,v1,v2.c,v0.g);
 }
 // CMatch.test
 function f759(v0,v1,v2,v3,v4,v5){
@@ -23348,8 +23355,8 @@ let v17=v8.a;
 let v21=f625(v9,{t:2,a:v17.a,b:v17.e});
 let v24=$run(f758(v0,f760(v0.b,v21,v5,v6,-1,1),v2));
 if(!v24.a.b&&f768(v0,v4))return f625($run(f757(v0,f625(v24,3),v4,0)),6);
-let t329=f625(f625(v24,{t:10,a:v0.h}),6);
-return ++$depth>500?$later(f757,[v0,t329,v4,0]):f757(v0,t329,v4,0);
+let t330=f625(f625(v24,{t:10,a:v0.h}),6);
+return ++$depth>500?$later(f757,[v0,t330,v4,0]):f757(v0,t330,v4,0);
 }
 // CMatch.is_last
 function f768(v0,v1){
@@ -23388,7 +23395,7 @@ return 1;
 }
 // CFunction.is_deep
 function f770(v0){
-let v3=f50(v0.a.d,24);
+let v3=f52(v0.a.d,24);
 return !(v3===0?1:0)?1:0;
 }
 // CBody.repeat
@@ -23466,15 +23473,15 @@ else {
 let v10=v3.a;
 let v11=0;
 L9:for(;;){
-S330:{
+S331:{
 if(v10===0){
 v29=$panic("c: a loop without a start");
-break S330;
+break S331;
 }
 if(typeof v10!=="number"&&typeof v10.a!=="number"&&(v10.a.t&65535)===8){
 if(v10.a.a.a===v1){
 v29=f773(v11);
-break S330;
+break S331;
 }
 }
 if(typeof v10!=="number"&&typeof v10.a!=="number"&&(v10.a.t&65535)===0){
@@ -23560,7 +23567,7 @@ v7=v12;
 v8={t:1,a:{t:0,a:v11,b:v19.a,c:v19.b},b:v8};
 continue L5;
 }
-v25=$panic(s332);
+v25=$panic(s333);
 }
 }
 break L5;
@@ -23647,10 +23654,10 @@ L19:for(;;){
 if(v20===0){
 let v23=f5(v21,0);
 let v24=f5(v22,0);
-S333:{
+S334:{
 if(v23===0){
 if(v24===0?1:0){
-break S333;
+break S334;
 }
 }
 if(typeof v23!=="number"){
@@ -23782,8 +23789,8 @@ return f625(v1,{t:13,a:v22,b:v2.e,c:0,d:0});
 function f781(v0,v1,v2,v3,v4,v5){
 let v6=f737(v2);
 if(v6>=0){
-let t335=v6!==0?v3:v4;
-return ++$depth>500?$later(f612,[v0,v1,t335,v5]):f612(v0,v1,t335,v5);
+let t336=v6!==0?v3:v4;
+return ++$depth>500?$later(f612,[v0,v1,t336,v5]):f612(v0,v1,t336,v5);
 }
 if(f770(v1)||f782(v2)&&f686(v1,v2)===-1){
 let v16=f754(v1);
@@ -23799,8 +23806,8 @@ let v44=f740(v0,v1,v2,1);
 let v45=v44.a;
 let v51=$run(f612(v0,f625(v44.b,{t:2,a:v45.a,b:v45.e}),v3,v5));
 if(v51.a.b){
-let t336=f625(v51,6);
-return ++$depth>500?$later(f612,[v0,t336,v4,v5]):f612(v0,t336,v4,v5);
+let t337=f625(v51,6);
+return ++$depth>500?$later(f612,[v0,t337,v4,v5]):f612(v0,t337,v4,v5);
 }
 return f625($run(f612(v0,f625(v51,3),v4,v5)),6);
 }
@@ -23962,20 +23969,20 @@ switch(v2.t&65535){
 case 12:{
 let v5=v2.a;
 let v7=f690(v5);
-let t341;
+let t342;
 if(typeof v7!=="number"){
-t341=v7.a.b!==2?1:0;
+t342=v7.a.b!==2?1:0;
 }
 else {
 let v11=f429(v5);
-t341=typeof v11!=="number"?1:0;
+t342=typeof v11!=="number"?1:0;
 }
-if(t341)return ++$depth>500?$later(v3,[v1,v2.b]):v3(v1,v2.b);
+if(t342)return ++$depth>500?$later(v3,[v1,v2.b]):v3(v1,v2.b);
 break;
 }
 case 23:{
-let t342={t:1,a:v2.c,b:{t:1,a:v2.d,b:0}};
-return ++$depth>500?$later(v3,[v1,t342]):v3(v1,t342);
+let t343={t:1,a:v2.c,b:{t:1,a:v2.d,b:0}};
+return ++$depth>500?$later(v3,[v1,t343]):v3(v1,t343);
 }
 case 15:return ++$depth>500?$later(f612,[v0,v1,v2.a,2]):f612(v0,v1,v2.a,2);
 case 25:return ++$depth>500?$later(v3,[v1,v2.a]):v3(v1,v2.a);
@@ -24703,7 +24710,7 @@ let v10=typeof v6!=="number"?v6.a:0;
 L9:for(;;){
 if(!(v10===0)){
 if(!f801(v0.a.a,v10.a)){
-$panic(s343);
+$panic(s344);
 }
 else {
 v10=v10.b;
@@ -24748,11 +24755,11 @@ return v14===0?0:{t:1,a:"  "+v1+" "+f19(v14,", ")+";\n"};
 }
 // CFunction.finish.end1
 function f805(v1){
-return $panic("c: "+v1.a+s344);
+return $panic("c: "+v1.a+s345);
 }
 // CFunction.finish.end0
 function f806(v1){
-return $panic("c: "+v1.a+s150);
+return $panic("c: "+v1.a+s151);
 }
 // CFrame.back
 function f807(v0,v1){
@@ -25173,7 +25180,7 @@ return typeof v3!=="number"?v3.a:$panic("c: no facts of "+v1);
 }
 // Table.insert$CModule.ConstAt
 function f824(v0,v1,v2){
-return f825(v0,f44(v1),v1,v2);
+return f825(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$CModule.ConstAt
 function q825(v0,v1,v2,v3,d){
@@ -25329,7 +25336,7 @@ return r826(v0,v1,v2,v3,$used);
 }
 // Table.insert$Core.CoreFn
 function f827(v0,v1,v2){
-return f828(v0,f44(v1),v1,v2);
+return f828(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Core.CoreFn
 function q828(v0,v1,v2,v3,d){
@@ -25411,7 +25418,7 @@ return r828(v0,v1,v2,v3,$used);
 function f829(v0,v1,v2){
 let v3=v0.b;
 let v4=f164(v3,0);
-if(f102(v4)>2000)return $panic(s345);
+if(f102(v4)>2000)return $panic(s346);
 let v17;
 let v8=0;
 let v9=v4;
@@ -25421,7 +25428,7 @@ if(v9===0){
 v17=v10;
 }
 else {
-v10=f48(v10,v9.a,24+Math.imul(16,v8)|0);
+v10=f50(v10,v9.a,24+Math.imul(16,v8)|0);
 v8=v8+1|0;
 v9=v9.b;
 continue L7;
@@ -25442,7 +25449,7 @@ let v25=f1041(v22.d);
 if(typeof v25!=="number"){
 let v27=v22.a;
 v20=v23;
-v21=f1137(v21,f44(v27),v27,v25.a);
+v21=f1137(v21,f46(v27),v27,v25.a);
 continue L19;
 }
 v20=v23;
@@ -25458,7 +25465,7 @@ if(v34===0){
 v39=v35;
 }
 else {
-v35=f52(v35,v34.a,1);
+v35=f54(v35,v34.a,1);
 v34=v34.b;
 continue L33;
 }
@@ -25511,7 +25518,7 @@ continue L56;
 }
 let v68=v66.a;
 v66=v66.b;
-v67=f52(v67,v68.a,1);
+v67=f54(v67,v68.a,1);
 continue L65;
 }
 }
@@ -25526,7 +25533,7 @@ if(v78===0){
 v82=1;
 }
 else {
-if(f43(v57,v78.a)){
+if(f45(v57,v78.a)){
 v78=v78.b;
 continue L77;
 }
@@ -25548,9 +25555,9 @@ continue L59;
 break L59;
 }
 let v87={t:0,a:v40,b:v30,c:v57};
-let v89=f42(v0,{t:1,a:v1,b:0});
-let v90=f58(v89,"Std.Process.run");
-let v91=f58(v89,"Std.Process.own_path");
+let v89=f44(v0,{t:1,a:v1,b:0});
+let v90=f42(v89,"Std.Process.run");
+let v91=f42(v89,"Std.Process.own_path");
 let v93=f1106(f102(v4),v1,v2);
 let v96=v90?{t:1,a:f1103(),b:0}:0;
 let v157;
@@ -25569,7 +25576,7 @@ if(v163===0){
 v169=v164;
 }
 else {
-v164=f52(v164,v163.a.a,1);
+v164=f54(v164,v163.a.a,1);
 v163=v163.b;
 continue L162;
 }
@@ -25582,7 +25589,7 @@ L172:for(;;){
 if(v173===0)return f5(v175,0);
 let v177=v173.a;
 let v178=v173.b;
-if(f43(v174,v177)){
+if(f45(v174,v177)){
 v173=v178;
 continue L172;
 }
@@ -25595,7 +25602,7 @@ if(v182===0){
 v188=v183;
 }
 else {
-v183=f52(v183,v182.a.a,1);
+v183=f54(v183,v182.a.a,1);
 v182=v182.b;
 continue L181;
 }
@@ -25630,14 +25637,14 @@ return f5(v8,0);
 function f831(v0,v1,v2,v3){
 if(v3==="Prelude.panic")return {t:1,a:f1098(v3,{t:1,a:f844(1,0),b:{t:1,a:{t:7,a:"throw_defect"},b:0}}),b:0};
 if(v3==="Prelude.panic_const_cycle")return {t:1,a:f1098(v3,{t:1,a:{t:7,a:"cycle_defect"},b:0}),b:0};
-if(f12(v3,"$thunk$"))return {t:1,a:f1098(v3,{t:1,a:{t:6,a:f19(f50(f23(v3,"$thunk$"),1),"$thunk$")},b:{t:1,a:f845(51,1,1),b:{t:1,a:f843(),b:0}}}),b:0};
-let v29=f56(v0.a,v3);
+if(f12(v3,"$thunk$"))return {t:1,a:f1098(v3,{t:1,a:{t:6,a:f19(f52(f23(v3,"$thunk$"),1),"$thunk$")},b:{t:1,a:f845(51,1,1),b:{t:1,a:f843(),b:0}}}),b:0};
+let v29=f57(v0.a,v3);
 let v37;
 if(typeof v29!=="number"){
 v37={t:0,a:v29.a,b:0};
 }
 else {
-let v33=f56(v0.b,v3);
+let v33=f57(v0.b,v3);
 v37=typeof v33!=="number"?{t:0,a:v33.a,b:1}:$panic("there is no function "+v3);
 }
 let v38=v37.a;
@@ -25656,7 +25663,7 @@ throw new $Fail({t:144,a:v47.a});
 let v260;
 if(v39&&!v53){
 let v69=v58.a;
-let v70=f51(v2,v69);
+let v70=f53(v2,v69);
 let v71=f64(v69);
 let v72=f832(v58,v2);
 let v73=v72.a;
@@ -25822,7 +25829,7 @@ if(v3>=4)return {t:0,a:v3+v1|0,b:v4,c:v0.c|$shl(v13,Math.imul(v3-4,8))};
 return v3===0?{t:0,a:v1,b:v13,c:0}:{t:0,a:v3+v1|0,b:v4|$shl(v13,Math.imul(v3,8)),c:$shru(v13,Math.imul(4-v3,8))};
 }
 }
-let v39=typeof v0!=="number"&&(v0.t&65535)===0?f99(f40(f842(v0.b),f842(v0.c)),v0.a):typeof v0!=="number"&&(v0.t&65535)===1?v0.a:$panic(s347);
+let v39=typeof v0!=="number"&&(v0.t&65535)===0?f99(f40(f842(v0.b),f842(v0.c)),v0.a):typeof v0!=="number"&&(v0.t&65535)===1?v0.a:$panic(s348);
 return {t:1,a:f40(v39,f99(f842(v2),v1))};
 }
 // Amd64.little
@@ -25976,7 +25983,7 @@ break L6;
 }
 let v30=v29.a;
 let v33=typeof v30!=="number"?v30:v29.b;
-return typeof v33!=="number"?f853(f868(f861(v0,v33.a),v33.a.b),v33.a.a):$panic(s348);
+return typeof v33!=="number"?f853(f868(f861(v0,v33.a),v33.a.b),v33.a.a):$panic(s349);
 }
 // X64Places.save
 function f861(v0,v1){
@@ -26080,13 +26087,13 @@ let v25=($used=d,f1009(v18,v19,v20));
 let v32=v25===0?{t:0,a:v24,b:-1}:v25===f854(1)?{t:0,a:v24,b:1}:{t:0,a:0,b:-1};
 let v33=v32.a;
 let v34=v32.b;
-let t350=($used=d,f120(v20));
-let t351=($used=d,f122(t350,v119=>{
+let t351=($used=d,f120(v20));
+let t352=($used=d,f122(t351,v119=>{
 let v120=v119.a;
 let v122=f1008(v18,v19,v120);
 return {t:0,a:v119.b,b:v122,c:v120===0?v33:v34};
 }));
-let v38=($used=d,f924(v0,v1,t351,v25));
+let v38=($used=d,f924(v0,v1,t352,v25));
 let v41=($used=d,f979(v0,v38.b,v18,v19,v38.a,v3,v24));
 let v44=($used=d,f915(v41.b,v41.a,v3,v4,0));
 return ($used=d,f978(v44.b,v44.a,v3,v4));
@@ -26105,8 +26112,8 @@ let v62=($used=d,f913(v0,v1,v2.a,0,-1));
 return ($used=d,f947(v62.b,v62.a,v2.b,v3,v4));
 }
 case 15:{
-let t352=($used=d,f122(v2.b,v127=>({t:0,a:v127,b:-1,c:-1})));
-let v70=($used=d,f924(v0,v1,t352,0));
+let t353=($used=d,f122(v2.b,v127=>({t:0,a:v127,b:-1,c:-1})));
+let v70=($used=d,f924(v0,v1,t353,0));
 let v75=($used=d,f1011(v70.b,v2.a,v70.a,v3===0?v4:-1));
 return ($used=d,f915(v75.b,v75.a,v3,v4,0));
 }
@@ -26114,16 +26121,16 @@ case 7:return ($used=d,f1013(v0,v1,v2.a,v3,v4));
 case 13:{
 if(v2.d===1){
 let v84=($used=d,f972(v0,v1,v2.b,0));
-let t353=($used=d,f1014(v84.b,v84.a,{t:1,a:{t:6,a:v2.a},b:0}));
-return ($used=d,f1015(v0,t353,v2.c,v3,v4));
+let t354=($used=d,f1014(v84.b,v84.a,{t:1,a:{t:6,a:v2.a},b:0}));
+return ($used=d,f1015(v0,t354,v2.c,v3,v4));
 }
 break;
 }
 case 14:{
 let v93=($used=d,f972(v0,v1,v2.a,-1));
-let t354={t:1,a:($used=d,f1016(11,8)),b:0};
-let t355=($used=d,f1014(v93.b,v93.a,t354));
-return ($used=d,f1015(v0,t355,v2.b,v3,v4));
+let t355={t:1,a:($used=d,f1016(11,8)),b:0};
+let t356=($used=d,f1014(v93.b,v93.a,t355));
+return ($used=d,f1015(v0,t356,v2.b,v3,v4));
 }
 }
 if(f923(v2)){
@@ -26132,8 +26139,8 @@ return ($used=d,f978(v102.b,v102.a,v3,v4));
 }
 let v109=f942(v2)?{t:1,a:v3,b:v4}:2;
 let v110=($used=d,$run(f896(v0,v1,v2,v109,0)));
-let t356=($used=d,f887(v2));
-let v114=($used=d,f888(v0,v110.b,v1.b,v110.a,t356,v3,v4));
+let t357=($used=d,f887(v2));
+let v114=($used=d,f888(v0,v110.b,v1.b,v110.a,t357,v3,v4));
 return ($used=d,f978(v114.b,v114.a,v3,v4));
 }
 }
@@ -26170,13 +26177,13 @@ v25=($used=d,f1009(v18,v19,v20));
 v32=v25===0?{t:0,a:v24,b:-1}:v25===f854(1)?{t:0,a:v24,b:1}:{t:0,a:0,b:-1};
 v33=v32.a;
 v34=v32.b;
-let t358=($used=d,f120(v20));
-let t359=($used=d,f122(t358,((v34,v18,v33,v19)=>v119=>{
+let t359=($used=d,f120(v20));
+let t360=($used=d,f122(t359,((v34,v18,v33,v19)=>v119=>{
 let v120=v119.a;
 let v122=f1008(v18,v19,v120);
 return {t:0,a:v119.b,b:v122,c:v120===0?v33:v34};
 })(v34,v18,v33,v19)));
-v38=($used=d,f924(v0,v1,t359,v25));
+v38=($used=d,f924(v0,v1,t360,v25));
 v39=v38.a;
 v40=v38.b;
 v41=($used=d,f979(v0,v40,v18,v19,v39,v3,v24));
@@ -26214,8 +26221,8 @@ break W;
 case 15:{
 v66=v2.a;
 v67=v2.b;
-let t360=($used=d,f122(v67,v127=>({t:0,a:v127,b:-1,c:-1})));
-v70=($used=d,f924(v0,v1,t360,0));
+let t361=($used=d,f122(v67,v127=>({t:0,a:v127,b:-1,c:-1})));
+v70=($used=d,f924(v0,v1,t361,0));
 v71=v70.a;
 v72=v70.b;
 v74=v3===0?v4:-1;
@@ -26238,8 +26245,8 @@ v83=v2.c;
 v84=($used=d,f972(v0,v1,v82,0));
 v85=v84.a;
 v86=v84.b;
-let t361=($used=d,f1014(v86,v85,{t:1,a:{t:6,a:v81},b:0}));
-result=($used=d,f1015(v0,t361,v83,v3,v4));
+let t362=($used=d,f1014(v86,v85,{t:1,a:{t:6,a:v81},b:0}));
+result=($used=d,f1015(v0,t362,v83,v3,v4));
 break W;
 }
 break;
@@ -26250,9 +26257,9 @@ v92=v2.b;
 v93=($used=d,f972(v0,v1,v91,-1));
 v94=v93.a;
 v95=v93.b;
-let t362={t:1,a:($used=d,f1016(11,8)),b:0};
-let t363=($used=d,f1014(v95,v94,t362));
-result=($used=d,f1015(v0,t363,v92,v3,v4));
+let t363={t:1,a:($used=d,f1016(11,8)),b:0};
+let t364=($used=d,f1014(v95,v94,t363));
+result=($used=d,f1015(v0,t364,v92,v3,v4));
 break W;
 }
 }
@@ -26268,8 +26275,8 @@ v109=f942(v2)?{t:1,a:v3,b:v4}:2;
 v110=($used=d,$run(f896(v0,v1,v2,v109,0)));
 v111=v110.a;
 v112=v110.b;
-let t364=($used=d,f887(v2));
-v114=($used=d,f888(v0,v112,v106,v111,t364,v3,v4));
+let t365=($used=d,f887(v2));
+v114=($used=d,f888(v0,v112,v106,v111,t365,v3,v4));
 v115=v114.a;
 v116=v114.b;
 result=($used=d,f978(v116,v115,v3,v4));
@@ -26418,8 +26425,8 @@ function q885(v0,v1,v2,d){
 S:for(;;){
 if((v2.t&65535)===17){
 let v3=v2.a;
-let t367=r885(v0,($used=d,f873(v0,v1,v3,v2.b)),v2.c,d);
-return ($used=d,f871(t367,v3));
+let t368=r885(v0,($used=d,f873(v0,v1,v3,v2.b)),v2.c,d);
+return ($used=d,f871(t368,v3));
 }
 if((v2.t&65535)===18){
 v1=r885(v0,v1,v2.a,d);
@@ -26429,8 +26436,8 @@ continue S;
 if(f923(v2))return v1;
 if(f942(v2)){
 let v16=($used=d,$run(f896(v0,v1,v2,3,0)));
-let t368=($used=d,f887(v2));
-let v20=($used=d,f888(v0,v16.b,v1.b,v16.a,t368,-1,-1));
+let t369=($used=d,f887(v2));
+let v20=($used=d,f888(v0,v16.b,v1.b,v16.a,t369,-1,-1));
 return v20.b;
 }
 let v23=($used=d,f870(v0,v1,v2,0,-1));
@@ -26443,8 +26450,8 @@ d=d+640|0;
 S:for(;;){
 if((v2.t&65535)===17){
 let v3=v2.a;
-let t365=q885(v0,($used=d,f873(v0,v1,v3,v2.b)),v2.c,d);
-return ($used=d,f871(t365,v3));
+let t366=q885(v0,($used=d,f873(v0,v1,v3,v2.b)),v2.c,d);
+return ($used=d,f871(t366,v3));
 }
 if((v2.t&65535)===18){
 v1=q885(v0,v1,v2.a,d);
@@ -26454,8 +26461,8 @@ continue S;
 if(f923(v2))return v1;
 if(f942(v2)){
 let v16=($used=d,$run(f896(v0,v1,v2,3,0)));
-let t366=($used=d,f887(v2));
-let v20=($used=d,f888(v0,v16.b,v1.b,v16.a,t366,-1,-1));
+let t367=($used=d,f887(v2));
+let v20=($used=d,f888(v0,v16.b,v1.b,v16.a,t367,-1,-1));
 return v20.b;
 }
 let v23=($used=d,f870(v0,v1,v2,0,-1));
@@ -26494,8 +26501,8 @@ v15=v1.b;
 v16=($used=d,$run(f896(v0,v1,v2,3,0)));
 v17=v16.a;
 v18=v16.b;
-let t369=($used=d,f887(v2));
-v20=($used=d,f888(v0,v18,v15,v17,t369,-1,-1));
+let t370=($used=d,f887(v2));
+v20=($used=d,f888(v0,v18,v15,v17,t370,-1,-1));
 v22=v20.b;
 result=v22;
 break W;
@@ -26600,16 +26607,16 @@ let v28=f850(f851(v0,v23.b),{t:2,a:v23.a});
 let v29=v23.c;
 if(typeof v29!=="number"&&(v29.t&65535)===1){
 let v30=v29.a;
-let t371;
+let t372;
 let v34=v28.b.a;
 L33:for(;;){
 if(v34===0){
-t371=0;
+t372=0;
 }
 else {
 let v35=v34.a;
 if(v35.a===v30&&!$run(v3(v35.b))){
-t371=1;
+t372=1;
 }
 else {
 v34=v34.b;
@@ -26618,7 +26625,7 @@ continue L33;
 }
 break L33;
 }
-if(t371){
+if(t372){
 let v43=v28.b;
 let v53;
 let v46=v43.a;
@@ -26725,7 +26732,7 @@ if(v119===0){
 let v122=f5(v120,0);
 let v123=f5(v121,0);
 let v174;
-let t372;
+let t373;
 if(v5>=0){
 let v141;
 let v134=v122;
@@ -26741,19 +26748,19 @@ continue L133;
 }
 break L133;
 }
-t372=v5===1?(1073676288&~v141)===0?1:0:(32719&~v141)===0?1:0;
+t373=v5===1?(1073676288&~v141)===0?1:0:(32719&~v141)===0?1:0;
 }
 else {
-t372=0;
+t373=0;
 }
-if(t372){
+if(t373){
 let v152=v122;
 let v153=0;
 let v154=0;
 L151:for(;;){
 if(v152===0){
 let v155=f5(v153,0);
-v174={t:0,a:f40(f5(v154,0),f50(v155,1)),b:f40(v123,f99(v155,1))};
+v174={t:0,a:f40(f5(v154,0),f52(v155,1)),b:f40(v123,f99(v155,1))};
 }
 else {
 let v158=v152.a;
@@ -26858,7 +26865,7 @@ let v221=f5(v220,0);
 let v225=v6<0?0:{t:1,a:f858(v5,v6),b:0};
 let v226=f40(v221,v225);
 let v234=typeof v226!=="number"?f895(v206,f858(v5,v226.a&15)):f895(v206,f858(v5,0));
-v239=v234<0?$panic(s374):{t:0,a:v234,b:v206|f854(v234)};
+v239=v234<0?$panic(s375):{t:0,a:v234,b:v206|f854(v234)};
 }
 let v240=v239.a;
 let v251;
@@ -27355,8 +27362,8 @@ return ++$depth>500?$later(f898,[v0,v24,v7,v20,v16,v5,v23]):f898(v0,v24,v7,v20,v
 }
 // X64Codegen.way_on
 function f898(v0,v1,v2,v3,v4,v5,v6){
-let t376=f899(v0,v1,v2,v3,v4.b);
-return ++$depth>500?$later(f896,[v0,t376,v4.a,v5,v6]):f896(v0,t376,v4.a,v5,v6);
+let t377=f899(v0,v1,v2,v3,v4.b);
+return ++$depth>500?$later(f896,[v0,t377,v4.a,v5,v6]):f896(v0,t377,v4.a,v5,v6);
 }
 // X64Codegen.arrived
 function f899(v0,v1,v2,v3,v4){
@@ -27823,17 +27830,17 @@ L80:for(;;){
 if(v81===0)return {t:0,a:f5(v82,0),b:v84};
 let v86=v81.a;
 let v98;
-S379:{
+S380:{
 if((v86.t&65535)===2){
 if(v17){
 v98=f925(v63,v84,v86.a.a);
-break S379;
+break S380;
 }
 }
 if((v86.t&65535)===2){
 let v91=v86.a;
 v98=f914(v84,v63.c,v91.a,v91.b,v91.c,v83);
-break S379;
+break S380;
 }
 v98=f926(v84,v86);
 }
@@ -27929,7 +27936,7 @@ let v9=v6.a;
 let v10=v6.b;
 let v11=v6.c;
 let v32;
-S380:{
+S381:{
 if((v7.t&65535)===2&&(v7.a.a.t&65535)===6){
 let v12=v7.a.a.a;
 let v14=v7.a.b;
@@ -27937,7 +27944,7 @@ if(f884(v10,v12)!==v14){
 let v19=f870(v10,v11,{t:6,a:v12,b:2},v14,v7.a.c);
 let v24=f930(v10,v19.b,v19.a,v7.a.a.b===0?v12:-1);
 v32={t:0,a:{t:1,a:v24.a,b:v9},b:v24.b,c:v24.c};
-break S380;
+break S381;
 }
 }
 v32={t:0,a:{t:1,a:v7,b:v9},b:v10,c:v11};
@@ -28022,20 +28029,20 @@ return v25===1?1:0;
 // X64Codegen.compared
 function f933(v0,v1,v2,v3,v4,v5){
 let v26;
-S381:{
+S382:{
 if((v5.t&65535)===8&&v5.a===30&&typeof v5.c!=="number"&&v5.c.b===0){
 let v10=v5.c.a;
 if(v3===0&&f923(v4)&&f923(v10)){
 v26={t:1,a:{t:0,a:v2,b:v4,c:v10}};
-break S381;
+break S382;
 }
 }
-S382:{
+S383:{
 if((v4.t&65535)===8&&v4.a===30&&typeof v4.c!=="number"&&v4.c.b===0){
 let v18=v4.c.a;
 if((v5.t&65535)===0?v3===0?f923(v18):0:0){
 v26={t:1,a:{t:0,a:f935(v2),b:v5,c:v18}};
-break S382;
+break S383;
 }
 }
 v26=0;
@@ -28095,12 +28102,12 @@ let v41=v2!==0?1:0;
 let v46=f912(v44);
 let v52;
 if(v2===4){
-S383:{
+S384:{
 if(typeof v38!=="number"&&(v38.t&65535)===3&&(v38.a.t&65535)===0){
 let v48=v38.a.a;
 if(v48>=0){
 v52={t:1,a:v48};
-break S383;
+break S384;
 }
 }
 v52=0;
@@ -28720,20 +28727,20 @@ let v14=v8.b;
 let v16=v9.a;
 let v17=v9.b;
 let v39;
-S388:{
+S389:{
 if(typeof v17!=="number"&&(v17.t&65535)===2){
 let v18=v17.a;
 let v19=v17.b;
-let t389;
+let t390;
 let v21=v2;
 L20:for(;;){
 if(v21===0){
-t389=0;
+t390=0;
 }
 else {
 let v22=v21.a;
 if(v22.a===v18){
-t389=1;
+t390=1;
 }
 else {
 v21=v21.b;
@@ -28742,10 +28749,10 @@ continue L20;
 }
 break L20;
 }
-if(t389){
+if(t390){
 let v30=Math.imul(v3+v6,131072)+(v16&131071)|0;
 v39={t:0,a:{t:1,a:{t:0,a:v16,b:{t:2,a:v30,b:v19}},b:v13},b:f954(v14,v17,v30,v19,0)};
-break S388;
+break S389;
 }
 }
 v39={t:0,a:{t:1,a:{t:0,a:v16,b:v17},b:v13},b:v14};
@@ -28776,8 +28783,8 @@ let v10=v9.a;
 let v11=v9.b;
 let v13=f869(v11.b);
 let v26=$run(f896({t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:{t:1,a:v10},j:v0.j,k:v0.k,l:v0.l},v11,v2,v5,v6));
-let t390=f966(f850(f851(v26.b,v13),{t:2,a:v10}),v4,v3,1);
-return ++$depth>500?$later(f896,[v0,t390,v4.a,v5,v26.a]):f896(v0,t390,v4.a,v5,v26.a);
+let t391=f966(f850(f851(v26.b,v13),{t:2,a:v10}),v4,v3,1);
+return ++$depth>500?$later(f896,[v0,t391,v4.a,v5,v26.a]):f896(v0,t391,v4.a,v5,v26.a);
 }
 // X64Codegen.with_caught
 function f966(v0,v1,v2,v3){
@@ -28815,8 +28822,8 @@ let v38=f856(v34.b,0,-1,f911(v35));
 let v39=v38.a;
 let v44=f853(f848(v38.b,f969(v9,v39&15)),v39);
 let v49=v44.b.j?{t:0,a:v6,b:v44}:f970(v0,v44,v35,v5,v6);
-let t391=f966(f850(f851(f964(v0,f848(f851(v49.b,v17),{t:1,a:{t:2,a:v14},b:f969(v9,2)})),v17),{t:2,a:v11}),v4,v3,0);
-return ++$depth>500?$later(f896,[v0,t391,v4.a,v5,v49.a]):f896(v0,t391,v4.a,v5,v49.a);
+let t392=f966(f850(f851(f964(v0,f848(f851(v49.b,v17),{t:1,a:{t:2,a:v14},b:f969(v9,2)})),v17),{t:2,a:v11}),v4,v3,0);
+return ++$depth>500?$later(f896,[v0,t392,v4.a,v5,v49.a]):f896(v0,t392,v4.a,v5,v49.a);
 }
 // X64Codegen.without_record
 function f969(v0,v1){
@@ -28918,7 +28925,7 @@ case 4:return 7;
 case 5:return 8;
 case 6:return 9;
 case 7:return 10;
-default:return $panic(s392);
+default:return $panic(s393);
 }
 }
 // X64Codegen.last
@@ -29028,7 +29035,7 @@ let v27=f926(v24.a,v16.a);
 let v30=f926(v27.b,v20.a);
 return f980(f848(v30.b,v24.b),v14,v27.a,v30.a);
 }
-return $panic(s394);
+return $panic(s395);
 }
 if(v2===35){
 if(typeof v4!=="number"&&v4.b===0){
@@ -29037,7 +29044,7 @@ let v37=v36.a;
 let v39=f985(v36.b,v37);
 return {t:0,a:{t:0,a:v37},b:f848(v39.a,v39.b)};
 }
-return $panic(s395);
+return $panic(s396);
 }
 return f989(v1,v2,v3,v4,v5,v6);
 }
@@ -29250,15 +29257,15 @@ case 6:{
 if(v2===1){
 if(typeof v205!=="number"&&(v205.t&65535)===3&&(v205.a.t&65535)===1&&v205.a.b===0){
 let v209=v205.a.a;
-let t399;
+let t400;
 if((v209&1048575)===0){
 let v213=(v209&2147483647)>>>20|0;
-t399=v213>=1?v213<=2045?1:0:0;
+t400=v213>=1?v213<=2045?1:0:0;
 }
 else {
-t399=0;
+t400=0;
 }
-if(t399){
+if(t400){
 let v216=f875(v0,v204,1,v5,0);
 return f940(v216.b,2393,v216.a,{t:3,a:{t:1,a:v209&-2147483648|2046-((v209&2147483647)>>>20)<<20,b:0}});
 }
@@ -29323,12 +29330,12 @@ return {t:0,a:{t:0,a:v338},b:f850(v337.b,f992(v335,v328,v338&15,typeof v205!=="n
 }
 let v347=f858(0,1);
 let v362;
-S400:{
+S401:{
 if(typeof v204!=="number"&&(v204.t&65535)===0){
 let v348=v204.a;
 if((v348&15)!==1){
 v362={t:0,a:v348,b:v0};
-break S400;
+break S401;
 }
 }
 let v357=f856(v0,v2,v5,f854(v347)|(f911(v204)|f911(v205)));
@@ -29602,14 +29609,14 @@ return {t:0,a:{t:0,a:v111.a},b:f850(v111.b,f919(6,v30,v111.a&15,v29))};
 }
 }
 }
-let t405;
+let t406;
 if($cmp(v1,0)===0){
-t405=!(typeof v14!=="number"&&(v14.t&65535)===0?1:0)?1:0;
+t406=!(typeof v14!=="number"&&(v14.t&65535)===0?1:0)?1:0;
 }
 else {
-t405=0;
+t406=0;
 }
-if(t405&&f999(v14)&&f999(v17)){
+if(t406&&f999(v14)&&f999(v17)){
 let v131=f856(v0,v2,v5,f911(v14)|f911(v17));
 let v132=v131.a;
 return {t:0,a:{t:0,a:v132},b:f850(v131.b,f984(v2===0?141:653,v132&15,f912(v14),f912(v17),0,0))};
@@ -29734,31 +29741,31 @@ v19=0;
 break;
 }
 }
-let t406;
+let t407;
 if(v19){
 let v33;
-S407:{
+S408:{
 if((v6.t&65535)===0){
 if(v1===0){
 v33=f997(v6.a);
-break S407;
+break S408;
 }
 }
 if((v6.t&65535)===2){
 let v26=v6.c;
 if(v1>=2&&v6.b===v26>>31){
 v33=f997(v26);
-break S407;
+break S408;
 }
 }
 v33=0;
 }
-t406=!v33?1:0;
+t407=!v33?1:0;
 }
 else {
-t406=0;
+t407=0;
 }
-return t406?5:0;
+return t407?5:0;
 }
 // X64Values.flag
 function f1010(v0,v1,v2){
@@ -29823,7 +29830,7 @@ continue L2;
 }
 // X64Codegen.global
 function f1013(v0,v1,v2,v3,v4){
-let v6=f51(v0.d,v2);
+let v6=f53(v0.d,v2);
 if(typeof v6!=="number"){
 let v7=v6.a;
 let v9=f833(v1);
@@ -29990,7 +29997,7 @@ continue L4;
 case 8:{
 let v147=v15.a;
 let v148=v15.b;
-let v156=typeof v147!=="number"&&(v147.t&65535)===0?v147.a:typeof v147!=="number"&&(v147.t&65535)===1?f102(v147.a):$panic(s347);
+let v156=typeof v147!=="number"&&(v147.t&65535)===0?v147.a:typeof v147!=="number"&&(v147.t&65535)===1?f102(v147.a):$panic(s348);
 let v186;
 switch(typeof v148!=="number"?v148.t&65535:v148){
 case 0:{
@@ -30085,7 +30092,7 @@ continue L4;
 function f1019(v0,v1){
 if(v1<0)return Math.imul(-1-v1,8);
 let v6=f73(v0.b,v1);
-return typeof v6!=="number"?v6.a:$panic(s408);
+return typeof v6!=="number"?v6.a:$panic(s409);
 }
 // Amd64.store_wide_i
 function f1020(v0,v1,v2){
@@ -30383,7 +30390,7 @@ case 12:{
 let v19=v6.a;
 let v22=f1040(c30(),v19);
 if(typeof v22!=="number")return ++$depth>500?$later(f1053,[v0,v22.a,v6.b,v2,v3,v4]):f1053(v0,v22.a,v6.b,v2,v3,v4);
-return $panic(s410+v19);
+return $panic(s411+v19);
 }
 case 18:return ++$depth>500?$later(f1064,[v0,v6.a,v6.b,v6.c,v2,v3,v4]):f1064(v0,v6.a,v6.b,v6.c,v2,v3,v4);
 case 19:return f1068(v0,v6.a,v6.b,v2,v3,v4);
@@ -30436,7 +30443,7 @@ break;
 }
 case 8:{
 let v116=v6.a;
-if(!f43(v0.a.b,v116))return {t:0,a:{t:7,a:v116},b:v3,c:v4};
+if(!f45(v0.a.b,v116))return {t:0,a:{t:7,a:v116},b:v3,c:v4};
 break;
 }
 }
@@ -30583,7 +30590,7 @@ return f1041(v3);
 // Table.get$X64Low.Low
 function f1037(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -30599,7 +30606,7 @@ continue L3;
 }
 // X64Low.as_closure
 function f1038(v0,v1){
-let v10=f56(v0.a.a,v1);
+let v10=f57(v0.a.a,v1);
 if(typeof v10!=="number"){
 if(v10.a.e)return v1;
 }
@@ -30684,7 +30691,7 @@ return r1039(v0,v1,v2,v3,$used);
 // Table.get$X64Low.Plan
 function f1040(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -30826,7 +30833,7 @@ break;
 }
 }
 if(v48){
-v4=f55(v5,v4.b);
+v4=f43(v5,v4.b);
 continue L3;
 }
 return 0;
@@ -30855,7 +30862,7 @@ default:return 1;
 function f1045(v0,v1,v2,v3,v4,v5,v6){
 let v13=v4===-9&&v1===v0.b?f73(v0.h,-1):0;
 if(typeof v13!=="number")return f1046(v0,v13.a,v2,v6);
-let v19=!f43(v0.a.c,v1)?1:0;
+let v19=!f45(v0.a.c,v1)?1:0;
 let v22=v19?f1051(v5,v6):f1052(v6);
 let v24=f1047(v0,f1050(-1,v2),v22,v6);
 return {t:0,a:{t:13,a:v1,b:v24.a,c:v3,d:v19},b:v24.b,c:v24.c};
@@ -30981,9 +30988,9 @@ if(v4===0){
 let v7=f5(v5,0);
 let v8=f5(v6,0);
 let v21=f102(v8);
-let t414;
+let t415;
 if(v21<2||v21>8){
-t414=1;
+t415=1;
 }
 else {
 let v33;
@@ -31002,9 +31009,9 @@ v33=0;
 }
 break L25;
 }
-t414=!v33?1:0;
+t415=!v33?1:0;
 }
-if(t414){
+if(t415){
 let v44;
 let v37=v1;
 let v38=0;
@@ -31221,8 +31228,8 @@ return {t:0,a:{t:13,a:"exit",b:v140.a,c:0,d:0},b:v140.b,c:v140.c};
 }
 default:{
 let v146=f318(v2);
-let t416=typeof v146!=="number"?v146.a:{t:0,a:0};
-return ++$depth>500?$later(f1029,[v0,t416,v3,v4,v5]):f1029(v0,t416,v3,v4,v5);
+let t417=typeof v146!=="number"?v146.a:{t:0,a:0};
+return ++$depth>500?$later(f1029,[v0,t417,v3,v4,v5]):f1029(v0,t417,v3,v4,v5);
 }
 }
 }
@@ -31778,7 +31785,7 @@ let v5=0;
 L3:for(;;){
 if(v4===0)return v5;
 let v6=v4.a;
-let v8=f55(v6,v4.b);
+let v8=f43(v6,v4.b);
 let v14=(v6.t&65535)===7?f72(v5,v6.a,v6.a,1):(v6.t&65535)===19?f72(v5,v6.a,v6.a,1):v5;
 v4=v8;
 v5=v14;
@@ -31874,11 +31881,11 @@ let v60=v52.a;
 let v61=v52.b;
 let v62=f1036(v55,v61);
 let v91;
-S422:{
+S423:{
 if(typeof v62!=="number"){
 if(v50){
 v91={t:0,a:f1031(v55,v60,v62.a),b:{t:1,a:{t:0,a:v60,b:0},b:v56},c:v57,d:v58};
-break S422;
+break S423;
 }
 }
 if(v62===0){
@@ -31895,7 +31902,7 @@ else {
 let v79=-1-v69|0;
 v91={t:0,a:f1031(v70,v79,{t:6,a:v69,b:2}),b:{t:1,a:{t:0,a:v60,b:{t:1,a:{t:7,a:v79}}},b:v56},c:v73,d:v71};
 }
-break S422;
+break S423;
 }
 }
 v91={t:0,a:v55,b:{t:1,a:{t:0,a:v60,b:{t:1,a:v61}},b:v56},c:v57,d:v58};
@@ -32288,7 +32295,7 @@ let v5=0;
 L3:for(;;){
 if(v4===0)return v5;
 let v6=v4.a;
-let v8=f55(v6,v4.b);
+let v8=f43(v6,v4.b);
 let v16;
 if((v6.t&65535)===22){
 let v9=v6.a;
@@ -32445,12 +32452,12 @@ let v37=f918(4,8);
 let v38=f845(133,0,0);
 let v40=f918(0,128);
 let v41=f843();
-let t425=f845(137,1,0);
-let t424=f1104(0,8);
-let t423={t:1,a:f843(),b:{t:1,a:{t:2,a:6},b:{t:1,a:f918(4,8),b:{t:1,a:{t:2,a:5},b:{t:1,a:f844(0,127),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:0},b:{t:1,a:f877(139,1,7,4),b:{t:1,a:f918(7,8),b:{t:1,a:f845(515,1,7),b:{t:1,a:f1099(1,1),b:{t:1,a:f1099(4,8),b:{t:1,a:f1020(4,0,0),b:{t:1,a:{t:2,a:1},b:{t:1,a:f845(571,1,7),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f1099(1,1),b:{t:1,a:f877(438,0,1,0),b:{t:1,a:f845(133,0,0),b:{t:1,a:{t:4,a:5,b:1},b:{t:1,a:f845(649,1,0),b:{t:1,a:f918(0,1),b:{t:1,a:f1099(4,8),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:{t:3,a:1},b:{t:1,a:{t:2,a:2},b:{t:1,a:f1099(4,8),b:{t:1,a:f877(649,7,4,0),b:{t:1,a:f845(649,4,6),b:{t:1,a:f835(651,2,{t:7,a:8}),b:{t:1,a:f835(651,1,{t:7,a:0}),b:{t:1,a:f918(1,1),b:{t:1,a:f1102(1,3),b:{t:1,a:f845(515,2,1),b:{t:1,a:f844(0,59),b:{t:1,a:f1100(),b:{t:1,a:f844(0,127),b:{t:1,a:{t:7,a:"exit"},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v124={t:1,a:t425,b:{t:1,a:t424,b:t423}};
-let t426={t:1,a:v5,b:{t:1,a:v6,b:{t:1,a:v7,b:{t:1,a:v8,b:{t:1,a:v9,b:{t:1,a:v10,b:{t:1,a:v11,b:{t:1,a:v12,b:{t:1,a:v13,b:{t:1,a:v14,b:{t:1,a:v15,b:{t:1,a:v16,b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:{t:4,a:12,b:5},b:{t:1,a:v19,b:{t:1,a:v20,b:{t:1,a:v21,b:{t:1,a:v22,b:{t:1,a:v23,b:{t:1,a:v24,b:{t:1,a:{t:2,a:3},b:{t:1,a:v26,b:{t:1,a:v27,b:{t:1,a:v28,b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:v30,b:{t:1,a:{t:4,a:12,b:6},b:{t:1,a:v32,b:{t:1,a:v33,b:{t:1,a:v34,b:{t:1,a:v35,b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:v37,b:{t:1,a:v38,b:{t:1,a:{t:4,a:4,b:4},b:{t:1,a:v40,b:{t:1,a:v41,b:{t:1,a:{t:2,a:4},b:v124}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v164={t:1,a:v3,b:{t:1,a:v4,b:t426}};
+let t426=f845(137,1,0);
+let t425=f1104(0,8);
+let t424={t:1,a:f843(),b:{t:1,a:{t:2,a:6},b:{t:1,a:f918(4,8),b:{t:1,a:{t:2,a:5},b:{t:1,a:f844(0,127),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:0},b:{t:1,a:f877(139,1,7,4),b:{t:1,a:f918(7,8),b:{t:1,a:f845(515,1,7),b:{t:1,a:f1099(1,1),b:{t:1,a:f1099(4,8),b:{t:1,a:f1020(4,0,0),b:{t:1,a:{t:2,a:1},b:{t:1,a:f845(571,1,7),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f1099(1,1),b:{t:1,a:f877(438,0,1,0),b:{t:1,a:f845(133,0,0),b:{t:1,a:{t:4,a:5,b:1},b:{t:1,a:f845(649,1,0),b:{t:1,a:f918(0,1),b:{t:1,a:f1099(4,8),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:{t:3,a:1},b:{t:1,a:{t:2,a:2},b:{t:1,a:f1099(4,8),b:{t:1,a:f877(649,7,4,0),b:{t:1,a:f845(649,4,6),b:{t:1,a:f835(651,2,{t:7,a:8}),b:{t:1,a:f835(651,1,{t:7,a:0}),b:{t:1,a:f918(1,1),b:{t:1,a:f1102(1,3),b:{t:1,a:f845(515,2,1),b:{t:1,a:f844(0,59),b:{t:1,a:f1100(),b:{t:1,a:f844(0,127),b:{t:1,a:{t:7,a:"exit"},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v124={t:1,a:t426,b:{t:1,a:t425,b:t424}};
+let t427={t:1,a:v5,b:{t:1,a:v6,b:{t:1,a:v7,b:{t:1,a:v8,b:{t:1,a:v9,b:{t:1,a:v10,b:{t:1,a:v11,b:{t:1,a:v12,b:{t:1,a:v13,b:{t:1,a:v14,b:{t:1,a:v15,b:{t:1,a:v16,b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:{t:4,a:12,b:5},b:{t:1,a:v19,b:{t:1,a:v20,b:{t:1,a:v21,b:{t:1,a:v22,b:{t:1,a:v23,b:{t:1,a:v24,b:{t:1,a:{t:2,a:3},b:{t:1,a:v26,b:{t:1,a:v27,b:{t:1,a:v28,b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:v30,b:{t:1,a:{t:4,a:12,b:6},b:{t:1,a:v32,b:{t:1,a:v33,b:{t:1,a:v34,b:{t:1,a:v35,b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:v37,b:{t:1,a:v38,b:{t:1,a:{t:4,a:4,b:4},b:{t:1,a:v40,b:{t:1,a:v41,b:{t:1,a:{t:2,a:4},b:v124}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v164={t:1,a:v3,b:{t:1,a:v4,b:t427}};
 return f1098("run_program",{t:1,a:v0,b:{t:1,a:v1,b:{t:1,a:v2,b:v164}}});
 }
 // Amd64.shr64_ri
@@ -32493,20 +32500,20 @@ let v281=f877(651,6,2,8);
 let v282=f877(139,6,6,4);
 let v283=f845(515,1,6);
 let v284=f877(651,2,2,16);
-let t429=f877(649,1,4,8);
-let t428=f845(649,1,0);
-let t427={t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f877(651,8,4,0),b:{t:1,a:f877(649,0,4,8),b:{t:1,a:f844(2,-1),b:{t:1,a:f1102(1,32),b:{t:1,a:f845(515,2,1),b:{t:1,a:f877(649,2,0,0),b:{t:1,a:f918(0,8),b:{t:1,a:{t:2,a:2},b:{t:1,a:f845(645,8,8),b:{t:1,a:{t:4,a:4,b:5},b:{t:1,a:f877(651,6,8,8),b:{t:1,a:f877(651,8,8,16),b:{t:1,a:f877(139,2,6,4),b:{t:1,a:f918(6,8),b:{t:1,a:{t:2,a:3},b:{t:1,a:f1101(2,8),b:{t:1,a:{t:4,a:2,b:4},b:{t:1,a:f877(651,1,6,0),b:{t:1,a:f918(6,8),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f918(0,8),b:{t:1,a:f1099(2,8),b:{t:1,a:{t:3,a:3},b:{t:1,a:{t:2,a:4},b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f877(438,1,6,0),b:{t:1,a:f918(6,1),b:{t:1,a:f877(4232,1,0,0),b:{t:1,a:f918(0,1),b:{t:1,a:f1099(2,1),b:{t:1,a:{t:3,a:4},b:{t:1,a:{t:2,a:5},b:{t:1,a:f877(651,0,4,8),b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v366={t:1,a:t429,b:{t:1,a:t428,b:t427}};
+let t430=f877(649,1,4,8);
+let t429=f845(649,1,0);
+let t428={t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f877(651,8,4,0),b:{t:1,a:f877(649,0,4,8),b:{t:1,a:f844(2,-1),b:{t:1,a:f1102(1,32),b:{t:1,a:f845(515,2,1),b:{t:1,a:f877(649,2,0,0),b:{t:1,a:f918(0,8),b:{t:1,a:{t:2,a:2},b:{t:1,a:f845(645,8,8),b:{t:1,a:{t:4,a:4,b:5},b:{t:1,a:f877(651,6,8,8),b:{t:1,a:f877(651,8,8,16),b:{t:1,a:f877(139,2,6,4),b:{t:1,a:f918(6,8),b:{t:1,a:{t:2,a:3},b:{t:1,a:f1101(2,8),b:{t:1,a:{t:4,a:2,b:4},b:{t:1,a:f877(651,1,6,0),b:{t:1,a:f918(6,8),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f918(0,8),b:{t:1,a:f1099(2,8),b:{t:1,a:{t:3,a:3},b:{t:1,a:{t:2,a:4},b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f877(438,1,6,0),b:{t:1,a:f918(6,1),b:{t:1,a:f877(4232,1,0,0),b:{t:1,a:f918(0,1),b:{t:1,a:f1099(2,1),b:{t:1,a:{t:3,a:4},b:{t:1,a:{t:2,a:5},b:{t:1,a:f877(651,0,4,8),b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v366={t:1,a:t430,b:{t:1,a:t429,b:t428}};
 let v385=f1098("concat",{t:1,a:v275,b:{t:1,a:v276,b:{t:1,a:v277,b:{t:1,a:v278,b:{t:1,a:v279,b:{t:1,a:{t:2,a:0},b:{t:1,a:v280,b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:v281,b:{t:1,a:v282,b:{t:1,a:v283,b:{t:1,a:v284,b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:1},b:v366}}}}}}}}}}}}}});
 let v452=f1098("throw_defect",{t:1,a:f835(651,2,{t:7,a:16}),b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:f877(651,6,2,0),b:{t:1,a:f835(649,6,{t:7,a:16}),b:{t:1,a:f877(651,7,2,8),b:{t:1,a:f877(651,8,2,24),b:{t:1,a:f845(649,4,9),b:{t:1,a:{t:2,a:1},b:{t:1,a:f845(571,9,7),b:{t:1,a:{t:4,a:3,b:2},b:{t:1,a:f1020(9,0,0),b:{t:1,a:f918(9,8),b:{t:1,a:{t:3,a:1},b:{t:1,a:{t:2,a:2},b:{t:1,a:f845(649,7,4),b:{t:1,a:f845(255,4,8),b:{t:1,a:{t:2,a:0},b:{t:1,a:f1099(4,16),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f1020(4,8,0),b:{t:1,a:f844(0,2),b:{t:1,a:f846(1,"defect: "),b:{t:1,a:{t:6,a:"write"},b:{t:1,a:f844(0,2),b:{t:1,a:f877(651,1,4,0),b:{t:1,a:{t:6,a:"write"},b:{t:1,a:f844(0,2),b:{t:1,a:f846(1,"\n"),b:{t:1,a:{t:6,a:"write"},b:{t:1,a:f844(0,101),b:{t:1,a:{t:7,a:"exit"},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}});
 let v489=f1098("prepend_const_name",{t:1,a:f1099(4,16),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f877(649,1,4,8),b:{t:1,a:f844(0,48),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f882(8,1,2),b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f877(651,2,4,0),b:{t:1,a:f877(649,8,0,24),b:{t:1,a:f877(649,2,0,32),b:{t:1,a:f1020(0,40,0),b:{t:1,a:f845(649,0,6),b:{t:1,a:f918(6,24),b:{t:1,a:f877(649,8,0,0),b:{t:1,a:f877(649,1,0,8),b:{t:1,a:f877(649,6,0,16),b:{t:1,a:f918(4,16),b:{t:1,a:{t:7,a:"concat"},b:0}}}}}}}}}}}}}}}}}});
-let v542=f1098("cycle_defect",{t:1,a:f1099(4,16),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f1020(4,8,0),b:{t:1,a:f844(0,72),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f882(8,1,2),b:{t:1,a:f846(1,"const "),b:{t:1,a:f877(651,2,4,0),b:{t:1,a:f846(6,s430),b:{t:1,a:f877(649,8,0,48),b:{t:1,a:f877(649,6,0,56),b:{t:1,a:f1020(0,64,0),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(7,48),b:{t:1,a:f877(649,8,0,24),b:{t:1,a:f877(649,2,0,32),b:{t:1,a:f877(649,7,0,40),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(7,24),b:{t:1,a:f877(649,8,0,0),b:{t:1,a:f877(649,1,0,8),b:{t:1,a:f877(649,7,0,16),b:{t:1,a:{t:6,a:"concat"},b:{t:1,a:f918(4,16),b:{t:1,a:f844(1,1),b:{t:1,a:{t:7,a:"throw_defect"},b:0}}}}}}}}}}}}}}}}}}}}}}}}}});
+let v542=f1098("cycle_defect",{t:1,a:f1099(4,16),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f1020(4,8,0),b:{t:1,a:f844(0,72),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f882(8,1,2),b:{t:1,a:f846(1,"const "),b:{t:1,a:f877(651,2,4,0),b:{t:1,a:f846(6,s431),b:{t:1,a:f877(649,8,0,48),b:{t:1,a:f877(649,6,0,56),b:{t:1,a:f1020(0,64,0),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(7,48),b:{t:1,a:f877(649,8,0,24),b:{t:1,a:f877(649,2,0,32),b:{t:1,a:f877(649,7,0,40),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(7,24),b:{t:1,a:f877(649,8,0,0),b:{t:1,a:f877(649,1,0,8),b:{t:1,a:f877(649,7,0,16),b:{t:1,a:{t:6,a:"concat"},b:{t:1,a:f918(4,16),b:{t:1,a:f844(1,1),b:{t:1,a:{t:7,a:"throw_defect"},b:0}}}}}}}}}}}}}}}}}}}}}}}}}});
 let v543=f1099(4,32);
 let v544=f845(555,2,1);
-let t433=f877(649,0,4,0);
-let t432=f877(649,1,4,8);
-let t431={t:1,a:f877(649,2,4,16),b:{t:1,a:f1020(4,24,0),b:{t:1,a:f845(649,2,0),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(649,0,4,24),b:{t:1,a:f877(651,2,4,16),b:{t:1,a:f844(1,-1),b:{t:1,a:f845(649,2,6),b:{t:1,a:f1102(6,32),b:{t:1,a:f845(515,1,6),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f918(0,8),b:{t:1,a:f877(651,6,4,0),b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f845(515,6,1),b:{t:1,a:f918(6,8),b:{t:1,a:{t:2,a:0},b:{t:1,a:f1101(2,8),b:{t:1,a:{t:4,a:2,b:1},b:{t:1,a:f877(651,1,6,0),b:{t:1,a:f918(6,8),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f918(0,8),b:{t:1,a:f1099(2,8),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:1},b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f877(438,1,6,0),b:{t:1,a:f918(6,1),b:{t:1,a:f877(4232,1,0,0),b:{t:1,a:f918(0,1),b:{t:1,a:f1099(2,1),b:{t:1,a:{t:3,a:1},b:{t:1,a:{t:2,a:2},b:{t:1,a:f877(651,0,4,24),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v626={t:1,a:t433,b:{t:1,a:t432,b:t431}};
+let t434=f877(649,0,4,0);
+let t433=f877(649,1,4,8);
+let t432={t:1,a:f877(649,2,4,16),b:{t:1,a:f1020(4,24,0),b:{t:1,a:f845(649,2,0),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(649,0,4,24),b:{t:1,a:f877(651,2,4,16),b:{t:1,a:f844(1,-1),b:{t:1,a:f845(649,2,6),b:{t:1,a:f1102(6,32),b:{t:1,a:f845(515,1,6),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f918(0,8),b:{t:1,a:f877(651,6,4,0),b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f845(515,6,1),b:{t:1,a:f918(6,8),b:{t:1,a:{t:2,a:0},b:{t:1,a:f1101(2,8),b:{t:1,a:{t:4,a:2,b:1},b:{t:1,a:f877(651,1,6,0),b:{t:1,a:f918(6,8),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f918(0,8),b:{t:1,a:f1099(2,8),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:1},b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f877(438,1,6,0),b:{t:1,a:f918(6,1),b:{t:1,a:f877(4232,1,0,0),b:{t:1,a:f918(0,1),b:{t:1,a:f1099(2,1),b:{t:1,a:{t:3,a:1},b:{t:1,a:{t:2,a:2},b:{t:1,a:f877(651,0,4,24),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v626={t:1,a:t434,b:{t:1,a:t433,b:t432}};
 let v629=f1098("slice",{t:1,a:v543,b:{t:1,a:v544,b:v626}});
 let v700=f1098("bytes",{t:1,a:f1099(4,16),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f1020(4,8,0),b:{t:1,a:f844(1,0),b:{t:1,a:f845(649,0,2),b:{t:1,a:{t:2,a:0},b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:f918(1,1),b:{t:1,a:f877(651,2,2,16),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:1},b:{t:1,a:f877(649,1,4,8),b:{t:1,a:f845(649,1,0),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f877(651,8,4,0),b:{t:1,a:f844(2,-1),b:{t:1,a:f1102(1,32),b:{t:1,a:f845(515,2,1),b:{t:1,a:f877(649,2,0,0),b:{t:1,a:f845(649,0,1),b:{t:1,a:f918(1,8),b:{t:1,a:{t:2,a:2},b:{t:1,a:f845(645,8,8),b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:f877(651,2,8,8),b:{t:1,a:f877(651,8,8,16),b:{t:1,a:f877(4232,2,1,0),b:{t:1,a:f918(1,1),b:{t:1,a:{t:3,a:2},b:{t:1,a:{t:2,a:3},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}});
 let v777=f1098("words_le_rev",{t:1,a:f1099(4,16),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f1020(4,8,0),b:{t:1,a:f844(1,0),b:{t:1,a:f845(649,0,2),b:{t:1,a:{t:2,a:0},b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:f918(1,1),b:{t:1,a:f877(651,2,2,16),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:1},b:{t:1,a:f1102(1,2),b:{t:1,a:f877(649,1,4,8),b:{t:1,a:f845(649,1,0),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f877(651,8,4,0),b:{t:1,a:f844(2,-1),b:{t:1,a:f845(649,1,6),b:{t:1,a:f1102(6,32),b:{t:1,a:f845(515,2,6),b:{t:1,a:f877(649,2,0,0),b:{t:1,a:f845(649,0,9),b:{t:1,a:f918(9,8),b:{t:1,a:f845(515,9,1),b:{t:1,a:{t:2,a:2},b:{t:1,a:f845(645,8,8),b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:f877(651,2,8,8),b:{t:1,a:f877(651,8,8,16),b:{t:1,a:f1099(9,4),b:{t:1,a:f877(137,2,9,0),b:{t:1,a:{t:3,a:2},b:{t:1,a:{t:2,a:3},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}});
@@ -32514,9 +32521,9 @@ let v778=f1099(4,16);
 let v779=f877(649,0,4,0);
 let v780=f1020(4,8,0);
 let v781=f844(1,0);
-let t435=f845(649,0,2);
-let t434={t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f877(651,6,2,8),b:{t:1,a:f877(651,2,2,16),b:{t:1,a:{t:2,a:1},b:{t:1,a:f845(645,6,6),b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:f918(1,1),b:{t:1,a:f877(651,6,6,16),b:{t:1,a:{t:3,a:1},b:{t:1,a:{t:2,a:2},b:{t:1,a:f877(649,1,4,8),b:{t:1,a:f845(649,1,0),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f877(651,8,4,0),b:{t:1,a:f844(2,-1),b:{t:1,a:f1102(1,32),b:{t:1,a:f845(515,2,1),b:{t:1,a:f877(649,2,0,0),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(7,8),b:{t:1,a:{t:2,a:3},b:{t:1,a:f845(645,8,8),b:{t:1,a:{t:4,a:4,b:5},b:{t:1,a:f877(651,9,8,8),b:{t:1,a:f877(651,8,8,16),b:{t:1,a:{t:2,a:4},b:{t:1,a:f845(645,9,9),b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:f877(651,2,9,8),b:{t:1,a:f877(651,9,9,16),b:{t:1,a:f877(4232,2,7,0),b:{t:1,a:f918(7,1),b:{t:1,a:{t:3,a:4},b:{t:1,a:{t:2,a:5},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v863={t:1,a:t435,b:{t:1,a:{t:2,a:0},b:t434}};
+let t436=f845(649,0,2);
+let t435={t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f877(651,6,2,8),b:{t:1,a:f877(651,2,2,16),b:{t:1,a:{t:2,a:1},b:{t:1,a:f845(645,6,6),b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:f918(1,1),b:{t:1,a:f877(651,6,6,16),b:{t:1,a:{t:3,a:1},b:{t:1,a:{t:2,a:2},b:{t:1,a:f877(649,1,4,8),b:{t:1,a:f845(649,1,0),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f877(651,8,4,0),b:{t:1,a:f844(2,-1),b:{t:1,a:f1102(1,32),b:{t:1,a:f845(515,2,1),b:{t:1,a:f877(649,2,0,0),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(7,8),b:{t:1,a:{t:2,a:3},b:{t:1,a:f845(645,8,8),b:{t:1,a:{t:4,a:4,b:5},b:{t:1,a:f877(651,9,8,8),b:{t:1,a:f877(651,8,8,16),b:{t:1,a:{t:2,a:4},b:{t:1,a:f845(645,9,9),b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:f877(651,2,9,8),b:{t:1,a:f877(651,9,9,16),b:{t:1,a:f877(4232,2,7,0),b:{t:1,a:f918(7,1),b:{t:1,a:{t:3,a:4},b:{t:1,a:{t:2,a:5},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v863={t:1,a:t436,b:{t:1,a:{t:2,a:0},b:t435}};
 let v868=f1098("byte_chunks",{t:1,a:v778,b:{t:1,a:v779,b:{t:1,a:v780,b:{t:1,a:v781,b:v863}}}});
 let v937=f1098("array",{t:1,a:f1099(4,16),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f1020(4,8,0),b:{t:1,a:f844(1,0),b:{t:1,a:f845(649,0,2),b:{t:1,a:{t:2,a:0},b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:f918(1,1),b:{t:1,a:f877(651,2,2,16),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:1},b:{t:1,a:f877(649,1,4,8),b:{t:1,a:f845(649,1,0),b:{t:1,a:f1102(0,3),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f877(651,8,4,0),b:{t:1,a:f1102(1,32),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f845(649,0,1),b:{t:1,a:f918(1,8),b:{t:1,a:{t:2,a:2},b:{t:1,a:f845(645,8,8),b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:f877(651,2,8,8),b:{t:1,a:f877(651,8,8,16),b:{t:1,a:f877(649,2,1,0),b:{t:1,a:f918(1,8),b:{t:1,a:{t:3,a:2},b:{t:1,a:{t:2,a:3},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}});
 let v978=f1098("array_zero",{t:1,a:f1099(4,16),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f1020(4,8,0),b:{t:1,a:f1102(0,3),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,1,4,0),b:{t:1,a:f918(4,16),b:{t:1,a:f845(649,0,2),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(7,8),b:{t:1,a:f845(649,1,0),b:{t:1,a:f1102(0,32),b:{t:1,a:f877(649,0,2,0),b:{t:1,a:f845(51,0,0),b:{t:1,a:{t:1,a:{t:1,a:252,b:{t:1,a:243,b:{t:1,a:72,b:{t:1,a:171,b:0}}}}},b:{t:1,a:f845(649,2,0),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}});
@@ -32524,10 +32531,10 @@ let v1031=f1098("array_slice",{t:1,a:f1099(4,32),b:{t:1,a:f845(555,2,1),b:{t:1,a
 let v1078=f1098("array_same",{t:1,a:f877(139,8,0,4),b:{t:1,a:f877(139,9,1,4),b:{t:1,a:f845(59,8,9),b:{t:1,a:{t:4,a:5,b:2},b:{t:1,a:f1105(8,0),b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:f845(571,0,1),b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:f845(649,0,6),b:{t:1,a:f918(6,8),b:{t:1,a:f845(649,1,7),b:{t:1,a:f918(7,8),b:{t:1,a:f845(649,8,1),b:{t:1,a:{t:1,a:{t:1,a:252,b:{t:1,a:243,b:{t:1,a:72,b:{t:1,a:167,b:0}}}}},b:{t:1,a:{t:4,a:5,b:2},b:{t:1,a:{t:2,a:1},b:{t:1,a:f844(0,1),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:2},b:{t:1,a:f844(0,0),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}});
 let v1114=f1098("array_scan",{t:1,a:f877(139,8,0,4),b:{t:1,a:f844(9,0),b:{t:1,a:{t:2,a:1},b:{t:1,a:f845(59,9,8),b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:{t:1,a:{t:1,a:74,b:{t:1,a:57,b:{t:1,a:76,b:{t:1,a:200,b:{t:1,a:8,b:0}}}}}},b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f918(9,1),b:{t:1,a:{t:3,a:1},b:{t:1,a:{t:2,a:2},b:{t:1,a:f845(649,9,0),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:3},b:{t:1,a:f844(0,-1),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}});
 let v1116=f1098("dense_sum32",f1107(3,0));
-let t438=f1098("dense_and32",f1107(35,-1));
-let t437=f1098("dense_or32",f1107(11,0));
-let t436={t:1,a:f1098("dense_xor32",f1107(51,0)),b:{t:1,a:f1098("dense_copy_words",f1108(0)),b:{t:1,a:f1098("dense_inc32",f1108({t:1,a:f919(0,0,8,1),b:0})),b:{t:1,a:f1098("dense_not_bool",f1108({t:1,a:f919(6,0,8,1),b:0})),b:{t:1,a:f1098("concat_parts",{t:1,a:{t:7,a:"concat"},b:0}),b:{t:1,a:f1098("array_fill",{t:1,a:f1099(4,16),b:{t:1,a:f1105(1,0),b:{t:1,a:{t:4,a:13,b:0},b:{t:1,a:f844(1,0),b:{t:1,a:{t:2,a:0},b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f877(649,1,4,8),b:{t:1,a:f845(649,1,0),b:{t:1,a:f1102(0,3),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,2,4,0),b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f845(649,1,6),b:{t:1,a:f1102(6,32),b:{t:1,a:f877(649,6,0,0),b:{t:1,a:f845(649,0,6),b:{t:1,a:{t:2,a:1},b:{t:1,a:f845(645,1,1),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f918(6,8),b:{t:1,a:f877(649,2,6,0),b:{t:1,a:f1099(1,1),b:{t:1,a:{t:3,a:1},b:{t:1,a:{t:2,a:2},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}),b:{t:1,a:f1098("array_copy",{t:1,a:f1099(4,16),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f1020(4,8,0),b:{t:1,a:f877(139,0,0,4),b:{t:1,a:f1102(0,3),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,6,4,0),b:{t:1,a:f877(139,1,6,4),b:{t:1,a:f845(649,1,2),b:{t:1,a:f1102(2,32),b:{t:1,a:f877(649,2,0,0),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(6,8),b:{t:1,a:f918(7,8),b:{t:1,a:{t:1,a:{t:1,a:252,b:{t:1,a:243,b:{t:1,a:72,b:{t:1,a:165,b:0}}}}},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}),b:{t:1,a:f1098("array_append",{t:1,a:f1099(4,32),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f877(649,1,4,8),b:{t:1,a:f877(139,2,0,4),b:{t:1,a:f877(139,6,1,4),b:{t:1,a:f845(515,2,6),b:{t:1,a:f877(649,2,4,16),b:{t:1,a:f1020(4,24,0),b:{t:1,a:f845(649,2,0),b:{t:1,a:f1102(0,3),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,2,4,16),b:{t:1,a:f1102(2,32),b:{t:1,a:f877(649,2,0,0),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(7,8),b:{t:1,a:f877(651,6,4,0),b:{t:1,a:f877(139,1,6,4),b:{t:1,a:f918(6,8),b:{t:1,a:{t:1,a:{t:1,a:252,b:{t:1,a:243,b:{t:1,a:72,b:{t:1,a:165,b:0}}}}},b:{t:1,a:f877(651,6,4,8),b:{t:1,a:f877(139,1,6,4),b:{t:1,a:f918(6,8),b:{t:1,a:{t:1,a:{t:1,a:252,b:{t:1,a:243,b:{t:1,a:72,b:{t:1,a:165,b:0}}}}},b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}),b:{t:1,a:f1098("from_cstr",f1109()),b:{t:1,a:f1098("argument",{t:1,a:f835(651,1,{t:7,a:8}),b:{t:1,a:f918(0,1),b:{t:1,a:f1110(0,1,0,0),b:{t:1,a:{t:7,a:"from_cstr"},b:0}}}}),b:{t:1,a:f1098("program_path",{t:1,a:f835(651,1,{t:7,a:8}),b:{t:1,a:f877(651,0,1,0),b:{t:1,a:{t:7,a:"from_cstr"},b:0}}}),b:{t:1,a:f1098("write",f1111()),b:{t:1,a:f1098("cstr",f1112()),b:{t:1,a:f1098("fs_read_chunks",f1113()),b:{t:1,a:f1098("fs_read_dir_chunks",f1114()),b:{t:1,a:f1098("fs_write_file",f1115()),b:{t:1,a:f1098("fs_exists",{t:1,a:{t:6,a:"cstr"},b:{t:1,a:f845(649,0,6),b:{t:1,a:f918(6,8),b:{t:1,a:{t:6,a:"sys_access"},b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:f844(0,0),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:0},b:{t:1,a:f844(0,1),b:{t:1,a:f843(),b:0}}}}}}}}}}}),b:{t:1,a:f1098("fs_is_dir",f1116()),b:{t:1,a:f1098("fs_mkdir",{t:1,a:{t:6,a:"cstr"},b:{t:1,a:f845(649,0,6),b:{t:1,a:f918(6,8),b:{t:1,a:f844(2,493),b:{t:1,a:{t:6,a:"sys_mkdir"},b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:f844(0,0),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:0},b:{t:1,a:f844(0,1),b:{t:1,a:f843(),b:0}}}}}}}}}}}}),b:{t:1,a:f1098("fs_unlink",f1117()),b:{t:1,a:f1098("divided by zero",f1118()),b:{t:1,a:f1098("sys_map",f1119()),b:{t:1,a:f1098("sys_unmap",f1120()),b:{t:1,a:f1098("sys_write",f1121()),b:{t:1,a:f1098("sys_read",f1122()),b:{t:1,a:f1098("sys_close",f1123()),b:{t:1,a:f1098("sys_open_ro",f1124()),b:{t:1,a:f1098("sys_open_dir",f1125()),b:{t:1,a:f1098("sys_open_create",f1126()),b:{t:1,a:f1098("sys_unlink",f1127()),b:{t:1,a:f1098("sys_mkdir",f1128()),b:{t:1,a:f1098("sys_access",f1129()),b:{t:1,a:f1098("sys_getdirents",f1130()),b:{t:1,a:f1098("sys_is_linux",{t:1,a:f844(0,1),b:{t:1,a:f843(),b:0}}),b:{t:1,a:f1098("exit",f1131()),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v1446={t:1,a:t438,b:{t:1,a:t437,b:t436}};
+let t439=f1098("dense_and32",f1107(35,-1));
+let t438=f1098("dense_or32",f1107(11,0));
+let t437={t:1,a:f1098("dense_xor32",f1107(51,0)),b:{t:1,a:f1098("dense_copy_words",f1108(0)),b:{t:1,a:f1098("dense_inc32",f1108({t:1,a:f919(0,0,8,1),b:0})),b:{t:1,a:f1098("dense_not_bool",f1108({t:1,a:f919(6,0,8,1),b:0})),b:{t:1,a:f1098("concat_parts",{t:1,a:{t:7,a:"concat"},b:0}),b:{t:1,a:f1098("array_fill",{t:1,a:f1099(4,16),b:{t:1,a:f1105(1,0),b:{t:1,a:{t:4,a:13,b:0},b:{t:1,a:f844(1,0),b:{t:1,a:{t:2,a:0},b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f877(649,1,4,8),b:{t:1,a:f845(649,1,0),b:{t:1,a:f1102(0,3),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,2,4,0),b:{t:1,a:f877(651,1,4,8),b:{t:1,a:f845(649,1,6),b:{t:1,a:f1102(6,32),b:{t:1,a:f877(649,6,0,0),b:{t:1,a:f845(649,0,6),b:{t:1,a:{t:2,a:1},b:{t:1,a:f845(645,1,1),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f918(6,8),b:{t:1,a:f877(649,2,6,0),b:{t:1,a:f1099(1,1),b:{t:1,a:{t:3,a:1},b:{t:1,a:{t:2,a:2},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}),b:{t:1,a:f1098("array_copy",{t:1,a:f1099(4,16),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f1020(4,8,0),b:{t:1,a:f877(139,0,0,4),b:{t:1,a:f1102(0,3),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,6,4,0),b:{t:1,a:f877(139,1,6,4),b:{t:1,a:f845(649,1,2),b:{t:1,a:f1102(2,32),b:{t:1,a:f877(649,2,0,0),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(6,8),b:{t:1,a:f918(7,8),b:{t:1,a:{t:1,a:{t:1,a:252,b:{t:1,a:243,b:{t:1,a:72,b:{t:1,a:165,b:0}}}}},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}),b:{t:1,a:f1098("array_append",{t:1,a:f1099(4,32),b:{t:1,a:f877(649,0,4,0),b:{t:1,a:f877(649,1,4,8),b:{t:1,a:f877(139,2,0,4),b:{t:1,a:f877(139,6,1,4),b:{t:1,a:f845(515,2,6),b:{t:1,a:f877(649,2,4,16),b:{t:1,a:f1020(4,24,0),b:{t:1,a:f845(649,2,0),b:{t:1,a:f1102(0,3),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,2,4,16),b:{t:1,a:f1102(2,32),b:{t:1,a:f877(649,2,0,0),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(7,8),b:{t:1,a:f877(651,6,4,0),b:{t:1,a:f877(139,1,6,4),b:{t:1,a:f918(6,8),b:{t:1,a:{t:1,a:{t:1,a:252,b:{t:1,a:243,b:{t:1,a:72,b:{t:1,a:165,b:0}}}}},b:{t:1,a:f877(651,6,4,8),b:{t:1,a:f877(139,1,6,4),b:{t:1,a:f918(6,8),b:{t:1,a:{t:1,a:{t:1,a:252,b:{t:1,a:243,b:{t:1,a:72,b:{t:1,a:165,b:0}}}}},b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}),b:{t:1,a:f1098("from_cstr",f1109()),b:{t:1,a:f1098("argument",{t:1,a:f835(651,1,{t:7,a:8}),b:{t:1,a:f918(0,1),b:{t:1,a:f1110(0,1,0,0),b:{t:1,a:{t:7,a:"from_cstr"},b:0}}}}),b:{t:1,a:f1098("program_path",{t:1,a:f835(651,1,{t:7,a:8}),b:{t:1,a:f877(651,0,1,0),b:{t:1,a:{t:7,a:"from_cstr"},b:0}}}),b:{t:1,a:f1098("write",f1111()),b:{t:1,a:f1098("cstr",f1112()),b:{t:1,a:f1098("fs_read_chunks",f1113()),b:{t:1,a:f1098("fs_read_dir_chunks",f1114()),b:{t:1,a:f1098("fs_write_file",f1115()),b:{t:1,a:f1098("fs_exists",{t:1,a:{t:6,a:"cstr"},b:{t:1,a:f845(649,0,6),b:{t:1,a:f918(6,8),b:{t:1,a:{t:6,a:"sys_access"},b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:f844(0,0),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:0},b:{t:1,a:f844(0,1),b:{t:1,a:f843(),b:0}}}}}}}}}}}),b:{t:1,a:f1098("fs_is_dir",f1116()),b:{t:1,a:f1098("fs_mkdir",{t:1,a:{t:6,a:"cstr"},b:{t:1,a:f845(649,0,6),b:{t:1,a:f918(6,8),b:{t:1,a:f844(2,493),b:{t:1,a:{t:6,a:"sys_mkdir"},b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:f844(0,0),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:0},b:{t:1,a:f844(0,1),b:{t:1,a:f843(),b:0}}}}}}}}}}}}),b:{t:1,a:f1098("fs_unlink",f1117()),b:{t:1,a:f1098("divided by zero",f1118()),b:{t:1,a:f1098("sys_map",f1119()),b:{t:1,a:f1098("sys_unmap",f1120()),b:{t:1,a:f1098("sys_write",f1121()),b:{t:1,a:f1098("sys_read",f1122()),b:{t:1,a:f1098("sys_close",f1123()),b:{t:1,a:f1098("sys_open_ro",f1124()),b:{t:1,a:f1098("sys_open_dir",f1125()),b:{t:1,a:f1098("sys_open_create",f1126()),b:{t:1,a:f1098("sys_unlink",f1127()),b:{t:1,a:f1098("sys_mkdir",f1128()),b:{t:1,a:f1098("sys_access",f1129()),b:{t:1,a:f1098("sys_getdirents",f1130()),b:{t:1,a:f1098("sys_is_linux",{t:1,a:f844(0,1),b:{t:1,a:f843(),b:0}}),b:{t:1,a:f1098("exit",f1131()),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v1446={t:1,a:t439,b:{t:1,a:t438,b:t437}};
 return {t:1,a:v75,b:{t:1,a:v90,b:{t:1,a:v92,b:{t:1,a:v123,b:{t:1,a:v200,b:{t:1,a:v237,b:{t:1,a:v239,b:{t:1,a:v274,b:{t:1,a:v385,b:{t:1,a:v452,b:{t:1,a:v489,b:{t:1,a:v542,b:{t:1,a:v629,b:{t:1,a:v700,b:{t:1,a:v777,b:{t:1,a:v868,b:{t:1,a:v937,b:{t:1,a:v978,b:{t:1,a:v1031,b:{t:1,a:v1078,b:{t:1,a:v1114,b:{t:1,a:v1116,b:v1446}}}}}}}}}}}}}}}}}}}}}};
 }
 // X64Runtime.dense_reduce
@@ -32541,9 +32548,9 @@ return f39({t:1,a:{t:1,a:f877(139,2,0,4),b:{t:1,a:f845(649,1,7),b:{t:1,a:{t:2,a:
 }
 // X64Runtime.from_cstr_code
 function f1109(){
-let t440=f1099(4,16);
-let t439={t:1,a:f877(649,0,4,0),b:{t:1,a:f1020(4,8,0),b:{t:1,a:f844(2,0),b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:f845(649,0,1),b:{t:1,a:{t:2,a:0},b:{t:1,a:f877(438,6,1,0),b:{t:1,a:f918(1,1),b:{t:1,a:f845(645,6,6),b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:f918(2,1),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:1},b:{t:1,a:f877(649,2,4,8),b:{t:1,a:f845(649,2,0),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,2,4,8),b:{t:1,a:f877(651,1,4,0),b:{t:1,a:f844(6,-1),b:{t:1,a:f845(649,2,7),b:{t:1,a:f1102(7,32),b:{t:1,a:f845(515,6,7),b:{t:1,a:f877(649,6,0,0),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(7,8),b:{t:1,a:{t:2,a:2},b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:f877(438,6,1,0),b:{t:1,a:f918(1,1),b:{t:1,a:f877(4232,6,7,0),b:{t:1,a:f918(7,1),b:{t:1,a:f1099(2,1),b:{t:1,a:{t:3,a:2},b:{t:1,a:{t:2,a:3},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-return {t:1,a:t440,b:t439};
+let t441=f1099(4,16);
+let t440={t:1,a:f877(649,0,4,0),b:{t:1,a:f1020(4,8,0),b:{t:1,a:f844(2,0),b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:f845(649,0,1),b:{t:1,a:{t:2,a:0},b:{t:1,a:f877(438,6,1,0),b:{t:1,a:f918(1,1),b:{t:1,a:f845(645,6,6),b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:f918(2,1),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:1},b:{t:1,a:f877(649,2,4,8),b:{t:1,a:f845(649,2,0),b:{t:1,a:f918(0,8),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f877(651,2,4,8),b:{t:1,a:f877(651,1,4,0),b:{t:1,a:f844(6,-1),b:{t:1,a:f845(649,2,7),b:{t:1,a:f1102(7,32),b:{t:1,a:f845(515,6,7),b:{t:1,a:f877(649,6,0,0),b:{t:1,a:f845(649,0,7),b:{t:1,a:f918(7,8),b:{t:1,a:{t:2,a:2},b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:3},b:{t:1,a:f877(438,6,1,0),b:{t:1,a:f918(1,1),b:{t:1,a:f877(4232,6,7,0),b:{t:1,a:f918(7,1),b:{t:1,a:f1099(2,1),b:{t:1,a:{t:3,a:2},b:{t:1,a:{t:2,a:3},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+return {t:1,a:t441,b:t440};
 }
 // Amd64.load64_idx8
 function f1110(v0,v1,v2,v3){
@@ -32576,9 +32583,9 @@ let v19=f877(651,7,4,0);
 let v20=f877(651,6,4,16);
 let v21=f918(6,8);
 let v22=f844(2,32768);
-let t442=f1101(0,-4);
-let t441={t:1,a:f1101(0,0),b:{t:1,a:{t:4,a:12,b:3},b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f877(651,1,4,16),b:{t:1,a:f844(2,-1),b:{t:1,a:f1102(0,32),b:{t:1,a:f845(515,2,0),b:{t:1,a:f877(649,2,1,0),b:{t:1,a:f844(0,24),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f882(1,1,2),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f877(651,2,4,16),b:{t:1,a:f877(649,2,0,8),b:{t:1,a:f877(651,2,4,8),b:{t:1,a:f877(649,2,0,16),b:{t:1,a:f877(649,0,4,8),b:{t:1,a:f1020(4,16,0),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:2},b:{t:1,a:f1020(4,16,0),b:{t:1,a:f877(651,7,4,0),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:f844(0,16),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f882(1,1,1),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f877(651,2,4,8),b:{t:1,a:f877(649,2,0,8),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:3},b:{t:1,a:f877(651,7,4,0),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:{t:2,a:4},b:{t:1,a:f844(0,0),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v105={t:1,a:t442,b:{t:1,a:{t:4,a:4,b:1},b:t441}};
+let t443=f1101(0,-4);
+let t442={t:1,a:f1101(0,0),b:{t:1,a:{t:4,a:12,b:3},b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f877(651,1,4,16),b:{t:1,a:f844(2,-1),b:{t:1,a:f1102(0,32),b:{t:1,a:f845(515,2,0),b:{t:1,a:f877(649,2,1,0),b:{t:1,a:f844(0,24),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f882(1,1,2),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f877(651,2,4,16),b:{t:1,a:f877(649,2,0,8),b:{t:1,a:f877(651,2,4,8),b:{t:1,a:f877(649,2,0,16),b:{t:1,a:f877(649,0,4,8),b:{t:1,a:f1020(4,16,0),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:2},b:{t:1,a:f1020(4,16,0),b:{t:1,a:f877(651,7,4,0),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:f844(0,16),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f882(1,1,1),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f877(651,2,4,8),b:{t:1,a:f877(649,2,0,8),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:3},b:{t:1,a:f877(651,7,4,0),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:{t:2,a:4},b:{t:1,a:f844(0,0),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v105={t:1,a:t443,b:{t:1,a:{t:4,a:4,b:1},b:t442}};
 return {t:1,a:v0,b:{t:1,a:v1,b:{t:1,a:v2,b:{t:1,a:v3,b:{t:1,a:v4,b:{t:1,a:{t:6,a:"cstr"},b:{t:1,a:v6,b:{t:1,a:v7,b:{t:1,a:{t:6,a:"sys_open_ro"},b:{t:1,a:v9,b:{t:1,a:{t:4,a:12,b:4},b:{t:1,a:v11,b:{t:1,a:{t:2,a:0},b:{t:1,a:v13,b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:v15,b:{t:1,a:v16,b:{t:1,a:v17,b:{t:1,a:{t:2,a:1},b:{t:1,a:v19,b:{t:1,a:v20,b:{t:1,a:v21,b:{t:1,a:v22,b:{t:1,a:{t:6,a:"sys_read"},b:v105}}}}}}}}}}}}}}}}}}}}}}}};
 }
 // X64Runtime.fs_read_dir_chunks_code
@@ -32600,9 +32607,9 @@ let v19=f877(651,7,4,0);
 let v20=f877(651,6,4,16);
 let v21=f918(6,8);
 let v22=f844(2,32768);
-let t444=f1101(0,-4);
-let t443={t:1,a:f1101(0,0),b:{t:1,a:{t:4,a:12,b:3},b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f877(651,1,4,16),b:{t:1,a:f844(2,-1),b:{t:1,a:f1102(0,32),b:{t:1,a:f845(515,2,0),b:{t:1,a:f877(649,2,1,0),b:{t:1,a:f844(0,24),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f882(1,1,2),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f877(651,2,4,16),b:{t:1,a:f877(649,2,0,8),b:{t:1,a:f877(651,2,4,8),b:{t:1,a:f877(649,2,0,16),b:{t:1,a:f877(649,0,4,8),b:{t:1,a:f1020(4,16,0),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:2},b:{t:1,a:f1020(4,16,0),b:{t:1,a:f877(651,7,4,0),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:f844(0,16),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f882(1,1,1),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f877(651,2,4,8),b:{t:1,a:f877(649,2,0,8),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:3},b:{t:1,a:f877(651,7,4,0),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:{t:2,a:4},b:{t:1,a:f844(0,0),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v105={t:1,a:t444,b:{t:1,a:{t:4,a:4,b:1},b:t443}};
+let t445=f1101(0,-4);
+let t444={t:1,a:f1101(0,0),b:{t:1,a:{t:4,a:12,b:3},b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:2},b:{t:1,a:f877(651,1,4,16),b:{t:1,a:f844(2,-1),b:{t:1,a:f1102(0,32),b:{t:1,a:f845(515,2,0),b:{t:1,a:f877(649,2,1,0),b:{t:1,a:f844(0,24),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f882(1,1,2),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f877(651,2,4,16),b:{t:1,a:f877(649,2,0,8),b:{t:1,a:f877(651,2,4,8),b:{t:1,a:f877(649,2,0,16),b:{t:1,a:f877(649,0,4,8),b:{t:1,a:f1020(4,16,0),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:2},b:{t:1,a:f1020(4,16,0),b:{t:1,a:f877(651,7,4,0),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:f844(0,16),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f882(1,1,1),b:{t:1,a:f877(649,1,0,0),b:{t:1,a:f877(651,2,4,8),b:{t:1,a:f877(649,2,0,8),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:3},b:{t:1,a:f877(651,7,4,0),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:{t:2,a:4},b:{t:1,a:f844(0,0),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v105={t:1,a:t445,b:{t:1,a:{t:4,a:4,b:1},b:t444}};
 return {t:1,a:v0,b:{t:1,a:v1,b:{t:1,a:v2,b:{t:1,a:v3,b:{t:1,a:v4,b:{t:1,a:{t:6,a:"cstr"},b:{t:1,a:v6,b:{t:1,a:v7,b:{t:1,a:{t:6,a:"sys_open_dir"},b:{t:1,a:v9,b:{t:1,a:{t:4,a:12,b:4},b:{t:1,a:v11,b:{t:1,a:{t:2,a:0},b:{t:1,a:v13,b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:v15,b:{t:1,a:v16,b:{t:1,a:v17,b:{t:1,a:{t:2,a:1},b:{t:1,a:v19,b:{t:1,a:v20,b:{t:1,a:v21,b:{t:1,a:v22,b:{t:1,a:{t:6,a:"sys_getdirents"},b:v105}}}}}}}}}}}}}}}}}}}}}}}};
 }
 // X64Runtime.fs_write_file_code
@@ -32611,9 +32618,9 @@ let v0=f1099(4,32);
 let v1=f877(649,1,4,0);
 let v2=f877(649,2,4,8);
 let v3=f1020(4,16,0);
-let t446=f1020(4,24,0);
-let t445={t:1,a:f845(649,0,6),b:{t:1,a:f918(6,8),b:{t:1,a:f877(651,10,4,8),b:{t:1,a:{t:6,a:"sys_open_create"},b:{t:1,a:f1101(0,0),b:{t:1,a:{t:4,a:12,b:3},b:{t:1,a:f877(649,0,4,16),b:{t:1,a:{t:2,a:0},b:{t:1,a:f877(651,7,4,16),b:{t:1,a:f877(651,6,4,0),b:{t:1,a:f877(651,1,4,24),b:{t:1,a:f877(139,2,6,4),b:{t:1,a:f845(555,2,1),b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:f845(515,6,1),b:{t:1,a:f918(6,8),b:{t:1,a:{t:6,a:"sys_write"},b:{t:1,a:f1101(0,-4),b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:f1101(0,0),b:{t:1,a:{t:4,a:14,b:2},b:{t:1,a:f877(651,1,4,24),b:{t:1,a:f845(515,1,0),b:{t:1,a:f877(649,1,4,24),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:1},b:{t:1,a:f877(651,7,4,16),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:f844(0,1),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:2},b:{t:1,a:f877(651,7,4,16),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:{t:2,a:3},b:{t:1,a:f844(0,0),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v85={t:1,a:t446,b:{t:1,a:{t:6,a:"cstr"},b:t445}};
+let t447=f1020(4,24,0);
+let t446={t:1,a:f845(649,0,6),b:{t:1,a:f918(6,8),b:{t:1,a:f877(651,10,4,8),b:{t:1,a:{t:6,a:"sys_open_create"},b:{t:1,a:f1101(0,0),b:{t:1,a:{t:4,a:12,b:3},b:{t:1,a:f877(649,0,4,16),b:{t:1,a:{t:2,a:0},b:{t:1,a:f877(651,7,4,16),b:{t:1,a:f877(651,6,4,0),b:{t:1,a:f877(651,1,4,24),b:{t:1,a:f877(139,2,6,4),b:{t:1,a:f845(555,2,1),b:{t:1,a:f845(645,2,2),b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:f845(515,6,1),b:{t:1,a:f918(6,8),b:{t:1,a:{t:6,a:"sys_write"},b:{t:1,a:f1101(0,-4),b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:f1101(0,0),b:{t:1,a:{t:4,a:14,b:2},b:{t:1,a:f877(651,1,4,24),b:{t:1,a:f845(515,1,0),b:{t:1,a:f877(649,1,4,24),b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:1},b:{t:1,a:f877(651,7,4,16),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:f844(0,1),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:{t:1,a:{t:2,a:2},b:{t:1,a:f877(651,7,4,16),b:{t:1,a:{t:6,a:"sys_close"},b:{t:1,a:{t:2,a:3},b:{t:1,a:f844(0,0),b:{t:1,a:f918(4,32),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v85={t:1,a:t447,b:{t:1,a:{t:6,a:"cstr"},b:t446}};
 return {t:1,a:v0,b:{t:1,a:v1,b:{t:1,a:v2,b:{t:1,a:v3,b:v85}}}};
 }
 // X64Runtime.fs_is_dir_code
@@ -32739,13 +32746,13 @@ let v82=f845(571,0,1);
 let v87=f877(651,0,0,8);
 let v88=f877(651,1,1,8);
 let v89=f845(571,0,1);
-let t448=f845(1902,0,0);
-let t447={t:1,a:f845(1902,1,1),b:{t:1,a:f845(343,0,15),b:{t:1,a:f845(343,1,15),b:{t:1,a:f845(1326,0,1),b:{t:1,a:{t:4,a:10,b:15},b:{t:1,a:{t:4,a:2,b:8},b:{t:1,a:{t:4,a:7,b:9},b:{t:1,a:{t:3,a:7},b:{t:1,a:{t:2,a:15},b:{t:1,a:f845(1326,0,0),b:{t:1,a:{t:4,a:10,b:16},b:{t:1,a:{t:3,a:8},b:{t:1,a:{t:2,a:16},b:{t:1,a:f845(1326,1,1),b:{t:1,a:{t:4,a:10,b:7},b:{t:1,a:{t:3,a:9},b:{t:1,a:{t:2,a:10},b:{t:1,a:f877(139,8,0,4),b:{t:1,a:f877(139,9,1,4),b:{t:1,a:f918(0,8),b:{t:1,a:f918(1,8),b:{t:1,a:{t:2,a:11},b:{t:1,a:f845(645,8,8),b:{t:1,a:{t:4,a:4,b:12},b:{t:1,a:f845(645,9,9),b:{t:1,a:{t:4,a:4,b:12},b:{t:1,a:f877(438,2,0,0),b:{t:1,a:f877(438,6,1,0),b:{t:1,a:f918(0,1),b:{t:1,a:f918(1,1),b:{t:1,a:f845(59,2,6),b:{t:1,a:{t:4,a:5,b:6},b:{t:1,a:f1099(8,1),b:{t:1,a:f1099(9,1),b:{t:1,a:{t:3,a:11},b:{t:1,a:{t:2,a:12},b:{t:1,a:f845(571,8,9),b:{t:1,a:{t:3,a:6},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v170={t:1,a:{t:2,a:14},b:{t:1,a:t448,b:t447}};
-let t449={t:1,a:{t:4,a:4,b:5},b:{t:1,a:v54,b:{t:1,a:{t:3,a:5},b:{t:1,a:{t:2,a:4},b:{t:1,a:v57,b:{t:1,a:{t:2,a:5},b:{t:1,a:v59,b:{t:1,a:{t:2,a:6},b:{t:1,a:{t:4,a:12,b:8},b:{t:1,a:{t:4,a:15,b:9},b:{t:1,a:{t:2,a:7},b:{t:1,a:v64,b:{t:1,a:v65,b:{t:1,a:v66,b:{t:1,a:{t:2,a:8},b:{t:1,a:v68,b:{t:1,a:v69,b:{t:1,a:v70,b:{t:1,a:{t:2,a:9},b:{t:1,a:v72,b:{t:1,a:v73,b:{t:1,a:v74,b:{t:1,a:{t:2,a:13},b:{t:1,a:v76,b:{t:1,a:{t:4,a:4,b:10},b:{t:1,a:v78,b:{t:1,a:{t:4,a:4,b:17},b:{t:1,a:v80,b:{t:1,a:v81,b:{t:1,a:v82,b:{t:1,a:{t:4,a:2,b:8},b:{t:1,a:{t:4,a:7,b:9},b:{t:1,a:{t:3,a:7},b:{t:1,a:{t:2,a:17},b:{t:1,a:v87,b:{t:1,a:v88,b:{t:1,a:v89,b:{t:1,a:{t:3,a:6},b:v170}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v210={t:1,a:{t:2,a:3},b:{t:1,a:v52,b:t449}};
-let t450={t:1,a:v12,b:{t:1,a:{t:4,a:4,b:4},b:{t:1,a:v14,b:{t:1,a:v15,b:{t:1,a:{t:4,a:12,b:13},b:{t:1,a:v17,b:{t:1,a:v18,b:{t:1,a:v19,b:{t:1,a:{t:4,a:5,b:6},b:{t:1,a:v21,b:{t:1,a:v22,b:{t:1,a:v23,b:{t:1,a:v24,b:{t:1,a:{t:2,a:1},b:{t:1,a:v26,b:{t:1,a:v27,b:{t:1,a:v28,b:{t:1,a:v29,b:{t:1,a:v30,b:{t:1,a:v31,b:{t:1,a:v32,b:{t:1,a:v33,b:{t:1,a:{t:4,a:4,b:12},b:{t:1,a:v35,b:{t:1,a:{t:4,a:4,b:12},b:{t:1,a:v37,b:{t:1,a:v38,b:{t:1,a:v39,b:{t:1,a:v40,b:{t:1,a:v41,b:{t:1,a:{t:4,a:5,b:2},b:{t:1,a:v43,b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:{t:2,a:2},b:{t:1,a:{t:6,a:"compare"},b:{t:1,a:v47,b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:v49,b:{t:1,a:v50,b:v210}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v251={t:1,a:v10,b:{t:1,a:{t:4,a:4,b:3},b:t450}};
+let t449=f845(1902,0,0);
+let t448={t:1,a:f845(1902,1,1),b:{t:1,a:f845(343,0,15),b:{t:1,a:f845(343,1,15),b:{t:1,a:f845(1326,0,1),b:{t:1,a:{t:4,a:10,b:15},b:{t:1,a:{t:4,a:2,b:8},b:{t:1,a:{t:4,a:7,b:9},b:{t:1,a:{t:3,a:7},b:{t:1,a:{t:2,a:15},b:{t:1,a:f845(1326,0,0),b:{t:1,a:{t:4,a:10,b:16},b:{t:1,a:{t:3,a:8},b:{t:1,a:{t:2,a:16},b:{t:1,a:f845(1326,1,1),b:{t:1,a:{t:4,a:10,b:7},b:{t:1,a:{t:3,a:9},b:{t:1,a:{t:2,a:10},b:{t:1,a:f877(139,8,0,4),b:{t:1,a:f877(139,9,1,4),b:{t:1,a:f918(0,8),b:{t:1,a:f918(1,8),b:{t:1,a:{t:2,a:11},b:{t:1,a:f845(645,8,8),b:{t:1,a:{t:4,a:4,b:12},b:{t:1,a:f845(645,9,9),b:{t:1,a:{t:4,a:4,b:12},b:{t:1,a:f877(438,2,0,0),b:{t:1,a:f877(438,6,1,0),b:{t:1,a:f918(0,1),b:{t:1,a:f918(1,1),b:{t:1,a:f845(59,2,6),b:{t:1,a:{t:4,a:5,b:6},b:{t:1,a:f1099(8,1),b:{t:1,a:f1099(9,1),b:{t:1,a:{t:3,a:11},b:{t:1,a:{t:2,a:12},b:{t:1,a:f845(571,8,9),b:{t:1,a:{t:3,a:6},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v170={t:1,a:{t:2,a:14},b:{t:1,a:t449,b:t448}};
+let t450={t:1,a:{t:4,a:4,b:5},b:{t:1,a:v54,b:{t:1,a:{t:3,a:5},b:{t:1,a:{t:2,a:4},b:{t:1,a:v57,b:{t:1,a:{t:2,a:5},b:{t:1,a:v59,b:{t:1,a:{t:2,a:6},b:{t:1,a:{t:4,a:12,b:8},b:{t:1,a:{t:4,a:15,b:9},b:{t:1,a:{t:2,a:7},b:{t:1,a:v64,b:{t:1,a:v65,b:{t:1,a:v66,b:{t:1,a:{t:2,a:8},b:{t:1,a:v68,b:{t:1,a:v69,b:{t:1,a:v70,b:{t:1,a:{t:2,a:9},b:{t:1,a:v72,b:{t:1,a:v73,b:{t:1,a:v74,b:{t:1,a:{t:2,a:13},b:{t:1,a:v76,b:{t:1,a:{t:4,a:4,b:10},b:{t:1,a:v78,b:{t:1,a:{t:4,a:4,b:17},b:{t:1,a:v80,b:{t:1,a:v81,b:{t:1,a:v82,b:{t:1,a:{t:4,a:2,b:8},b:{t:1,a:{t:4,a:7,b:9},b:{t:1,a:{t:3,a:7},b:{t:1,a:{t:2,a:17},b:{t:1,a:v87,b:{t:1,a:v88,b:{t:1,a:v89,b:{t:1,a:{t:3,a:6},b:v170}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v210={t:1,a:{t:2,a:3},b:{t:1,a:v52,b:t450}};
+let t451={t:1,a:v12,b:{t:1,a:{t:4,a:4,b:4},b:{t:1,a:v14,b:{t:1,a:v15,b:{t:1,a:{t:4,a:12,b:13},b:{t:1,a:v17,b:{t:1,a:v18,b:{t:1,a:v19,b:{t:1,a:{t:4,a:5,b:6},b:{t:1,a:v21,b:{t:1,a:v22,b:{t:1,a:v23,b:{t:1,a:v24,b:{t:1,a:{t:2,a:1},b:{t:1,a:v26,b:{t:1,a:v27,b:{t:1,a:v28,b:{t:1,a:v29,b:{t:1,a:v30,b:{t:1,a:v31,b:{t:1,a:v32,b:{t:1,a:v33,b:{t:1,a:{t:4,a:4,b:12},b:{t:1,a:v35,b:{t:1,a:{t:4,a:4,b:12},b:{t:1,a:v37,b:{t:1,a:v38,b:{t:1,a:v39,b:{t:1,a:v40,b:{t:1,a:v41,b:{t:1,a:{t:4,a:5,b:2},b:{t:1,a:v43,b:{t:1,a:{t:4,a:4,b:0},b:{t:1,a:{t:2,a:2},b:{t:1,a:{t:6,a:"compare"},b:{t:1,a:v47,b:{t:1,a:{t:4,a:4,b:1},b:{t:1,a:v49,b:{t:1,a:v50,b:v210}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v251={t:1,a:v10,b:{t:1,a:{t:4,a:4,b:3},b:t451}};
 return {t:1,a:v0,b:{t:1,a:{t:2,a:0},b:{t:1,a:v2,b:{t:1,a:{t:4,a:4,b:7},b:{t:1,a:v4,b:{t:1,a:v5,b:{t:1,a:v6,b:{t:1,a:{t:4,a:7,b:14},b:{t:1,a:v8,b:{t:1,a:v9,b:v251}}}}}}}}}};
 }
 // X64Runtime.collect_code
@@ -32790,11 +32797,11 @@ let v64=f1105(0,0);
 let v66=f1102(11,3);
 let v67=f845(515,11,10);
 let v69=f845(571,10,11);
-let t452=f918(11,7);
-let t451={t:1,a:f1104(11,3),b:{t:1,a:f1102(11,3),b:{t:1,a:f845(515,10,11),b:{t:1,a:{t:3,a:4},b:{t:1,a:{t:2,a:7},b:{t:1,a:f845(649,13,7),b:{t:1,a:f845(649,12,6),b:{t:1,a:f845(649,8,13),b:{t:1,a:f845(649,9,5),b:{t:1,a:f877(651,12,4,8),b:{t:1,a:f835(649,12,{t:7,a:65536}),b:{t:1,a:f835(649,13,{t:7,a:65544}),b:{t:1,a:{t:6,a:"sys_unmap"},b:{t:1,a:f845(649,5,1),b:{t:1,a:f845(555,1,13),b:{t:1,a:f845(649,1,2),b:{t:1,a:f845(515,2,1),b:{t:1,a:f845(515,1,2),b:{t:1,a:f877(651,0,4,0),b:{t:1,a:f845(515,1,0),b:{t:1,a:f918(1,67108864),b:{t:1,a:f845(649,13,15),b:{t:1,a:f845(515,15,1),b:{t:1,a:f845(649,4,1),b:{t:1,a:{t:2,a:8},b:{t:1,a:f844(2,0),b:{t:1,a:{t:2,a:9},b:{t:1,a:f1099(1,8),b:{t:1,a:f877(651,0,1,0),b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:10},b:{t:1,a:f1020(1,0,0),b:{t:1,a:{t:3,a:8},b:{t:1,a:{t:2,a:10},b:{t:1,a:f918(2,8),b:{t:1,a:f1101(2,65536),b:{t:1,a:{t:4,a:2,b:9},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v156={t:1,a:{t:2,a:6},b:{t:1,a:t452,b:t451}};
-let t453={t:1,a:v33,b:{t:1,a:v34,b:{t:1,a:{t:2,a:2},b:{t:1,a:v36,b:{t:1,a:{t:4,a:3,b:3},b:{t:1,a:{t:6,a:"move"},b:{t:1,a:{t:3,a:2},b:{t:1,a:{t:2,a:3},b:{t:1,a:v42,b:{t:1,a:v44,b:{t:1,a:{t:2,a:11},b:{t:1,a:v46,b:{t:1,a:{t:4,a:4,b:13},b:{t:1,a:v48,b:{t:1,a:{t:4,a:3,b:12},b:{t:1,a:{t:6,a:"move"},b:{t:1,a:{t:3,a:11},b:{t:1,a:{t:2,a:12},b:{t:1,a:v53,b:{t:1,a:{t:3,a:11},b:{t:1,a:{t:2,a:13},b:{t:1,a:v56,b:{t:1,a:{t:2,a:4},b:{t:1,a:v58,b:{t:1,a:{t:4,a:3,b:7},b:{t:1,a:v60,b:{t:1,a:v61,b:{t:1,a:v62,b:{t:1,a:v63,b:{t:1,a:v64,b:{t:1,a:{t:4,a:12,b:6},b:{t:1,a:v66,b:{t:1,a:v67,b:{t:1,a:{t:2,a:5},b:{t:1,a:v69,b:{t:1,a:{t:4,a:3,b:4},b:{t:1,a:{t:6,a:"move"},b:{t:1,a:{t:3,a:5},b:v156}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v196={t:1,a:v31,b:{t:1,a:v32,b:t453}};
+let t453=f918(11,7);
+let t452={t:1,a:f1104(11,3),b:{t:1,a:f1102(11,3),b:{t:1,a:f845(515,10,11),b:{t:1,a:{t:3,a:4},b:{t:1,a:{t:2,a:7},b:{t:1,a:f845(649,13,7),b:{t:1,a:f845(649,12,6),b:{t:1,a:f845(649,8,13),b:{t:1,a:f845(649,9,5),b:{t:1,a:f877(651,12,4,8),b:{t:1,a:f835(649,12,{t:7,a:65536}),b:{t:1,a:f835(649,13,{t:7,a:65544}),b:{t:1,a:{t:6,a:"sys_unmap"},b:{t:1,a:f845(649,5,1),b:{t:1,a:f845(555,1,13),b:{t:1,a:f845(649,1,2),b:{t:1,a:f845(515,2,1),b:{t:1,a:f845(515,1,2),b:{t:1,a:f877(651,0,4,0),b:{t:1,a:f845(515,1,0),b:{t:1,a:f918(1,67108864),b:{t:1,a:f845(649,13,15),b:{t:1,a:f845(515,15,1),b:{t:1,a:f845(649,4,1),b:{t:1,a:{t:2,a:8},b:{t:1,a:f844(2,0),b:{t:1,a:{t:2,a:9},b:{t:1,a:f1099(1,8),b:{t:1,a:f877(651,0,1,0),b:{t:1,a:f845(645,0,0),b:{t:1,a:{t:4,a:4,b:10},b:{t:1,a:f1020(1,0,0),b:{t:1,a:{t:3,a:8},b:{t:1,a:{t:2,a:10},b:{t:1,a:f918(2,8),b:{t:1,a:f1101(2,65536),b:{t:1,a:{t:4,a:2,b:9},b:{t:1,a:f918(4,16),b:{t:1,a:f843(),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v156={t:1,a:{t:2,a:6},b:{t:1,a:t453,b:t452}};
+let t454={t:1,a:v33,b:{t:1,a:v34,b:{t:1,a:{t:2,a:2},b:{t:1,a:v36,b:{t:1,a:{t:4,a:3,b:3},b:{t:1,a:{t:6,a:"move"},b:{t:1,a:{t:3,a:2},b:{t:1,a:{t:2,a:3},b:{t:1,a:v42,b:{t:1,a:v44,b:{t:1,a:{t:2,a:11},b:{t:1,a:v46,b:{t:1,a:{t:4,a:4,b:13},b:{t:1,a:v48,b:{t:1,a:{t:4,a:3,b:12},b:{t:1,a:{t:6,a:"move"},b:{t:1,a:{t:3,a:11},b:{t:1,a:{t:2,a:12},b:{t:1,a:v53,b:{t:1,a:{t:3,a:11},b:{t:1,a:{t:2,a:13},b:{t:1,a:v56,b:{t:1,a:{t:2,a:4},b:{t:1,a:v58,b:{t:1,a:{t:4,a:3,b:7},b:{t:1,a:v60,b:{t:1,a:v61,b:{t:1,a:v62,b:{t:1,a:v63,b:{t:1,a:v64,b:{t:1,a:{t:4,a:12,b:6},b:{t:1,a:v66,b:{t:1,a:v67,b:{t:1,a:{t:2,a:5},b:{t:1,a:v69,b:{t:1,a:{t:4,a:3,b:4},b:{t:1,a:{t:6,a:"move"},b:{t:1,a:{t:3,a:5},b:v156}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v196={t:1,a:v31,b:{t:1,a:v32,b:t454}};
 return {t:1,a:v1,b:{t:1,a:v2,b:{t:1,a:v4,b:{t:1,a:v6,b:{t:1,a:v8,b:{t:1,a:v9,b:{t:1,a:v10,b:{t:1,a:v11,b:{t:1,a:v12,b:{t:1,a:v13,b:{t:1,a:v14,b:{t:1,a:v15,b:{t:1,a:v16,b:{t:1,a:v17,b:{t:1,a:v18,b:{t:1,a:v19,b:{t:1,a:{t:6,a:"map"},b:{t:1,a:v21,b:{t:1,a:v22,b:{t:1,a:v23,b:{t:1,a:{t:2,a:0},b:{t:1,a:v25,b:{t:1,a:{t:4,a:3,b:1},b:{t:1,a:{t:6,a:"move"},b:{t:1,a:{t:3,a:0},b:{t:1,a:{t:2,a:1},b:v196}}}}}}}}}}}}}}}}}}}}}}}}}};
 }
 // Table.values_onto
@@ -32870,8 +32877,8 @@ continue S;
 }
 case 18:{
 let v19=v0.c;
-let t455=$run(f1135(v0.b,v1));
-return ++$depth>500?$later(f1136,[t455,v29=>++$depth>500?$later(f1135,[v19,v29]):f1135(v19,v29)]):f1136(t455,v29=>++$depth>500?$later(f1135,[v19,v29]):f1135(v19,v29));
+let t456=$run(f1135(v0.b,v1));
+return ++$depth>500?$later(f1136,[t456,v29=>++$depth>500?$later(f1135,[v19,v29]):f1135(v19,v29)]):f1136(t456,v29=>++$depth>500?$later(f1135,[v19,v29]):f1135(v19,v29));
 }
 case 19:return f193(v0.b,{t:1,a:v1},(v32,v33)=>++$depth>500?$later(f1136,[v32,v37=>++$depth>500?$later(f1135,[v33.c,v37]):f1135(v33.c,v37)]):f1136(v32,v37=>++$depth>500?$later(f1135,[v33.c,v37]):f1135(v33.c,v37)));
 }
@@ -33075,7 +33082,7 @@ v158=v14;
 break;
 }
 default:{
-let v156=f51(v34,f1143(v137));
+let v156=f53(v34,f1143(v137));
 v158=typeof v156!=="number"?v156.a:0;
 break;
 }
@@ -33153,7 +33160,7 @@ return $panic("this instruction has no bytes");
 let v38=v33.a;
 let v39=v33.b;
 let v40=f1143(v38);
-if(v40===""||f43(v34,v40)){
+if(v40===""||f45(v34,v40)){
 v33=v39;
 continue L32;
 }
@@ -33185,7 +33192,7 @@ break;
 }
 }
 v33=v39;
-v34=f48(v34,v40,v36);
+v34=f50(v34,v40,v36);
 v35={t:1,a:v83,b:v35};
 v36=v36+v83.length|0;
 continue L32;
@@ -33193,7 +33200,7 @@ continue L32;
 }
 let v7=v3.a;
 v3=v3.b;
-v4=f48(v4,v7.a,v5);
+v4=f50(v4,v7.a,v5);
 v5=v5+v7.b|0;
 continue L2;
 }
@@ -33207,7 +33214,7 @@ return v15<4?{t:0,a:v0.a,b:v12,c:v15}:{t:0,a:{t:1,a:v12,b:v0.a},b:$shru(v2,Math.
 }
 // X64Assembler.start_of
 function f1140(v0,v1){
-let v2=f51(v0,v1);
+let v2=f53(v0,v1);
 return typeof v2!=="number"?v2.a:$panic("there is no routine "+v1);
 }
 // X64Assembler.label_at
@@ -33256,11 +33263,11 @@ let v4=v0.length;
 let v5=0;
 L3:for(;;){
 if(v4===0)return $of_bytes(v5);
-if(v4===1)return $panic(s457+f1148(v0));
+if(v4===1)return $panic(s458+f1148(v0));
 let v10=v4-2|0;
 let v12=f1149(v0.charCodeAt(v10));
 let v15=f1149(v0.charCodeAt(v4-1|0));
-if(v12<0||v15<0)return $panic(s457+f1148(v0));
+if(v12<0||v15<0)return $panic(s458+f1148(v0));
 v4=v10;
 v5={t:1,a:Math.imul(v12,16)+v15|0,b:v5};
 continue L3;
@@ -33329,7 +33336,7 @@ return v0>=97&&v0<=102?v0-97+10|0:v0>=65&&v0<=70?v0-65+10|0:-1;
 }
 // Elf.executable
 function f1150(v0,v1,v2){
-let v3=v2===1?183:v2===2?62:$panic(s458);
+let v3=v2===1?183:v2===2?62:$panic(s459);
 let v4=v0.a;
 let v7=v0.b;
 let v9=4096+v4.length+v7.length|0;
@@ -33340,7 +33347,7 @@ return $concat({t:1,a:v44,b:{t:1,a:f1146(4096-v44.length|0),b:{t:1,a:v4,b:{t:1,a
 function f1151(v0,v1,v2,v3){
 let v4=v1.b;
 let v5=f164(v4,0);
-if(f102(v5)>2000)return $panic(s345);
+if(f102(v5)>2000)return $panic(s346);
 let v19;
 let v10=0;
 let v11=f164(v4,0);
@@ -33350,7 +33357,7 @@ if(v11===0){
 v19=v12;
 }
 else {
-v12=f48(v12,v11.a,Math.imul(v10,2)+3|0);
+v12=f50(v12,v11.a,Math.imul(v10,2)+3|0);
 v10=v10+1|0;
 v11=v11.b;
 continue L9;
@@ -33367,7 +33374,7 @@ v30=v24;
 else {
 let v25=v23.a;
 v23=v23.b;
-v24=f52(v24,v25.a,v25.e);
+v24=f54(v24,v25.a,v25.e);
 continue L22;
 }
 break L22;
@@ -33377,22 +33384,22 @@ let v34=0;
 L32:for(;;){
 if(v33===0){
 let v36={t:0,a:v1,b:{t:0,a:v19,b:v30},c:v34};
-let v72=f42(v1,{t:1,a:v2,b:0});
-let v73=f58(v72,"Std.Process.run");
-let v74=f58(v72,"Std.Process.own_path");
+let v72=f44(v1,{t:1,a:v2,b:0});
+let v73=f42(v72,"Std.Process.run");
+let v74=f42(v72,"Std.Process.own_path");
 let v76=f1533(v0,f102(v5),v2,v3);
 let v95;
 if(v73){
-let v79=v0===0?{t:0,a:s459,b:s460,c:"  movz x16 59 0\n  svc\n  ret"}:v0===1?{t:0,a:s461,b:"  movz x8 260 0\n  svc0\n  ret",c:"  movz x8 221 0\n  svc0\n  ret"}:$panic(s462);
-v95={t:1,a:{t:0,a:"run_program",b:f1520(s463,0)},b:{t:1,a:{t:0,a:"sys_fork",b:f1520(v79.a,0)},b:{t:1,a:{t:0,a:"sys_wait",b:f1520(v79.b,0)},b:{t:1,a:{t:0,a:"sys_exec",b:f1520(v79.c,0)},b:0}}}};
+let v79=v0===0?{t:0,a:s460,b:s461,c:"  movz x16 59 0\n  svc\n  ret"}:v0===1?{t:0,a:s462,b:"  movz x8 260 0\n  svc0\n  ret",c:"  movz x8 221 0\n  svc0\n  ret"}:$panic(s463);
+v95={t:1,a:{t:0,a:"run_program",b:f1520(s464,0)},b:{t:1,a:{t:0,a:"sys_fork",b:f1520(v79.a,0)},b:{t:1,a:{t:0,a:"sys_wait",b:f1520(v79.b,0)},b:{t:1,a:{t:0,a:"sys_exec",b:f1520(v79.c,0)},b:0}}}};
 }
 else {
 v95=0;
 }
 let v103;
 if(v74){
-let v96=v0===0?s464:v0===1?s465:$panic(s462);
-v103={t:1,a:{t:0,a:"own_path",b:f1520(s466,0)},b:{t:1,a:{t:0,a:"sys_own_path",b:f1520(v96,0)},b:0}};
+let v96=v0===0?s465:v0===1?s466:$panic(s463);
+v103={t:1,a:{t:0,a:"own_path",b:f1520(s467,0)},b:{t:1,a:{t:0,a:"sys_own_path",b:f1520(v96,0)},b:0}};
 }
 else {
 v103=0;
@@ -33406,7 +33413,7 @@ if(v109===0){
 v115=v110;
 }
 else {
-v110=f52(v110,v109.a.a,1);
+v110=f54(v110,v109.a.a,1);
 v109=v109.b;
 continue L108;
 }
@@ -33419,7 +33426,7 @@ L119:for(;;){
 if(v120===0)return f5(v122,0);
 let v124=v120.a;
 let v125=v120.b;
-if(f43(v121,v124)){
+if(f45(v121,v124)){
 v120=v125;
 continue L119;
 }
@@ -33432,7 +33439,7 @@ if(v129===0){
 v135=v130;
 }
 else {
-v130=f52(v130,v129.a.a,1);
+v130=f54(v130,v129.a.a,1);
 v129=v129.b;
 continue L128;
 }
@@ -33446,39 +33453,39 @@ continue L119;
 }
 let v37=v33.a;
 let v38=v33.b;
-let v39=f56(v4,v37);
+let v39=f57(v4,v37);
 if(typeof v39!=="number"){
 let v41=v39.a.d;
 switch(v41.t&65535){
 case 0:{
 v33=v38;
-v34=f1558(v34,f44(v37),v37,{t:0,a:v41.a});
+v34=f1558(v34,f46(v37),v37,{t:0,a:v41.a});
 continue L32;
 }
 case 1:{
 v33=v38;
-v34=f1558(v34,f44(v37),v37,{t:0,a:v41.a});
+v34=f1558(v34,f46(v37),v37,{t:0,a:v41.a});
 continue L32;
 }
 case 2:{
 v33=v38;
-v34=f1558(v34,f44(v37),v37,{t:1,a:v41.c?3:2,b:v41.a,c:v41.b});
+v34=f1558(v34,f46(v37),v37,{t:1,a:v41.c?3:2,b:v41.a,c:v41.b});
 continue L32;
 }
 case 3:{
 v33=v38;
-v34=f1558(v34,f44(v37),v37,{t:2,a:v41.a,b:v41.b});
+v34=f1558(v34,f46(v37),v37,{t:2,a:v41.a,b:v41.b});
 continue L32;
 }
 case 6:{
 v33=v38;
-v34=f1558(v34,f44(v37),v37,{t:3,a:v41.a});
+v34=f1558(v34,f46(v37),v37,{t:3,a:v41.a});
 continue L32;
 }
 case 14:{
 if(v41.b===0){
 v33=v38;
-v34=f1558(v34,f44(v37),v37,{t:0,a:v41.a.a});
+v34=f1558(v34,f46(v37),v37,{t:0,a:v41.a.a});
 continue L32;
 }
 break;
@@ -33540,20 +33547,20 @@ function f1153(v0,v1){
 if(v1==="Prelude.panic")return {t:1,a:{t:0,a:v1,b:{t:1,a:f1158(1,0,0),b:{t:1,a:{t:7,a:"throw_defect"},b:0}}},b:0};
 if(v1==="Prelude.panic_const_cycle")return {t:1,a:{t:0,a:v1,b:{t:1,a:{t:7,a:"cycle_defect"},b:0}},b:0};
 if(f12(v1,"$thunk$")){
-let v17=f19(f50(f23(v1,"$thunk$"),1),"$thunk$");
+let v17=f19(f52(f23(v1,"$thunk$"),1),"$thunk$");
 return {t:1,a:{t:0,a:v1,b:f39({t:1,a:f1518(),b:{t:1,a:{t:1,a:{t:6,a:v17},b:{t:1,a:f1158(1,0,0),b:0}},b:{t:1,a:f1519(),b:{t:1,a:{t:1,a:f1169(),b:0},b:0}}}})},b:0};
 }
 let v33=v0.a;
-let v35=f56(v33.a,v1);
+let v35=f57(v33.a,v1);
 if(typeof v35!=="number"){
 let v36=v35.a;
 return f1154(v0,v36,{t:1,a:{t:0,a:v1,b:-1,c:v36.c,d:0,e:v36.d,g:v36.e,h:0},b:0},0);
 }
-let v44=f56(v33.b,v1);
+let v44=f57(v33.b,v1);
 if(typeof v44!=="number"){
 let v45=v44.a;
 let v46=v0.b;
-let v48=f51(v46.a,v1);
+let v48=f53(v46.a,v1);
 let v49=f64(v1);
 let v51=f1242(f1171(0,0,0));
 let v52=v51.a;
@@ -33784,15 +33791,15 @@ break L5;
 }
 let v18=f5(v17,0);
 let v19=v3.c;
-let t468;
+let t469;
 if(v19){
-t468=1;
+t469=1;
 }
 else {
 let v20=v3.b;
-t468=!(v20===0?1:0)?1:0;
+t469=!(v20===0?1:0)?1:0;
 }
-let v26=t468?{t:1,a:{t:0,a:-1,b:9,c:-1,d:0,e:-1,g:-1},b:v18}:v18;
+let v26=t469?{t:1,a:{t:0,a:-1,b:9,c:-1,d:0,e:-1,g:-1},b:v18}:v18;
 let v39;
 let v29=0;
 let v30=v3.b;
@@ -33864,12 +33871,12 @@ let v5=v4.a;
 let v6=v4.g;
 let v7=v6+2|0;
 let v22;
-S469:{
+S470:{
 if(typeof v5!=="number"&&typeof v5.a!=="number"&&(v5.a.t&65535)===0){
 let v8=v5.a.a;
 if(v7<64&&f1193(v8,996,31)&&f1194(v8)===(v7-1|0)){
 v22={t:1,a:f1195(v8&31,v2,31,v7-1|0),b:v5.b};
-break S469;
+break S470;
 }
 }
 v22={t:1,a:f1180(v2,31,v7),b:v5};
@@ -34124,8 +34131,8 @@ continue L4;
 }
 case 15:return ++$depth>500?$later(f1375,[v5,v1,v6.a,v6.b,v6.c,v3]):f1375(v5,v1,v6.a,v6.b,v6.c,v3);
 case 16:{
-let t470=f1381(v6.b);
-return ++$depth>500?$later(f1384,[v5,v1,v6.a,t470,v3,0]):f1384(v5,v1,v6.a,t470,v3,0);
+let t471=f1381(v6.b);
+return ++$depth>500?$later(f1384,[v5,v1,v6.a,t471,v3,0]):f1384(v5,v1,v6.a,t471,v3,0);
 }
 case 17:return ++$depth>500?$later(f1406,[v5,v1,v6,v3]):f1406(v5,v1,v6,v3);
 case 18:return f1415(v5,v1,v6.a,v6.b,v6.c);
@@ -34200,7 +34207,7 @@ return f1351({t:0,a:v38.a,b:v38.b,c:v38.c,d:v38.d,e:v38.e,g:v38.g,h:v38.h,i:v38.
 }
 case 10:{
 let v72=v7.a;
-let v75=f57(v1.a.b,v72);
+let v75=f58(v1.a.b,v72);
 return f1351(v6,v1,65534,(typeof v75!=="number"?v75.a:0)?v72:"$thunk$"+v72,0,0,v4);
 }
 case 11:return f1358(v6,v1,v7.a,v3,v4);
@@ -34411,32 +34418,32 @@ let v2=v0.a;
 if(v2>=16384){
 let v4=v2-16384|0;
 if(v0.c){
-let t471=r1210({t:0,a:16,b:v0.b,c:1},v1,d);
-let t472=($used=d,f1177(16,v4));
-return ($used=d,f40(t471,t472));
+let t472=r1210({t:0,a:16,b:v0.b,c:1},v1,d);
+let t473=($used=d,f1177(16,v4));
+return ($used=d,f40(t472,t473));
 }
 let v11=v0.b;
 if(v11<32)return ($used=d,f1177(v11,v4));
 let v15=64+v4|0;
 let v16=64+(v11-16384)|0;
-let t473=r1210({t:0,a:v15,b:v16,c:0},v1,d);
-let t474=r1210({t:0,a:v15+1|0,b:v16+1|0,c:0},v1,d);
-return ($used=d,f40(t473,t474));
+let t474=r1210({t:0,a:v15,b:v16,c:0},v1,d);
+let t475=r1210({t:0,a:v15+1|0,b:v16+1|0,c:0},v1,d);
+return ($used=d,f40(t474,t475));
 }
 if(v2>=64){
 let v26=v2-64+2|0;
 let v27=v0.b;
 if(v27>=0&&v27<32)return {t:1,a:($used=d,f1180(v27,31,v26)),b:0};
-let t477;
+let t478;
 if(v27>=32&&v27<64){
-t477={t:1,a:($used=d,f1191(30,v27-32|0)),b:{t:1,a:($used=d,f1190(30,31,v26)),b:0}};
+t478={t:1,a:($used=d,f1191(30,v27-32|0)),b:{t:1,a:($used=d,f1190(30,31,v26)),b:0}};
 }
 else {
-let t475=r1210({t:0,a:16,b:v27,c:0},v1,d);
-let t476={t:1,a:($used=d,f1180(16,31,v26)),b:0};
-t477=($used=d,f40(t475,t476));
+let t476=r1210({t:0,a:16,b:v27,c:0},v1,d);
+let t477={t:1,a:($used=d,f1180(16,31,v26)),b:0};
+t478=($used=d,f40(t476,t477));
 }
-return t477;
+return t478;
 }
 if(v2>=32){
 let v47=v2-32|0;
@@ -34445,21 +34452,21 @@ if(v48>=32&&v48<64)return {t:1,a:($used=d,f1222(v47,v48-32|0)),b:0};
 if(v48>=0&&v48<32)return ($used=d,f1220(v47,v48));
 if(v48>=64)return {t:1,a:($used=d,f1219(v47,31,v48-64+2|0)),b:{t:1,a:($used=d,f1191(v47,v47)),b:0}};
 let v66=($used=d,f1213(v1));
-let t478={t:1,a:($used=d,f1219(v47,v66.a,-v48|0)),b:{t:1,a:($used=d,f1191(v47,v47)),b:0}};
-return ($used=d,f40(v66.b,t478));
+let t479={t:1,a:($used=d,f1219(v47,v66.a,-v48|0)),b:{t:1,a:($used=d,f1191(v47,v47)),b:0}};
+return ($used=d,f40(v66.b,t479));
 }
 let v75=($used=d,f1212(v0,v1));
 if(v0.c){
 let v77=v0.b;
-let t480;
+let t481;
 if(v77>=0&&v77<32){
-t480={t:1,a:($used=d,f1211(v2,v77,1)),b:0};
+t481={t:1,a:($used=d,f1211(v2,v77,1)),b:0};
 }
 else {
-let t479={t:1,a:($used=d,f1211(v2,v2,1)),b:0};
-t480=($used=d,f40(v75,t479));
+let t480={t:1,a:($used=d,f1211(v2,v2,1)),b:0};
+t481=($used=d,f40(v75,t480));
 }
-return t480;
+return t481;
 }
 return v75;
 }
@@ -34523,8 +34530,8 @@ break W;
 v66=($used=d,f1213(v1));
 v67=v66.a;
 v68=v66.b;
-let t481={t:1,a:($used=d,f1219(v47,v67,-v48|0)),b:{t:1,a:($used=d,f1191(v47,v47)),b:0}};
-result=($used=d,f40(v68,t481));
+let t482={t:1,a:($used=d,f1219(v47,v67,-v48|0)),b:{t:1,a:($used=d,f1191(v47,v47)),b:0}};
+result=($used=d,f40(v68,t482));
 break W;
 }
 v75=($used=d,f1212(v0,v1));
@@ -34534,8 +34541,8 @@ if(v77>=0&&v77<32){
 result={t:1,a:($used=d,f1211(v2,v77,1)),b:0};
 break W;
 }
-let t482={t:1,a:($used=d,f1211(v2,v2,1)),b:0};
-result=($used=d,f40(v75,t482));
+let t483={t:1,a:($used=d,f1211(v2,v2,1)),b:0};
+result=($used=d,f40(v75,t483));
 break W;
 }
 result=v75;
@@ -34544,8 +34551,8 @@ break W;
 case 1:{
 v4=stack.pop();
 v78=result;
-let t483=($used=d,f1177(16,v4));
-result=($used=d,f40(v78,t483));
+let t484=($used=d,f1177(16,v4));
+result=($used=d,f40(v78,t484));
 break W;
 }
 case 2:{
@@ -34567,8 +34574,8 @@ break W;
 case 4:{
 v26=stack.pop();
 v81=result;
-let t484={t:1,a:($used=d,f1180(16,31,v26)),b:0};
-result=($used=d,f40(v81,t484));
+let t485={t:1,a:($used=d,f1180(16,31,v26)),b:0};
+result=($used=d,f40(v81,t485));
 break W;
 }
 }
@@ -34701,7 +34708,7 @@ let v13=-1;
 let v14=-1;
 L6:for(;;){
 if(v7===0){
-if(v9===-1073741824)return $panic(s485);
+if(v9===-1073741824)return $panic(s486);
 let v15={t:0,a:v9,b:v10,c:v11,d:v12,e:v13,g:v14};
 if(f1230(v15,v1)===2)return f1229(v0,v15,v1);
 let v59=f1176(v0,v15);
@@ -35020,15 +35027,15 @@ return {t:1,a:v31,b:f5(v41,0)};
 function f1253(v0,v1,v2){
 let v3=v1>>>16|0;
 if(v1===0&&v2===0)return {t:1,a:{t:0,a:f1159(12032,58368)+v0|0},b:0};
-let t487;
+let t488;
 if(v2===0&&(v1&65535)===0){
 let v5=v3>>>6&511;
-t487=v5===256?1:v5===255?1:0;
+t488=v5===256?1:v5===255?1:0;
 }
 else {
-t487=0;
+t488=0;
 }
-return t487?{t:1,a:{t:0,a:f1159(7776,4096)|((v3>>>15<<7)+(v3&127)<<13)+v0},b:0}:f40(f1252(16,v1,v2),{t:1,a:f1221(v0,16),b:0});
+return t488?{t:1,a:{t:0,a:f1159(7776,4096)|((v3>>>15<<7)+(v3&127)<<13)+v0},b:0}:f40(f1252(16,v1,v2),{t:1,a:f1221(v0,16),b:0});
 }
 // ArmBody.operated
 function f1254(v0,v1,v2,v3,v4,v5,v6){
@@ -35636,23 +35643,23 @@ v42=f1182(f1240(v23.b,v36=>f1259(f1344(f1259(v36,{t:1,a:v21}),v19),{t:2,a:v24}))
 else {
 v42=v14;
 }
-return f1296(f1246(f1246(v42,v3),v8.b),{t:0,a:{t:1,a:0,b:0},b:0,c:9},f50(v17,1),v4,v5);
+return f1296(f1246(f1246(v42,v3),v8.b),{t:0,a:{t:1,a:0,b:0},b:0,c:9},f52(v17,1),v4,v5);
 }
 // ArmBody.simple_operation
 function f1296(v0,v1,v2,v3,v4){
 let v5=v1.c;
 let v19;
-S491:{
+S492:{
 if(v5===9){
 if(typeof v2!=="number"&&(v2.a.t&65535)===0&&v2.b===0?f1345(v0,v1.b,v2.a.a):0){
 v19=v2.a.a;
-break S491;
+break S492;
 }
 }
 if(v5===20){
 if(typeof v2!=="number"&&(v2.a.t&65535)===0&&v2.b===0?f1345(v0,v1.b,v2.a.a):0){
 v19=v2.a.a;
-break S491;
+break S492;
 }
 }
 v19=v1.b===v3?v4:-1;
@@ -35872,11 +35879,11 @@ break;
 case 22:{
 if(typeof v2!=="number"&&v2.b===0?1:0){
 let v127=($used=d,f1306(v2.a,1));
-let t497=($used=d,f1253(30,0,0));
-let t498={t:1,a:($used=d,f1339(30,30)),b:0};
-let v133=($used=d,f40(t497,t498));
-let t499=($used=d,f1182(v0,v127.b));
-return f1259(($used=d,f1182(t499,v133)),($used=d,f1338(v3,30,v127.a)));
+let t498=($used=d,f1253(30,0,0));
+let t499={t:1,a:($used=d,f1339(30,30)),b:0};
+let v133=($used=d,f40(t498,t499));
+let t500=($used=d,f1182(v0,v127.b));
+return f1259(($used=d,f1182(t500,v133)),($used=d,f1338(v3,30,v127.a)));
 }
 break;
 }
@@ -35892,19 +35899,19 @@ let v147=v146.a;
 let v148=v146.b;
 let v149=f1242(v0);
 let v150=v149.a;
-let t500=($used=d,f1240(v149.b,v240=>f1182(f1182(f1182(f1259(v240,{t:1,a:v150}),v148),f1215(0,v147)),v143)));
-let t501=($used=d,f1182(t500,v148));
-let t502={t:1,a:f1179(v8.a,29,v147,0),b:{t:1,a:($used=d,f1340(v3,29)),b:{t:1,a:($used=d,f1341(30,v3)),b:{t:1,a:($used=d,f1336(30,29)),b:{t:1,a:{t:3,a:1,b:v150},b:0}}}}};
-return ($used=d,f1182(t501,t502));
+let t501=($used=d,f1240(v149.b,v240=>f1182(f1182(f1182(f1259(v240,{t:1,a:v150}),v148),f1215(0,v147)),v143)));
+let t502=($used=d,f1182(t501,v148));
+let t503={t:1,a:f1179(v8.a,29,v147,0),b:{t:1,a:($used=d,f1340(v3,29)),b:{t:1,a:($used=d,f1341(30,v3)),b:{t:1,a:($used=d,f1336(30,29)),b:{t:1,a:{t:3,a:1,b:v150},b:0}}}}};
+return ($used=d,f1182(t502,t503));
 }
 break;
 }
 case 29:{
 if(typeof v2!=="number"&&typeof v2.b!=="number"&&v2.b.b===0?1:0){
-let t503=f1159(27392,0);
-let t504=($used=d,f1309(v0,v2.a,v2.b.a,0,t503,31));
-let t505={t:1,a:($used=d,f1307(16,2)),b:{t:1,a:($used=d,f1342(v3,16,16,9)),b:0}};
-return ($used=d,f1182(t504,t505));
+let t504=f1159(27392,0);
+let t505=($used=d,f1309(v0,v2.a,v2.b.a,0,t504,31));
+let t506={t:1,a:($used=d,f1307(16,2)),b:{t:1,a:($used=d,f1342(v3,16,16,9)),b:0}};
+return ($used=d,f1182(t505,t506));
 }
 break;
 }
@@ -36112,11 +36119,11 @@ v126=v2.a;
 v127=($used=d,f1306(v126,1));
 v128=v127.a;
 v129=v127.b;
-let t508=($used=d,f1253(30,0,0));
-let t509={t:1,a:($used=d,f1339(30,30)),b:0};
-v133=($used=d,f40(t508,t509));
-let t510=($used=d,f1182(v0,v129));
-result=f1259(($used=d,f1182(t510,v133)),($used=d,f1338(v3,30,v128)));
+let t509=($used=d,f1253(30,0,0));
+let t510={t:1,a:($used=d,f1339(30,30)),b:0};
+v133=($used=d,f40(t509,t510));
+let t511=($used=d,f1182(v0,v129));
+result=f1259(($used=d,f1182(t511,v133)),($used=d,f1338(v3,30,v128)));
 break W;
 }
 break;
@@ -36140,10 +36147,10 @@ v148=v146.b;
 v149=f1242(v0);
 v150=v149.a;
 v151=v149.b;
-let t511=($used=d,f1240(v151,((v148,v150,v147,v143)=>v240=>f1182(f1182(f1182(f1259(v240,{t:1,a:v150}),v148),f1215(0,v147)),v143))(v148,v150,v147,v143)));
-let t512=($used=d,f1182(t511,v148));
-let t513={t:1,a:f1179(v142,29,v147,0),b:{t:1,a:($used=d,f1340(v3,29)),b:{t:1,a:($used=d,f1341(30,v3)),b:{t:1,a:($used=d,f1336(30,29)),b:{t:1,a:{t:3,a:1,b:v150},b:0}}}}};
-result=($used=d,f1182(t512,t513));
+let t512=($used=d,f1240(v151,((v148,v150,v147,v143)=>v240=>f1182(f1182(f1182(f1259(v240,{t:1,a:v150}),v148),f1215(0,v147)),v143))(v148,v150,v147,v143)));
+let t513=($used=d,f1182(t512,v148));
+let t514={t:1,a:f1179(v142,29,v147,0),b:{t:1,a:($used=d,f1340(v3,29)),b:{t:1,a:($used=d,f1341(30,v3)),b:{t:1,a:($used=d,f1336(30,29)),b:{t:1,a:{t:3,a:1,b:v150},b:0}}}}};
+result=($used=d,f1182(t513,t514));
 break W;
 }
 break;
@@ -36152,10 +36159,10 @@ case 29:{
 if(typeof v2!=="number"&&typeof v2.b!=="number"&&v2.b.b===0?1:0){
 v168=v2.a;
 v169=v2.b.a;
-let t514=f1159(27392,0);
-let t515=($used=d,f1309(v0,v168,v169,0,t514,31));
-let t516={t:1,a:($used=d,f1307(16,2)),b:{t:1,a:($used=d,f1342(v3,16,16,9)),b:0}};
-result=($used=d,f1182(t515,t516));
+let t515=f1159(27392,0);
+let t516=($used=d,f1309(v0,v168,v169,0,t515,31));
+let t517={t:1,a:($used=d,f1307(16,2)),b:{t:1,a:($used=d,f1342(v3,16,16,9)),b:0}};
+result=($used=d,f1182(t516,t517));
 break W;
 }
 break;
@@ -36345,9 +36352,9 @@ v38=4096+(v12<<6)+v10-1|0;
 }
 else {
 v12=v12+1|0;
-let t517=v13<<1|v14>>>31;
+let t518=v13<<1|v14>>>31;
 v14=v14<<1|v13>>>31;
-v13=t517;
+v13=t518;
 continue L11;
 }
 }
@@ -36721,14 +36728,14 @@ let v4=v1;
 L3:for(;;){
 if(v4===0)return v0;
 let v7=f1196(v0,v4.a);
-let t521;
+let t522;
 if(v7.b<0&&v7.e<-1){
-t521=!(v7.c>=0?v7.d===1?1:0:0)?1:0;
+t522=!(v7.c>=0?v7.d===1?1:0:0)?1:0;
 }
 else {
-t521=0;
+t522=0;
 }
-if(t521)return f1233(v0,-1,0,-1,v1);
+if(t522)return f1233(v0,-1,0,-1,v1);
 v4=v4.b;
 continue L3;
 }
@@ -36751,11 +36758,11 @@ if(typeof v16!=="number"&&(v16.a.t&65535)===0&&v16.b===0){
 let v21=f1225(f1246(f1246(v14,v4),v9.b),v5,v6,0);
 return f1349(v21,v16.a.a,v3+1|0,v5,v21.g);
 }
-return $panic(s522);
+return $panic(s523);
 }
 // ArmBody.const_value
 function f1358(v0,v1,v2,v3,v4){
-let v7=f51(v1.a.a,v2);
+let v7=f53(v1.a.a,v2);
 let v10=f1242(v0);
 let v11=v10.a;
 let v13=f1242(v10.b);
@@ -37147,11 +37154,11 @@ break L372;
 let v382=f1209(v367||!v190?0:{t:1,a:12,b:0},v380,f1198(v321,-1));
 let v386=v367&&!v190?{t:1,a:13,b:v382}:v382;
 let v409;
-S524:{
+S525:{
 if(typeof v361!=="number"&&typeof v361.a!=="number"&&(v361.a.t&65535)===2){
 if(v361.a.a===v359.a){
 v409={t:0,a:f40(v386,v361.b),b:v362,c:v363,d:v364};
-break S524;
+break S525;
 }
 }
 if(v386===0){
@@ -37370,11 +37377,11 @@ v27=v21!==v4.c?v21:v3.d?1:!v4.d?1:0;
 }
 let v31=$run(f1199(v9.b,v1,v2,{t:2,a:v7.a,b:v10.a,c:v27}));
 if(v27){
-let t526=$run(f1376(v31,v1,v7,v3,v5));
-return ++$depth>500?$later(f1378,[t526,v1,v10,v4,v5,v3.c]):f1378(t526,v1,v10,v4,v5,v3.c);
+let t527=$run(f1376(v31,v1,v7,v3,v5));
+return ++$depth>500?$later(f1378,[t527,v1,v10,v4,v5,v3.c]):f1378(t527,v1,v10,v4,v5,v3.c);
 }
-let t527=$run(f1376(v31,v1,v10,v4,v5));
-return ++$depth>500?$later(f1378,[t527,v1,v7,v3,v5,v4.c]):f1378(t527,v1,v7,v3,v5,v4.c);
+let t528=$run(f1376(v31,v1,v10,v4,v5));
+return ++$depth>500?$later(f1378,[t528,v1,v7,v3,v5,v4.c]):f1378(t528,v1,v7,v3,v5,v4.c);
 }
 // ArmBody.arm
 function f1376(v0,v1,v2,v3,v4){
@@ -37459,15 +37466,15 @@ if(typeof v0!=="number"&&typeof v0.b!=="number"&&v0.b.b===0){
 let v1=v0.a;
 let v2=v0.b.a;
 let v3=v1.b;
-let t530;
+let t531;
 if(typeof v3!=="number"){
-t530=0;
+t531=0;
 }
 else {
 let v5=v2.b;
-t530=typeof v5!=="number"?0:f1382(v1,v2);
+t531=typeof v5!=="number"?0:f1382(v1,v2);
 }
-if(t530){
+if(t531){
 let v8=v2.c;
 return v8.c&&!v1.c.c||v8.d&&!v1.c.d?{t:1,a:v2,b:{t:1,a:v1,b:0}}:v0;
 }
@@ -37922,15 +37929,15 @@ let v13=f5(v12,0);
 if(typeof v13!=="number"&&typeof v13.b!=="number"&&typeof v13.b.b!=="number"){
 let v14=v13.a;
 let v15=v14.c;
-let t533;
+let t534;
 if(f102(v15)>2){
 let v19=v15;
 L18:for(;;){
 if(v19===0){
-t533=0;
+t534=0;
 }
 else if(f1400(v19.a)){
-t533=1;
+t534=1;
 }
 else {
 v19=v19.b;
@@ -37940,9 +37947,9 @@ break L18;
 }
 }
 else {
-t533=0;
+t534=0;
 }
-if(t533){
+if(t534){
 let v23=f1233(v0,v1,0,-1,0);
 let v24=f1235(v23,v1,0);
 let v26=f1225(v23,0,-1,{t:1,a:v1,b:0});
@@ -38238,8 +38245,8 @@ let v115=v1.g;
 let v117={t:0,a:v2.a,b:v77,c:v100,d:v112,e:v78.i.a,g:f102(v115)};
 let v119=f1259(v78,{t:1,a:v77});
 let v123=v119.i.a?f1174(v119,v5):v119;
-let t534={t:0,a:v1.a,b:v1.b,c:v1.c,d:v1.d,e:{t:1,a:v117,b:v1.e},g:v115};
-return ++$depth>500?$later(f1199,[v123,t534,v2.g,v3]):f1199(v123,t534,v2.g,v3);
+let t535={t:0,a:v1.a,b:v1.b,c:v1.c,d:v1.d,e:{t:1,a:v117,b:v1.e},g:v115};
+return ++$depth>500?$later(f1199,[v123,t535,v2.g,v3]):f1199(v123,t535,v2.g,v3);
 }
 return $panic("this is no loop");
 }
@@ -38343,9 +38350,9 @@ let v8=v6.a;
 let v9=v6.b;
 let v14=f1198(v5,v8);
 let v43;
-let t535;
+let t536;
 if(v14.a!==v8){
-t535=1;
+t536=1;
 }
 else {
 let v25;
@@ -38365,9 +38372,9 @@ continue L17;
 }
 break L17;
 }
-t535=!v25?1:0;
+t536=!v25?1:0;
 }
-if(t535){
+if(t536){
 v43=v5;
 }
 else if(v9===0&&v14.c>=0){
@@ -38534,11 +38541,11 @@ let v56=v54.a;
 let v58=v56.a;
 let v59=v56.b;
 let v67;
-S537:{
+S538:{
 if((v59.t&65535)===4){
 if(v58.b>=0||v58.e>=0){
 v67=f1232(v55,v59.a,f1270(v51));
-break S537;
+break S538;
 }
 }
 v67=v55;
@@ -38640,8 +38647,8 @@ let v12=f1372(v0);
 let v13=v12.a;
 let v23=f1421($run(f1199(v12.b,{t:0,a:v1.a,b:v1.b,c:v1.c,d:v13,e:v1.e,g:v1.g},v2.a,f1420(v3,v2.c))),v13,v2.b,v0.j.b);
 if(f1203(v23))return v23;
-let t538=f1414(f1233(v23,-2,0,-1,0),-2,v7);
-return ++$depth>500?$later(f1384,[t538,v1,v7,v2.e,v3,1]):f1384(t538,v1,v7,v2.e,v3,1);
+let t539=f1414(f1233(v23,-2,0,-1,0),-2,v7);
+return ++$depth>500?$later(f1384,[t539,v1,v7,v2.e,v3,1]):f1384(t539,v1,v7,v2.e,v3,1);
 }
 return $panic("this catches no error");
 }
@@ -38745,11 +38752,11 @@ let v59=f1203(v51)?v51:f1401(f1233(f1182(v51,f1416(v15)),-2,0,-1,0),v1,{t:4,a:-2
 let v71={t:0,a:{t:1,a:{t:1,a:v19},b:v59.a},b:v26.b,c:v26.c,d:v26.d,e:v26.e,g:v26.g,h:v26.h,i:v26.i,j:v59.j};
 let v75=v7===-1?v71:f1202(f1249(v71,0,0),v7,0,0);
 if(v8.c){
-let t539=f1246(v75,v8.a);
-return ++$depth>500?$later(f1199,[t539,v1,v8.b,v3]):f1199(t539,v1,v8.b,v3);
-}
-let t540=f1377(v75,v8.a);
+let t540=f1246(v75,v8.a);
 return ++$depth>500?$later(f1199,[t540,v1,v8.b,v3]):f1199(t540,v1,v8.b,v3);
+}
+let t541=f1377(v75,v8.a);
+return ++$depth>500?$later(f1199,[t541,v1,v8.b,v3]):f1199(t541,v1,v8.b,v3);
 }
 return $panic("this catches no defect");
 }
@@ -38841,8 +38848,8 @@ return f1424(f1246(v19,v2.b),{t:2,a:v20},v3,v4,v5);
 if((v2.t&65535)===6&&v2.a.c===13&&typeof v2.b!=="number"&&v2.b.b===0){
 let v24=v2.b.a;
 let v28=f1274(v24)?{t:5,a:v24,b:v2.c}:v24;
-let t543={t:2,a:v4,b:v3,c:!v5?1:0};
-return ++$depth>500?$later(f1199,[v0,v1,v28,t543]):f1199(v0,v1,v28,t543);
+let t544={t:2,a:v4,b:v3,c:!v5?1:0};
+return ++$depth>500?$later(f1199,[v0,v1,v28,t544]):f1199(v0,v1,v28,t544);
 }
 if((v2.t&65535)===6){
 let v32=v2.a;
@@ -39023,7 +39030,7 @@ if(typeof v111!=="number"){
 let v114=f1450(v0,v1,{t:1,a:v5,b:0},0);
 return {t:0,a:{t:5,a:v111.a,b:v114.b},b:v114.c};
 }
-return (v5.t&65535)===8?{t:0,a:{t:11,a:v5.a},b:v1}:$panic(s546);
+return (v5.t&65535)===8?{t:0,a:{t:11,a:v5.a},b:v1}:$panic(s547);
 }
 }
 // ArmPlan.steps
@@ -39269,7 +39276,7 @@ return x;
 // Table.get$ArmPlan.Node
 function f1442(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -39430,7 +39437,7 @@ if(v2===0)return {t:0,a:0,b:0,c:v1};
 let v5=v2.a;
 let v6=v2.b;
 let v7=f318(v3);
-let v10=f50(v3,1);
+let v10=f52(v3,1);
 let v11=($used=d,f1444(v0,v5));
 if(typeof v11!=="number"&&(v11.a.t&65535)===4){
 let v12=v11.a.a;
@@ -39466,7 +39473,7 @@ break W;
 v5=v2.a;
 v6=v2.b;
 v7=f318(v3);
-v10=f50(v3,1);
+v10=f52(v3,1);
 v11=($used=d,f1444(v0,v5));
 if(typeof v11!=="number"&&(v11.a.t&65535)===4){
 v12=v11.a.a;
@@ -39724,9 +39731,9 @@ return 0;
 // ArmPrims.find
 function f1459(v0){
 let v4=c36();
-let v5=f44(v0);
+let v5=f46(v0);
 L3:for(;;){
-if(v4===0)return $panic(s410+v0);
+if(v4===0)return $panic(s411+v0);
 if(v4.a===v0)return v4.b;
 if((v5&1)===0){
 v4=v4.c;
@@ -39750,10 +39757,10 @@ let v119=v437=>({t:0,a:{t:1,a:1,b:{t:1,a:1,b:0}},b:0,c:{t:11,a:v437}});
 let v184=v433=>({t:0,a:{t:1,a:0,b:0},b:0,c:v433});
 let v185=v427=>({t:0,a:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:0}}},b:0,c:v427});
 let v322=v422=>({t:0,a:{t:1,a:0,b:0},b:0,c:{t:31,a:v422}});
-let t553=f39({t:1,a:$run(v59(2,"Int64.",1)),b:{t:1,a:$run(v59(3,"UInt64.",0)),b:{t:1,a:v111,b:0}}});
-let t552={t:1,a:{t:0,a:"Float.+",b:$run(v118(10240))},b:{t:1,a:{t:0,a:"Float.-",b:$run(v118(14336))},b:{t:1,a:{t:0,a:"Float.*",b:$run(v118(2048))},b:{t:1,a:{t:0,a:"Float./",b:$run(v118(6144))},b:{t:1,a:{t:0,a:"Float.neg",b:{t:0,a:{t:1,a:1,b:0},b:1,c:22}},b:{t:1,a:{t:0,a:"$ir.float_min",b:f1462(1,23)},b:{t:1,a:{t:0,a:"$ir.float_max",b:f1462(1,24)},b:{t:1,a:{t:0,a:"$ir.float_abs",b:{t:0,a:{t:1,a:1,b:0},b:1,c:25}},b:{t:1,a:{t:0,a:"$ir.float_sqrt",b:{t:0,a:{t:1,a:1,b:0},b:1,c:26}},b:{t:1,a:{t:0,a:"Float.from_int",b:{t:0,a:{t:1,a:0,b:0},b:1,c:{t:1,a:f1159(7778,0)}}},b:{t:1,a:{t:0,a:"Float.to_bits",b:{t:0,a:{t:1,a:1,b:0},b:3,c:{t:1,a:f1159(40550,0)}}},b:{t:1,a:{t:0,a:"Float.from_bits",b:{t:0,a:{t:1,a:3,b:0},b:1,c:27}},b:{t:1,a:{t:0,a:"Float.==",b:$run(v119(0))},b:{t:1,a:{t:0,a:"Float.!=",b:$run(v119(1))},b:{t:1,a:{t:0,a:"Float.<",b:$run(v119(4))},b:{t:1,a:{t:0,a:"Float.<=",b:$run(v119(9))},b:{t:1,a:{t:0,a:"Float.>",b:$run(v119(12))},b:{t:1,a:{t:0,a:"Float.>=",b:$run(v119(10))},b:0}}}}}}}}}}}}}}}}}};
-let t551={t:1,a:{t:1,a:{t:0,a:"String.byte_size",b:$run(v184(14))},b:{t:1,a:{t:0,a:"Std.Bytes.size",b:$run(v184(14))},b:{t:1,a:{t:0,a:"Std.Array.size",b:$run(v184(14))},b:{t:1,a:{t:0,a:"Std.Bytes.encode_utf8",b:$run(v184(9))},b:{t:1,a:{t:0,a:"Std.Bytes.decode_valid_utf8",b:$run(v184(9))},b:{t:1,a:{t:0,a:"Std.Array.item_at",b:f1462(0,15)},b:{t:1,a:{t:0,a:"Std.Bytes.byte_at",b:f1462(0,16)},b:{t:1,a:{t:0,a:"$ir.array_put",b:$run(v185(17))},b:{t:1,a:{t:0,a:"$ir.array_set",b:$run(v185(18))},b:{t:1,a:{t:0,a:"$ir.array_unique",b:$run(v184(19))},b:{t:1,a:{t:0,a:"$ir.share",b:$run(v184(20))},b:{t:1,a:{t:0,a:"$ir.share_if",b:f1462(0,21)},b:{t:1,a:{t:0,a:"String.concat",b:$run(v184({t:31,a:"concat"}))},b:{t:1,a:{t:0,a:"Std.Bytes.concat",b:$run(v184({t:31,a:"concat"}))},b:{t:1,a:{t:0,a:"Std.Bytes.of_bytes",b:$run(v184({t:31,a:"bytes"}))},b:{t:1,a:{t:0,a:"Std.Bytes.of_u32_le_rev",b:$run(v184({t:31,a:"words_le_rev"}))},b:{t:1,a:{t:0,a:"Std.Bytes.of_byte_chunks",b:$run(v184({t:31,a:"byte_chunks"}))},b:{t:1,a:{t:0,a:"Std.Bytes.slice_between",b:$run(v185({t:31,a:"slice"}))},b:{t:1,a:{t:0,a:"Std.Array.from_list",b:$run(v184({t:31,a:"array"}))},b:{t:1,a:{t:0,a:"$ir.array_copy",b:$run(v184({t:31,a:"array_copy"}))},b:{t:1,a:{t:0,a:"$ir.array_zero",b:$run(v184({t:31,a:"array_zero"}))},b:{t:1,a:{t:0,a:"$ir.array_slice",b:$run(v185({t:31,a:"array_slice"}))},b:{t:1,a:{t:0,a:"$ir.array_append",b:f1462(0,{t:31,a:"array_append"})},b:{t:1,a:{t:0,a:"$ir.array_same",b:f1462(0,{t:31,a:"array_same"})},b:{t:1,a:{t:0,a:"$ir.array_scan",b:f1462(0,{t:31,a:"array_scan"})},b:{t:1,a:{t:0,a:"$ir.neon_dist2_min_argmax",b:{t:0,a:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:0}}}}}}}},b:0,c:{t:31,a:"neon_dist2_min_argmax"}}},b:{t:1,a:{t:0,a:"$ir.dense_sum32",b:f1462(0,{t:31,a:"dense_sum32"})},b:{t:1,a:{t:0,a:"$ir.dense_and32",b:f1462(0,{t:31,a:"dense_and32"})},b:{t:1,a:{t:0,a:"$ir.dense_or32",b:f1462(0,{t:31,a:"dense_or32"})},b:{t:1,a:{t:0,a:"$ir.dense_xor32",b:f1462(0,{t:31,a:"dense_xor32"})},b:{t:1,a:{t:0,a:"$ir.dense_copy_words",b:f1462(0,{t:31,a:"dense_copy_words"})},b:{t:1,a:{t:0,a:"$ir.dense_inc32",b:f1462(0,{t:31,a:"dense_inc32"})},b:{t:1,a:{t:0,a:"$ir.dense_not_bool",b:f1462(0,{t:31,a:"dense_not_bool"})},b:{t:1,a:{t:0,a:"$ir.concat_parts",b:$run(v184({t:31,a:"concat_parts"}))},b:{t:1,a:{t:0,a:"$ir.array_fill",b:f1462(0,{t:31,a:"array_fill"})},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},b:{t:1,a:{t:1,a:{t:0,a:"Prelude.exit",b:$run(v322("exit"))},b:{t:1,a:{t:0,a:"Prelude.write",b:{t:0,a:{t:1,a:0,b:{t:1,a:0,b:0}},b:0,c:{t:31,a:"write"}}},b:{t:1,a:{t:0,a:"Prelude.current_const",b:{t:0,a:0,b:0,c:{t:31,a:"current_const"}}},b:{t:1,a:{t:0,a:"Prelude.clear_const",b:{t:0,a:0,b:0,c:{t:30,a:{t:1,a:f1180(31,27,2),b:{t:1,a:f1158(16,0,0),b:0}}}}},b:{t:1,a:{t:0,a:"Std.Process.write",b:{t:0,a:{t:1,a:0,b:{t:1,a:0,b:0}},b:0,c:{t:31,a:"write"}}},b:{t:1,a:{t:0,a:"Std.Process.run",b:$run(v322("run_program"))},b:{t:1,a:{t:0,a:"Std.Process.arg_count",b:{t:0,a:0,b:0,c:{t:30,a:{t:1,a:f1211(16,27,0),b:{t:1,a:f1398(16,16,1),b:0}}}}},b:{t:1,a:{t:0,a:"Std.Process.arg_at",b:$run(v322("argument"))},b:{t:1,a:{t:0,a:"Std.Process.program_path",b:{t:0,a:0,b:0,c:{t:31,a:"program_path"}}},b:{t:1,a:{t:0,a:"Std.Process.own_path",b:{t:0,a:0,b:0,c:{t:31,a:"own_path"}}},b:{t:1,a:{t:0,a:"Std.Fs.is_linux",b:{t:0,a:0,b:0,c:{t:31,a:"sys_is_linux"}}},b:{t:1,a:{t:0,a:"Std.Fs.write_file",b:{t:0,a:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:0}}},b:0,c:{t:31,a:"fs_write_file"}}},b:{t:1,a:{t:0,a:"Std.Fs.read_chunks",b:$run(v322("fs_read_chunks"))},b:{t:1,a:{t:0,a:"Std.Fs.read_dir_chunks",b:$run(v322("fs_read_dir_chunks"))},b:{t:1,a:{t:0,a:"Std.Fs.exists",b:$run(v322("fs_exists"))},b:{t:1,a:{t:0,a:"Std.Fs.is_dir",b:$run(v322("fs_is_dir"))},b:{t:1,a:{t:0,a:"Std.Fs.mkdir",b:$run(v322("fs_mkdir"))},b:{t:1,a:{t:0,a:"Std.Fs.remove",b:$run(v322("fs_unlink"))},b:0}}}}}}}}}}}}}}}}}},b:0}};
-let v404={t:1,a:t553,b:{t:1,a:t552,b:t551}};
+let t554=f39({t:1,a:$run(v59(2,"Int64.",1)),b:{t:1,a:$run(v59(3,"UInt64.",0)),b:{t:1,a:v111,b:0}}});
+let t553={t:1,a:{t:0,a:"Float.+",b:$run(v118(10240))},b:{t:1,a:{t:0,a:"Float.-",b:$run(v118(14336))},b:{t:1,a:{t:0,a:"Float.*",b:$run(v118(2048))},b:{t:1,a:{t:0,a:"Float./",b:$run(v118(6144))},b:{t:1,a:{t:0,a:"Float.neg",b:{t:0,a:{t:1,a:1,b:0},b:1,c:22}},b:{t:1,a:{t:0,a:"$ir.float_min",b:f1462(1,23)},b:{t:1,a:{t:0,a:"$ir.float_max",b:f1462(1,24)},b:{t:1,a:{t:0,a:"$ir.float_abs",b:{t:0,a:{t:1,a:1,b:0},b:1,c:25}},b:{t:1,a:{t:0,a:"$ir.float_sqrt",b:{t:0,a:{t:1,a:1,b:0},b:1,c:26}},b:{t:1,a:{t:0,a:"Float.from_int",b:{t:0,a:{t:1,a:0,b:0},b:1,c:{t:1,a:f1159(7778,0)}}},b:{t:1,a:{t:0,a:"Float.to_bits",b:{t:0,a:{t:1,a:1,b:0},b:3,c:{t:1,a:f1159(40550,0)}}},b:{t:1,a:{t:0,a:"Float.from_bits",b:{t:0,a:{t:1,a:3,b:0},b:1,c:27}},b:{t:1,a:{t:0,a:"Float.==",b:$run(v119(0))},b:{t:1,a:{t:0,a:"Float.!=",b:$run(v119(1))},b:{t:1,a:{t:0,a:"Float.<",b:$run(v119(4))},b:{t:1,a:{t:0,a:"Float.<=",b:$run(v119(9))},b:{t:1,a:{t:0,a:"Float.>",b:$run(v119(12))},b:{t:1,a:{t:0,a:"Float.>=",b:$run(v119(10))},b:0}}}}}}}}}}}}}}}}}};
+let t552={t:1,a:{t:1,a:{t:0,a:"String.byte_size",b:$run(v184(14))},b:{t:1,a:{t:0,a:"Std.Bytes.size",b:$run(v184(14))},b:{t:1,a:{t:0,a:"Std.Array.size",b:$run(v184(14))},b:{t:1,a:{t:0,a:"Std.Bytes.encode_utf8",b:$run(v184(9))},b:{t:1,a:{t:0,a:"Std.Bytes.decode_valid_utf8",b:$run(v184(9))},b:{t:1,a:{t:0,a:"Std.Array.item_at",b:f1462(0,15)},b:{t:1,a:{t:0,a:"Std.Bytes.byte_at",b:f1462(0,16)},b:{t:1,a:{t:0,a:"$ir.array_put",b:$run(v185(17))},b:{t:1,a:{t:0,a:"$ir.array_set",b:$run(v185(18))},b:{t:1,a:{t:0,a:"$ir.array_unique",b:$run(v184(19))},b:{t:1,a:{t:0,a:"$ir.share",b:$run(v184(20))},b:{t:1,a:{t:0,a:"$ir.share_if",b:f1462(0,21)},b:{t:1,a:{t:0,a:"String.concat",b:$run(v184({t:31,a:"concat"}))},b:{t:1,a:{t:0,a:"Std.Bytes.concat",b:$run(v184({t:31,a:"concat"}))},b:{t:1,a:{t:0,a:"Std.Bytes.of_bytes",b:$run(v184({t:31,a:"bytes"}))},b:{t:1,a:{t:0,a:"Std.Bytes.of_u32_le_rev",b:$run(v184({t:31,a:"words_le_rev"}))},b:{t:1,a:{t:0,a:"Std.Bytes.of_byte_chunks",b:$run(v184({t:31,a:"byte_chunks"}))},b:{t:1,a:{t:0,a:"Std.Bytes.slice_between",b:$run(v185({t:31,a:"slice"}))},b:{t:1,a:{t:0,a:"Std.Array.from_list",b:$run(v184({t:31,a:"array"}))},b:{t:1,a:{t:0,a:"$ir.array_copy",b:$run(v184({t:31,a:"array_copy"}))},b:{t:1,a:{t:0,a:"$ir.array_zero",b:$run(v184({t:31,a:"array_zero"}))},b:{t:1,a:{t:0,a:"$ir.array_slice",b:$run(v185({t:31,a:"array_slice"}))},b:{t:1,a:{t:0,a:"$ir.array_append",b:f1462(0,{t:31,a:"array_append"})},b:{t:1,a:{t:0,a:"$ir.array_same",b:f1462(0,{t:31,a:"array_same"})},b:{t:1,a:{t:0,a:"$ir.array_scan",b:f1462(0,{t:31,a:"array_scan"})},b:{t:1,a:{t:0,a:"$ir.neon_dist2_min_argmax",b:{t:0,a:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:0}}}}}}}},b:0,c:{t:31,a:"neon_dist2_min_argmax"}}},b:{t:1,a:{t:0,a:"$ir.dense_sum32",b:f1462(0,{t:31,a:"dense_sum32"})},b:{t:1,a:{t:0,a:"$ir.dense_and32",b:f1462(0,{t:31,a:"dense_and32"})},b:{t:1,a:{t:0,a:"$ir.dense_or32",b:f1462(0,{t:31,a:"dense_or32"})},b:{t:1,a:{t:0,a:"$ir.dense_xor32",b:f1462(0,{t:31,a:"dense_xor32"})},b:{t:1,a:{t:0,a:"$ir.dense_copy_words",b:f1462(0,{t:31,a:"dense_copy_words"})},b:{t:1,a:{t:0,a:"$ir.dense_inc32",b:f1462(0,{t:31,a:"dense_inc32"})},b:{t:1,a:{t:0,a:"$ir.dense_not_bool",b:f1462(0,{t:31,a:"dense_not_bool"})},b:{t:1,a:{t:0,a:"$ir.concat_parts",b:$run(v184({t:31,a:"concat_parts"}))},b:{t:1,a:{t:0,a:"$ir.array_fill",b:f1462(0,{t:31,a:"array_fill"})},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},b:{t:1,a:{t:1,a:{t:0,a:"Prelude.exit",b:$run(v322("exit"))},b:{t:1,a:{t:0,a:"Prelude.write",b:{t:0,a:{t:1,a:0,b:{t:1,a:0,b:0}},b:0,c:{t:31,a:"write"}}},b:{t:1,a:{t:0,a:"Prelude.current_const",b:{t:0,a:0,b:0,c:{t:31,a:"current_const"}}},b:{t:1,a:{t:0,a:"Prelude.clear_const",b:{t:0,a:0,b:0,c:{t:30,a:{t:1,a:f1180(31,27,2),b:{t:1,a:f1158(16,0,0),b:0}}}}},b:{t:1,a:{t:0,a:"Std.Process.write",b:{t:0,a:{t:1,a:0,b:{t:1,a:0,b:0}},b:0,c:{t:31,a:"write"}}},b:{t:1,a:{t:0,a:"Std.Process.run",b:$run(v322("run_program"))},b:{t:1,a:{t:0,a:"Std.Process.arg_count",b:{t:0,a:0,b:0,c:{t:30,a:{t:1,a:f1211(16,27,0),b:{t:1,a:f1398(16,16,1),b:0}}}}},b:{t:1,a:{t:0,a:"Std.Process.arg_at",b:$run(v322("argument"))},b:{t:1,a:{t:0,a:"Std.Process.program_path",b:{t:0,a:0,b:0,c:{t:31,a:"program_path"}}},b:{t:1,a:{t:0,a:"Std.Process.own_path",b:{t:0,a:0,b:0,c:{t:31,a:"own_path"}}},b:{t:1,a:{t:0,a:"Std.Fs.is_linux",b:{t:0,a:0,b:0,c:{t:31,a:"sys_is_linux"}}},b:{t:1,a:{t:0,a:"Std.Fs.write_file",b:{t:0,a:{t:1,a:0,b:{t:1,a:0,b:{t:1,a:0,b:0}}},b:0,c:{t:31,a:"fs_write_file"}}},b:{t:1,a:{t:0,a:"Std.Fs.read_chunks",b:$run(v322("fs_read_chunks"))},b:{t:1,a:{t:0,a:"Std.Fs.read_dir_chunks",b:$run(v322("fs_read_dir_chunks"))},b:{t:1,a:{t:0,a:"Std.Fs.exists",b:$run(v322("fs_exists"))},b:{t:1,a:{t:0,a:"Std.Fs.is_dir",b:$run(v322("fs_is_dir"))},b:{t:1,a:{t:0,a:"Std.Fs.mkdir",b:$run(v322("fs_mkdir"))},b:{t:1,a:{t:0,a:"Std.Fs.remove",b:$run(v322("fs_unlink"))},b:0}}}}}}}}}}}}}}}}}},b:0}};
+let v404={t:1,a:t554,b:{t:1,a:t553,b:t552}};
 let v408={t:1,a:v0,b:{t:1,a:v58,b:v404}};
 let v409=0;
 L407:for(;;){
@@ -39770,7 +39777,7 @@ continue L407;
 let v415=v413.a;
 let v417=v415.a;
 v413=v413.b;
-v414=f1461(v414,f44(v417),v417,v415.b);
+v414=f1461(v414,f46(v417),v417,v415.b);
 continue L412;
 }
 }
@@ -39863,10 +39870,10 @@ let v3=(v156,v157)=>f1462(0,{t:7,a:0,b:0,c:v156,d:v157});
 let v4=(v151,v152)=>f1462(0,{t:6,a:v151,b:0,c:v152});
 let v7={t:0,a:"+",b:f1462(0,{t:3,a:0,b:0})};
 let v10={t:0,a:"-",b:f1462(0,{t:3,a:1,b:0})};
-let t556={t:0,a:"*",b:f1462(0,{t:4,a:0})};
-let t555={t:0,a:"/",b:$run(v2(0,1))};
-let t554={t:1,a:{t:0,a:"%",b:$run(v2(1,1))},b:{t:1,a:{t:0,a:"neg",b:$run(v1({t:2,a:f1159(19200,992)}))},b:{t:1,a:{t:0,a:"not",b:$run(v1(13))},b:{t:1,a:{t:0,a:"Int.bit_and",b:f1462(0,{t:5,a:0,b:0})},b:{t:1,a:{t:0,a:"Int.bit_or",b:f1462(0,{t:5,a:1,b:0})},b:{t:1,a:{t:0,a:"Int.bit_xor",b:f1462(0,{t:5,a:2,b:0})},b:{t:1,a:{t:0,a:"Int.bit_not",b:$run(v1({t:2,a:f1159(10784,992)}))},b:{t:1,a:{t:0,a:"Int.shift_left",b:$run(v4(0,1))},b:{t:1,a:{t:0,a:"Int.shift_right",b:$run(v4(2,1))},b:{t:1,a:{t:0,a:"Int.shift_right_unsigned",b:$run(v4(1,1))},b:{t:1,a:{t:0,a:"$ir.div_unchecked",b:$run(v2(0,0))},b:{t:1,a:{t:0,a:"$ir.rem_unchecked",b:$run(v2(1,0))},b:{t:1,a:{t:0,a:"$ir.udiv_unchecked",b:$run(v3(0,0))},b:{t:1,a:{t:0,a:"$ir.urem_unchecked",b:$run(v3(1,0))},b:{t:1,a:{t:0,a:"$ir.shl_in_range",b:$run(v4(0,0))},b:{t:1,a:{t:0,a:"$ir.shr_arith_in_range",b:$run(v4(2,0))},b:{t:1,a:{t:0,a:"$ir.shr_logical_in_range",b:$run(v4(1,0))},b:{t:1,a:{t:0,a:"$ir.ushl_in_range",b:$run(v4(0,0))},b:{t:1,a:{t:0,a:"$ir.ushr_in_range",b:$run(v4(1,0))},b:{t:1,a:{t:0,a:"UInt.+",b:f1462(0,{t:3,a:0,b:0})},b:{t:1,a:{t:0,a:"UInt.-",b:f1462(0,{t:3,a:1,b:0})},b:{t:1,a:{t:0,a:"UInt.*",b:f1462(0,{t:4,a:0})},b:{t:1,a:{t:0,a:"UInt./",b:$run(v3(0,1))},b:{t:1,a:{t:0,a:"UInt.%",b:$run(v3(1,1))},b:{t:1,a:{t:0,a:"UInt.bit_and",b:f1462(0,{t:5,a:0,b:0})},b:{t:1,a:{t:0,a:"UInt.bit_or",b:f1462(0,{t:5,a:1,b:0})},b:{t:1,a:{t:0,a:"UInt.bit_xor",b:f1462(0,{t:5,a:2,b:0})},b:{t:1,a:{t:0,a:"UInt.bit_not",b:$run(v1({t:2,a:f1159(10784,992)}))},b:{t:1,a:{t:0,a:"UInt.shift_left",b:$run(v4(0,1))},b:{t:1,a:{t:0,a:"UInt.shift_right",b:$run(v4(1,1))},b:{t:1,a:{t:0,a:"UInt.from_int_bits",b:$run(v1(9))},b:{t:1,a:{t:0,a:"UInt.to_int_bits",b:$run(v1(9))},b:{t:1,a:{t:0,a:"UInt.<",b:f1462(0,{t:10,a:0,b:3})},b:{t:1,a:{t:0,a:"UInt.<=",b:f1462(0,{t:10,a:0,b:9})},b:{t:1,a:{t:0,a:"UInt.>",b:f1462(0,{t:10,a:0,b:8})},b:{t:1,a:{t:0,a:"UInt.>=",b:f1462(0,{t:10,a:0,b:2})},b:{t:1,a:{t:0,a:"UInt.ord",b:f1462(0,29)},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v147={t:1,a:t556,b:{t:1,a:t555,b:t554}};
+let t557={t:0,a:"*",b:f1462(0,{t:4,a:0})};
+let t556={t:0,a:"/",b:$run(v2(0,1))};
+let t555={t:1,a:{t:0,a:"%",b:$run(v2(1,1))},b:{t:1,a:{t:0,a:"neg",b:$run(v1({t:2,a:f1159(19200,992)}))},b:{t:1,a:{t:0,a:"not",b:$run(v1(13))},b:{t:1,a:{t:0,a:"Int.bit_and",b:f1462(0,{t:5,a:0,b:0})},b:{t:1,a:{t:0,a:"Int.bit_or",b:f1462(0,{t:5,a:1,b:0})},b:{t:1,a:{t:0,a:"Int.bit_xor",b:f1462(0,{t:5,a:2,b:0})},b:{t:1,a:{t:0,a:"Int.bit_not",b:$run(v1({t:2,a:f1159(10784,992)}))},b:{t:1,a:{t:0,a:"Int.shift_left",b:$run(v4(0,1))},b:{t:1,a:{t:0,a:"Int.shift_right",b:$run(v4(2,1))},b:{t:1,a:{t:0,a:"Int.shift_right_unsigned",b:$run(v4(1,1))},b:{t:1,a:{t:0,a:"$ir.div_unchecked",b:$run(v2(0,0))},b:{t:1,a:{t:0,a:"$ir.rem_unchecked",b:$run(v2(1,0))},b:{t:1,a:{t:0,a:"$ir.udiv_unchecked",b:$run(v3(0,0))},b:{t:1,a:{t:0,a:"$ir.urem_unchecked",b:$run(v3(1,0))},b:{t:1,a:{t:0,a:"$ir.shl_in_range",b:$run(v4(0,0))},b:{t:1,a:{t:0,a:"$ir.shr_arith_in_range",b:$run(v4(2,0))},b:{t:1,a:{t:0,a:"$ir.shr_logical_in_range",b:$run(v4(1,0))},b:{t:1,a:{t:0,a:"$ir.ushl_in_range",b:$run(v4(0,0))},b:{t:1,a:{t:0,a:"$ir.ushr_in_range",b:$run(v4(1,0))},b:{t:1,a:{t:0,a:"UInt.+",b:f1462(0,{t:3,a:0,b:0})},b:{t:1,a:{t:0,a:"UInt.-",b:f1462(0,{t:3,a:1,b:0})},b:{t:1,a:{t:0,a:"UInt.*",b:f1462(0,{t:4,a:0})},b:{t:1,a:{t:0,a:"UInt./",b:$run(v3(0,1))},b:{t:1,a:{t:0,a:"UInt.%",b:$run(v3(1,1))},b:{t:1,a:{t:0,a:"UInt.bit_and",b:f1462(0,{t:5,a:0,b:0})},b:{t:1,a:{t:0,a:"UInt.bit_or",b:f1462(0,{t:5,a:1,b:0})},b:{t:1,a:{t:0,a:"UInt.bit_xor",b:f1462(0,{t:5,a:2,b:0})},b:{t:1,a:{t:0,a:"UInt.bit_not",b:$run(v1({t:2,a:f1159(10784,992)}))},b:{t:1,a:{t:0,a:"UInt.shift_left",b:$run(v4(0,1))},b:{t:1,a:{t:0,a:"UInt.shift_right",b:$run(v4(1,1))},b:{t:1,a:{t:0,a:"UInt.from_int_bits",b:$run(v1(9))},b:{t:1,a:{t:0,a:"UInt.to_int_bits",b:$run(v1(9))},b:{t:1,a:{t:0,a:"UInt.<",b:f1462(0,{t:10,a:0,b:3})},b:{t:1,a:{t:0,a:"UInt.<=",b:f1462(0,{t:10,a:0,b:9})},b:{t:1,a:{t:0,a:"UInt.>",b:f1462(0,{t:10,a:0,b:8})},b:{t:1,a:{t:0,a:"UInt.>=",b:f1462(0,{t:10,a:0,b:2})},b:{t:1,a:{t:0,a:"UInt.ord",b:f1462(0,29)},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v147={t:1,a:t557,b:{t:1,a:t556,b:t555}};
 return {t:1,a:v7,b:{t:1,a:v10,b:v147}};
 }
 // ArmPlan.rounding
@@ -40134,29 +40141,29 @@ return {t:12,a:v2?"UInt.<":"UInt.>=",b:{t:1,a:{t:7,a:v0},b:{t:1,a:v1,b:0}}};
 // ArmPlan.at_size
 function f1485(v0,v1,v2){
 let v26;
-S562:{
+S563:{
 if((v1.t&65535)===23&&v1.a==="<"&&(v1.c.t&65535)===7){
 if(v2===1?1:0){
 v26={t:1,a:{t:0,a:v1.c.a,b:v1.d}};
-break S562;
+break S563;
 }
 }
 if((v1.t&65535)===23&&v1.a===">"&&(v1.d.t&65535)===7){
 if(v2===1?1:0){
 v26={t:1,a:{t:0,a:v1.d.a,b:v1.c}};
-break S562;
+break S563;
 }
 }
 if((v1.t&65535)===23&&v1.a===">="&&(v1.c.t&65535)===7){
 if(v2===0?1:0){
 v26={t:1,a:{t:0,a:v1.c.a,b:v1.d}};
-break S562;
+break S563;
 }
 }
 if((v1.t&65535)===23&&v1.a==="<="&&(v1.d.t&65535)===7){
 if(v2===0?1:0){
 v26={t:1,a:{t:0,a:v1.d.a,b:v1.c}};
-break S562;
+break S563;
 }
 }
 v26=0;
@@ -40367,7 +40374,7 @@ break L20;
 }
 return {t:5,a:v1.a,b:f5(v36,0)};
 }
-default:return $panic(s566);
+default:return $panic(s567);
 }
 }
 // ArmPlan.names_in
@@ -40486,11 +40493,11 @@ let v66=v64.a;
 let v69=f73(v11.c,v66);
 let v70=f73(v65,v66);
 let v76;
-S567:{
+S568:{
 if(typeof v69!=="number"){
 if(v70===0?1:0){
 v76=f72(v65,v66,v66,v69.a);
-break S567;
+break S568;
 }
 }
 v76=v65;
@@ -40620,13 +40627,13 @@ let v9=0;
 L7:for(;;){
 if(v8===0)return v9;
 let v10=v8.a;
-let v12=f55(v10,v8.b);
+let v12=f43(v10,v8.b);
 let v17;
-S568:{
+S569:{
 if((v10.t&65535)===22){
 if(v10.a===v1){
 v17={t:1,a:v10.b,b:v9};
-break S568;
+break S569;
 }
 }
 v17=v9;
@@ -40834,12 +40841,12 @@ v18=v6;
 }
 else {
 let v13=f1441(v0,{t:7,a:v7});
-S572:{
+S573:{
 if(typeof v13!=="number"&&(v13.a.t&65535)===4){
 let v14=v13.a.a;
 if(!f1436(v6,v14)){
 v18={t:1,a:v14,b:v6};
-break S572;
+break S573;
 }
 }
 v18=v6;
@@ -40966,21 +40973,21 @@ let v7=v4.a;
 if(v5===0)return v6;
 let v9=v5.a;
 let v25;
-S573:{
+S574:{
 if((v7.t&65535)===7){
 let v11=v7.a;
-let t574;
+let t575;
 if(v9!==0){
 let v14=f73(v6.c,v11);
-t574=typeof v14!=="number"?0:1;
+t575=typeof v14!=="number"?0:1;
 }
 else {
-t574=0;
+t575=0;
 }
-if(t574){
+if(t575){
 let v17=f72(v6.c,v11,v11,v9);
 v25=f1505({t:0,a:v6.a,b:v6.b,c:v17,d:v6.d,e:v6.e},v11);
-break S573;
+break S574;
 }
 }
 v25=$run(f1504(v7,v6));
@@ -41072,18 +41079,18 @@ break L18;
 }
 let v28=v26?f1441(v12,v17):0;
 let v56;
-S575:{
+S576:{
 if(typeof v28!=="number"&&(v28.a.t&65535)===4){
 if(v28.a.a===v16){
 v56={t:0,a:v12,b:{t:1,a:-1,b:v13},c:v14,d:v15+1|0};
-break S575;
+break S576;
 }
 }
 if(typeof v28!=="number"){
 let v36=f72(v12.b,v16,v16,v28.a);
 let v41=f1440(v12,v17)?{t:1,a:v16,b:v12.c}:v12.c;
 v56={t:0,a:{t:0,a:v12.a,b:v36,c:v41,d:v12.d,e:v12.e,g:v12.g,h:v12.h},b:{t:1,a:-1,b:v13},c:v14,d:v15+1|0};
-break S575;
+break S576;
 }
 v56={t:0,a:v12,b:{t:1,a:v16,b:v13},c:{t:1,a:{t:0,a:v16,b:v17},b:v14},d:v15+1|0};
 }
@@ -41245,33 +41252,33 @@ continue L22;
 let v29=v23.a.a;
 let v30=v23.a.b;
 let v55;
-S576:{
+S577:{
 switch(v29){
 case "goto":{
 if(typeof v30!=="number"&&v30.b===0?1:0){
 v55={t:1,a:v30.a,b:0};
-break S576;
+break S577;
 }
 break;
 }
 case "if":{
 if(typeof v30!=="number"&&typeof v30.b!=="number"&&v30.b.b===0?1:0){
 v55={t:1,a:v30.b.a,b:0};
-break S576;
+break S577;
 }
 break;
 }
 case "ifzero":{
 if(typeof v30!=="number"&&typeof v30.b!=="number"&&v30.b.b===0?1:0){
 v55={t:1,a:v30.b.a,b:0};
-break S576;
+break S577;
 }
 break;
 }
 case "ifnotzero":{
 if(typeof v30!=="number"&&typeof v30.b!=="number"&&v30.b.b===0?1:0){
 v55={t:1,a:v30.b.a,b:0};
-break S576;
+break S577;
 }
 break;
 }
@@ -41289,12 +41296,12 @@ else {
 let v59=v57.a;
 let v61=v58.a;
 let v68;
-if(f43(v61,v59)){
+if(f45(v61,v59)){
 v68=v58;
 }
 else {
 let v63=v58.b;
-v68={t:0,a:f48(v61,v59,v63),b:v63+1|0,c:v58.c};
+v68={t:0,a:f50(v61,v59,v63),b:v63+1|0,c:v58.c};
 }
 v57=v57.b;
 v58=v68;
@@ -41575,7 +41582,7 @@ return typeof v2!=="number"?v2.a:v0;
 }
 // AsmText.label
 function f1525(v0,v1){
-let v3=f51(v0.a,v1);
+let v3=f53(v0.a,v1);
 return typeof v3!=="number"?v3.a:-1;
 }
 // AsmText.operand
@@ -41632,7 +41639,7 @@ continue L4;
 }
 // AsmText.unknown
 function f1528(v0){
-return $panic(s578+v0+"`");
+return $panic(s579+v0+"`");
 }
 // Aarch.orr
 function f1529(v0,v1,v2){
@@ -41652,12 +41659,12 @@ return {t:0,a:f1159(19976,3072)|(v1<<5)+v0};
 }
 // Runtime.routines
 function f1533(v0,v1,v2,v3){
-let v8=v0===0?{t:0,a:"  mov x19 x0\n  mov x20 x1",b:c38()}:v0===1?{t:0,a:"  ldr x19 sp 0\n  addi x20 sp 8",b:c39()}:$panic(s462);
-let v12=f1520(v8.a+s579,v1);
+let v8=v0===0?{t:0,a:"  mov x19 x0\n  mov x20 x1",b:c38()}:v0===1?{t:0,a:"  ldr x19 sp 0\n  addi x20 sp 8",b:c39()}:$panic(s463);
+let v12=f1520(v8.a+s580,v1);
 let v25=v3?{t:1,a:{t:6,a:v2},b:{t:1,a:f1211(0,0,1),b:{t:1,a:{t:7,a:"exit"},b:0}}}:{t:1,a:{t:6,a:v2},b:{t:1,a:f1158(0,0,0),b:{t:1,a:{t:7,a:"exit"},b:0}}};
 let v94={t:1,a:{t:0,a:"start",b:f40(v12,v25)},b:0};
 let v106;
-let v97=f40({t:1,a:{t:0,a:"map",b:s580},b:{t:1,a:{t:0,a:"collect",b:s581},b:{t:1,a:{t:0,a:"move",b:s582},b:{t:1,a:{t:0,a:"allocate",b:s583},b:{t:1,a:{t:0,a:"compare",b:s584},b:{t:1,a:{t:0,a:"same_text",b:s585},b:{t:1,a:{t:0,a:"concat",b:s586},b:{t:1,a:{t:0,a:"slice",b:s587},b:{t:1,a:{t:0,a:"bytes",b:s588},b:{t:1,a:{t:0,a:"words_le_rev",b:s589},b:{t:1,a:{t:0,a:"byte_chunks",b:s590},b:{t:1,a:{t:0,a:"array",b:s591},b:{t:1,a:{t:0,a:"array_zero",b:s592},b:{t:1,a:{t:0,a:"array_slice",b:s593},b:{t:1,a:{t:0,a:"array_append",b:s594},b:{t:1,a:{t:0,a:"array_same",b:s595},b:{t:1,a:{t:0,a:"array_scan",b:s596},b:{t:1,a:{t:0,a:"concat_parts",b:"  jump concat"},b:{t:1,a:{t:0,a:"array_fill",b:s597},b:{t:1,a:{t:0,a:"array_copy",b:s598},b:{t:1,a:{t:0,a:"from_cstr",b:s599},b:{t:1,a:{t:0,a:"argument",b:s600},b:{t:1,a:{t:0,a:"program_path",b:s601},b:{t:1,a:{t:0,a:"write",b:s602},b:{t:1,a:{t:0,a:"cstr",b:s603},b:{t:1,a:{t:0,a:"fs_read_chunks",b:s604},b:{t:1,a:{t:0,a:"fs_read_dir_chunks",b:s605},b:{t:1,a:{t:0,a:"fs_write_file",b:s606},b:{t:1,a:{t:0,a:"fs_exists",b:s607},b:{t:1,a:{t:0,a:"fs_is_dir",b:s608},b:{t:1,a:{t:0,a:"fs_mkdir",b:s609},b:{t:1,a:{t:0,a:"fs_unlink",b:s610},b:{t:1,a:{t:0,a:"divided by zero",b:s611},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},v8.b);
+let v97=f40({t:1,a:{t:0,a:"map",b:s581},b:{t:1,a:{t:0,a:"collect",b:s582},b:{t:1,a:{t:0,a:"move",b:s583},b:{t:1,a:{t:0,a:"allocate",b:s584},b:{t:1,a:{t:0,a:"compare",b:s585},b:{t:1,a:{t:0,a:"same_text",b:s586},b:{t:1,a:{t:0,a:"concat",b:s587},b:{t:1,a:{t:0,a:"slice",b:s588},b:{t:1,a:{t:0,a:"bytes",b:s589},b:{t:1,a:{t:0,a:"words_le_rev",b:s590},b:{t:1,a:{t:0,a:"byte_chunks",b:s591},b:{t:1,a:{t:0,a:"array",b:s592},b:{t:1,a:{t:0,a:"array_zero",b:s593},b:{t:1,a:{t:0,a:"array_slice",b:s594},b:{t:1,a:{t:0,a:"array_append",b:s595},b:{t:1,a:{t:0,a:"array_same",b:s596},b:{t:1,a:{t:0,a:"array_scan",b:s597},b:{t:1,a:{t:0,a:"concat_parts",b:"  jump concat"},b:{t:1,a:{t:0,a:"array_fill",b:s598},b:{t:1,a:{t:0,a:"array_copy",b:s599},b:{t:1,a:{t:0,a:"from_cstr",b:s600},b:{t:1,a:{t:0,a:"argument",b:s601},b:{t:1,a:{t:0,a:"program_path",b:s602},b:{t:1,a:{t:0,a:"write",b:s603},b:{t:1,a:{t:0,a:"cstr",b:s604},b:{t:1,a:{t:0,a:"fs_read_chunks",b:s605},b:{t:1,a:{t:0,a:"fs_read_dir_chunks",b:s606},b:{t:1,a:{t:0,a:"fs_write_file",b:s607},b:{t:1,a:{t:0,a:"fs_exists",b:s608},b:{t:1,a:{t:0,a:"fs_is_dir",b:s609},b:{t:1,a:{t:0,a:"fs_mkdir",b:s610},b:{t:1,a:{t:0,a:"fs_unlink",b:s611},b:{t:1,a:{t:0,a:"divided by zero",b:s612},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},v8.b);
 let v98=0;
 L96:for(;;){
 if(v97===0){
@@ -41696,7 +41703,7 @@ continue L468;
 return f5(v470,0);
 }
 };
-let v137={t:0,a:"collect_keep",b:f39({t:1,a:{t:1,a:f1426(17,27,12),b:0},b:{t:1,a:$run(v112(f1180)),b:{t:1,a:$run(v113(f1190)),b:{t:1,a:f1520(s612,12),b:{t:1,a:$run(v112(f1211)),b:{t:1,a:$run(v113(f1219)),b:{t:1,a:f1519(),b:{t:1,a:{t:1,a:f1169(),b:0},b:0}}}}}}}})};
+let v137={t:0,a:"collect_keep",b:f39({t:1,a:{t:1,a:f1426(17,27,12),b:0},b:{t:1,a:$run(v112(f1180)),b:{t:1,a:$run(v113(f1190)),b:{t:1,a:f1520(s613,12),b:{t:1,a:$run(v112(f1211)),b:{t:1,a:$run(v113(f1219)),b:{t:1,a:f1519(),b:{t:1,a:{t:1,a:f1169(),b:0},b:0}}}}}}}})};
 let v140={t:0,a:"dense_sum32",b:f1554(f1557,0)};
 let v143={t:0,a:"dense_and32",b:f1554(f1556,-1)};
 let v146={t:0,a:"dense_or32",b:f1554(f1555,0)};
@@ -41707,12 +41714,12 @@ let v158={t:0,a:"dense_not_bool",b:f1553(v457=>({t:1,a:f1552(v457,v457,5),b:0}))
 let v160={t:0,a:"neon_dist2_min_argmax",b:f1534()};
 let v182={t:1,a:f1211(1,27,2),b:{t:1,a:{t:5,a:1,b:0},b:{t:1,a:{t:10,a:0,b:""},b:{t:1,a:f1169(),b:{t:1,a:{t:1,a:0},b:{t:1,a:f1359(1,1),b:{t:1,a:{t:3,a:1,b:1},b:{t:1,a:f1426(2,27,8),b:{t:1,a:f1211(0,2,0),b:{t:1,a:f1169(),b:{t:1,a:{t:1,a:1},b:0}}}}}}}}}}};
 let v183=f1518();
-let t615=f1162(31,31,16);
-let t614=f1180(1,31,0);
-let t613={t:1,a:f1180(31,31,1),b:{t:1,a:f1332(0,1,1),b:{t:1,a:f1162(0,0,1),b:{t:1,a:f1332(2,0,0),b:{t:1,a:f1332(0,0,2),b:{t:1,a:f1332(0,0,0),b:{t:1,a:f1332(0,0,0),b:{t:1,a:f1332(0,0,0),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f1211(1,31,0),b:{t:1,a:f1158(2,0,0),b:{t:1,a:f1426(3,27,8),b:{t:1,a:f1158(4,1,0),b:{t:1,a:f1160(4,2,2),b:{t:1,a:{t:10,a:5,b:": while evaluating const "},b:{t:1,a:f1162(6,1,1),b:{t:1,a:f1162(7,1,1),b:{t:1,a:{t:1,a:2},b:{t:1,a:f1241(6,7),b:{t:1,a:{t:3,a:0,b:3},b:{t:1,a:f1180(4,0,0),b:{t:1,a:f1180(5,0,1),b:{t:1,a:f1180(2,0,2),b:{t:1,a:f1214(2,0),b:{t:1,a:f1167(0,0,24),b:{t:1,a:{t:1,a:3},b:{t:1,a:f1350(8,3,6),b:{t:1,a:f1180(4,0,0),b:{t:1,a:f1180(8,0,1),b:{t:1,a:f1180(2,0,2),b:{t:1,a:f1214(2,0),b:{t:1,a:f1167(0,0,24),b:{t:1,a:{t:4,a:6,b:4},b:{t:1,a:f1162(6,6,1),b:{t:1,a:{t:2,a:2},b:{t:1,a:{t:1,a:4},b:{t:1,a:f1214(0,2),b:{t:1,a:{t:6,a:"concat"},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v263={t:1,a:t615,b:{t:1,a:t614,b:t613}};
-let t616={t:1,a:v146,b:{t:1,a:v149,b:{t:1,a:v152,b:{t:1,a:v155,b:{t:1,a:v158,b:{t:1,a:v160,b:{t:1,a:{t:0,a:"current_const",b:f39({t:1,a:v182,b:{t:1,a:v183,b:{t:1,a:v263,b:{t:1,a:f1519(),b:{t:1,a:{t:1,a:f1169(),b:0},b:0}}}}})},b:{t:1,a:{t:0,a:"throw_defect",b:f39({t:1,a:{t:1,a:f1211(2,27,2),b:{t:1,a:{t:4,a:2,b:0},b:{t:1,a:f1211(3,2,0),b:{t:1,a:f1180(3,27,2),b:{t:1,a:f1211(4,2,1),b:{t:1,a:f1211(29,2,2),b:{t:1,a:f1211(5,2,3),b:{t:1,a:f1167(6,31,0),b:{t:1,a:{t:1,a:1},b:{t:1,a:f1241(6,4),b:{t:1,a:{t:3,a:2,b:2},b:{t:1,a:f1531(31,6,8),b:{t:1,a:{t:2,a:1},b:{t:1,a:{t:1,a:2},b:{t:1,a:f1167(31,4,0),b:{t:1,a:f1397(5),b:{t:1,a:{t:1,a:0},b:0}}}}}}}}}}}}}}}}},b:{t:1,a:f1518(),b:{t:1,a:{t:1,a:f1162(31,31,16),b:{t:1,a:f1180(0,31,0),b:{t:1,a:f1180(31,31,1),b:{t:1,a:f1158(0,2,0),b:{t:1,a:{t:10,a:1,b:"defect: "},b:{t:1,a:{t:6,a:"write"},b:{t:1,a:f1158(0,2,0),b:{t:1,a:f1211(1,31,0),b:{t:1,a:{t:6,a:"write"},b:{t:1,a:f1158(0,2,0),b:{t:1,a:{t:10,a:1,b:"\n"},b:{t:1,a:{t:6,a:"write"},b:{t:1,a:f1158(0,101,0),b:{t:1,a:{t:7,a:"exit"},b:0}}}}}}}}}}}}}},b:0}}})},b:{t:1,a:{t:0,a:"prepend_const_name",b:f39({t:1,a:f1518(),b:{t:1,a:{t:1,a:f1162(31,31,16),b:{t:1,a:f1180(0,31,0),b:{t:1,a:f1180(1,31,1),b:{t:1,a:f1158(0,48,0),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f1158(4,1,0),b:{t:1,a:f1160(4,2,2),b:{t:1,a:f1211(1,31,1),b:{t:1,a:f1211(2,31,0),b:{t:1,a:f1180(4,0,3),b:{t:1,a:f1180(2,0,4),b:{t:1,a:f1180(31,0,5),b:{t:1,a:f1167(3,0,24),b:{t:1,a:f1180(4,0,0),b:{t:1,a:f1180(1,0,1),b:{t:1,a:f1180(3,0,2),b:{t:1,a:{t:6,a:"concat"},b:0}}}}}}}}}}}}}}}}},b:{t:1,a:f1519(),b:{t:1,a:{t:1,a:f1169(),b:0},b:0}}}})},b:{t:1,a:{t:0,a:"cycle_defect",b:f39({t:1,a:f1518(),b:{t:1,a:{t:1,a:f1162(31,31,16),b:{t:1,a:f1180(0,31,0),b:{t:1,a:f1180(31,31,1),b:{t:1,a:f1158(0,72,0),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f1158(4,1,0),b:{t:1,a:f1160(4,2,2),b:{t:1,a:{t:10,a:1,b:"const "},b:{t:1,a:f1211(2,31,0),b:{t:1,a:{t:10,a:3,b:s430},b:{t:1,a:f1180(4,0,6),b:{t:1,a:f1180(3,0,7),b:{t:1,a:f1180(31,0,8),b:{t:1,a:f1167(5,0,48),b:{t:1,a:f1180(4,0,3),b:{t:1,a:f1180(2,0,4),b:{t:1,a:f1180(5,0,5),b:{t:1,a:f1167(5,0,24),b:{t:1,a:f1180(4,0,0),b:{t:1,a:f1180(1,0,1),b:{t:1,a:f1180(5,0,2),b:{t:1,a:{t:6,a:"concat"},b:{t:1,a:f1158(1,1,0),b:{t:1,a:{t:7,a:"throw_defect"},b:0}}}}}}}}}}}}}}}}}}}}}}}},b:0}})},b:0}}}}}}}}}};
-let v450={t:1,a:v140,b:{t:1,a:v143,b:t616}};
+let t616=f1162(31,31,16);
+let t615=f1180(1,31,0);
+let t614={t:1,a:f1180(31,31,1),b:{t:1,a:f1332(0,1,1),b:{t:1,a:f1162(0,0,1),b:{t:1,a:f1332(2,0,0),b:{t:1,a:f1332(0,0,2),b:{t:1,a:f1332(0,0,0),b:{t:1,a:f1332(0,0,0),b:{t:1,a:f1332(0,0,0),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f1211(1,31,0),b:{t:1,a:f1158(2,0,0),b:{t:1,a:f1426(3,27,8),b:{t:1,a:f1158(4,1,0),b:{t:1,a:f1160(4,2,2),b:{t:1,a:{t:10,a:5,b:": while evaluating const "},b:{t:1,a:f1162(6,1,1),b:{t:1,a:f1162(7,1,1),b:{t:1,a:{t:1,a:2},b:{t:1,a:f1241(6,7),b:{t:1,a:{t:3,a:0,b:3},b:{t:1,a:f1180(4,0,0),b:{t:1,a:f1180(5,0,1),b:{t:1,a:f1180(2,0,2),b:{t:1,a:f1214(2,0),b:{t:1,a:f1167(0,0,24),b:{t:1,a:{t:1,a:3},b:{t:1,a:f1350(8,3,6),b:{t:1,a:f1180(4,0,0),b:{t:1,a:f1180(8,0,1),b:{t:1,a:f1180(2,0,2),b:{t:1,a:f1214(2,0),b:{t:1,a:f1167(0,0,24),b:{t:1,a:{t:4,a:6,b:4},b:{t:1,a:f1162(6,6,1),b:{t:1,a:{t:2,a:2},b:{t:1,a:{t:1,a:4},b:{t:1,a:f1214(0,2),b:{t:1,a:{t:6,a:"concat"},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v263={t:1,a:t616,b:{t:1,a:t615,b:t614}};
+let t617={t:1,a:v146,b:{t:1,a:v149,b:{t:1,a:v152,b:{t:1,a:v155,b:{t:1,a:v158,b:{t:1,a:v160,b:{t:1,a:{t:0,a:"current_const",b:f39({t:1,a:v182,b:{t:1,a:v183,b:{t:1,a:v263,b:{t:1,a:f1519(),b:{t:1,a:{t:1,a:f1169(),b:0},b:0}}}}})},b:{t:1,a:{t:0,a:"throw_defect",b:f39({t:1,a:{t:1,a:f1211(2,27,2),b:{t:1,a:{t:4,a:2,b:0},b:{t:1,a:f1211(3,2,0),b:{t:1,a:f1180(3,27,2),b:{t:1,a:f1211(4,2,1),b:{t:1,a:f1211(29,2,2),b:{t:1,a:f1211(5,2,3),b:{t:1,a:f1167(6,31,0),b:{t:1,a:{t:1,a:1},b:{t:1,a:f1241(6,4),b:{t:1,a:{t:3,a:2,b:2},b:{t:1,a:f1531(31,6,8),b:{t:1,a:{t:2,a:1},b:{t:1,a:{t:1,a:2},b:{t:1,a:f1167(31,4,0),b:{t:1,a:f1397(5),b:{t:1,a:{t:1,a:0},b:0}}}}}}}}}}}}}}}}},b:{t:1,a:f1518(),b:{t:1,a:{t:1,a:f1162(31,31,16),b:{t:1,a:f1180(0,31,0),b:{t:1,a:f1180(31,31,1),b:{t:1,a:f1158(0,2,0),b:{t:1,a:{t:10,a:1,b:"defect: "},b:{t:1,a:{t:6,a:"write"},b:{t:1,a:f1158(0,2,0),b:{t:1,a:f1211(1,31,0),b:{t:1,a:{t:6,a:"write"},b:{t:1,a:f1158(0,2,0),b:{t:1,a:{t:10,a:1,b:"\n"},b:{t:1,a:{t:6,a:"write"},b:{t:1,a:f1158(0,101,0),b:{t:1,a:{t:7,a:"exit"},b:0}}}}}}}}}}}}}},b:0}}})},b:{t:1,a:{t:0,a:"prepend_const_name",b:f39({t:1,a:f1518(),b:{t:1,a:{t:1,a:f1162(31,31,16),b:{t:1,a:f1180(0,31,0),b:{t:1,a:f1180(1,31,1),b:{t:1,a:f1158(0,48,0),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f1158(4,1,0),b:{t:1,a:f1160(4,2,2),b:{t:1,a:f1211(1,31,1),b:{t:1,a:f1211(2,31,0),b:{t:1,a:f1180(4,0,3),b:{t:1,a:f1180(2,0,4),b:{t:1,a:f1180(31,0,5),b:{t:1,a:f1167(3,0,24),b:{t:1,a:f1180(4,0,0),b:{t:1,a:f1180(1,0,1),b:{t:1,a:f1180(3,0,2),b:{t:1,a:{t:6,a:"concat"},b:0}}}}}}}}}}}}}}}}},b:{t:1,a:f1519(),b:{t:1,a:{t:1,a:f1169(),b:0},b:0}}}})},b:{t:1,a:{t:0,a:"cycle_defect",b:f39({t:1,a:f1518(),b:{t:1,a:{t:1,a:f1162(31,31,16),b:{t:1,a:f1180(0,31,0),b:{t:1,a:f1180(31,31,1),b:{t:1,a:f1158(0,72,0),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f1158(4,1,0),b:{t:1,a:f1160(4,2,2),b:{t:1,a:{t:10,a:1,b:"const "},b:{t:1,a:f1211(2,31,0),b:{t:1,a:{t:10,a:3,b:s431},b:{t:1,a:f1180(4,0,6),b:{t:1,a:f1180(3,0,7),b:{t:1,a:f1180(31,0,8),b:{t:1,a:f1167(5,0,48),b:{t:1,a:f1180(4,0,3),b:{t:1,a:f1180(2,0,4),b:{t:1,a:f1180(5,0,5),b:{t:1,a:f1167(5,0,24),b:{t:1,a:f1180(4,0,0),b:{t:1,a:f1180(1,0,1),b:{t:1,a:f1180(5,0,2),b:{t:1,a:{t:6,a:"concat"},b:{t:1,a:f1158(1,1,0),b:{t:1,a:{t:7,a:"throw_defect"},b:0}}}}}}}}}}}}}}}}}}}}}}}},b:0}})},b:0}}}}}}}}}};
+let v450={t:1,a:v140,b:{t:1,a:v143,b:t617}};
 return f39({t:1,a:v94,b:{t:1,a:v107,b:{t:1,a:{t:1,a:v137,b:v450},b:0}}});
 }
 // Runtime.neon_dist2_min_argmax
@@ -41730,9 +41737,9 @@ let v140={t:1,a:f1167(11,11,2),b:{t:1,a:f1167(1,1,16),b:{t:1,a:f1162(2,2,2),b:{t
 let v141=f1535(20,0,14);
 let v142=f1535(20,1,16);
 let v143=f1535(22,0,18);
-let t618=f1535(22,1,20);
-let t617={t:1,a:{t:4,a:2,b:9},b:{t:1,a:{t:1,a:6},b:{t:1,a:f1219(0,0,0),b:{t:1,a:f1219(1,0,1),b:{t:1,a:f1219(2,0,2),b:{t:1,a:f1219(3,1,0),b:{t:1,a:f1191(0,0),b:{t:1,a:f1191(1,1),b:{t:1,a:f1191(2,2),b:{t:1,a:f1191(3,3),b:{t:1,a:f1338(0,0,16),b:{t:1,a:f1338(1,1,17),b:{t:1,a:f1338(2,2,18),b:{t:1,a:f1538(0,0,0),b:{t:1,a:f1538(1,1,1),b:{t:1,a:f1538(2,2,2),b:{t:1,a:f1539(0,0,1),b:{t:1,a:f1539(0,0,2),b:{t:1,a:f1336(0,3),b:{t:1,a:{t:3,a:5,b:7},b:{t:1,a:f1191(4,0),b:{t:1,a:f1190(4,1,0),b:{t:1,a:{t:2,a:8},b:{t:1,a:{t:1,a:7},b:{t:1,a:f1336(3,3),b:{t:1,a:f1337(0,3,0,0),b:{t:1,a:{t:1,a:8},b:{t:1,a:f1336(0,7),b:{t:1,a:f1337(7,0,7,12),b:{t:1,a:f1179(f1159(39552,0)|12<<12,6,11,6),b:{t:1,a:f1167(11,11,1),b:{t:1,a:f1167(0,0,24),b:{t:1,a:f1167(1,1,8),b:{t:1,a:f1162(2,2,1),b:{t:1,a:{t:5,a:2,b:6},b:{t:1,a:{t:1,a:9},b:{t:1,a:f1191(7,7),b:{t:1,a:f1216(7,7),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v251={t:1,a:t618,b:{t:1,a:t617,b:{t:1,a:{t:1,a:{t:1,a:10},b:{t:1,a:f1195(6,7,31,11),b:{t:1,a:f1158(0,32,0),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f1158(2,3,2),b:{t:1,a:f1211(1,31,10),b:{t:1,a:f1244(6,7,31,11),b:{t:1,a:f1195(2,1,0,0),b:{t:1,a:f1195(6,7,0,2),b:0}}}}}}}}},b:{t:1,a:f1540(0),b:{t:1,a:f1168(144),b:{t:1,a:{t:1,a:f1169(),b:0},b:0}}}}}};
+let t619=f1535(22,1,20);
+let t618={t:1,a:{t:4,a:2,b:9},b:{t:1,a:{t:1,a:6},b:{t:1,a:f1219(0,0,0),b:{t:1,a:f1219(1,0,1),b:{t:1,a:f1219(2,0,2),b:{t:1,a:f1219(3,1,0),b:{t:1,a:f1191(0,0),b:{t:1,a:f1191(1,1),b:{t:1,a:f1191(2,2),b:{t:1,a:f1191(3,3),b:{t:1,a:f1338(0,0,16),b:{t:1,a:f1338(1,1,17),b:{t:1,a:f1338(2,2,18),b:{t:1,a:f1538(0,0,0),b:{t:1,a:f1538(1,1,1),b:{t:1,a:f1538(2,2,2),b:{t:1,a:f1539(0,0,1),b:{t:1,a:f1539(0,0,2),b:{t:1,a:f1336(0,3),b:{t:1,a:{t:3,a:5,b:7},b:{t:1,a:f1191(4,0),b:{t:1,a:f1190(4,1,0),b:{t:1,a:{t:2,a:8},b:{t:1,a:{t:1,a:7},b:{t:1,a:f1336(3,3),b:{t:1,a:f1337(0,3,0,0),b:{t:1,a:{t:1,a:8},b:{t:1,a:f1336(0,7),b:{t:1,a:f1337(7,0,7,12),b:{t:1,a:f1179(f1159(39552,0)|12<<12,6,11,6),b:{t:1,a:f1167(11,11,1),b:{t:1,a:f1167(0,0,24),b:{t:1,a:f1167(1,1,8),b:{t:1,a:f1162(2,2,1),b:{t:1,a:{t:5,a:2,b:6},b:{t:1,a:{t:1,a:9},b:{t:1,a:f1191(7,7),b:{t:1,a:f1216(7,7),b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v251={t:1,a:t619,b:{t:1,a:t618,b:{t:1,a:{t:1,a:{t:1,a:10},b:{t:1,a:f1195(6,7,31,11),b:{t:1,a:f1158(0,32,0),b:{t:1,a:{t:6,a:"allocate"},b:{t:1,a:f1158(2,3,2),b:{t:1,a:f1211(1,31,10),b:{t:1,a:f1244(6,7,31,11),b:{t:1,a:f1195(2,1,0,0),b:{t:1,a:f1195(6,7,0,2),b:0}}}}}}}}},b:{t:1,a:f1540(0),b:{t:1,a:f1168(144),b:{t:1,a:{t:1,a:f1169(),b:0},b:0}}}}}};
 return f39({t:1,a:v0,b:{t:1,a:v1,b:{t:1,a:v45,b:{t:1,a:v103,b:{t:1,a:v109,b:{t:1,a:v110,b:{t:1,a:v111,b:{t:1,a:v131,b:{t:1,a:v132,b:{t:1,a:v140,b:{t:1,a:v141,b:{t:1,a:v142,b:{t:1,a:v143,b:v251}}}}}}}}}}}}});
 }
 // Runtime.neon_lane
@@ -41982,7 +41989,7 @@ let v201=f73(v5,f1563(v105,v199));
 return typeof v201!=="number"?(v201.a-v114|0)/4|0:$panic("there is no label "+f3(v199));
 };
 let v120=v194=>{
-let v195=f51(v4,v194);
+let v195=f53(v4,v194);
 return typeof v195!=="number"?v195.a:$panic("there is no routine "+v194);
 };
 let v122=v114+f1565(v117)|0;
@@ -42053,7 +42060,7 @@ return $panic("there is no label "+f3(v171));
 }
 case 10:{
 let v178=v117.a;
-let v180=f51(v15,v117.b);
+let v180=f53(v15,v117.b);
 if(typeof v180!=="number"){
 v113=v118;
 p114=v122;
@@ -42067,7 +42074,7 @@ continue L112;
 }
 case 11:{
 let v184=v117.a;
-let v189=f51(v21,f1564(v117.b,v117.c,v117.d));
+let v189=f53(v21,f1564(v117.b,v117.c,v117.d));
 if(typeof v189!=="number"){
 v113=v118;
 p114=v122;
@@ -42087,7 +42094,7 @@ default:return $panic("a frame has no size");
 }
 let v27=v20.a;
 v20=v20.b;
-v21=f48(v21,v27.a,v23);
+v21=f50(v21,v27.a,v23);
 v22={t:1,a:$of_u32_le_rev({t:1,a:v27.d,b:{t:1,a:v27.c,b:{t:1,a:8,b:{t:1,a:v27.b,b:0}}}}),b:v22};
 v23=v23+16|0;
 continue L19;
@@ -42099,7 +42106,7 @@ let v47=$of_u32_le_rev({t:1,a:v44,b:{t:1,a:-1,b:0}});
 let v49=f1145(v44,8)-v44|0;
 let v59=v49===0?$concat({t:1,a:v47,b:{t:1,a:v41,b:0}}):$concat({t:1,a:v47,b:{t:1,a:v41,b:{t:1,a:f1146(v49),b:0}}});
 v14=v14.b;
-v15=f48(v15,v41,v17);
+v15=f50(v15,v41,v17);
 v16={t:1,a:v59,b:v16};
 v17=v17+v59.length|0;
 continue L13;
@@ -42107,7 +42114,7 @@ continue L13;
 }
 let v64=v2.a;
 let v65=v2.b;
-let v67=f48(v4,v64.a,v6);
+let v67=f50(v4,v64.a,v6);
 let v70=v64.b;
 let v71=v5;
 let v72=v6;
@@ -42138,7 +42145,7 @@ continue L69;
 }
 if(typeof v78!=="number"&&(v78.t&65535)===10){
 let v84=v78.b;
-if(f43(v74,v84)){
+if(f45(v74,v84)){
 v70=v79;
 v72=v72+8|0;
 continue L69;
@@ -42146,7 +42153,7 @@ continue L69;
 v70=v79;
 v72=v72+8|0;
 v73={t:1,a:v84,b:v73};
-v74=f52(v74,v84,1);
+v74=f54(v74,v84,1);
 continue L69;
 }
 if(typeof v78!=="number"&&(v78.t&65535)===11){
@@ -42154,7 +42161,7 @@ let v91=v78.b;
 let v92=v78.c;
 let v93=v78.d;
 let v94=f1564(v91,v92,v93);
-if(f43(v76,v94)){
+if(f45(v76,v94)){
 v70=v79;
 v72=v72+8|0;
 continue L69;
@@ -42162,7 +42169,7 @@ continue L69;
 v70=v79;
 v72=v72+8|0;
 v75={t:1,a:{t:0,a:v94,b:v91,c:v92,d:v93},b:v75};
-v76=f52(v76,v94,1);
+v76=f54(v76,v94,1);
 continue L69;
 }
 v70=v79;
@@ -42349,12 +42356,12 @@ v52=v51;
 v51=v50;
 v50=v49+v112|0;
 v49=v48;
-let t619=v112+(((v46>>>2|v46<<30)^(v46>>>13|v46<<19)^(v46>>>22|v46<<10))+(v46&v47^v46&v48^v47&v48))|0;
+let t620=v112+(((v46>>>2|v46<<30)^(v46>>>13|v46<<19)^(v46>>>22|v46<<10))+(v46&v47^v46&v48^v47&v48))|0;
 v48=v47;
 v47=v46;
-v46=t619;
-let t620=v55;
-let t621=v56;
+v46=t620;
+let t621=v55;
+let t622=v56;
 v56=v57;
 v57=v58;
 v58=v59;
@@ -42362,17 +42369,17 @@ v59=v60;
 v60=v61;
 v61=v62;
 v62=v63;
-let t622=v64;
+let t623=v64;
 v64=v65;
 v65=v66;
 v66=v67;
 v67=v68;
-let t623=v69;
+let t624=v69;
 v69=v54+((v55>>>7|v55<<25)^(v55>>>18|v55<<14)^v55>>>3)+v63+((v68>>>17|v68<<15)^(v68>>>19|v68<<13)^v68>>>10)|0;
-v54=t620;
-v55=t621;
-v63=t622;
-v68=t623;
+v54=t621;
+v55=t622;
+v63=t623;
+v68=t624;
 continue L44;
 }
 }
@@ -42431,7 +42438,7 @@ v102=v16;
 }
 else {
 let v17=v15.a;
-let v19=f55(v17,v15.b);
+let v19=f43(v17,v15.b);
 if((v17.t&65535)===12){
 let v20=v17.a;
 if(f12(v20,"$ir.")){
@@ -42761,7 +42768,7 @@ v27=v5;
 else {
 let v6=v4.a;
 let v7=v4.b;
-let v8=f56(v0,v6);
+let v8=f57(v0,v6);
 if(typeof v8!=="number"){
 let v9=v8.a;
 let v10=v9.d;
@@ -42774,7 +42781,7 @@ continue L3;
 let v15=v14.a;
 let v21=(v15.t&65535)===12?!f12(v15.a,"$ir.dense_")?1:0:1;
 if(v21){
-v14=f55(v15,v14.b);
+v14=f43(v15,v14.b);
 continue L13;
 }
 v4=v7;
@@ -42879,7 +42886,7 @@ else {
 v34=0;
 }
 if(!v34){
-v14=f55(v15,v14.b);
+v14=f43(v15,v14.b);
 continue L13;
 }
 v43=f827(v4,v5.a,f1582(v5));
@@ -42930,7 +42937,7 @@ function f1583(v0,v1,v2){
 if(f102(v0)<=8)return {t:0,a:v0,b:v1,c:v2};
 let v16;
 let v8=0;
-let v9=f50(v0,7);
+let v9=f52(v0,7);
 let v10=0;
 L7:for(;;){
 if(v9===0){
@@ -42964,7 +42971,7 @@ return {t:0,a:f40(f99(v0,7),{t:1,a:v2,b:0}),b:v27,c:v2+1|0};
 // WideCalls.packed_args
 function f1584(v0){
 if(f102(v0)<=8)return v0;
-let v3=f50(v0,7);
+let v3=f52(v0,7);
 let v4=f102(v3);
 return f40(f99(v0,7),{t:1,a:{t:14,a:{t:0,a:0,b:v4,c:{t:1,a:{t:0,a:0,b:v4},b:0}},b:v3},b:0});
 }
@@ -43538,7 +43545,7 @@ continue L6;
 // Table.get$Scope.FnInfo
 function f1586(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -43637,7 +43644,7 @@ if(v78===0){
 v84=v79;
 }
 else {
-v79=f52(v79,v78.a.a,1);
+v79=f54(v79,v78.a.a,1);
 v78=v78.b;
 continue L77;
 }
@@ -43781,11 +43788,11 @@ continue L166;
 }
 if(v172===1){
 v167=v170;
-v168={t:1,a:"`"+v171+s625,b:v168};
+v168={t:1,a:"`"+v171+s626,b:v168};
 continue L166;
 }
 v167=v170;
-v168={t:1,a:s626+v171+"`",b:v168};
+v168={t:1,a:s627+v171+"`",b:v168};
 continue L166;
 }
 break L166;
@@ -43812,7 +43819,7 @@ continue L180;
 }
 break L180;
 }
-v195=v178===0?v190!==f102(f164(v157,0))?{t:1,a:s627,b:0}:v178:v178;
+v195=v178===0?v190!==f102(f164(v157,0))?{t:1,a:s628,b:0}:v178:v178;
 }
 let v201=f39({t:1,a:v110,b:{t:1,a:v113,b:{t:1,a:v114,b:{t:1,a:v156,b:{t:1,a:v195,b:0}}}}});
 if(typeof v201!=="number"){
@@ -44022,7 +44029,7 @@ v430=v439;
 continue L428;
 }
 let v440=v438.a;
-let v442=f55(v440,v438.b);
+let v442=f43(v440,v438.b);
 if(!f1950(v440)){
 v438=v442;
 continue L437;
@@ -44044,7 +44051,7 @@ continue L437;
 break L428;
 }
 if($cmp(f268(v455),f268(f164(v401.b,0)))!==0){
-throw new $Fail({t:677,a:s629});
+throw new $Fail({t:677,a:s630});
 }
 let v476;
 let v466=f40(f1134(v405,0),f1134(v416,0));
@@ -44077,11 +44084,11 @@ v506=$cmp(2,0)===0?1:0;
 }
 else {
 let v496=v487.h;
-S630:{
+S631:{
 if(typeof v496!=="number"&&(v496.t&65535)===2){
 if($cmp(v496.a,7)===0){
 v506=$cmp(f1646(v0,v483,7),0)===0?1:0;
-break S630;
+break S631;
 }
 }
 v506=$cmp(2,0)===0?1:0;
@@ -44133,7 +44140,7 @@ v533=v540;
 continue L531;
 }
 let v541=v539.a;
-let v543=f55(v541,v539.b);
+let v543=f43(v541,v539.b);
 if((v541.t&65535)===12&&v541.a==="$ir.array_zero"&&typeof v541.b!=="number"&&(v541.b.a.t&65535)===0&&typeof v541.b.b!=="number"&&(v541.b.b.a.t&65535)===0&&v541.b.b.b===0){
 let v545=v541.b.b.a.a;
 let v547=f73(v235.b,v545);
@@ -44157,7 +44164,7 @@ break L531;
 let v556=f102(f164(v554,0));
 let v557=v235.a;
 if(v556!==v557){
-throw new $Fail({t:677,a:s632});
+throw new $Fail({t:677,a:s633});
 }
 let v560=f2451(v520,v276);
 let v586;
@@ -44178,7 +44185,7 @@ v564=v571;
 continue L562;
 }
 let v572=v570.a;
-let v574=f55(v572,v570.b);
+let v574=f43(v572,v570.b);
 if((v572.t&65535)===12&&v572.a==="$ir.array_slice"&&typeof v572.b!=="number"&&typeof v572.b.b!=="number"&&typeof v572.b.b.b!=="number"&&typeof v572.b.b.b.b!=="number"&&(v572.b.b.b.b.a.t&65535)===0&&v572.b.b.b.b.b===0){
 let v575=v572.b.b.b.b.a.a;
 let v577=f73(v275.b,v575);
@@ -44207,7 +44214,7 @@ break L562;
 let v587=f268(v586);
 let v588=v275.a;
 if($cmp(v587,f1367(0,v588))!==0){
-throw new $Fail({t:677,a:s634});
+throw new $Fail({t:677,a:s635});
 }
 let v592=f2449(v520,v317);
 let v595=f2448(v520);
@@ -44241,7 +44248,7 @@ v610=v617;
 continue L608;
 }
 let v618=v616.a;
-let v620=f55(v618,v616.b);
+let v620=f43(v618,v616.b);
 if((v618.t&65535)===12&&v618.a==="$ir.array_append"&&typeof v618.b!=="number"&&typeof v618.b.b!=="number"&&typeof v618.b.b.b!=="number"&&(v618.b.b.b.a.t&65535)===0&&v618.b.b.b.b===0){
 let v621=v618.b.b.b.a.a;
 let v623=f73(v316.b,v621);
@@ -44271,7 +44278,7 @@ break L608;
 let v635=f268(v634);
 let v636=v316.a;
 if($cmp(v635,f1367(0,v636))!==0){
-throw new $Fail({t:677,a:s636});
+throw new $Fail({t:677,a:s637});
 }
 if(!f1808(v365,1)){
 throw new $Fail({t:677,a:"inconsistent comparison facts"});
@@ -44295,7 +44302,7 @@ v648=v655;
 continue L646;
 }
 let v656=v654.a;
-let v658=f55(v656,v654.b);
+let v658=f43(v656,v654.b);
 if((v656.t&65535)===12&&v656.a==="$ir.array_same"&&typeof v656.b!=="number"&&typeof v656.b.b!=="number"&&typeof v656.b.b.b!=="number"&&(v656.b.b.b.a.t&65535)===0&&v656.b.b.b.b===0){
 let v659=v656.b.b.b.a.a;
 let v661=f73(v364.b,v659);
@@ -44324,7 +44331,7 @@ break L646;
 let v670=f268(v669);
 let v671=v364.a;
 if($cmp(v670,f1367(0,v671))!==0){
-throw new $Fail({t:677,a:s638});
+throw new $Fail({t:677,a:s639});
 }
 let v675=v16.c;
 let v676={t:0,a:v107,b:v19,c:v675,d:v477};
@@ -44349,7 +44356,7 @@ v687=v690;
 continue L686;
 }
 v687=v690;
-v688=f52(v688,v689.b,1);
+v688=f54(v688,v689.b,1);
 continue L686;
 }
 break L686;
@@ -44424,7 +44431,7 @@ v742=v736;
 else {
 let v737=v735.a;
 v735=v735.b;
-v736=f52(v736,v737.a,v737.e);
+v736=f54(v736,v737.a,v737.e);
 continue L734;
 }
 break L734;
@@ -44447,10 +44454,10 @@ let v759=v749.a;
 let v760=v749.b;
 let v757={t:0,a:v751,b:v752,c:v753,d:v754,e:v755,g:v756};
 let v761=v750.a;
-let v762=f56(v761,v759);
+let v762=f57(v761,v759);
 let v777;
 let v765=v732;
-let v766=f44(v759);
+let v766=f46(v759);
 L764:for(;;){
 if(v765===0){
 v777=0;
@@ -44471,7 +44478,7 @@ continue L764;
 break L764;
 }
 if(typeof v762!=="number"){
-if(typeof v777!=="number"?f43(v706.a,v762.a.a):0){
+if(typeof v777!=="number"?f45(v706.a,v762.a.a):0){
 v749=v760;
 continue L748;
 }
@@ -44479,7 +44486,7 @@ continue L748;
 if(typeof v762!=="number"){
 let v784=v762.a;
 if(typeof v777!=="number"?1:0){
-let v787=f43(v730,v759);
+let v787=f45(v730,v759);
 let v790=v745&&v787?f256(v784):0;
 let v796;
 if(v787&&v745){
@@ -44625,7 +44632,7 @@ continue L864;
 if(v762===0){
 if(typeof v777!=="number"?1:0){
 let v936=v750.b;
-let v937=f56(v936,v759);
+let v937=f57(v936,v759);
 if(typeof v937!=="number"){
 let v940=f2006(v757,v937.a,v777.a,0,0,v3).a;
 let v941=v940.d;
@@ -44649,7 +44656,7 @@ break L944;
 else {
 v950=f2002(v941);
 }
-let v953=v950?f2179(v752,f44(v759),v759,v941):v752;
+let v953=v950?f2179(v752,f46(v759),v759,v941):v752;
 v749=v760;
 v750={t:0,a:v761,b:f827(v936,v759,v940)};
 v752=v953;
@@ -44681,33 +44688,33 @@ let v964=v962.a;
 let v966=v964.a;
 let v967=v964.d;
 let v988;
-S640:{
+S641:{
 switch(typeof v966!=="number"?v966.t&65535:v966){
 case 0:{
 if(typeof v967!=="number"&&typeof v967.b!=="number"&&(v967.b.a.t&65535)===0&&v967.b.b===0?1:0){
 v988=v967.b.a.a;
-break S640;
+break S641;
 }
 break;
 }
 case 1:{
 if(typeof v967!=="number"&&typeof v967.b!=="number"&&typeof v967.b.b!=="number"&&typeof v967.b.b.b!=="number"&&(v967.b.b.b.a.t&65535)===0&&v967.b.b.b.b===0?1:0){
 v988=v967.b.b.b.a.a;
-break S640;
+break S641;
 }
 break;
 }
 case 2:{
 if(typeof v967!=="number"&&typeof v967.b!=="number"&&typeof v967.b.b!=="number"&&(v967.b.b.a.t&65535)===0&&v967.b.b.b===0?1:0){
 v988=v967.b.b.a.a;
-break S640;
+break S641;
 }
 break;
 }
 case 4:{
 if(typeof v967!=="number"&&typeof v967.b!=="number"&&typeof v967.b.b!=="number"&&(v967.b.b.a.t&65535)===0&&v967.b.b.b===0?1:0){
 v988=v967.b.b.a.a;
-break S640;
+break S641;
 }
 break;
 }
@@ -44717,11 +44724,11 @@ let v981=f1749(v967);
 v988=typeof v981!=="number"?v981.a.b:-1;
 }
 else {
-S641:{
+S642:{
 if(v966===3){
 if(typeof v967!=="number"&&typeof v967.b!=="number"&&typeof v967.b.b!=="number"&&(v967.b.b.a.t&65535)===0&&v967.b.b.b===0?1:0){
 v988=v967.b.b.a.a;
-break S641;
+break S642;
 }
 }
 v988=-1;
@@ -44737,7 +44744,7 @@ break L961;
 let v996=f2442(v236,v3);
 let v997=f2442(v106,v3);
 if(!f1963(v0,v106)){
-throw new $Fail({t:677,a:s642});
+throw new $Fail({t:677,a:s643});
 }
 let v1003=v557===0?0:f2446(v0,v107,v106,v3);
 let v1004=v959.a;
@@ -44754,7 +44761,7 @@ let v1019=f5(v1011.c,0);
 let v1021=f2434(v276,v3);
 let v1022=f2434(v1015,v3);
 if(!f1963(v0,v1015)){
-throw new $Fail({t:677,a:s642});
+throw new $Fail({t:677,a:s643});
 }
 let v1030=v588===0||!v205?0:f2440(v0,v107,v1015,v12,v3);
 let v1032=f2435(v1007,v1030,v275,f2439(v1015),0,0);
@@ -44764,14 +44771,14 @@ let v1037=v1036.a;
 let v1040=v1036.b.c;
 let v1041=f2434(v1040,v3);
 if(!f1808(v1040,1)){
-throw new $Fail({t:677,a:s643});
+throw new $Fail({t:677,a:s644});
 }
 let v1047=f2433(f1800({t:0,a:v1033,b:v1037},v1040,1));
 let v1048=f5(v1036.c,0);
 let v1050=f2315(v317,v3);
 let v1051=f2315(v1040,v3);
 if(!f1963(v0,v1040)){
-throw new $Fail({t:677,a:s642});
+throw new $Fail({t:677,a:s643});
 }
 let v1059=v636===0||!v205?0:f2320(v0,v107,v1040,v12,v3);
 let v1061=f2316(v1033,v1059,v316,f2319(v1040),0,v3,0);
@@ -44781,14 +44788,14 @@ let v1066=v1065.a;
 let v1069=v1065.b.d;
 let v1070=f2315(v1069,v3);
 if(!f1808(v1069,1)){
-throw new $Fail({t:677,a:s643});
+throw new $Fail({t:677,a:s644});
 }
 let v1076=f2314(f1800({t:0,a:v1062,b:v1066},v1069,2));
 let v1077=f5(v1065.c,0);
 let v1079=f2305(v365,v3);
 let v1080=f2305(v1069,v3);
 if(!f1963(v0,v1069)){
-throw new $Fail({t:677,a:s642});
+throw new $Fail({t:677,a:s643});
 }
 let v1091=v671===0||!v205||!f1577(v3)?0:f2313(v1,v3);
 let v1093=f2306(v1062,v1091,v364,f2312(v1069),0,0);
@@ -44831,7 +44838,7 @@ let v1156=f5(v1139.c,0);
 let v1158=f1948(v402,v3);
 let v1159=f1948(v1144,v3);
 if(!f1963(v0,v1144)){
-throw new $Fail({t:677,a:s642});
+throw new $Fail({t:677,a:s643});
 }
 let v1165=v205?f1959(v0,v1144,v1,v3):{t:0,a:0,b:0,c:v3,d:64};
 let v1167=f1958(v1144);
@@ -44860,12 +44867,12 @@ let v1200=v1176;
 L1197:for(;;){
 if(v1198===0){
 let v1201={t:0,a:v1199,b:v1200};
-let t644;
+let t645;
 if(1===v1195.a&&f1732(v12)&&f1733(v0)&&f1733(v107)){
 let v1232=f40(f1134(v1173,0),f1134(v1176,0));
 L1231:for(;;){
 if(v1232===0){
-t644=f1734(v1173,v1199);
+t645=f1734(v1173,v1199);
 }
 else {
 let v1234=v1232.b;
@@ -44878,27 +44885,27 @@ continue L1231;
 let v1239=v1238.a;
 let v1245=(v1239.t&65535)===12?!f12(v1239.a,"$ir.dense_")?1:0:1;
 if(v1245){
-v1238=f55(v1239,v1238.b);
+v1238=f43(v1239,v1238.b);
 continue L1237;
 }
 break L1237;
 }
-t644=0;
+t645=0;
 }
 break L1231;
 }
 }
 else {
-t644=0;
+t645=0;
 }
-v1257=t644&&f1734(v1176,v1200)&&f1735(v1194,v1201,v1195)&&f1797(v1189,0,1,v1192,v1181,v1179,v3)?f1923(v1194,v1201,v1195):0;
+v1257=t645&&f1734(v1176,v1200)&&f1735(v1194,v1201,v1195)&&f1797(v1189,0,1,v1192,v1181,v1179,v3)?f1923(v1194,v1201,v1195):0;
 }
 else {
 let v1202=v1198.a;
 let v1203=v1198.b;
 let v1204=v1202.a;
 let v1205=v1202.b;
-let v1207=f56(v1204?v1200:v1199,v1205);
+let v1207=f57(v1204?v1200:v1199,v1205);
 if(typeof v1207!=="number"){
 let v1208=v1207.a;
 let v1215={t:0,a:v1208.a,b:v1208.b,c:v1208.c,d:v1202.m,e:v1208.e,g:v1208.g};
@@ -44988,7 +44995,7 @@ return typeof v3!=="number"?v3.a:0;
 // Table.get$List.List[IrMeta.FastPathPlan]
 function f1590(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -45004,7 +45011,7 @@ continue L3;
 }
 // Table.insert$List.List[IrMeta.FastPathPlan]
 function f1591(v0,v1,v2){
-return f1592(v0,f44(v1),v1,v2);
+return f1592(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$List.List[IrMeta.FastPathPlan]
 function q1592(v0,v1,v2,v3,d){
@@ -45134,7 +45141,7 @@ else {
 let v22=v20.a;
 let v24=v22.b;
 let v59;
-S645:{
+S646:{
 if(typeof v24!=="number"){
 let v25=v24.a;
 if($cmp(v25,0)===0||!f1595(v16)){
@@ -45160,25 +45167,25 @@ break;
 let v48;
 switch(typeof v25!=="number"?v25.t&65535:v25){
 case 0:{
-v48=s646;
-break;
-}
-case 1:{
 v48=s647;
 break;
 }
-case 2:{
+case 1:{
 v48=s648;
 break;
 }
-default:{
+case 2:{
 v48=s649;
+break;
+}
+default:{
+v48=s650;
 break;
 }
 }
 let v51=f1597(v22.a);
 v59=f1598(v21,{t:0,a:0,b:1,c:"IrOpt",d:v16,e:v51,g:v41,h:v48,i:typeof v25!=="number"?{t:1,a:{t:0,a:v25.a,b:v25.b}}:0,j:0,k:0});
-break S645;
+break S646;
 }
 }
 v59=v21;
@@ -45425,7 +45432,7 @@ let v51=f1607(v49);
 let v53=$cmp(v49,5)===0?"string_concat":"bytes_concat";
 return {t:0,a:1,b:0,c:"IrConcat",d:v50,e:v51,g:v53,h:"",i:0,j:0,k:0};
 }));
-let v7=$run(v1(v0.b,(v44,v45)=>({t:0,a:1,b:1,c:"IrConcat",d:v45,e:f1607(v44),g:"concat_order",h:s650,i:0,j:0,k:0})));
+let v7=$run(v1(v0.b,(v44,v45)=>({t:0,a:1,b:1,c:"IrConcat",d:v45,e:f1607(v44),g:"concat_order",h:s651,i:0,j:0,k:0})));
 let v8=v0.c;
 let v35;
 let v12=f1580(f164(v8,0));
@@ -45451,8 +45458,8 @@ v34=v23;
 }
 else {
 let v26=f1607(v22.a);
-let v27=f51(v18,v26);
-let v33=v27===0?v23:f1598(v23,{t:0,a:1,b:1,c:"IrConcat",d:v14,e:v26,g:"concat_piece_budget",h:s651,i:{t:1,a:{t:0,a:v27.a,b:4}},j:0,k:0});
+let v27=f53(v18,v26);
+let v33=v27===0?v23:f1598(v23,{t:0,a:1,b:1,c:"IrConcat",d:v14,e:v26,g:"concat_piece_budget",h:s652,i:{t:1,a:{t:0,a:v27.a,b:4}},j:0,k:0});
 v22=v22.b;
 v23=v33;
 continue L21;
@@ -45471,7 +45478,7 @@ return f39({t:1,a:f5(v4,0),b:{t:1,a:f5(v7,0),b:{t:1,a:f5(v35,0),b:0}}});
 // Table.get$Table.Table[String.String,Int.Int]
 function f1606(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -45492,7 +45499,7 @@ return $cmp(v0,5)===0?"String.concat":"Std.Bytes.concat";
 // Table.get$List.List[IrFastPath.FastPathOpKind]
 function f1608(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -45593,7 +45600,7 @@ v52=f5(v5,0);
 }
 else {
 let v7=v4.a;
-let v9=f55(v7,v4.b);
+let v9=f43(v7,v4.b);
 if((v7.t&65535)===21){
 let v10=v7.a;
 let v11=v7.b;
@@ -45607,7 +45614,7 @@ v5=v16;
 continue L3;
 }
 let v17=v15.a;
-let v19=f55(v17,v15.b);
+let v19=f43(v17,v15.b);
 if((v17.t&65535)===22){
 if(v17.a===v10){
 let v31;
@@ -45667,7 +45674,7 @@ v74=v56;
 }
 else {
 let v57=v55.a;
-let v59=f55(v57,v55.b);
+let v59=f43(v57,v55.b);
 if((v57.t&65535)===16){
 let v60=v57.a;
 v55=v59;
@@ -45968,7 +45975,7 @@ continue L117;
 }
 break L117;
 }
-v284={t:1,a:{t:0,a:0,b:4,c:"IrHints",d:v0.a,e:"String.length",g:"string_length_in_loop",h:s654,i:0,j:0,k:0},b:0};
+v284={t:1,a:{t:0,a:0,b:4,c:"IrHints",d:v0.a,e:"String.length",g:"string_length_in_loop",h:s655,i:0,j:0,k:0},b:0};
 }
 break L111;
 }
@@ -45981,23 +45988,23 @@ let v290=(v307,v308)=>({t:0,a:4,b:"append_in_loop",c:"Every turn of the loop cop
 let v296;
 switch(v288){
 case "Std.Array.set":{
-v296={t:0,a:3,b:"array_set_in_loop",c:s655};
+v296={t:0,a:3,b:"array_set_in_loop",c:s656};
 break;
 }
 case "Std.Array.append":{
-v296=$run(v290("the array",s656));
+v296=$run(v290("the array",s657));
 break;
 }
 case "Std.Bytes.append":{
-v296=$run(v290("the bytes",s657));
+v296=$run(v290("the bytes",s658));
 break;
 }
 case "List.append":{
-v296=$run(v290("the list",s658));
+v296=$run(v290("the list",s659));
 break;
 }
 default:{
-v296=$run(v290("the text",s659));
+v296=$run(v290("the text",s660));
 break;
 }
 }
@@ -46056,12 +46063,12 @@ continue S;
 }
 case 18:return ($used=d,f1613(v0,{t:1,a:v1.b,b:{t:1,a:v1.c,b:0}},v2,v3));
 case 19:{
-let t661=($used=d,f122(v1.b,v83=>v83.c));
-return ($used=d,f1613(v0,t661,v2,v3));
+let t662=($used=d,f122(v1.b,v83=>v83.c));
+return ($used=d,f1613(v0,t662,v2,v3));
 }
 case 27:{
-let t662={t:1,a:v1.a,b:($used=d,f122(v1.c,v86=>v86.c))};
-return ($used=d,f1613(v0,t662,v2,v3));
+let t663={t:1,a:v1.a,b:($used=d,f122(v1.c,v86=>v86.c))};
+return ($used=d,f1613(v0,t663,v2,v3));
 }
 case 28:return ($used=d,f1613(v0,{t:1,a:v1.a,b:{t:1,a:v1.c,b:0}},v2,v3));
 case 14:{
@@ -46162,15 +46169,15 @@ break W;
 }
 case 19:{
 v46=v1.b;
-let t664=($used=d,f122(v46,v83=>v83.c));
-result=($used=d,f1613(v0,t664,v2,v3));
+let t665=($used=d,f122(v46,v83=>v83.c));
+result=($used=d,f1613(v0,t665,v2,v3));
 break W;
 }
 case 27:{
 v50=v1.a;
 v52=v1.c;
-let t665={t:1,a:v50,b:($used=d,f122(v52,v86=>v86.c))};
-result=($used=d,f1613(v0,t665,v2,v3));
+let t666={t:1,a:v50,b:($used=d,f122(v52,v86=>v86.c))};
+result=($used=d,f1613(v0,t666,v2,v3));
 break W;
 }
 case 28:{
@@ -46324,12 +46331,12 @@ return ++$depth>500?$later(f1616,[v0,v57,v2,v3]):f1616(v0,v57,v2,v3);
 });
 switch(v1.t&65535){
 case 18:{
-let t667={t:1,a:v1.b,b:{t:1,a:v1.c,b:0}};
-return ++$depth>500?$later(v6,[t667]):v6(t667);
+let t668={t:1,a:v1.b,b:{t:1,a:v1.c,b:0}};
+return ++$depth>500?$later(v6,[t668]):v6(t668);
 }
 case 19:{
-let t668=f122(v1.b,v47=>v47.c);
-return ++$depth>500?$later(v6,[t668]):v6(t668);
+let t669=f122(v1.b,v47=>v47.c);
+return ++$depth>500?$later(v6,[t669]):v6(t669);
 }
 case 20:return 0;
 case 16:{
@@ -46654,14 +46661,14 @@ let v5=r1619(v0,v3.a.a,d);
 return {t:1,a:typeof v5!=="number"?v5.a:{t:0,a:v2,b:0}};
 }
 if(typeof v3!=="number"&&(v3.a.t&65535)===1){
-let t672=r1619(v0,{t:7,a:v3.a.a.a},d);
-return ($used=d,f1620(t672,v3.a.a.b));
+let t673=r1619(v0,{t:7,a:v3.a.a.a},d);
+return ($used=d,f1620(t673,v3.a.a.b));
 }
 return {t:1,a:{t:0,a:v2,b:0}};
 }
 if((v1.t&65535)===15){
-let t673=r1619(v0,v1.a,d);
-return ($used=d,f1620(t673,{t:1,a:v1.b,b:0}));
+let t674=r1619(v0,v1.a,d);
+return ($used=d,f1620(t674,{t:1,a:v1.b,b:0}));
 }
 return 0;
 }
@@ -46676,14 +46683,14 @@ let v5=q1619(v0,v3.a.a,d);
 return {t:1,a:typeof v5!=="number"?v5.a:{t:0,a:v2,b:0}};
 }
 if(typeof v3!=="number"&&(v3.a.t&65535)===1){
-let t670=q1619(v0,{t:7,a:v3.a.a.a},d);
-return ($used=d,f1620(t670,v3.a.a.b));
+let t671=q1619(v0,{t:7,a:v3.a.a.a},d);
+return ($used=d,f1620(t671,v3.a.a.b));
 }
 return {t:1,a:{t:0,a:v2,b:0}};
 }
 if((v1.t&65535)===15){
-let t671=q1619(v0,v1.a,d);
-return ($used=d,f1620(t671,{t:1,a:v1.b,b:0}));
+let t672=q1619(v0,v1.a,d);
+return ($used=d,f1620(t672,{t:1,a:v1.b,b:0}));
 }
 return 0;
 }
@@ -46923,7 +46930,7 @@ v36=v25;
 else {
 let v26=v24.a;
 let v28=v26.a;
-let v35=$cmp(v26.b,v21)!==0||f1595(v28)?v25:f1598(v25,{t:0,a:1,b:1,c:v1,d:v28,e:v2,g:v22,h:s675,i:0,j:0,k:0});
+let v35=$cmp(v26.b,v21)!==0||f1595(v28)?v25:f1598(v25,{t:0,a:1,b:1,c:v1,d:v28,e:v2,g:v22,h:s676,i:0,j:0,k:0});
 v24=v24.b;
 v25=v35;
 continue L23;
@@ -46966,7 +46973,7 @@ v46=f5(v31,0);
 }
 else {
 let v32=v30.a;
-let v34=f55(v32,v30.b);
+let v34=f43(v32,v30.b);
 if((v32.t&65535)===16&&(v32.b.t&65535)===12&&v32.b.a==="Std.Array.size"&&typeof v32.b.b!=="number"&&(v32.b.b.a.t&65535)===7&&v32.b.b.b===0&&(v32.c.t&65535)===21){
 v30=v34;
 v31={t:1,a:{t:0,a:v32.c.a,b:v32},b:v31};
@@ -47015,11 +47022,11 @@ if((v73.t&65535)===2&&v73.a==="not_a_lowered_array_loop"){
 v83=v49;
 }
 else {
-S676:{
+S677:{
 if(typeof v70!=="number"&&(v70.t&65535)===1){
 if((v73.t&65535)===2&&v73.a==="kernel_origin_unproven"?1:0){
 v83=v49;
-break S676;
+break S677;
 }
 }
 v83=f1598(v49,f1731(v5,v22,v69.b,v73));
@@ -47045,7 +47052,7 @@ return f40($run(v7(0,v1.a)),$run(v7(1,v1.b)));
 function f1628(v0,v1,v2,v3){
 let v6=f1629(v1,v2);
 let v9=v0.a;
-let v10=f44(v6);
+let v10=f46(v6);
 L8:for(;;){
 if(v9===0)return 0;
 if(v9.a===v6)return f73(v9.b,v3);
@@ -47069,24 +47076,24 @@ return {t:0,a:0,b:0,c:0,d:0,e:0,g:0,h:0};
 }
 // IrDenseKernel.classify_in
 function f1631(v0,v1,v2,v3,v4){
-if(v1===3)return {t:1,a:5,b:s677,c:s678};
+if(v1===3)return {t:1,a:5,b:s678,c:s679};
 let v6=f1638(v2);
-let t682;
+let t683;
 if(f1727(typeof v6!=="number"?v6.a.c:0,v0)){
-t682=1;
+t683=1;
 }
 else {
-S683:{
+S684:{
 if(typeof v1!=="number"&&(v1.t&65535)===1){
 if(typeof v6!=="number"?1:0){
-t682=f1727(v6.a.c,v6.a.d);
-break S683;
+t683=f1727(v6.a.c,v6.a.d);
+break S684;
 }
 }
-t682=0;
+t683=0;
 }
 }
-if(t682)return {t:2,a:"duplicate_binder_id",b:s679};
+if(t683)return {t:2,a:"duplicate_binder_id",b:s680};
 let v22=f1639(v0,0);
 let v23=v22.a;
 let v24=v22.b;
@@ -47117,12 +47124,12 @@ break L34;
 let v44=f5(v43,0);
 if(typeof v44!=="number"&&(v44.a.b.t&65535)===12&&v44.a.b.a==="Std.Array.size"&&typeof v44.a.b.b!=="number"&&(v44.a.b.b.a.t&65535)===7&&v44.a.b.b.b===0&&v44.b===0){
 let v45=v44.a.b.b.a.a;
-return v28===v45||v29===v45||v28===v29?{t:2,a:"not_a_lowered_array_loop",b:s681}:f1632({t:0,a:v24.a,b:v28,c:v29,d:v45,e:v24.b,g:v24.c.b,h:v24.c.c,i:v23},v1,{t:0,a:v2.a,b:{t:0,a:"DenseLoop.home",b:0,c:0,d:v0,e:0,g:0},c:v3},v4,v0,v2);
+return v28===v45||v29===v45||v28===v29?{t:2,a:"not_a_lowered_array_loop",b:s682}:f1632({t:0,a:v24.a,b:v28,c:v29,d:v45,e:v24.b,g:v24.c.b,h:v24.c.c,i:v23},v1,{t:0,a:v2.a,b:{t:0,a:"DenseLoop.home",b:0,c:0,d:v0,e:0,g:0},c:v3},v4,v0,v2);
 }
-return {t:2,a:"not_a_lowered_array_loop",b:s681};
+return {t:2,a:"not_a_lowered_array_loop",b:s682};
 }
 }
-return {t:2,a:"not_a_lowered_array_loop",b:s681};
+return {t:2,a:"not_a_lowered_array_loop",b:s682};
 }
 // IrDenseKernel.decide
 function f1632(v0,v1,v2,v3,v4,v5){
@@ -47162,7 +47169,7 @@ continue L13;
 break L13;
 }
 let v62;
-S684:{
+S685:{
 if(typeof v23!=="number"&&(v23.a.t&65535)===7){
 let v25=v0.d;
 if(v23.a.a===v25&&v11!==v25&&v11!==v7?v11!==v0.c?1:0:0){
@@ -47220,7 +47227,7 @@ break L44;
 else {
 v62=0;
 }
-break S684;
+break S685;
 }
 }
 v62=0;
@@ -47234,20 +47241,20 @@ let v66=f1634(v0.g,v64,v7);
 if(typeof v66!=="number"){
 let v67=v66.a.a;
 let v68=v66.a.b;
-S685:{
+S686:{
 if((v68.t&65535)===16&&(v68.c.t&65535)===17&&(v68.c.a.t&65535)===12&&v68.c.a.a==="$ir.array_put"&&typeof v68.c.a.b!=="number"&&(v68.c.a.b.a.t&65535)===7&&typeof v68.c.a.b.b!=="number"&&(v68.c.a.b.b.a.t&65535)===7&&typeof v68.c.a.b.b.b!=="number"&&(v68.c.a.b.b.b.a.t&65535)===7&&v68.c.a.b.b.b.b===0){
 let v69=v68.a;
 let v70=v68.b;
-let t686;
+let t687;
 if(f1726(v0,v11,v69,v68.c.a.b.a.a,v68.c.a.b.b.a.a,v68.c.a.b.b.b.a.a,v68.c.b)){
-t686=v67!==v11&&v67!==v64&&v67!==v0.c&&v69!==v11&&v69!==v67&&v69!==v7&&!f167(v70,v69)?!f167(v70,v11)?1:0:0;
+t687=v67!==v11&&v67!==v64&&v67!==v0.c&&v69!==v11&&v69!==v67&&v69!==v7&&!f167(v70,v69)?!f167(v70,v11)?1:0:0;
 }
 else {
-t686=0;
+t687=0;
 }
-if(t686){
+if(t687){
 v93=1;
-break S685;
+break S686;
 }
 }
 v93=0;
@@ -47262,7 +47269,7 @@ else {
 v93=0;
 }
 }
-if(v93)return {t:1,a:1,b:s687,c:s688};
+if(v93)return {t:1,a:1,b:s688,c:s689};
 let v95=f1724(v0,v1,v2,v4,v5);
 let v164;
 if(typeof v95!=="number"){
@@ -47270,52 +47277,52 @@ v164={t:1,a:v95.a};
 }
 else {
 let v119;
-S689:{
+S690:{
 if(typeof v6!=="number"&&(v6.a.b.t&65535)===0&&v6.a.b.a===0&&typeof v6.b!=="number"&&v6.b.b===0){
 let v99=v6.b.a.a;
 if(v6.a.a===v7&&v99!==v7){
 let v103=v0.h;
-S690:{
+S691:{
 if((v103.t&65535)===7){
 if(v103.a===v99){
 let v108=f1634(v0.g,v0.d,v7);
 if(typeof v108!=="number"){
 let v110=v108.a.b;
-S691:{
+S692:{
 if((v110.t&65535)===22&&typeof v110.b!=="number"&&typeof v110.b.b!=="number"&&v110.b.b.b===0){
 let v112=v110.b.a;
-let t692;
+let t693;
 if(v110.a===v0.a){
-S693:{
+S694:{
 if((v112.t&65535)===12&&v112.a==="+"&&typeof v112.b!=="number"&&(v112.b.a.t&65535)===7&&typeof v112.b.b!=="number"&&(v112.b.b.a.t&65535)===0&&v112.b.b.a.a===1&&v112.b.b.b===0){
 if(v112.b.a.a===v7){
-t692=1;
-break S693;
+t693=1;
+break S694;
 }
 }
-t692=0;
+t693=0;
 }
 }
 else {
-t692=0;
+t693=0;
 }
-if(t692){
+if(t693){
 v119=f1635(v0,v1,v2,v4,v5,v99,v6.b.a.b,v110.b.b.a,v108.a.a);
+break S692;
+}
+}
+v119=0;
+}
+}
+else {
+v119=0;
+}
 break S691;
 }
 }
 v119=0;
 }
-}
-else {
-v119=0;
-}
 break S690;
-}
-}
-v119=0;
-}
-break S689;
 }
 }
 v119=0;
@@ -47334,15 +47341,15 @@ let v127=f1634(v0.g,v125,v7);
 if(typeof v127!=="number"){
 let v128=v127.a.a;
 let v129=v127.a.b;
-S694:{
+S695:{
 if((v129.t&65535)===18&&(v129.b.t&65535)===14&&typeof v129.b.b!=="number"&&(v129.b.b.a.t&65535)===7&&v129.b.b.b===0){
 let v130=v129.a;
 if($cmp(v129.b.a,f1672())===0&&v129.b.b.a.a===v7&&f1723(v129.c,v0.a,v7)&&v128!==v7&&v128!==v125&&v128!==v0.c){
 let v146=f1691(v2,v130);
 let v150=f1686(v5.g)?{t:1,a:v128}:0;
 let v152=f1682({t:0,a:v7,b:0,c:v150,d:0},v130);
-v164={t:1,a:{t:0,a:4,b:0,c:f40(f1636(v4,v1,4,v5,v146,v146?v152:0,v146?s695:s696,v146?v152?s697:s698:s699),{t:1,a:{t:0,a:5,b:1,c:s700},b:{t:1,a:{t:0,a:11,b:1,c:s701},b:0}})}};
-break S694;
+v164={t:1,a:{t:0,a:4,b:0,c:f40(f1636(v4,v1,4,v5,v146,v146?v152:0,v146?s696:s697,v146?v152?s698:s699:s700),{t:1,a:{t:0,a:5,b:1,c:s701},b:{t:1,a:{t:0,a:11,b:1,c:s702},b:0}})}};
+break S695;
 }
 }
 v164=0;
@@ -47357,7 +47364,7 @@ v164=0;
 }
 }
 }
-if(v164===0)return {t:2,a:"not_a_lowered_array_loop",b:s681};
+if(v164===0)return {t:2,a:"not_a_lowered_array_loop",b:s682};
 let v166=v164.a;
 let v167=v166.a;
 let v187;
@@ -47402,15 +47409,15 @@ let v188=f5(v187,0);
 if(v188===0)return {t:0,a:{t:0,a:v167,b:v166.b,c:v166.c}};
 let v193=v188.a;
 switch(typeof v193!=="number"?v193.t&65535:v193){
-case 13:return {t:2,a:"body_has_effects",b:s702};
-case 2:return {t:2,a:"output_not_fresh",b:s703};
-case 9:return {t:2,a:"output_not_disjoint",b:s704};
-case 10:return {t:2,a:"loop_carried_memory_dep",b:s705};
-case 11:return {t:2,a:"loop_carried_ssa_dep",b:s706};
-case 5:return {t:2,a:"short_circuit_order_unproven",b:s707};
-case 6:return {t:2,a:"trip_count_not_affine",b:s708};
-case 7:return {t:2,a:"access_not_in_bounds",b:s709};
-case 1:return {t:2,a:"kernel_origin_unproven",b:s710};
+case 13:return {t:2,a:"body_has_effects",b:s703};
+case 2:return {t:2,a:"output_not_fresh",b:s704};
+case 9:return {t:2,a:"output_not_disjoint",b:s705};
+case 10:return {t:2,a:"loop_carried_memory_dep",b:s706};
+case 11:return {t:2,a:"loop_carried_ssa_dep",b:s707};
+case 5:return {t:2,a:"short_circuit_order_unproven",b:s708};
+case 6:return {t:2,a:"trip_count_not_affine",b:s709};
+case 7:return {t:2,a:"access_not_in_bounds",b:s710};
+case 1:return {t:2,a:"kernel_origin_unproven",b:s711};
 default:return {t:2,a:"dense_loop_unproven",b:"Keep the canonical scalar loop"};
 }
 }
@@ -47490,7 +47497,7 @@ v55=v48;
 }
 else {
 let v49=v47.a;
-let v51=f55(v49,v47.b);
+let v51=f43(v49,v47.b);
 if((v49.t&65535)===7){
 if(v49.a===v5){
 v47=v51;
@@ -47547,7 +47554,7 @@ else {
 v96=1;
 }
 if(v96){
-v81=f55(v82,v81.b);
+v81=f43(v82,v81.b);
 continue L80;
 }
 v98=1;
@@ -47585,7 +47592,7 @@ else {
 v77=1;
 }
 if(v77){
-v62=f55(v63,v62.b);
+v62=f43(v63,v62.b);
 continue L61;
 }
 v98=1;
@@ -47629,7 +47636,7 @@ if(v44&&v55===1&&!v98&&v109){
 let v126=v7;
 let v127=v119;
 L125:for(;;){
-S713:{
+S714:{
 if((v126.t&65535)===16){
 let v128=v126.a;
 let v129=v126.b;
@@ -47665,7 +47672,7 @@ v151=0;
 break;
 }
 }
-break S713;
+break S714;
 }
 }
 v151=0;
@@ -47713,7 +47720,7 @@ v232={t:0,a:v151.a};
 else {
 v232=v98?1:2;
 }
-let v262=f1636(v3,v1,v217,v4,v44,v44&&v183?v191:0,v44?s714:s715,v44?!v183?s716:v191?s717:s718:s719);
+let v262=f1636(v3,v1,v217,v4,v44,v44&&v183?v191:0,v44?s715:s716,v44?!v183?s717:v191?s718:s719:s720);
 let v266;
 if(typeof v151!=="number"){
 let v263=v151.a;
@@ -47736,12 +47743,12 @@ v264="BitXor";
 break;
 }
 }
-v266=s720+v264+s721;
+v266=s721+v264+s722;
 }
 else {
-v266=s722;
+v266=s723;
 }
-return {t:1,a:{t:0,a:v217,b:{t:1,a:{t:0,a:v232,b:typeof v151!=="number"?{t:1,a:v151.a}:0,c:typeof v151!=="number"?v6:v6,d:typeof v151!=="number"?v5:v5}},c:f40(v262,{t:1,a:{t:0,a:12,b:1,c:v266},b:{t:1,a:{t:0,a:11,b:v165,c:s723},b:0}})}};
+return {t:1,a:{t:0,a:v217,b:{t:1,a:{t:0,a:v232,b:typeof v151!=="number"?{t:1,a:v151.a}:0,c:typeof v151!=="number"?v6:v6,d:typeof v151!=="number"?v5:v5}},c:f40(v262,{t:1,a:{t:0,a:12,b:1,c:v266},b:{t:1,a:{t:0,a:11,b:v165,c:s724},b:0}})}};
 }
 let v16=v12.a;
 let v17=v12.b;
@@ -47787,7 +47794,7 @@ else {
 v40=1;
 }
 if(v40){
-v25=f55(v26,v25.b);
+v25=f43(v26,v25.b);
 continue L24;
 }
 v12=v17;
@@ -47838,37 +47845,37 @@ let v23=v22.a;
 let v24=v3.i;
 let v25=f1639(v0,0);
 let v29=(v25.b.t&65535)===21?{t:1,a:v25.b.a}:0;
-S724:{
+S725:{
 if(typeof v24!=="number"){
 let v30=v24.a;
-let t726;
+let t727;
 if(typeof v29!=="number"){
 let v31=v29.a;
 if(v30.a===v3.d&&v30.b===v3.e&&v30.c===v31&&$cmp(v30.d,v8)===0&&f1640(v3.g,v30.e)&&f1640(v3.h,v30.g)){
 let v56={t:1,a:v23.d,b:0};
 L55:for(;;){
 if(v56===0){
-t726=1;
+t727=1;
 }
 else {
 let v57=v56.a;
 if((v57.t&65535)===21?v57.a!==v31?1:0:1){
-v56=f55(v57,v56.b);
+v56=f43(v57,v56.b);
 continue L55;
 }
-t726=0;
+t727=0;
 }
 break L55;
 }
 }
 else {
-t726=0;
+t727=0;
 }
 }
 else {
-t726=0;
+t727=0;
 }
-if(t726){
+if(t727){
 let v78;
 let v70=f1589(v3.b,v3.e);
 L69:for(;;){
@@ -47896,7 +47903,7 @@ v102=v83;
 }
 else {
 let v84=v82.a;
-let v86=f55(v84,v82.b);
+let v86=f43(v84,v82.b);
 if((v84.t&65535)===10){
 if(f1641(v8,v84.a)){
 let v93=v84.b;
@@ -47937,7 +47944,7 @@ continue L103;
 break L103;
 }
 v120=v78&&v114?$cmp(f1643(v3.a,v3.c,v8),0)===0?1:0:0;
-break S724;
+break S725;
 }
 }
 v120=0;
@@ -47946,24 +47953,24 @@ v120=0;
 else {
 v120=0;
 }
-v133=v120?{t:0,a:1,b:1,c:"verified VerifiedStdContract("+v17+"): the record of this loop in "+v3.e+s727}:{t:0,a:1,b:0,c:"VerifiedStdContract("+v17+s728+v3.e+s729};
+v133=v120?{t:0,a:1,b:1,c:"verified VerifiedStdContract("+v17+"): the record of this loop in "+v3.e+s728}:{t:0,a:1,b:0,c:"VerifiedStdContract("+v17+s729+v3.e+s730};
 }
 break;
 }
 case 1:{
-v133={t:0,a:1,b:0,c:"source loop at region "+f3(v1.a)+s730};
+v133={t:0,a:1,b:0,c:"source loop at region "+f3(v1.a)+s731};
 break;
 }
 case 2:{
-v133={t:0,a:1,b:0,c:s731};
-break;
-}
-default:{
 v133={t:0,a:1,b:0,c:s732};
 break;
 }
+default:{
+v133={t:0,a:1,b:0,c:s733};
+break;
 }
-return {t:1,a:v133,b:{t:1,a:{t:0,a:13,b:v4,c:v6},b:{t:1,a:{t:0,a:6,b:1,c:s733},b:{t:1,a:{t:0,a:7,b:1,c:s734},b:{t:1,a:{t:0,a:10,b:v5,c:v7},b:0}}}}};
+}
+return {t:1,a:v133,b:{t:1,a:{t:0,a:13,b:v4,c:v6},b:{t:1,a:{t:0,a:6,b:1,c:s734},b:{t:1,a:{t:0,a:7,b:1,c:s735},b:{t:1,a:{t:0,a:10,b:v5,c:v7},b:0}}}}};
 }
 // IrDenseKernel.kernel_code
 function f1637(v0){
@@ -47978,7 +47985,7 @@ default:return "structured_for";
 }
 // IrDenseKernel.home_of
 function f1638(v0){
-return f56(v0.d?v0.a.b:v0.a.a,v0.e);
+return f57(v0.d?v0.a.b:v0.a.a,v0.e);
 }
 // IrDenseKernel.let_spine
 function f1639(v0,v1){
@@ -48063,7 +48070,7 @@ function f1646(v0,v1,v2){
 let v5=f1654(v2);
 L4:for(;;){
 if(v5===0)return !f1647(v1,v0,v2)?1:0;
-if(!f43(v0.a,v5.a.a))return 2;
+if(!f45(v0.a,v5.a.a))return 2;
 v5=v5.b;
 continue L4;
 }
@@ -48083,7 +48090,7 @@ v5=v7;
 continue L4;
 }
 let v15=v1.a;
-let v16=f56(v15,v12.a);
+let v16=f57(v15,v12.a);
 let v40;
 if(typeof v16!=="number"){
 let v17=v16.a;
@@ -48250,7 +48257,7 @@ continue L3;
 // IrContract.canonical_name
 function f1653(v0,v1){
 let v3=f1599(v1);
-return v1===v3||f43(v0,v1)?v3:v1;
+return v1===v3||f45(v0,v1)?v3:v1;
 }
 // IrContract.known_bodies
 function r1654(v0,d){
@@ -48293,10 +48300,10 @@ return {t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},1,{t:16,a:2,b:f1664(0),c:{t:21,
 }
 case 8:{
 let v189=v497=>({t:10,a:"List.range_onto",b:0,c:v497,d:0});
+let t738=f1663(1);
 let t737=f1663(1);
-let t736=f1663(1);
-let t738={t:1,a:{t:7,a:0},b:{t:1,a:t737,b:{t:1,a:($used=d,f1661(t736,{t:7,a:2})),b:0}}};
-let v198=($used=d,$run(v189(t738)));
+let t739={t:1,a:{t:7,a:0},b:{t:1,a:t738,b:{t:1,a:($used=d,f1661(t737,{t:7,a:2})),b:0}}};
+let v198=($used=d,$run(v189(t739)));
 let v204={t:18,a:{t:23,a:"<=",b:($used=d,c44()),c:{t:7,a:1},d:{t:7,a:0}},b:{t:7,a:2},c:v198};
 return {t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},0,($used=d,$run(v189({t:1,a:{t:7,a:0},b:{t:1,a:{t:7,a:1},b:{t:1,a:{t:0,a:0},b:0}}})))),b:{t:1,a:f1656("List.range_onto",{t:1,a:0,b:{t:1,a:1,b:{t:1,a:2,b:0}}},0,v204),b:0}};
 }
@@ -48304,9 +48311,9 @@ case 9:return ($used=d,f1667());
 case 10:return {t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},1,{t:10,a:"List.reverse",b:0,c:{t:1,a:{t:10,a:"List.fold",b:0,c:{t:1,a:{t:7,a:0},b:{t:1,a:{t:0,a:0},b:{t:1,a:{t:20,a:2,b:{t:1,a:3,b:{t:1,a:4,b:0}},c:{t:18,a:{t:13,a:{t:7,a:1},b:{t:1,a:{t:7,a:4},b:0},c:1},b:($used=d,f1661({t:7,a:4},{t:7,a:3})),c:{t:7,a:3}},d:1},b:0}}},d:1},b:0},d:0}),b:{t:1,a:($used=d,f1668()),b:($used=d,f1670())}};
 case 11:{
 let v249=(v500,v501)=>({t:10,a:"List.filter_map_onto",b:0,c:{t:1,a:v500,b:{t:1,a:{t:7,a:1},b:{t:1,a:v501,b:0}}},d:1});
-let t740={t:7,a:f1672(),b:{t:1,a:{t:1,a:6},b:0}};
-let t739=($used=d,f1661({t:7,a:6},{t:7,a:2}));
-let v273={t:16,a:5,b:{t:13,a:{t:7,a:1},b:{t:1,a:{t:7,a:3},b:0},c:1},c:{t:19,a:5,b:{t:1,a:{t:0,a:t740,b:0,c:($used=d,$run(v249({t:7,a:4},t739)))},b:{t:1,a:{t:0,a:{t:7,a:f1673(),b:0},b:0,c:($used=d,$run(v249({t:7,a:4},{t:7,a:2})))},b:0}}}};
+let t741={t:7,a:f1672(),b:{t:1,a:{t:1,a:6},b:0}};
+let t740=($used=d,f1661({t:7,a:6},{t:7,a:2}));
+let v273={t:16,a:5,b:{t:13,a:{t:7,a:1},b:{t:1,a:{t:7,a:3},b:0},c:1},c:{t:19,a:5,b:{t:1,a:{t:0,a:t741,b:0,c:($used=d,$run(v249({t:7,a:4},t740)))},b:{t:1,a:{t:0,a:{t:7,a:f1673(),b:0},b:0,c:($used=d,$run(v249({t:7,a:4},{t:7,a:2})))},b:0}}}};
 let v289={t:19,a:0,b:{t:1,a:{t:0,a:{t:7,a:f1669(),b:0},b:0,c:{t:10,a:"List.reverse",b:0,c:{t:1,a:{t:7,a:2},b:0},d:0}},b:{t:1,a:{t:0,a:{t:7,a:f458(),b:{t:1,a:{t:1,a:3},b:{t:1,a:{t:1,a:4},b:0}}},b:0,c:v273},b:0}}};
 return {t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},1,($used=d,$run(v249({t:7,a:0},{t:0,a:0})))),b:{t:1,a:f1656("List.filter_map_onto",{t:1,a:0,b:{t:1,a:1,b:{t:1,a:2,b:0}}},1,v289),b:($used=d,f1670())}};
 }
@@ -48317,9 +48324,9 @@ case 16:return ($used=d,f1670());
 case 17:return ($used=d,f1677());
 case 18:return {t:1,a:($used=d,f1668()),b:0};
 case 14:{
-let t742=f1656(v1,{t:1,a:0,b:0},0,{t:10,a:"List.zip",b:0,c:{t:1,a:{t:10,a:"List.range",b:0,c:{t:1,a:{t:0,a:0},b:{t:1,a:{t:10,a:"List.length",b:0,c:{t:1,a:{t:7,a:0},b:0},d:0},b:0}},d:0},b:{t:1,a:{t:7,a:0},b:0}},d:0});
-let t741={t:1,a:r1654(8,d),b:{t:1,a:($used=d,f1677()),b:{t:1,a:($used=d,f1676()),b:0}}};
-return {t:1,a:t742,b:($used=d,f39(t741))};
+let t743=f1656(v1,{t:1,a:0,b:0},0,{t:10,a:"List.zip",b:0,c:{t:1,a:{t:10,a:"List.range",b:0,c:{t:1,a:{t:0,a:0},b:{t:1,a:{t:10,a:"List.length",b:0,c:{t:1,a:{t:7,a:0},b:0},d:0},b:0}},d:0},b:{t:1,a:{t:7,a:0},b:0}},d:0});
+let t742={t:1,a:r1654(8,d),b:{t:1,a:($used=d,f1677()),b:{t:1,a:($used=d,f1676()),b:0}}};
+return {t:1,a:t743,b:($used=d,f39(t742))};
 }
 case 19:return {t:1,a:($used=d,f1678(v1,{t:0,a:0},(v508,v509)=>({t:17,a:v508,b:v509}))),b:0};
 case 20:return {t:1,a:($used=d,f1678(v1,{t:0,a:1},(v512,v513)=>({t:18,a:v512,b:v513,c:{t:0,a:0}}))),b:0};
@@ -48330,23 +48337,23 @@ return {t:1,a:($used=d,f1678(v1,{t:0,a:0},(v522,v523)=>({t:18,a:v522,b:v346,c:v5
 }
 case 23:{
 let v351=(v526,v527)=>({t:10,a:"List.find_index_from",b:0,c:{t:1,a:v526,b:{t:1,a:{t:7,a:1},b:{t:1,a:v527,b:0}}},d:1});
-let t744={t:14,a:f1672(),b:{t:1,a:{t:7,a:2},b:0}};
-let t743=f1671(2);
-let v363={t:18,a:{t:13,a:{t:7,a:1},b:{t:1,a:{t:7,a:3},b:0},c:1},b:t744,c:($used=d,$run(v351({t:7,a:4},t743)))};
+let t745={t:14,a:f1672(),b:{t:1,a:{t:7,a:2},b:0}};
+let t744=f1671(2);
+let v363={t:18,a:{t:13,a:{t:7,a:1},b:{t:1,a:{t:7,a:3},b:0},c:1},b:t745,c:($used=d,$run(v351({t:7,a:4},t744)))};
 let v376={t:1,a:{t:0,a:{t:7,a:f1669(),b:0},b:0,c:{t:0,a:0}},b:{t:1,a:{t:0,a:{t:7,a:f458(),b:{t:1,a:{t:1,a:3},b:{t:1,a:{t:1,a:4},b:0}}},b:0,c:v363},b:0}};
 return {t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},1,($used=d,$run(v351({t:7,a:0},{t:0,a:0})))),b:{t:1,a:f1656("List.find_index_from",{t:1,a:0,b:{t:1,a:1,b:{t:1,a:2,b:0}}},1,{t:19,a:0,b:v376}),b:0}};
 }
 case 24:return {t:1,a:($used=d,f1666()),b:0};
 case 25:return {t:1,a:f1656(v1,{t:1,a:0,b:0},0,f1662({t:10,a:"List.flat_map",b:0,c:{t:1,a:{t:7,a:0},b:{t:1,a:{t:9,a:"Std.Array.to_list",b:0},b:0}},d:1})),b:{t:1,a:($used=d,f1666()),b:($used=d,f1674())}};
 case 26:{
-let t745=($used=d,f1661({t:7,a:1},{t:0,a:0}));
-return {t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},0,{t:10,a:"Std.Array.concat",b:0,c:{t:1,a:($used=d,f1661({t:7,a:0},t745)),b:0},d:0}),b:r1654(25,d)};
+let t746=($used=d,f1661({t:7,a:1},{t:0,a:0}));
+return {t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},0,{t:10,a:"Std.Array.concat",b:0,c:{t:1,a:($used=d,f1661({t:7,a:0},t746)),b:0},d:0}),b:r1654(25,d)};
 }
 case 27:{
 let v416=v534=>({t:10,a:"Int.min",b:0,c:{t:1,a:{t:10,a:"Int.max",b:0,c:{t:1,a:{t:7,a:v534},b:{t:1,a:{t:0,a:0},b:0}},d:0},b:{t:1,a:{t:7,a:3},b:0}},d:0});
-let t747=f1663(7);
-let t746=f1665(0,f1663(7));
-let v424={t:22,a:6,b:{t:1,a:t747,b:{t:1,a:($used=d,f1661(t746,{t:7,a:8})),b:0}}};
+let t748=f1663(7);
+let t747=f1665(0,f1663(7));
+let v424={t:22,a:6,b:{t:1,a:t748,b:{t:1,a:($used=d,f1661(t747,{t:7,a:8})),b:0}}};
 let v441={t:16,a:9,b:{t:21,a:6,b:{t:1,a:{t:0,a:7,b:{t:7,a:5}},b:{t:1,a:{t:0,a:8,b:{t:0,a:0}},b:0}},c:{t:18,a:{t:23,a:"<=",b:($used=d,c44()),c:{t:7,a:7},d:{t:7,a:4}},b:{t:7,a:8},c:v424}},c:f1662({t:7,a:9})};
 let v446={t:18,a:{t:23,a:">=",b:($used=d,c44()),c:{t:7,a:4},d:{t:7,a:5}},b:{t:10,a:"Std.Array.empty",b:0,c:0,d:0},c:v441};
 return {t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:{t:1,a:2,b:0}}},0,{t:16,a:3,b:f1664(0),c:{t:16,a:4,b:($used=d,$run(v416(1))),c:{t:16,a:5,b:($used=d,$run(v416(2))),c:v446}}}),b:{t:1,a:f1656("Int.max",{t:1,a:0,b:{t:1,a:1,b:0}},0,{t:18,a:{t:23,a:"<",b:($used=d,c44()),c:{t:7,a:0},d:{t:7,a:1}},b:{t:7,a:1},c:{t:7,a:0}}),b:{t:1,a:f1656("Int.min",{t:1,a:0,b:{t:1,a:1,b:0}},0,{t:18,a:{t:23,a:"<",b:($used=d,c44()),c:{t:7,a:1},d:{t:7,a:0}},b:{t:7,a:1},c:{t:7,a:0}}),b:{t:1,a:f1656("Std.Array.empty",0,0,f1662({t:0,a:0})),b:0}}}};
@@ -48422,10 +48429,10 @@ break W;
 }
 case 8:{
 v189=v497=>({t:10,a:"List.range_onto",b:0,c:v497,d:0});
+let t750=f1663(1);
 let t749=f1663(1);
-let t748=f1663(1);
-let t750={t:1,a:{t:7,a:0},b:{t:1,a:t749,b:{t:1,a:($used=d,f1661(t748,{t:7,a:2})),b:0}}};
-v198=($used=d,$run(v189(t750)));
+let t751={t:1,a:{t:7,a:0},b:{t:1,a:t750,b:{t:1,a:($used=d,f1661(t749,{t:7,a:2})),b:0}}};
+v198=($used=d,$run(v189(t751)));
 v204={t:18,a:{t:23,a:"<=",b:($used=d,c44()),c:{t:7,a:1},d:{t:7,a:0}},b:{t:7,a:2},c:v198};
 result={t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},0,($used=d,$run(v189({t:1,a:{t:7,a:0},b:{t:1,a:{t:7,a:1},b:{t:1,a:{t:0,a:0},b:0}}})))),b:{t:1,a:f1656("List.range_onto",{t:1,a:0,b:{t:1,a:1,b:{t:1,a:2,b:0}}},0,v204),b:0}};
 break W;
@@ -48440,9 +48447,9 @@ break W;
 }
 case 11:{
 v249=(v500,v501)=>({t:10,a:"List.filter_map_onto",b:0,c:{t:1,a:v500,b:{t:1,a:{t:7,a:1},b:{t:1,a:v501,b:0}}},d:1});
-let t752={t:7,a:f1672(),b:{t:1,a:{t:1,a:6},b:0}};
-let t751=($used=d,f1661({t:7,a:6},{t:7,a:2}));
-v273={t:16,a:5,b:{t:13,a:{t:7,a:1},b:{t:1,a:{t:7,a:3},b:0},c:1},c:{t:19,a:5,b:{t:1,a:{t:0,a:t752,b:0,c:($used=d,$run(v249({t:7,a:4},t751)))},b:{t:1,a:{t:0,a:{t:7,a:f1673(),b:0},b:0,c:($used=d,$run(v249({t:7,a:4},{t:7,a:2})))},b:0}}}};
+let t753={t:7,a:f1672(),b:{t:1,a:{t:1,a:6},b:0}};
+let t752=($used=d,f1661({t:7,a:6},{t:7,a:2}));
+v273={t:16,a:5,b:{t:13,a:{t:7,a:1},b:{t:1,a:{t:7,a:3},b:0},c:1},c:{t:19,a:5,b:{t:1,a:{t:0,a:t753,b:0,c:($used=d,$run(v249({t:7,a:4},t752)))},b:{t:1,a:{t:0,a:{t:7,a:f1673(),b:0},b:0,c:($used=d,$run(v249({t:7,a:4},{t:7,a:2})))},b:0}}}};
 v289={t:19,a:0,b:{t:1,a:{t:0,a:{t:7,a:f1669(),b:0},b:0,c:{t:10,a:"List.reverse",b:0,c:{t:1,a:{t:7,a:2},b:0},d:0}},b:{t:1,a:{t:0,a:{t:7,a:f458(),b:{t:1,a:{t:1,a:3},b:{t:1,a:{t:1,a:4},b:0}}},b:0,c:v273},b:0}}};
 result={t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},1,($used=d,$run(v249({t:7,a:0},{t:0,a:0})))),b:{t:1,a:f1656("List.filter_map_onto",{t:1,a:0,b:{t:1,a:1,b:{t:1,a:2,b:0}}},1,v289),b:($used=d,f1670())}};
 break W;
@@ -48497,9 +48504,9 @@ break W;
 }
 case 23:{
 v351=(v526,v527)=>({t:10,a:"List.find_index_from",b:0,c:{t:1,a:v526,b:{t:1,a:{t:7,a:1},b:{t:1,a:v527,b:0}}},d:1});
-let t754={t:14,a:f1672(),b:{t:1,a:{t:7,a:2},b:0}};
-let t753=f1671(2);
-v363={t:18,a:{t:13,a:{t:7,a:1},b:{t:1,a:{t:7,a:3},b:0},c:1},b:t754,c:($used=d,$run(v351({t:7,a:4},t753)))};
+let t755={t:14,a:f1672(),b:{t:1,a:{t:7,a:2},b:0}};
+let t754=f1671(2);
+v363={t:18,a:{t:13,a:{t:7,a:1},b:{t:1,a:{t:7,a:3},b:0},c:1},b:t755,c:($used=d,$run(v351({t:7,a:4},t754)))};
 v376={t:1,a:{t:0,a:{t:7,a:f1669(),b:0},b:0,c:{t:0,a:0}},b:{t:1,a:{t:0,a:{t:7,a:f458(),b:{t:1,a:{t:1,a:3},b:{t:1,a:{t:1,a:4},b:0}}},b:0,c:v363},b:0}};
 result={t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},1,($used=d,$run(v351({t:7,a:0},{t:0,a:0})))),b:{t:1,a:f1656("List.find_index_from",{t:1,a:0,b:{t:1,a:1,b:{t:1,a:2,b:0}}},1,{t:19,a:0,b:v376}),b:0}};
 break W;
@@ -48513,8 +48520,8 @@ result={t:1,a:f1656(v1,{t:1,a:0,b:0},0,f1662({t:10,a:"List.flat_map",b:0,c:{t:1,
 break W;
 }
 case 26:{
-let t755=($used=d,f1661({t:7,a:1},{t:0,a:0}));
-v539=f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},0,{t:10,a:"Std.Array.concat",b:0,c:{t:1,a:($used=d,f1661({t:7,a:0},t755)),b:0},d:0});
+let t756=($used=d,f1661({t:7,a:1},{t:0,a:0}));
+v539=f1656(v1,{t:1,a:0,b:{t:1,a:1,b:0}},0,{t:10,a:"Std.Array.concat",b:0,c:{t:1,a:($used=d,f1661({t:7,a:0},t756)),b:0},d:0});
 stack.push(v539,2);
 v0=25;
 state=0;
@@ -48522,9 +48529,9 @@ continue S;
 }
 case 27:{
 v416=v534=>({t:10,a:"Int.min",b:0,c:{t:1,a:{t:10,a:"Int.max",b:0,c:{t:1,a:{t:7,a:v534},b:{t:1,a:{t:0,a:0},b:0}},d:0},b:{t:1,a:{t:7,a:3},b:0}},d:0});
-let t757=f1663(7);
-let t756=f1665(0,f1663(7));
-v424={t:22,a:6,b:{t:1,a:t757,b:{t:1,a:($used=d,f1661(t756,{t:7,a:8})),b:0}}};
+let t758=f1663(7);
+let t757=f1665(0,f1663(7));
+v424={t:22,a:6,b:{t:1,a:t758,b:{t:1,a:($used=d,f1661(t757,{t:7,a:8})),b:0}}};
 v441={t:16,a:9,b:{t:21,a:6,b:{t:1,a:{t:0,a:7,b:{t:7,a:5}},b:{t:1,a:{t:0,a:8,b:{t:0,a:0}},b:0}},c:{t:18,a:{t:23,a:"<=",b:($used=d,c44()),c:{t:7,a:7},d:{t:7,a:4}},b:{t:7,a:8},c:v424}},c:f1662({t:7,a:9})};
 v446={t:18,a:{t:23,a:">=",b:($used=d,c44()),c:{t:7,a:4},d:{t:7,a:5}},b:{t:10,a:"Std.Array.empty",b:0,c:0,d:0},c:v441};
 result={t:1,a:f1656(v1,{t:1,a:0,b:{t:1,a:1,b:{t:1,a:2,b:0}}},0,{t:16,a:3,b:f1664(0),c:{t:16,a:4,b:($used=d,$run(v416(1))),c:{t:16,a:5,b:($used=d,$run(v416(2))),c:v446}}}),b:{t:1,a:f1656("Int.max",{t:1,a:0,b:{t:1,a:1,b:0}},0,{t:18,a:{t:23,a:"<",b:($used=d,c44()),c:{t:7,a:0},d:{t:7,a:1}},b:{t:7,a:1},c:{t:7,a:0}}),b:{t:1,a:f1656("Int.min",{t:1,a:0,b:{t:1,a:1,b:0}},0,{t:18,a:{t:23,a:"<",b:($used=d,c44()),c:{t:7,a:1},d:{t:7,a:0}},b:{t:7,a:1},c:{t:7,a:0}}),b:{t:1,a:f1656("Std.Array.empty",0,0,f1662({t:0,a:0})),b:0}}}};
@@ -48600,8 +48607,8 @@ let v11={t:3,a:1089470464,b:0};
 let v12={t:3,a:1055916032,b:0};
 let v37=(v175,v176)=>({t:10,a:"Math.Root.scaled_sqrt",b:0,c:{t:1,a:$run(v2({t:7,a:0},v175)),b:{t:1,a:$run(v2({t:7,a:1},v176)),b:0}},d:0});
 let v85=v167=>{
-let t758=$run(v0({t:7,a:v167},$run(v3({t:7,a:0},{t:7,a:v167}))));
-return ++$depth>500?$later(v2,[v7,t758]):v2(v7,t758);
+let t759=$run(v0({t:7,a:v167},$run(v3({t:7,a:0},{t:7,a:v167}))));
+return ++$depth>500?$later(v2,[v7,t759]):v2(v7,t759);
 };
 let v86={t:7,a:5};
 let v87={t:7,a:7};
@@ -48715,13 +48722,13 @@ return 0;
 }
 // IrFacts.version
 function f1680(v0,v1){
-let v3=f51(v0.b,v1);
+let v3=f53(v0.b,v1);
 return typeof v3!=="number"?v3.a:0;
 }
 // Table.get$IrFacts.FactContract
 function f1681(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -48830,9 +48837,9 @@ v20=v6;
 }
 else {
 let v7=v5.a;
-let v9=f55(v7,v5.b);
+let v9=f43(v7,v5.b);
 let v19;
-S759:{
+S760:{
 if((v7.t&65535)===7){
 let v10=v7.a;
 let v16;
@@ -48852,7 +48859,7 @@ break L11;
 }
 if(!v16){
 v19={t:1,a:v10,b:v6};
-break S759;
+break S760;
 }
 }
 v19=v6;
@@ -48930,7 +48937,7 @@ function f1693(v0,v1,v2){
 let v4=v2;
 L3:for(;;){
 if(v4===0){
-let v10=f56(v0.a.a,v1);
+let v10=f57(v0.a.a,v1);
 if(typeof v10!=="number"){
 let v11=v10.a;
 let v12=v11.d;
@@ -48951,14 +48958,14 @@ let v173;
 let v7={t:1,a:v0,b:0};
 let v8={t:0,a:0,b:0,c:0,d:v2};
 L6:for(;;){
-S760:{
+S761:{
 if($cmp(v8.a,2)===0){
 v173=v8;
-break S760;
+break S761;
 }
 if(v7===0){
 v173=v8;
-break S760;
+break S761;
 }
 let v11=v7.a;
 let v12=v7.b;
@@ -49268,10 +49275,10 @@ return v2;
 }
 // IrEffect.of_operation
 function f1696(v0,v1,v2){
-if(f43(c46(),v0)&&($cmp(v2,3)===0||v0!=="String.concat"&&v0!=="Std.Bytes.concat"))return 0;
+if(f45(c46(),v0)&&($cmp(v2,3)===0||v0!=="String.concat"&&v0!=="Std.Bytes.concat"))return 0;
 if(typeof v1!=="number"&&typeof v1.b!=="number"&&v1.b.b===0){
 let v9=v1.b.a;
-if(f43(c48(),v0)){
+if(f45(c48(),v0)){
 let v21;
 if((v9.t&65535)===0){
 v21=v9.a!==0?1:0;
@@ -49289,7 +49296,7 @@ return v21?0:{t:1,a:"division by zero"};
 }
 }
 if(typeof v1!=="number"&&typeof v1.b!=="number"&&(v1.b.a.t&65535)===0&&v1.b.b===0){
-if(v1.b.a.a>=0&&f43(c49(),v0))return 0;
+if(v1.b.a.a>=0&&f45(c49(),v0))return 0;
 }
 return 2;
 }
@@ -49328,7 +49335,7 @@ let v2=v0;
 let v3=0;
 L1:for(;;){
 if(v2===0)return v3;
-v3=f52(v3,v2.a,1);
+v3=f54(v3,v2.a,1);
 v2=v2.b;
 continue L1;
 }
@@ -49387,14 +49394,14 @@ return f1699({t:0,a:v2.a,b:v2.b,c:v2.c,d:v10.b},f1703(v10.a));
 }
 if((v0.t&65535)===7){
 let v19=v0.a;
-let t767;
+let t768;
 let v22=v2.c;
 L21:for(;;){
 if(v22===0){
-t767=0;
+t768=0;
 }
 else if(v22.a===v19){
-t767=1;
+t768=1;
 }
 else {
 v22=v22.b;
@@ -49402,7 +49409,7 @@ continue L21;
 }
 break L21;
 }
-if(t767)return v2;
+if(t768)return v2;
 }
 if((v0.t&65535)===7){
 let v26=v0.a;
@@ -49435,8 +49442,8 @@ let v2=v1.c;
 let v3=f1719(v2,v0);
 if(typeof v3!=="number")return {t:0,a:v3.a,b:v1};
 let v6=v1.b;
-let v8=f56(v6.a,v0);
-let v13=typeof v8!=="number"?{t:1,a:v8.a}:f56(v6.b,v0);
+let v8=f57(v6.a,v0);
+let v13=typeof v8!=="number"?{t:1,a:v8.a}:f57(v6.b,v0);
 if(v13===0)return {t:0,a:{t:0,a:2,b:0},b:v1};
 let v16=v13.a;
 let v18=f1705(v2,v0,{t:0,a:2,b:0});
@@ -49472,7 +49479,7 @@ return {t:0,a:v41,b:{t:0,a:v42.a,b:v42.b,c:v44}};
 }
 // Table.insert$IrEffect.Summary
 function f1705(v0,v1,v2){
-return f1706(v0,f44(v1),v1,v2);
+return f1706(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$IrEffect.Summary
 function q1706(v0,v1,v2,v3,d){
@@ -49784,7 +49791,7 @@ break;
 }
 }
 if(v234){
-v173=f55(v174,v173.b);
+v173=f43(v174,v173.b);
 continue L172;
 }
 v236=1;
@@ -49824,8 +49831,8 @@ return 0;
 return 0;
 }
 };
-let t771;
 let t772;
+let t773;
 if($run(v9((v126,v127)=>{
 if((v126.t&65535)===7){
 let v128=v126.a;
@@ -49839,10 +49846,10 @@ continue L130;
 }
 return 0;
 }))){
-t772=1;
+t773=1;
 }
 else {
-t772=$run(v9((v16,v17)=>{
+t773=$run(v9((v16,v17)=>{
 if($cmp(v16,{t:12,a:"+",b:{t:1,a:{t:7,a:v7},b:{t:1,a:{t:0,a:1},b:0}}})===0){
 let v26=v17.b;
 L25:for(;;){
@@ -49856,11 +49863,11 @@ continue L25;
 return 0;
 }));
 }
-if(t772){
-t771=1;
+if(t773){
+t772=1;
 }
 else {
-t771=$run(v9((v39,v40)=>{
+t772=$run(v9((v39,v40)=>{
 if($cmp(v39,{t:12,a:"-",b:{t:1,a:{t:7,a:v7},b:{t:1,a:{t:0,a:1},b:0}}})===0){
 let v49=v40.b;
 L48:for(;;){
@@ -49874,16 +49881,16 @@ continue L48;
 return 0;
 }));
 }
-if(t771)return 1;
+if(t772)return 1;
 let v10=v137=>({t:12,a:v137,b:{t:1,a:{t:7,a:v7},b:{t:1,a:{t:0,a:1},b:0}}});
-let t770;
+let t771;
 if($run(v9((v121,v122)=>$cmp(v121,$run(v10("+")))===0?1:0))){
-t770=1;
+t771=1;
 }
 else {
-t770=$run(v9((v64,v65)=>$cmp(v64,$run(v10("-")))===0?1:0));
+t771=$run(v9((v64,v65)=>$cmp(v64,$run(v10("-")))===0?1:0));
 }
-if(t770){
+if(t771){
 let v69=v96=>{
 if($run(v3(v96))){
 let v99=v2;
@@ -50000,35 +50007,35 @@ let v4=v1.a;
 let v5=v1.b;
 let v7=f1712(v2,v5);
 let v62;
-S773:{
+S774:{
 switch(v7.t&65535){
 case 15:{
 if((v7.a.t&65535)===7){
 v62={t:0,a:f1716(v0,v2,v7.a.a,v4,v2.a),b:v2.b,c:v2.c,d:v2.d};
-break S773;
+break S774;
 }
 break;
 }
 case 7:{
 v62={t:0,a:v2.a,b:v2.b,c:v2.c,d:{t:1,a:{t:0,a:v4,b:{t:7,a:v7.a}},b:v2.d}};
-break S773;
+break S774;
 }
 case 0:{
 v62={t:0,a:v2.a,b:v2.b,c:v2.c,d:{t:1,a:{t:0,a:v4,b:{t:0,a:v7.a}},b:v2.d}};
-break S773;
+break S774;
 }
 case 14:{
 v62={t:0,a:v2.a,b:v2.b,c:v2.c,d:{t:1,a:{t:0,a:v4,b:{t:14,a:v7.a,b:v7.b}},b:v2.d}};
-break S773;
+break S774;
 }
 case 12:{
 if(v7.a==="+"){
 v62={t:0,a:v2.a,b:v2.b,c:v2.c,d:{t:1,a:{t:0,a:v4,b:{t:12,a:"+",b:v7.b}},b:v2.d}};
-break S773;
+break S774;
 }
 if(v7.a==="-"){
 v62={t:0,a:v2.a,b:v2.b,c:v2.c,d:{t:1,a:{t:0,a:v4,b:{t:12,a:"-",b:v7.b}},b:v2.d}};
-break S773;
+break S774;
 }
 break;
 }
@@ -50441,7 +50448,7 @@ return v4;
 // Table.get$IrEffect.Summary
 function f1719(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -50753,14 +50760,14 @@ let v15=v13.a.b;
 if((v15.t&65535)===16&&(v15.c.t&65535)===17&&(v15.c.a.t&65535)===12&&v15.c.a.a==="$ir.array_put"&&typeof v15.c.a.b!=="number"&&(v15.c.a.b.a.t&65535)===7&&typeof v15.c.a.b.b!=="number"&&(v15.c.a.b.b.a.t&65535)===7&&typeof v15.c.a.b.b.b!=="number"&&(v15.c.a.b.b.b.a.t&65535)===7&&v15.c.a.b.b.b.b===0){
 let v16=v15.a;
 let v17=v15.b;
-let t794;
+let t795;
 if(f1726(v0,v10,v16,v15.c.a.b.a.a,v15.c.a.b.b.a.a,v15.c.a.b.b.b.a.a,v15.c.b)){
-t794=v14!==v10&&v14!==v6&&v14!==v12&&v14!==v0.c&&v16!==v10&&v16!==v6&&v16!==v12&&v16!==v0.c&&v16!==v14?!f167(v17,v16)?1:0:0;
+t795=v14!==v10&&v14!==v6&&v14!==v12&&v14!==v0.c&&v16!==v10&&v16!==v6&&v16!==v12&&v16!==v0.c&&v16!==v14?!f167(v17,v16)?1:0:0;
 }
 else {
-t794=0;
+t795=0;
 }
-if(t794){
+if(t795){
 let v44=v0.i;
 let v45=v0.c;
 let v98;
@@ -50829,10 +50836,10 @@ continue L71;
 }
 break L71;
 }
-S784:{
+S785:{
 if(typeof v70!=="number"){
 if(typeof v81!=="number"?v70.a<v81.a?1:0:0){
-S785:{
+S786:{
 if(typeof v59!=="number"&&(v59.a.b.t&65535)===12&&v59.a.b.a==="$ir.array_fill"&&typeof v59.a.b.b!=="number"&&(v59.a.b.b.a.t&65535)===0&&v59.a.b.b.a.a===0&&typeof v59.a.b.b.b!=="number"&&(v59.a.b.b.b.a.t&65535)===7&&v59.a.b.b.b.b===0&&v59.b===0){
 if(v59.a.b.b.b.a.a===v45){
 let v89=v44;
@@ -50850,12 +50857,12 @@ v98=0;
 }
 break L88;
 }
-break S785;
+break S786;
 }
 }
 v98=0;
 }
-break S784;
+break S785;
 }
 }
 v98=0;
@@ -50888,7 +50895,7 @@ let v116=f167(v17,v10);
 let v117=f1691(v2,v17);
 let v121=f1686(v4.g)?{t:1,a:v14}:0;
 let v123=f1682({t:0,a:v6,b:0,c:v121,d:0},v17);
-return {t:1,a:{t:0,a:0,b:0,c:f40(f1636(v3,v1,0,v4,v117,v117&&v123?!v116?1:0:0,v117?s786:s787,!v116?v123?s788:s789:s790),{t:1,a:{t:0,a:2,b:v115,c:s791},b:{t:1,a:{t:0,a:9,b:v115,c:s792},b:{t:1,a:{t:0,a:11,b:1,c:s793},b:0}}})}};
+return {t:1,a:{t:0,a:0,b:0,c:f40(f1636(v3,v1,0,v4,v117,v117&&v123?!v116?1:0:0,v117?s787:s788,!v116?v123?s789:s790:s791),{t:1,a:{t:0,a:2,b:v115,c:s792},b:{t:1,a:{t:0,a:9,b:v115,c:s793},b:{t:1,a:{t:0,a:11,b:1,c:s794},b:0}}})}};
 }
 }
 return 0;
@@ -50904,19 +50911,19 @@ let v6=0;
 L4:for(;;){
 if(v5===0)return v6;
 let v7=v5.a;
-let v9=f55(v7,v5.b);
+let v9=f43(v7,v5.b);
 let v17;
-S795:{
+S796:{
 if((v7.t&65535)===7){
 if(v7.a===v1){
 v17=v6+1|0;
-break S795;
+break S796;
 }
 }
 if((v7.t&65535)===19){
 if(v7.a===v1){
 v17=v6+1|0;
-break S795;
+break S796;
 }
 }
 v17=v6;
@@ -50941,19 +50948,19 @@ v29=v7;
 }
 else {
 let v8=v6.a;
-let v10=f55(v8,v6.b);
+let v10=f43(v8,v6.b);
 let v11=v7.a;
 let v12=v7.b;
 let v28;
-S796:{
+S797:{
 if((v8.t&65535)===21){
 v28={t:0,a:f40(f1729(v8),v11),b:{t:1,a:v8.a,b:v12}};
-break S796;
+break S797;
 }
 if((v8.t&65535)===16&&(v8.b.t&65535)===20){
 if(v8.b.a===v8.a){
 v28={t:0,a:v11,b:v12};
-break S796;
+break S797;
 }
 }
 v28={t:0,a:f40(f1729(v8),v11),b:v12};
@@ -51072,28 +51079,28 @@ let v7=v6.a;
 let v8=f1637(v7);
 switch(v7){
 case 0:{
-v24={t:0,a:0,b:v8,c:s797};
+v24={t:0,a:0,b:v8,c:s798};
 break;
 }
 case 3:{
-v24={t:0,a:0,b:v8,c:s798};
+v24={t:0,a:0,b:v8,c:s799};
 break;
 }
 case 2:{
 let v9=v6.b;
-v24=typeof v9!=="number"&&v9.a.a===1?{t:0,a:0,b:v8,c:s799}:{t:0,a:0,b:v8,c:s800};
+v24=typeof v9!=="number"&&v9.a.a===1?{t:0,a:0,b:v8,c:s800}:{t:0,a:0,b:v8,c:s801};
 break;
 }
 case 4:{
-v24={t:0,a:0,b:v8,c:s801};
-break;
-}
-case 5:{
 v24={t:0,a:0,b:v8,c:s802};
 break;
 }
-default:{
+case 5:{
 v24={t:0,a:0,b:v8,c:s803};
+break;
+}
+default:{
+v24={t:0,a:0,b:v8,c:s804};
 break;
 }
 }
@@ -51125,7 +51132,7 @@ continue L6;
 let v15=v14.a;
 let v21=(v15.t&65535)===12?!f12(v15.a,"$ir.dense_")?1:0:1;
 if(v21){
-v14=f55(v15,v14.b);
+v14=f43(v15,v14.b);
 continue L13;
 }
 break L13;
@@ -51142,8 +51149,8 @@ L7:for(;;){
 if(v8===0)return 1;
 let v9=v8.a;
 let v10=v8.b;
-let v11=f56(v0,v9);
-let v12=f56(v1,v9);
+let v11=f57(v0,v9);
+let v12=f57(v1,v9);
 if(typeof v11!=="number"){
 let v16=v11.a;
 if(typeof v12!=="number"?1:0){
@@ -51179,20 +51186,20 @@ function f1735(v0,v1,v2){
 let v3=v0.d;
 let v10=f40(f1796(0,v3.a,v1.a),f1796(1,v3.b,v1.b));
 let v12=f5(v2.b,0);
-let t809;
+let t810;
 if(f102(v10)===f102(v12)){
 if(v12===0){
-t809=1;
+t810=1;
 }
 else {
 let v17=f1795(v0,v2.a);
-t809=typeof v17!=="number"?0:1;
+t810=typeof v17!=="number"?0:1;
 }
 }
 else {
-t809=0;
+t810=0;
 }
-if(t809){
+if(t810){
 let v21=0;
 let v22=v12;
 let v23=v10;
@@ -51204,7 +51211,7 @@ let v26=v23.a;
 let v30=v26.a;
 let v31=v26.b;
 let v32=f1794(v30,v31);
-let t805;
+let t806;
 if(v24.g===v21&&v24.h===v21&&v24.a===v30&&v24.b===v31&&v26.c.a===v31&&$cmp(v24.i,v0.l)===0&&v24.j===f1680(v0.e,v32)&&$cmp(v24.l,v26.c.d)===0&&$cmp(v24.m,v26.d)===0){
 let v66=v24.e;
 let v67=v24.d;
@@ -51215,7 +51222,7 @@ let v71=v0.a;
 let v72=f1736(v71,v68,v69);
 let v73=v0.b;
 let v75=f1736(v73.a,v68,v69);
-S806:{
+S807:{
 if(typeof v72!=="number"){
 let v76=v72.a;
 if(typeof v75!=="number"?f1737(v76,v75.a,v26.c):0){
@@ -51226,21 +51233,21 @@ let v84=v24.l;
 let v85=f1738(v76,v83,v84);
 if(typeof v85!=="number"){
 let v86=v85.a;
-let t808;
+let t809;
 if($cmp(f1742(v84),{t:1,a:v70})===0&&$cmp(f1628(v73.c,v68,v69,v70),{t:1,a:{t:0,a:v66,b:{t:1,a:v67},c:{t:1,a:v67}}})===0){
 let v102=f1743(v26.c.c,v84,v0.l).b;
-t808=v102===0?$cmp(v86,v24.n)===0?1:0:0;
+t809=v102===0?$cmp(v86,v24.n)===0?1:0:0;
 }
 else {
-t808=0;
+t809=0;
 }
-if(t808&&f1791(v24,v86,v26.d)){
+if(t809&&f1791(v24,v86,v26.d)){
 let v109=v0.c;
 let v114=$cmp(v66,4)===0?0:3;
 let v115=v0.l;
 let v117=f1633({t:7,a:v114},v115);
 let v120=f1631(v84,{t:0,a:v66},{t:0,a:v71,b:v73.b,c:v109,d:v68,e:v69,g:v81,h:v82,i:{t:1,a:v83}},{t:0,a:v115,b:v71,c:0},v115);
-S807:{
+S808:{
 if((v120.t&65535)===0){
 let v121=v120.a;
 if($cmp(v121.a,v114)===0){
@@ -51259,30 +51266,30 @@ v131=0;
 }
 break L124;
 }
-t805=v131?$cmp(f1643(v71,v0.e,v66),0)===0?1:0:0;
+t806=v131?$cmp(f1643(v71,v0.e,v66),0)===0?1:0:0;
+break S808;
+}
+}
+t806=0;
+}
+}
+else {
+t806=0;
+}
+}
+else {
+t806=0;
+}
 break S807;
 }
 }
-t805=0;
+t806=0;
 }
 }
 else {
-t805=0;
+t806=0;
 }
-}
-else {
-t805=0;
-}
-break S806;
-}
-}
-t805=0;
-}
-}
-else {
-t805=0;
-}
-if(t805){
+if(t806){
 v21=v21+1|0;
 v22=v22.b;
 v23=v23.b;
@@ -51295,7 +51302,7 @@ return 0;
 }
 // IrDenseLower.home
 function f1736(v0,v1,v2){
-return f56(v1?v0.b:v0.a,v2);
+return f57(v1?v0.b:v0.a,v2);
 }
 // IrDenseLower.stable
 function f1737(v0,v1,v2){
@@ -51307,14 +51314,14 @@ function f1738(v0,v1,v2){
 let v3=v0.d;
 if((v3.t&65535)===10&&typeof v3.b!=="number"&&typeof v3.b.b!=="number"&&v3.b.b.b===0){
 let v10=v3.c;
-let t812;
+let t813;
 if((v2.t&65535)===16){
-t812=f1641(v1.d,v3.a)&&$cmp({t:1,a:f1642(v0.g,v3.b.a)},v1.e)===0?$cmp({t:1,a:f1642(v0.g,v3.b.b.a)},v1.g)===0?1:0:0;
+t813=f1641(v1.d,v3.a)&&$cmp({t:1,a:f1642(v0.g,v3.b.a)},v1.e)===0?$cmp({t:1,a:f1642(v0.g,v3.b.b.a)},v1.g)===0?1:0:0;
 }
 else {
-t812=0;
+t813=0;
 }
-if(t812){
+if(t813){
 let v33=f1739(v1.d,v10,v2.a-1|0);
 if(typeof v33!=="number"){
 if($cmp(v33.a.a,v2)===0)return {t:1,a:v10};
@@ -51327,7 +51334,7 @@ return 0;
 // IrKernel.in_place
 function f1739(v0,v1,v2){
 let v138;
-S813:{
+S814:{
 switch(v0){
 case 5:{
 if(typeof v1!=="number"&&typeof v1.b!=="number"&&typeof v1.b.b!=="number"&&(v1.b.b.a.t&65535)===20&&typeof v1.b.b.a.b!=="number"&&typeof v1.b.b.a.b.b!=="number"&&v1.b.b.a.b.b.b===0&&v1.b.b.b===0?1:0){
@@ -51341,7 +51348,7 @@ let v22=v2+2|0;
 let v23=v2+3|0;
 let v42={t:16,a:v21,b:{t:12,a:"Std.Array.size",b:{t:1,a:{t:7,a:v20},b:0}},c:f1740({t:0,a:v20,b:v21,c:v22,d:v23,e:v2+4|0,g:v2+5|0},v1.b.b.a.b.b.a,{t:1,a:{t:0,a:v15,b:v1.b.a},b:0},{t:22,a:v22,b:{t:1,a:{t:12,a:"+",b:{t:1,a:{t:7,a:v23},b:{t:1,a:{t:0,a:1},b:0}}},b:{t:1,a:v17,b:0}}},{t:7,a:v15})};
 v138=v20===v2?{t:1,a:{t:0,a:v14,b:v17,c:{t:16,a:v20,b:v12,c:v42}}}:{t:1,a:{t:0,a:v14,b:v17,c:v42}};
-break S813;
+break S814;
 }
 break;
 }
@@ -51356,7 +51363,7 @@ let v61=v2+2|0;
 let v62=v2+3|0;
 let v79={t:16,a:v60,b:{t:12,a:"Std.Array.size",b:{t:1,a:{t:7,a:v59},b:0}},c:f1740({t:0,a:v59,b:v60,c:v61,d:v62,e:v2+4|0,g:v2+5|0},v1.b.a.b.a,0,{t:17,a:v56,b:{t:22,a:v61,b:{t:1,a:{t:12,a:"+",b:{t:1,a:{t:7,a:v62},b:{t:1,a:{t:0,a:1},b:0}}},b:0}}},{t:0,a:0})};
 v138=v59===v2?{t:1,a:{t:0,a:v54,b:v56,c:{t:16,a:v59,b:v53,c:v79}}}:{t:1,a:{t:0,a:v54,b:v56,c:v79}};
-break S813;
+break S814;
 }
 break;
 }
@@ -51371,14 +51378,14 @@ let v98=v2+2|0;
 let v99=v2+3|0;
 let v120={t:16,a:v97,b:{t:12,a:"Std.Array.size",b:{t:1,a:{t:7,a:v96},b:0}},c:f1740({t:0,a:v96,b:v97,c:v98,d:v99,e:v2+4|0,g:v2+5|0},v1.b.a.b.a,0,{t:18,a:v93,b:{t:14,a:f1672(),b:{t:1,a:{t:7,a:v99},b:0}},c:{t:22,a:v98,b:{t:1,a:{t:12,a:"+",b:{t:1,a:{t:7,a:v99},b:{t:1,a:{t:0,a:1},b:0}}},b:0}}},{t:0,a:0})};
 v138=v96===v2?{t:1,a:{t:0,a:v91,b:v93,c:{t:16,a:v96,b:v90,c:v120}}}:{t:1,a:{t:0,a:v91,b:v93,c:v120}};
-break S813;
+break S814;
 }
 break;
 }
 case 4:{
 if(typeof v1!=="number"&&typeof v1.b!=="number"&&(v1.b.a.t&65535)===20&&typeof v1.b.a.b!=="number"&&v1.b.a.b.b===0&&v1.b.b===0?1:0){
 v138={t:1,a:{t:0,a:v1.b.a.a,b:v1.b.a.c,c:f1741(v1.a,v2,v1.b.a.b.a,v1.b.a.c)}};
-break S813;
+break S814;
 }
 break;
 }
@@ -51418,12 +51425,12 @@ let v8=0;
 let v9=0;
 L6:for(;;){
 if(v7===0){
-let v66=(v8||v9>0)&&f1756(v0,v1)?{t:0,a:v9,b:{t:1,a:s815,b:0}}:f1759(v1,v2);
+let v66=(v8||v9>0)&&f1756(v0,v1)?{t:0,a:v9,b:{t:1,a:s816,b:0}}:f1759(v1,v2);
 let v69=f40(f1744(v0,v1,v2),v66.b);
 return {t:0,a:v66.a,b:v69};
 }
 let v11=v7.a;
-let v13=f55(v11,v7.b);
+let v13=f43(v11,v7.b);
 let v42;
 if((v11.t&65535)===12&&v11.a==="$ir.array_put"){
 v42=1;
@@ -51494,7 +51501,7 @@ else {
 v14=1;
 }
 if(v14){
-v6=f55(v7,v6.b);
+v6=f43(v7,v6.b);
 continue L5;
 }
 v16=0;
@@ -51504,7 +51511,7 @@ break L5;
 let v18=v16?0:f1758(v1);
 if(v16)return 0;
 if(!(v18===0?1:0))return v18;
-if(f1756(v0,v1))return {t:1,a:s815,b:0};
+if(f1756(v0,v1))return {t:1,a:s816,b:0};
 let v23=f1745(v1,v2);
 return v23.a;
 }
@@ -51546,7 +51553,7 @@ v7={t:1,a:v50,b:v7};
 continue L4;
 }
 v5=v13;
-v6={t:1,a:v46+s817,b:v6};
+v6={t:1,a:v46+s818,b:v6};
 v7={t:1,a:v50,b:v7};
 continue L4;
 }
@@ -51555,7 +51562,7 @@ if((v10.t&65535)===12){
 let v55=v10.a;
 if(v55==="$ir.concat_fits"){
 v5=v13;
-v6={t:1,a:v55+s818,b:v6};
+v6={t:1,a:v55+s819,b:v6};
 continue L4;
 }
 }
@@ -51814,17 +51821,17 @@ L16:for(;;){
 if(v17===0)return 0;
 let v18=v17.a;
 let v26;
-S819:{
+S820:{
 if((v18.t&65535)===18&&(v18.a.t&65535)===7){
 if(v18.a.a===v10){
 v26=!f1747(v18.b,v14,v2)?1:0;
-break S819;
+break S820;
 }
 }
 v26=1;
 }
 if(v26){
-v17=f55(v18,v17.b);
+v17=f43(v18,v17.b);
 continue L16;
 }
 return 1;
@@ -51848,7 +51855,7 @@ else {
 let v7=v6.a;
 let v14=(v7.t&65535)===12?!f1748(v7.a,v7.b,{t:1,a:v1,b:0},v2)?1:0:1;
 if(v14){
-v6=f55(v7,v6.b);
+v6=f43(v7,v6.b);
 continue L5;
 }
 v16=0;
@@ -51885,27 +51892,27 @@ let v1=f5(v0,0);
 if(typeof v1!=="number"&&(v1.a.t&65535)===0){
 let v2=v1.a.a;
 let v3=v1.b;
-let t822;
+let t823;
 if(v2>=0&&f102(v3)>=2){
 let v9=v3;
 L8:for(;;){
 if(v9===0){
-t822=1;
+t823=1;
 }
 else {
 if(f1750(v9.a)){
 v9=v9.b;
 continue L8;
 }
-t822=0;
+t823=0;
 }
 break L8;
 }
 }
 else {
-t822=0;
+t823=0;
 }
-if(t822)return {t:1,a:{t:0,a:f5(v3,0),b:v2}};
+if(t823)return {t:1,a:{t:0,a:f5(v3,0),b:v2}};
 }
 return 0;
 }
@@ -51936,27 +51943,27 @@ return 0;
 function f1754(v0){
 if(typeof v0!=="number"&&(v0.a.t&65535)===0){
 let v2=v0.b;
-let t825;
+let t826;
 if(f102(v2)>=2){
 let v6=v2;
 L5:for(;;){
 if(v6===0){
-t825=1;
+t826=1;
 }
 else {
 if(f1750(v6.a)){
 v6=v6.b;
 continue L5;
 }
-t825=0;
+t826=0;
 }
 break L5;
 }
 }
 else {
-t825=0;
+t826=0;
 }
-if(t825)return {t:1,a:{t:0,a:v0.a.a,b:v2}};
+if(t826)return {t:1,a:{t:0,a:v0.a.a,b:v2}};
 }
 return 0;
 }
@@ -51975,19 +51982,19 @@ v29=v7;
 }
 else {
 let v8=v6.a;
-let v10=f55(v8,v6.b);
+let v10=f43(v8,v6.b);
 let v11=v7.a;
 let v12=v7.b;
 let v28;
-S826:{
+S827:{
 if((v8.t&65535)===21){
 v28={t:0,a:f40(f1729(v8),v11),b:{t:1,a:v8.a,b:v12}};
-break S826;
+break S827;
 }
 if((v8.t&65535)===16&&(v8.b.t&65535)===20){
 if(v8.b.a===v8.a){
 v28={t:0,a:v11,b:v12};
-break S826;
+break S827;
 }
 }
 v28={t:0,a:f40(f1729(v8),v11),b:v12};
@@ -52020,22 +52027,22 @@ let v5=0;
 L3:for(;;){
 if(v4===0)return v5;
 let v6=v4.a;
-let v8=f55(v6,v4.b);
+let v8=f43(v6,v4.b);
 let v16;
-S827:{
+S828:{
 if((v6.t&65535)===12){
 let v9=v6.a;
-let t829;
+let t830;
 if(v9==="$ir.concat_fits"){
 let v12=f1754(v6.b);
-t829=typeof v12!=="number"?0:1;
+t830=typeof v12!=="number"?0:1;
 }
 else {
-t829=0;
+t830=0;
 }
-if(t829){
-v16={t:1,a:v9+s828,b:v5};
-break S827;
+if(t830){
+v16={t:1,a:v9+s829,b:v5};
+break S828;
 }
 }
 v16=v5;
@@ -52067,94 +52074,94 @@ v7=f1760(v11,v12,v13);
 v8=v8+1|0;
 continue L6;
 }
-let t831;
+let t832;
 if(!f12(v14,"$ir.")){
-t831=1;
+t832=1;
 }
 else if(v14==="$ir.concat_fits"){
 let v23=f1754(v15);
 if(typeof v23!=="number"){
-t831=1;
+t832=1;
 }
 else {
-S832:{
+S833:{
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&typeof v15.b.b!=="number"&&(v15.b.b.a.t&65535)===0&&v15.b.b.b===0){
 if(v14==="$ir.array_same"||v14==="$ir.array_scan"){
-t831=v15.b.b.a.a>=0?1:0;
-break S832;
+t832=v15.b.b.a.a>=0?1:0;
+break S833;
 }
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&typeof v15.b.b!=="number"&&(v15.b.b.a.t&65535)===0&&v15.b.b.b===0){
 if(v14==="$ir.array_append"){
-t831=f1785(v15,v12,v1);
-break S832;
+t832=f1785(v15,v12,v1);
+break S833;
 }
 }
 if(typeof v15!=="number"&&(v15.a.t&65535)===0&&typeof v15.b!=="number"&&(v15.b.a.t&65535)===0&&v15.b.b===0){
 if(v14==="$ir.array_zero"){
-t831=v15.b.a.a>=0?f1786(v1,v15.a.a):0;
-break S832;
+t832=v15.b.a.a>=0?f1786(v1,v15.a.a):0;
+break S833;
 }
 }
 if(typeof v15!=="number"&&v15.b===0){
-t831=v14==="$ir.array_copy"||v14==="$ir.float_abs"?1:v14==="$ir.float_sqrt"?1:0;
-break S832;
+t832=v14==="$ir.array_copy"||v14==="$ir.float_abs"?1:v14==="$ir.float_sqrt"?1:0;
+break S833;
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&v15.b.b===0){
 if(v14==="$ir.float_min"||v14==="$ir.float_max"){
-t831=1;
-break S832;
+t832=1;
+break S833;
 }
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&(v15.b.a.t&65535)===0&&v15.b.b===0){
 let v47=v15.b.a.a;
 switch(v14){
 case "$ir.array_fill":{
-t831=1;
+t832=1;
 break;
 }
 case "$ir.div_unchecked":{
-t831=v47!==0?v47!==-1?1:0:0;
+t832=v47!==0?v47!==-1?1:0:0;
 break;
 }
 case "$ir.rem_unchecked":{
-t831=v47!==0?v47!==-1?1:0:0;
+t832=v47!==0?v47!==-1?1:0:0;
 break;
 }
 case "$ir.shl_in_range":{
-t831=v47>=0?v47<32?1:0:0;
+t832=v47>=0?v47<32?1:0:0;
 break;
 }
 case "$ir.shr_arith_in_range":{
-t831=v47>=0?v47<32?1:0:0;
+t832=v47>=0?v47<32?1:0:0;
 break;
 }
 case "$ir.shr_logical_in_range":{
-t831=v47>=0?v47<32?1:0:0;
+t832=v47>=0?v47<32?1:0:0;
 break;
 }
 case "$ir.ushl_in_range":{
-t831=v47>=0?v47<32?1:0:0;
+t832=v47>=0?v47<32?1:0:0;
 break;
 }
 case "$ir.ushr_in_range":{
-t831=v47>=0?v47<32?1:0:0;
+t832=v47>=0?v47<32?1:0:0;
 break;
 }
 default:{
-t831=0;
+t832=0;
 break;
 }
 }
-break S832;
+break S833;
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&(v15.b.a.t&65535)===1&&v15.b.b===0){
-t831=v15.b.a.a!==0?v14==="$ir.udiv_unchecked"?1:v14==="$ir.urem_unchecked"?1:0:0;
-break S832;
+t832=v15.b.a.a!==0?v14==="$ir.udiv_unchecked"?1:v14==="$ir.urem_unchecked"?1:0:0;
+break S833;
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&v15.b.b===0){
-t831=v14==="$ir.array_fill"?1:0;
-break S832;
+t832=v14==="$ir.array_fill"?1:0;
+break S833;
 }
 if(typeof v15!=="number"&&(v15.a.t&65535)===7&&typeof v15.b!=="number"&&typeof v15.b.b!=="number"&&v15.b.b.b===0){
 let v69=v15.a.a;
@@ -52163,10 +52170,10 @@ if(v14==="$ir.array_put"){
 let v74=v12.g;
 L73:for(;;){
 if(v74===0){
-t831=0;
+t832=0;
 }
 else if(v74.a===v69){
-t831=f1788({t:1,a:{t:7,a:v69},b:{t:1,a:v70,b:0}},v12);
+t832=f1788({t:1,a:{t:7,a:v69},b:{t:1,a:v70,b:0}},v12);
 }
 else {
 v74=v74.b;
@@ -52176,11 +52183,11 @@ break L73;
 }
 }
 else {
-t831=0;
+t832=0;
 }
-break S832;
+break S833;
 }
-t831=v14==="$ir.array_slice"?f1790(v15,v12):0;
+t832=v14==="$ir.array_slice"?f1790(v15,v12):0;
 }
 }
 }
@@ -52189,87 +52196,87 @@ let v84=f1752(v14);
 if(typeof v84!=="number"){
 let v86=f1749(v15);
 if(typeof v86!=="number"){
-t831=1;
+t832=1;
 }
 else {
-S833:{
+S834:{
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&typeof v15.b.b!=="number"&&(v15.b.b.a.t&65535)===0&&v15.b.b.b===0){
 if(v14==="$ir.array_same"||v14==="$ir.array_scan"){
-t831=v15.b.b.a.a>=0?1:0;
-break S833;
+t832=v15.b.b.a.a>=0?1:0;
+break S834;
 }
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&typeof v15.b.b!=="number"&&(v15.b.b.a.t&65535)===0&&v15.b.b.b===0){
 if(v14==="$ir.array_append"){
-t831=f1785(v15,v12,v1);
-break S833;
+t832=f1785(v15,v12,v1);
+break S834;
 }
 }
 if(typeof v15!=="number"&&(v15.a.t&65535)===0&&typeof v15.b!=="number"&&(v15.b.a.t&65535)===0&&v15.b.b===0){
 if(v14==="$ir.array_zero"){
-t831=v15.b.a.a>=0?f1786(v1,v15.a.a):0;
-break S833;
+t832=v15.b.a.a>=0?f1786(v1,v15.a.a):0;
+break S834;
 }
 }
 if(typeof v15!=="number"&&v15.b===0){
-t831=v14==="$ir.array_copy"||v14==="$ir.float_abs"?1:v14==="$ir.float_sqrt"?1:0;
-break S833;
+t832=v14==="$ir.array_copy"||v14==="$ir.float_abs"?1:v14==="$ir.float_sqrt"?1:0;
+break S834;
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&v15.b.b===0){
 if(v14==="$ir.float_min"||v14==="$ir.float_max"){
-t831=1;
-break S833;
+t832=1;
+break S834;
 }
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&(v15.b.a.t&65535)===0&&v15.b.b===0){
 let v110=v15.b.a.a;
 switch(v14){
 case "$ir.array_fill":{
-t831=1;
+t832=1;
 break;
 }
 case "$ir.div_unchecked":{
-t831=v110!==0?v110!==-1?1:0:0;
+t832=v110!==0?v110!==-1?1:0:0;
 break;
 }
 case "$ir.rem_unchecked":{
-t831=v110!==0?v110!==-1?1:0:0;
+t832=v110!==0?v110!==-1?1:0:0;
 break;
 }
 case "$ir.shl_in_range":{
-t831=v110>=0?v110<32?1:0:0;
+t832=v110>=0?v110<32?1:0:0;
 break;
 }
 case "$ir.shr_arith_in_range":{
-t831=v110>=0?v110<32?1:0:0;
+t832=v110>=0?v110<32?1:0:0;
 break;
 }
 case "$ir.shr_logical_in_range":{
-t831=v110>=0?v110<32?1:0:0;
+t832=v110>=0?v110<32?1:0:0;
 break;
 }
 case "$ir.ushl_in_range":{
-t831=v110>=0?v110<32?1:0:0;
+t832=v110>=0?v110<32?1:0:0;
 break;
 }
 case "$ir.ushr_in_range":{
-t831=v110>=0?v110<32?1:0:0;
+t832=v110>=0?v110<32?1:0:0;
 break;
 }
 default:{
-t831=0;
+t832=0;
 break;
 }
 }
-break S833;
+break S834;
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&(v15.b.a.t&65535)===1&&v15.b.b===0){
-t831=v15.b.a.a!==0?v14==="$ir.udiv_unchecked"?1:v14==="$ir.urem_unchecked"?1:0:0;
-break S833;
+t832=v15.b.a.a!==0?v14==="$ir.udiv_unchecked"?1:v14==="$ir.urem_unchecked"?1:0:0;
+break S834;
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&v15.b.b===0){
-t831=v14==="$ir.array_fill"?1:0;
-break S833;
+t832=v14==="$ir.array_fill"?1:0;
+break S834;
 }
 if(typeof v15!=="number"&&(v15.a.t&65535)===7&&typeof v15.b!=="number"&&typeof v15.b.b!=="number"&&v15.b.b.b===0){
 let v132=v15.a.a;
@@ -52278,10 +52285,10 @@ if(v14==="$ir.array_put"){
 let v137=v12.g;
 L136:for(;;){
 if(v137===0){
-t831=0;
+t832=0;
 }
 else if(v137.a===v132){
-t831=f1788({t:1,a:{t:7,a:v132},b:{t:1,a:v133,b:0}},v12);
+t832=f1788({t:1,a:{t:7,a:v132},b:{t:1,a:v133,b:0}},v12);
 }
 else {
 v137=v137.b;
@@ -52291,93 +52298,93 @@ break L136;
 }
 }
 else {
-t831=0;
+t832=0;
 }
-break S833;
+break S834;
 }
-t831=v14==="$ir.array_slice"?f1790(v15,v12):0;
+t832=v14==="$ir.array_slice"?f1790(v15,v12):0;
 }
 }
 }
 else {
-S834:{
+S835:{
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&typeof v15.b.b!=="number"&&(v15.b.b.a.t&65535)===0&&v15.b.b.b===0){
 if(v14==="$ir.array_same"||v14==="$ir.array_scan"){
-t831=v15.b.b.a.a>=0?1:0;
-break S834;
+t832=v15.b.b.a.a>=0?1:0;
+break S835;
 }
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&typeof v15.b.b!=="number"&&(v15.b.b.a.t&65535)===0&&v15.b.b.b===0){
 if(v14==="$ir.array_append"){
-t831=f1785(v15,v12,v1);
-break S834;
+t832=f1785(v15,v12,v1);
+break S835;
 }
 }
 if(typeof v15!=="number"&&(v15.a.t&65535)===0&&typeof v15.b!=="number"&&(v15.b.a.t&65535)===0&&v15.b.b===0){
 if(v14==="$ir.array_zero"){
-t831=v15.b.a.a>=0?f1786(v1,v15.a.a):0;
-break S834;
+t832=v15.b.a.a>=0?f1786(v1,v15.a.a):0;
+break S835;
 }
 }
 if(typeof v15!=="number"&&v15.b===0){
-t831=v14==="$ir.array_copy"||v14==="$ir.float_abs"?1:v14==="$ir.float_sqrt"?1:0;
-break S834;
+t832=v14==="$ir.array_copy"||v14==="$ir.float_abs"?1:v14==="$ir.float_sqrt"?1:0;
+break S835;
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&v15.b.b===0){
 if(v14==="$ir.float_min"||v14==="$ir.float_max"){
-t831=1;
-break S834;
+t832=1;
+break S835;
 }
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&(v15.b.a.t&65535)===0&&v15.b.b===0){
 let v169=v15.b.a.a;
 switch(v14){
 case "$ir.array_fill":{
-t831=1;
+t832=1;
 break;
 }
 case "$ir.div_unchecked":{
-t831=v169!==0?v169!==-1?1:0:0;
+t832=v169!==0?v169!==-1?1:0:0;
 break;
 }
 case "$ir.rem_unchecked":{
-t831=v169!==0?v169!==-1?1:0:0;
+t832=v169!==0?v169!==-1?1:0:0;
 break;
 }
 case "$ir.shl_in_range":{
-t831=v169>=0?v169<32?1:0:0;
+t832=v169>=0?v169<32?1:0:0;
 break;
 }
 case "$ir.shr_arith_in_range":{
-t831=v169>=0?v169<32?1:0:0;
+t832=v169>=0?v169<32?1:0:0;
 break;
 }
 case "$ir.shr_logical_in_range":{
-t831=v169>=0?v169<32?1:0:0;
+t832=v169>=0?v169<32?1:0:0;
 break;
 }
 case "$ir.ushl_in_range":{
-t831=v169>=0?v169<32?1:0:0;
+t832=v169>=0?v169<32?1:0:0;
 break;
 }
 case "$ir.ushr_in_range":{
-t831=v169>=0?v169<32?1:0:0;
+t832=v169>=0?v169<32?1:0:0;
 break;
 }
 default:{
-t831=0;
+t832=0;
 break;
 }
 }
-break S834;
+break S835;
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&(v15.b.a.t&65535)===1&&v15.b.b===0){
-t831=v15.b.a.a!==0?v14==="$ir.udiv_unchecked"?1:v14==="$ir.urem_unchecked"?1:0:0;
-break S834;
+t832=v15.b.a.a!==0?v14==="$ir.udiv_unchecked"?1:v14==="$ir.urem_unchecked"?1:0:0;
+break S835;
 }
 if(typeof v15!=="number"&&typeof v15.b!=="number"&&v15.b.b===0){
-t831=v14==="$ir.array_fill"?1:0;
-break S834;
+t832=v14==="$ir.array_fill"?1:0;
+break S835;
 }
 if(typeof v15!=="number"&&(v15.a.t&65535)===7&&typeof v15.b!=="number"&&typeof v15.b.b!=="number"&&v15.b.b.b===0){
 let v191=v15.a.a;
@@ -52386,10 +52393,10 @@ if(v14==="$ir.array_put"){
 let v196=v12.g;
 L195:for(;;){
 if(v196===0){
-t831=0;
+t832=0;
 }
 else if(v196.a===v191){
-t831=f1788({t:1,a:{t:7,a:v191},b:{t:1,a:v192,b:0}},v12);
+t832=f1788({t:1,a:{t:7,a:v191},b:{t:1,a:v192,b:0}},v12);
 }
 else {
 v196=v196.b;
@@ -52399,20 +52406,20 @@ break L195;
 }
 }
 else {
-t831=0;
+t832=0;
 }
-break S834;
+break S835;
 }
-t831=v14==="$ir.array_slice"?f1790(v15,v12):0;
+t832=v14==="$ir.array_slice"?f1790(v15,v12):0;
 }
 }
 }
-if(t831){
+if(t832){
 v7=f1760(v11,v12,v13);
 continue L6;
 }
 v7=f1760(v11,v12,v13);
-v9={t:1,a:v14+s830,b:v9};
+v9={t:1,a:v14+s831,b:v9};
 continue L6;
 }
 v7=f1760(v11,v12,v13);
@@ -52937,14 +52944,14 @@ continue L3;
 // IrProof.after_let
 function f1763(v0,v1,v2){
 let v156;
-S836:{
+S837:{
 if((v1.t&65535)===12&&v1.a==="Std.Array.size"&&typeof v1.b!=="number"&&(v1.b.a.t&65535)===7&&v1.b.b===0){
 v156={t:0,a:{t:1,a:v0,b:v2.a},b:v2.b,c:v2.c,d:{t:1,a:{t:0,a:v1.b.a.a,b:{t:7,a:v0}},b:v2.d},e:v2.e,g:v2.g,h:v2.h,i:v2.i,j:v2.j,k:v2.k};
-break S836;
+break S837;
 }
 if((v1.t&65535)===12&&v1.a==="$ir.array_zero"&&typeof v1.b!=="number"&&(v1.b.a.t&65535)===0&&typeof v1.b.b!=="number"&&(v1.b.b.a.t&65535)===0&&v1.b.b.b===0){
 v156={t:0,a:v2.a,b:v2.b,c:v2.c,d:{t:1,a:{t:0,a:v0,b:{t:0,a:v1.b.a.a}},b:v2.d},e:v2.e,g:{t:1,a:v0,b:v2.g},h:v2.h,i:v2.i,j:v2.j,k:v2.k};
-break S836;
+break S837;
 }
 if((v1.t&65535)===12&&v1.a==="$ir.array_fill"&&typeof v1.b!=="number"&&typeof v1.b.b!=="number"&&v1.b.b.b===0){
 let v35=v1.b.b.a;
@@ -52962,7 +52969,7 @@ else {
 v38=0;
 }
 v156={t:0,a:v2.a,b:v2.b,c:v2.c,d:v38?{t:1,a:{t:0,a:v0,b:v35},b:v2.d}:v2.d,e:v2.e,g:{t:1,a:v0,b:v2.g},h:v2.h,i:v2.i,j:v2.j,k:v2.k};
-break S836;
+break S837;
 }
 if((v1.t&65535)===12&&v1.a==="$ir.array_copy"&&typeof v1.b!=="number"&&(v1.b.a.t&65535)===7&&v1.b.b===0){
 let v55=v1.b.a.a;
@@ -52990,7 +52997,7 @@ break L57;
 let v68=f5(v67,0);
 let v72={t:1,a:{t:0,a:v0,b:f1764(v55)},b:f40(v68,v56)};
 v156={t:0,a:v2.a,b:v2.b,c:v2.c,d:v72,e:v2.e,g:{t:1,a:v0,b:v2.g},h:v2.h,i:v2.i,j:v2.j,k:v2.k};
-break S836;
+break S837;
 }
 if((v1.t&65535)===12&&v1.a==="$ir.array_slice"){
 let v94;
@@ -53008,23 +53015,23 @@ continue L87;
 break L87;
 }
 v156={t:0,a:v2.a,b:v2.b,c:v2.c,d:v94,e:v2.e,g:{t:1,a:v0,b:v2.g},h:v2.h,i:v2.i,j:v2.j,k:v2.k};
-break S836;
+break S837;
 }
 if((v1.t&65535)===12&&v1.a==="+"&&typeof v1.b!=="number"&&typeof v1.b.b!=="number"&&v1.b.b.b===0){
 let v106=v1.b.a;
 let v107=v1.b.b.a;
 if(f1766(v106)&&f1766(v107)){
 v156={t:0,a:v2.a,b:v2.b,c:v2.c,d:v2.d,e:v2.e,g:v2.g,h:v2.h,i:{t:1,a:{t:0,a:v0,b:v106,c:v107},b:v2.i},j:v2.j,k:v2.k};
-break S836;
+break S837;
 }
 }
 if((v1.t&65535)===23){
 v156={t:0,a:v2.a,b:v2.b,c:v2.c,d:v2.d,e:v2.e,g:v2.g,h:{t:1,a:{t:0,a:v0,b:v1},b:v2.h},i:v2.i,j:v2.j,k:v2.k};
-break S836;
+break S837;
 }
 if((v1.t&65535)===18){
 v156={t:0,a:v2.a,b:v2.b,c:v2.c,d:v2.d,e:v2.e,g:v2.g,h:{t:1,a:{t:0,a:v0,b:v1},b:v2.h},i:v2.i,j:v2.j,k:v2.k};
-break S836;
+break S837;
 }
 v156=v2;
 }
@@ -53366,61 +53373,61 @@ if($cmp(v0.b,($used=d,c44()))===0){
 switch(v3){
 case "<":{
 if(v1===1?1:0){
-let t843=($used=d,f1775(v5,v6,v2));
-return ($used=d,f1777(v3,v1,v5,v6,t843));
+let t844=($used=d,f1775(v5,v6,v2));
+return ($used=d,f1777(v3,v1,v5,v6,t844));
 }
 if(v1===0?1:0){
-let t844=($used=d,f1765(v6,v5,v2));
-return ($used=d,f1777(v3,v1,v5,v6,t844));
+let t845=($used=d,f1765(v6,v5,v2));
+return ($used=d,f1777(v3,v1,v5,v6,t845));
 }
 break;
 }
 case ">=":{
 if(v1===0?1:0){
-let t845=($used=d,f1775(v5,v6,v2));
-return ($used=d,f1777(v3,v1,v5,v6,t845));
+let t846=($used=d,f1775(v5,v6,v2));
+return ($used=d,f1777(v3,v1,v5,v6,t846));
 }
 if(v1===1?1:0){
-let t846=($used=d,f1765(v6,v5,v2));
-return ($used=d,f1777(v3,v1,v5,v6,t846));
+let t847=($used=d,f1765(v6,v5,v2));
+return ($used=d,f1777(v3,v1,v5,v6,t847));
 }
 break;
 }
 case ">":{
 if(v1===1?1:0){
-let t847=($used=d,f1775(v6,v5,v2));
-return ($used=d,f1777(v3,v1,v5,v6,t847));
+let t848=($used=d,f1775(v6,v5,v2));
+return ($used=d,f1777(v3,v1,v5,v6,t848));
 }
 if(v1===0?1:0){
-let t848=($used=d,f1765(v5,v6,v2));
-return ($used=d,f1777(v3,v1,v5,v6,t848));
+let t849=($used=d,f1765(v5,v6,v2));
+return ($used=d,f1777(v3,v1,v5,v6,t849));
 }
 break;
 }
 case "<=":{
 if(v1===0?1:0){
-let t849=($used=d,f1775(v6,v5,v2));
-return ($used=d,f1777(v3,v1,v5,v6,t849));
+let t850=($used=d,f1775(v6,v5,v2));
+return ($used=d,f1777(v3,v1,v5,v6,t850));
 }
 if(v1===1?1:0){
-let t850=($used=d,f1765(v5,v6,v2));
-return ($used=d,f1777(v3,v1,v5,v6,t850));
+let t851=($used=d,f1765(v5,v6,v2));
+return ($used=d,f1777(v3,v1,v5,v6,t851));
 }
 break;
 }
 case "==":{
 if(v1===1?1:0){
-let t851=($used=d,f1765(v6,v5,v2));
-let t852=($used=d,f1765(v5,v6,t851));
-return ($used=d,f1777(v3,v1,v5,v6,t852));
+let t852=($used=d,f1765(v6,v5,v2));
+let t853=($used=d,f1765(v5,v6,t852));
+return ($used=d,f1777(v3,v1,v5,v6,t853));
 }
 break;
 }
 case "!=":{
 if(v1===0?1:0){
-let t853=($used=d,f1765(v6,v5,v2));
-let t854=($used=d,f1765(v5,v6,t853));
-return ($used=d,f1777(v3,v1,v5,v6,t854));
+let t854=($used=d,f1765(v6,v5,v2));
+let t855=($used=d,f1765(v5,v6,t854));
+return ($used=d,f1777(v3,v1,v5,v6,t855));
 }
 break;
 }
@@ -53500,70 +53507,70 @@ if($cmp(v4,($used=d,c44()))===0){
 switch(v3){
 case "<":{
 if(v1===1?1:0){
-let t857=($used=d,f1775(v5,v6,v2));
-result=($used=d,f1777(v3,v1,v5,v6,t857));
+let t858=($used=d,f1775(v5,v6,v2));
+result=($used=d,f1777(v3,v1,v5,v6,t858));
 break W;
 }
 if(v1===0?1:0){
-let t858=($used=d,f1765(v6,v5,v2));
-result=($used=d,f1777(v3,v1,v5,v6,t858));
+let t859=($used=d,f1765(v6,v5,v2));
+result=($used=d,f1777(v3,v1,v5,v6,t859));
 break W;
 }
 break;
 }
 case ">=":{
 if(v1===0?1:0){
-let t859=($used=d,f1775(v5,v6,v2));
-result=($used=d,f1777(v3,v1,v5,v6,t859));
+let t860=($used=d,f1775(v5,v6,v2));
+result=($used=d,f1777(v3,v1,v5,v6,t860));
 break W;
 }
 if(v1===1?1:0){
-let t860=($used=d,f1765(v6,v5,v2));
-result=($used=d,f1777(v3,v1,v5,v6,t860));
+let t861=($used=d,f1765(v6,v5,v2));
+result=($used=d,f1777(v3,v1,v5,v6,t861));
 break W;
 }
 break;
 }
 case ">":{
 if(v1===1?1:0){
-let t861=($used=d,f1775(v6,v5,v2));
-result=($used=d,f1777(v3,v1,v5,v6,t861));
+let t862=($used=d,f1775(v6,v5,v2));
+result=($used=d,f1777(v3,v1,v5,v6,t862));
 break W;
 }
 if(v1===0?1:0){
-let t862=($used=d,f1765(v5,v6,v2));
-result=($used=d,f1777(v3,v1,v5,v6,t862));
+let t863=($used=d,f1765(v5,v6,v2));
+result=($used=d,f1777(v3,v1,v5,v6,t863));
 break W;
 }
 break;
 }
 case "<=":{
 if(v1===0?1:0){
-let t863=($used=d,f1775(v6,v5,v2));
-result=($used=d,f1777(v3,v1,v5,v6,t863));
+let t864=($used=d,f1775(v6,v5,v2));
+result=($used=d,f1777(v3,v1,v5,v6,t864));
 break W;
 }
 if(v1===1?1:0){
-let t864=($used=d,f1765(v5,v6,v2));
-result=($used=d,f1777(v3,v1,v5,v6,t864));
+let t865=($used=d,f1765(v5,v6,v2));
+result=($used=d,f1777(v3,v1,v5,v6,t865));
 break W;
 }
 break;
 }
 case "==":{
 if(v1===1?1:0){
-let t865=($used=d,f1765(v6,v5,v2));
-let t866=($used=d,f1765(v5,v6,t865));
-result=($used=d,f1777(v3,v1,v5,v6,t866));
+let t866=($used=d,f1765(v6,v5,v2));
+let t867=($used=d,f1765(v5,v6,t866));
+result=($used=d,f1777(v3,v1,v5,v6,t867));
 break W;
 }
 break;
 }
 case "!=":{
 if(v1===0?1:0){
-let t867=($used=d,f1765(v6,v5,v2));
-let t868=($used=d,f1765(v5,v6,t867));
-result=($used=d,f1777(v3,v1,v5,v6,t868));
+let t868=($used=d,f1765(v6,v5,v2));
+let t869=($used=d,f1765(v5,v6,t868));
+result=($used=d,f1777(v3,v1,v5,v6,t869));
 break W;
 }
 break;
@@ -53701,30 +53708,30 @@ return f1766(v0)&&f1766(v1)?f1776(v0,v1,v2):f1766(v0)?f1776(v0,{t:0,a:2147483647
 function f1776(v0,v1,v2){
 let v15={t:0,a:v0,b:v1};
 let v16;
-S869:{
+S870:{
 if((v15.a.t&65535)===0&&(v15.b.t&65535)===7){
 if(v15.a.a>=-1){
 v16={t:1,a:v15.b.a,b:v2.a};
-break S869;
+break S870;
 }
 }
 v16=v2.a;
 }
 let v45={t:0,a:v0,b:v1};
 let v46;
-S870:{
+S871:{
 if((v45.a.t&65535)===0){
 let v23=v45.a.a;
 if(v23<2147483647){
 v46={t:1,a:{t:0,a:{t:0,a:v23+1|0},b:v1},b:{t:1,a:{t:0,a:v0,b:v1},b:v2.c}};
-break S870;
+break S871;
 }
 }
 if((v45.b.t&65535)===0){
 let v33=v45.b.a;
 if(v33>-2147483648){
 v46={t:1,a:{t:0,a:v0,b:{t:0,a:v33-1|0}},b:{t:1,a:{t:0,a:v0,b:v1},b:v2.c}};
-break S870;
+break S871;
 }
 }
 v46={t:1,a:{t:0,a:v0,b:v1},b:v2.c};
@@ -53736,15 +53743,15 @@ function f1777(v0,v1,v2,v3,v4){
 let v5=(v96,v97,v98,v99,v100)=>{
 if(!f1766(v96)||!f1766(v97))return v4;
 let v123;
-S871:{
+S872:{
 if(v99==="le"){
 v123={t:1,a:{t:0,a:v96,b:v97,c:v100},b:v4.k};
-break S871;
+break S872;
 }
 if(v99==="lt"){
 if(v100>-2147483648){
 v123={t:1,a:{t:0,a:v96,b:v97,c:v100-1|0},b:v4.k};
-break S871;
+break S872;
 }
 }
 v123=v4.k;
@@ -53835,18 +53842,18 @@ if(v8.a===v0){
 let v15=f35(v8.b,v1);
 if(typeof v15!=="number"&&(v15.a.t&65535)===7){
 let v16=v15.a.a;
-let t875;
+let t876;
 if(v16===v2){
-t875=1;
+t876=1;
 }
 else {
 let v19=v10;
 L18:for(;;){
 if(v19===0){
-t875=0;
+t876=0;
 }
 else if(v19.a===v16){
-t875=1;
+t876=1;
 }
 else {
 v19=v19.b;
@@ -53855,7 +53862,7 @@ continue L18;
 break L18;
 }
 }
-if(t875){
+if(t876){
 v7=v11;
 continue L6;
 }
@@ -53872,11 +53879,11 @@ return 0;
 if((v8.t&65535)===16){
 let v26=v8.b;
 let v31;
-S876:{
+S877:{
 if((v26.t&65535)===12&&v26.a==="+"&&typeof v26.b!=="number"&&(v26.b.a.t&65535)===7&&typeof v26.b.b!=="number"&&(v26.b.b.a.t&65535)===0&&v26.b.b.a.a===1&&v26.b.b.b===0){
 if(v26.b.a.a===v2&&v9){
 v31={t:1,a:v8.a,b:v10};
-break S876;
+break S877;
 }
 }
 v31=v10;
@@ -54196,14 +54203,14 @@ v11=1;
 }
 else {
 let v6=v5.a;
-S877:{
+S878:{
 if((v6.t&65535)===12&&v6.a==="$ir.array_put"&&typeof v6.b!=="number"&&(v6.b.a.t&65535)===7&&typeof v6.b.b!=="number"&&typeof v6.b.b.b!=="number"&&v6.b.b.b.b===0){
 if(v6.b.a.a===v0){
 v11=0;
-break S877;
+break S878;
 }
 }
-v5=f55(v6,v5.b);
+v5=f43(v6,v5.b);
 continue L4;
 }
 }
@@ -54225,7 +54232,7 @@ if((v5.t&65535)===22){
 v10=0;
 }
 else {
-v4=f55(v5,v4.b);
+v4=f43(v5,v4.b);
 continue L3;
 }
 }
@@ -54317,7 +54324,7 @@ v44=0;
 else {
 let v30=v29.a;
 let v31=v29.b;
-S879:{
+S880:{
 if((v30.t&65535)===0){
 let v32=v30.a;
 if(v32>=0){
@@ -54329,12 +54336,12 @@ continue L28;
 }
 let v36=v35.a;
 let v42;
-S880:{
+S881:{
 if((v36.t&65535)===0){
 let v38=v36.a;
 if(v38>=0){
 v42=v32<=(v9-v38|0)?1:0;
-break S880;
+break S881;
 }
 }
 v42=0;
@@ -54346,7 +54353,7 @@ continue L34;
 break L34;
 }
 v44=1;
-break S879;
+break S880;
 }
 }
 v29=v31;
@@ -54364,16 +54371,16 @@ v69=0;
 else {
 let v48=v47.a;
 let v50=v48.a;
-let t881;
+let t882;
 if($run(v10(v48.b,v48.c))){
 let v54={t:7,a:v50};
 let v57=v1.a;
 L56:for(;;){
 if(v57===0){
-t881=f1768(3,{t:0,a:0},v54,v1);
+t882=f1768(3,{t:0,a:0},v54,v1);
 }
 else if(v57.a===v50){
-t881=1;
+t882=1;
 }
 else {
 v57=v57.b;
@@ -54383,9 +54390,9 @@ break L56;
 }
 }
 else {
-t881=0;
+t882=0;
 }
-if(t881&&(v9===2147483647||f1768(3,{t:7,a:v50},{t:0,a:v9},v1))){
+if(t882&&(v9===2147483647||f1768(3,{t:7,a:v50},{t:0,a:v9},v1))){
 v69=1;
 }
 else {
@@ -54669,8 +54676,8 @@ v24=v7;
 else {
 let v8=v6.a;
 let v9=v6.b;
-let v10=f56(v1,v8);
-let v11=f56(v2,v8);
+let v10=f57(v1,v8);
+let v11=f57(v2,v8);
 if(typeof v10!=="number"){
 let v15=v10.a;
 if(typeof v11!=="number"?$cmp(v15.d,v11.a.d)!==0?1:0:0){
@@ -54692,17 +54699,17 @@ let v9=f1916(v3,0,v1);
 let v11=typeof v9!=="number"?v9.a:0;
 let v12=f1913(v4);
 let v13=f102(v12);
-let t891;
+let t892;
 if((typeof v9!=="number"?v0.a===v1&&v1>=0&&v0.b>v1?v0.b===v2?1:0:0:0)&&v13===f102(v11)&&v13===f102(f164(v0.c,0))&&v13===f102(f164(v0.d,0))){
 let v38=v0.e;
 let v40=f39(f1134(v38,0));
-let t892;
+let t893;
 if(f102(v40)===v13){
 let v44=v40;
 let v45=0;
 L43:for(;;){
 if(v44===0){
-t892=f1818(f5(v45,0));
+t893=f1818(f5(v45,0));
 }
 else {
 v45={t:1,a:f1896(v44.a.a),b:v45};
@@ -54713,9 +54720,9 @@ break L43;
 }
 }
 else {
-t892=0;
+t893=0;
 }
-if(t892){
+if(t893){
 let v56=f164(v38,0);
 L55:for(;;){
 if(v56===0){
@@ -54723,7 +54730,7 @@ let v58=v12;
 let v59=0;
 L57:for(;;){
 if(v58===0){
-t891=f1818(f5(v59,0));
+t892=f1818(f5(v59,0));
 }
 else {
 v59={t:1,a:f1896(v58.a),b:v59};
@@ -54753,23 +54760,23 @@ continue L73;
 }
 break L73;
 }
-t891=0;
+t892=0;
 }
 else {
-t891=0;
+t892=0;
 }
 }
 break L55;
 }
 }
 else {
-t891=0;
+t892=0;
 }
 }
 else {
-t891=0;
+t892=0;
 }
-if(t891){
+if(t892){
 let v92=v12;
 let v93=v11;
 L91:for(;;){
@@ -54777,26 +54784,26 @@ if(v92===0)return f1798(v4,v5,v6);
 let v95=v92.a;
 if(v93===0)return f1798(v4,v5,v6);
 let v100=v95.a;
-let t887;
-let t889;
+let t888;
+let t890;
 if(!(typeof v100!=="number"?1:0)){
-t889=1;
+t890=1;
 }
 else {
 let v105=f1895(v95.b);
-let v111=f56(v105.a?v4.b:v4.a,v105.b);
+let v111=f57(v105.a?v4.b:v4.a,v105.b);
 let v114=f1899(v0.c,f1896(v95));
-S890:{
+S891:{
 if(typeof v114!=="number"&&(v114.a.d.t&65535)===0){
 if(typeof v111!=="number"?1:0){
-t889=$cmp(v111.a.d,v114.a.d.b.m)===0?1:0;
-break S890;
+t890=$cmp(v111.a.d,v114.a.d.b.m)===0?1:0;
+break S891;
 }
 }
-t889=0;
+t890=0;
 }
 }
-if(t889){
+if(t890){
 let v122=v95.b;
 let v123=f1895(v122);
 let v124=v123.a;
@@ -54804,21 +54811,21 @@ let v125=v123.b;
 let v126=f1794(v124,v125);
 let v129=f1899(v0.c,f1896(v95));
 if(v129===0){
-t887=0;
+t888=0;
 }
 else {
 let v130=v129.a;
-let t888;
+let t889;
 if(f1900(v0,v130)&&$cmp(v130.a,v95)===0){
 let v138=f1898(v100,v130.c.b);
 let v141=v0.d;
-let v142=f44(v138);
+let v142=f46(v138);
 L140:for(;;){
 if(v141===0){
-t888=$cmp(0,{t:1,a:v95})===0?1:0;
+t889=$cmp(0,{t:1,a:v95})===0?1:0;
 }
 else if(v141.a===v138){
-t888=$cmp({t:1,a:v141.b},{t:1,a:v95})===0?1:0;
+t889=$cmp({t:1,a:v141.b},{t:1,a:v95})===0?1:0;
 }
 else {
 if((v142&1)===0){
@@ -54834,15 +54841,15 @@ break L140;
 }
 }
 else {
-t888=0;
+t889=0;
 }
-t887=t888&&$cmp(v93.a,{t:0,a:v100,b:v122,c:v95.c,d:v130.b})===0&&$cmp(f1901(v5,f1898(v100,v130.c.b)),{t:1,a:{t:0,a:v124,b:v125}})===0&&f1902(v5,f1898(v100,v130.c.b),v126)?f1904(v130,v5,v6):0;
+t888=t889&&$cmp(v93.a,{t:0,a:v100,b:v122,c:v95.c,d:v130.b})===0&&$cmp(f1901(v5,f1898(v100,v130.c.b)),{t:1,a:{t:0,a:v124,b:v125}})===0&&f1902(v5,f1898(v100,v130.c.b),v126)?f1904(v130,v5,v6):0;
 }
 }
 else {
-t887=0;
+t888=0;
 }
-if(t887){
+if(t888){
 v92=v92.b;
 v93=v93.b;
 continue L91;
@@ -54858,7 +54865,7 @@ return $cmp(f1891(v1),0)===0&&$cmp(f1892(v1),0)===0&&$cmp(f1893(v1,v2),0)===0?$c
 }
 // IrFacts.count_problems
 function f1799(v0,v1){
-if(!f1808(v1,1))return {t:1,a:s643,b:0};
+if(!f1808(v1,1))return {t:1,a:s644,b:0};
 let v26;
 let v7=f1804(v0);
 let v8=0;
@@ -54877,7 +54884,7 @@ v25=v16;
 }
 else {
 let v17=v15.a;
-let v19=f55(v17,v15.b);
+let v19=f43(v17,v15.b);
 let v20=f1805(v17);
 let v24=typeof v20!=="number"?f1803(v16,v9.a):v16;
 v15=v19;
@@ -54902,7 +54909,7 @@ v39=v31;
 else {
 let v32=v30.a;
 let v35=f1807(v1,v32).c;
-let v38=v35===0?v31:f48(v31,v32,v35);
+let v38=v35===0?v31:f50(v31,v32,v35);
 v30=v30.b;
 v31=v38;
 continue L29;
@@ -54917,7 +54924,7 @@ if(v42===0){
 v48=v43;
 }
 else {
-v43={t:1,a:v42.a+s893,b:v43};
+v43={t:1,a:v42.a+s894,b:v43};
 v42=v42.b;
 continue L41;
 }
@@ -54945,7 +54952,7 @@ v24=v14;
 }
 else {
 let v15=v13.a;
-let v17=f55(v15,v13.b);
+let v17=f43(v15,v13.b);
 let v23=$cmp(f1805(v15),{t:1,a:v2})===0?f1803(v14,v7.a):v14;
 v13=v17;
 v14=v23;
@@ -54972,11 +54979,11 @@ let v31=v29.a;
 let v33=f1802(v26,v31);
 let v35=f1681(v1.a,v31);
 let v46;
-S894:{
+S895:{
 if(typeof v33!=="number"&&(v33.a.t&65535)===3){
 if(typeof v35!=="number"&&(v35.a.t&65535)===0?$cmp(v33.a.a,v2)===0?1:0:0){
 v46=f1803(v30,v35.a.a.e.b);
-break S894;
+break S895;
 }
 }
 v46=v30;
@@ -54995,7 +55002,7 @@ if(v50===0){
 v56=v51;
 }
 else {
-v51={t:1,a:v50.a+s893,b:v51};
+v51={t:1,a:v50.a+s894,b:v51};
 v50=v50.b;
 continue L49;
 }
@@ -55015,7 +55022,7 @@ v14=v7;
 else {
 let v8=v6.a;
 let v9=v6.b;
-if($cmp(f51(v0,v8),f51(v1,v8))!==0){
+if($cmp(f53(v0,v8),f53(v1,v8))!==0){
 v6=v9;
 v7={t:1,a:v8,b:v7};
 continue L5;
@@ -55030,7 +55037,7 @@ return f5(v14,0);
 // Table.get$IrFacts.FastPathPlanState
 function f1802(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -55046,8 +55053,8 @@ continue L3;
 }
 // IrFacts.plus_one
 function f1803(v0,v1){
-let v2=f51(v0,v1);
-return f48(v0,v1,(typeof v2!=="number"?v2.a:0)+1|0);
+let v2=f53(v0,v1);
+return f50(v0,v1,(typeof v2!=="number"?v2.a:0)+1|0);
 }
 // IrFacts.bodies_of
 function f1804(v0){
@@ -55076,7 +55083,7 @@ return {t:7,a:$cmp(v0,4)===0||$cmp(v0,6)===0||$cmp(v0,5)===0?0:3};
 function f1807(v0,v1){
 let v17;
 let v5=v0.e;
-let v6=f44(v1);
+let v6=f46(v1);
 L4:for(;;){
 if(v5===0){
 v17=0;
@@ -55133,7 +55140,7 @@ else {
 let v17=v15.a;
 let v19=v17.a;
 let v20=f1817(v16,v19);
-let v23=f48(v16.d,v19,v20+1|0);
+let v23=f50(v16.d,v19,v20+1|0);
 let v30={t:0,a:v16.a,b:v16.b,c:v16.c,d:v23,e:v16.e,g:v16.g,h:v16.h};
 let v32=v17.e.b;
 let v66;
@@ -55384,15 +55391,15 @@ return 0;
 }
 // IrFacts.consistent_fact
 function f1809(v0,v1,v2,v3){
-let t895;
+let t896;
 if(f1679(v0,v2)){
 let v5=v2.a;
-t895=f1817(v0,v5)===f1817(v1,v5)?1:0;
+t896=f1817(v0,v5)===f1817(v1,v5)?1:0;
 }
 else {
-t895=0;
+t896=0;
 }
-if(t895){
+if(t896){
 let v10=v2.h;
 switch(typeof v10!=="number"?v10.t&65535:v10){
 case 2:return $cmp(v2.b,0)===0?$cmp(v2.d,0)===0?1:0:0;
@@ -55406,7 +55413,7 @@ case 11:return f1810(v0,v2,v3);
 case 5:return f1810(v0,v2,v3);
 case 7:return f1810(v0,v2,v3);
 default:{
-if($cmp(v2.b,2)===0&&f43(v0.g,v2.a)){
+if($cmp(v2.b,2)===0&&f45(v0.g,v2.a)){
 let v53=f1819(v10);
 if(typeof v53!=="number"){
 let v54=v53.a;
@@ -55423,7 +55430,7 @@ return 0;
 }
 // IrFacts.consistent_pending
 function f1810(v0,v1,v2){
-return !v2&&$cmp(v1.b,1)===0?f43(v0.g,v1.a):0;
+return !v2&&$cmp(v1.b,1)===0?f45(v0.g,v1.a):0;
 }
 // IrFacts.concat_std
 function f1811(v0){
@@ -55490,7 +55497,7 @@ if(v50===0)return 0;
 let v53=v50.a;
 let v55=f1681(v5,v51);
 let v125;
-S897:{
+S898:{
 if(typeof v55!=="number"&&(v55.a.t&65535)===0){
 let v56=v55.a.a;
 if($cmp(v56.d,v53)===0&&f1679(v0,v56)){
@@ -55509,7 +55516,7 @@ v125=(!v89||f1814(v0,f1811(v2)))&&$cmp(v2,3)!==0&&$cmp(v53,0)===0&&$cmp(v85,f181
 else {
 v125=v56.a===v7.a&&$cmp(v56.b,2)===0&&$cmp(v56.e,v7.e)===0&&$cmp(v56.c,f1816(v53))===0?$cmp(v60,v8)===0?1:0:0;
 }
-break S897;
+break S898;
 }
 }
 v125=0;
@@ -55561,7 +55568,7 @@ default:return 2;
 }
 // IrFacts.count_at
 function f1817(v0,v1){
-let v3=f51(v0.d,v1);
+let v3=f53(v0.d,v1);
 return typeof v3!=="number"?v3.a:0;
 }
 // IrFastPath.are_distinct
@@ -55588,27 +55595,27 @@ let v4=v1.h;
 let v5=f1821(v4);
 let v6=v1.i;
 let v47;
-let t898;
+let t899;
 if(v4>=0&&v1.g===v4&&$cmp(v1.e,f1815(f1806(v2)))===0){
 let v16=v1.l;
 if((v16.t&65535)===16){
 let v19=v16.c;
 if($cmp((v19.t&65535)===21?{t:1,a:v19.a}:(v19.t&65535)===16&&(v19.c.t&65535)===21?{t:1,a:v19.c.a}:0,{t:1,a:v1.c})===0){
 let v35=f1739(v1.e,v1.n,v16.a-1|0);
-t898=typeof v35!=="number"?$cmp(v35.a.a,v16)===0?1:0:0;
+t899=typeof v35!=="number"?$cmp(v35.a.a,v16)===0?1:0:0;
 }
 else {
-t898=0;
-}
-}
-else {
-t898=0;
+t899=0;
 }
 }
 else {
-t898=0;
+t899=0;
 }
-if(t898&&f1791(v1,v1.n,v1.m)&&f1577(v6)){
+}
+else {
+t899=0;
+}
+if(t899&&f1791(v1,v1.n,v1.m)&&f1577(v6)){
 let v45=f1820(v1);
 v47=typeof v45!=="number"?1:0;
 }
@@ -55669,27 +55676,27 @@ let v134=v133.a;
 let v135=f1848(v134);
 let v136=v133.s;
 let v246;
-let t899;
+let t900;
 if(v134>=0&&v133.d>=2&&v133.i===(v133.d-1|0)&&v133.j===(v133.d+1|0)&&$cmp(v133.l,v133.m)===0&&$cmp(v133.l,v133.o)===0&&$cmp(f1847(v133.l,v133.n,v133.p),{t:1,a:{t:0,a:v133.q,b:v133.r}})===0){
 if(v133.u>=0&&f1577(v136)){
 let v174=f1841(v136,v133.l);
 if(typeof v174!=="number"){
 let v175=v174.a.a;
 let v177=v175.a;
-t899=v177===v133.v&&v175.d===8&&v175.e===8?f1824(v174.a.b,v177):0;
+t900=v177===v133.v&&v175.d===8&&v175.e===8?f1824(v174.a.b,v177):0;
 }
 else {
-t899=0;
-}
-}
-else {
-t899=0;
+t900=0;
 }
 }
 else {
-t899=0;
+t900=0;
 }
-if(t899){
+}
+else {
+t900=0;
+}
+if(t900){
 let v188=v133.e;
 if((v188.t&65535)===10&&v188.a==="Std.Array.find_index"&&typeof v188.b!=="number"&&v188.b.b===0&&typeof v188.c!=="number"&&typeof v188.c.b!=="number"&&(v188.c.b.a.t&65535)===20&&typeof v188.c.b.a.b!=="number"&&v188.c.b.a.b.b===0&&(v188.c.b.a.c.t&65535)===23&&v188.c.b.a.c.a==="=="&&(v188.c.b.a.c.c.t&65535)===7&&v188.c.b.a.d===0&&v188.c.b.b===0){
 let v190=v188.c.a;
@@ -55783,17 +55790,17 @@ let v16=f1823(v0,v15,v14,1,0);
 if(typeof v16!=="number"){
 let v17=v16.a;
 let v19=v17.l;
-let t902;
 let t903;
+let t904;
 if($cmp(f1823(v0,v15,v14,v19,0),{t:1,a:v17})===0){
 let v18={t:1,a:v2,b:0,c:v11,d:1};
 let v23=v17.d;
-t903=v23===0?$cmp(0,v18)===0?1:0:$cmp({t:1,a:v17.a,b:v17.c,c:v23,d:v19},v18)===0?1:0;
+t904=v23===0?$cmp(0,v18)===0?1:0:$cmp({t:1,a:v17.a,b:v17.c,c:v23,d:v19},v18)===0?1:0;
 }
 else {
-t903=0;
+t904=0;
 }
-if(t903){
+if(t904){
 let v32=v17.i;
 let v34=f73(v0.c,v32);
 let v55;
@@ -55820,16 +55827,16 @@ continue L59;
 break L59;
 }
 if(v55&&v65&&$cmp(v19,0)!==0&&$cmp(v17.k,v4)===0&&f1824(v0,v32)&&f1825(v0,v32)){
-t902=f1825(v0,v32)?f1832(v0,{t:0,a:0},{t:0,a:v17.j,b:0},v32,4096):0;
+t903=f1825(v0,v32)?f1832(v0,{t:0,a:0},{t:0,a:v17.j,b:0},v32,4096):0;
 }
 else {
-t902=0;
+t903=0;
 }
 }
 else {
-t902=0;
+t903=0;
 }
-if(t902)return {t:1,a:v17};
+if(t903)return {t:1,a:v17};
 }
 return 0;
 }
@@ -55847,21 +55854,21 @@ let v21=v1.d;
 let v24=$cmp(v21,0)===0?1:$cmp(v21,v4)===0?1:0;
 let v25=v2.h;
 let v28=$cmp(v25,2)===0?1:$cmp(v25,v3)===0?1:0;
-let t905;
+let t906;
 if(!(v2.c&&v2.a===v1.a&&v24?v28:0)){
-t905=1;
+t906=1;
 }
 else {
 let v37=v2.d;
 if(v37<0||v9<0||v13.d<=0||v13.e<=0||v2.e<=0||$rem(v2.e,v13.e)!==0||$rem(v13.d,v13.e)!==0||v9>$div(v37,v13.d)){
-t905=1;
+t906=1;
 }
 else {
 let v64=v13.d;
-t905=v6>$div(v37-Math.imul(v9,v64)|0,v64)?1:0;
+t906=v6>$div(v37-Math.imul(v9,v64)|0,v64)?1:0;
 }
 }
-if(t905)return 0;
+if(t906)return 0;
 let v72=v13.d;
 return {t:1,a:{t:0,a:v2.b,b:v2.d,c:Math.imul(v9,v72),d:Math.imul(v6,v72),e:v6,g:v72,h:v13.e,i:v10,j:v13.b,k:v0.a,l:v3}};
 }
@@ -55895,45 +55902,45 @@ continue L3;
 }
 let v11=f73(v0.c,v6);
 let v100;
-S906:{
+S907:{
 if(typeof v11!=="number"){
 let v12=v11.a;
 if(v12.d>=0&&v12.e>0&&v12.a===v6&&!v12.g&&!v12.k&&!v12.j&&!v12.m.b&&!v12.i){
 let v36=v12.c;
-S907:{
+S908:{
 if(v36===0){
 let v37=v12.b;
 let v38=v0.a;
 let v39=f1826(v37,v38);
-let t908;
+let t909;
 if(typeof v39!=="number"){
 let v40=v39.a;
-if($cmp(f51(v0.b,"Array[Int].slot"),{t:1,a:v6})===0){
+if($cmp(f53(v0.b,"Array[Int].slot"),{t:1,a:v6})===0){
 let v46=$cmp(v38,3)===0?4:8;
-t908=v37==="Int.Int"?$cmp(v12,{t:0,a:v6,b:v40.b,c:v40.c,d:v46,e:v46,g:v40.g,h:v40.h,i:v40.i,j:v40.j,k:v40.k,l:v40.l,m:v40.m})===0?1:0:0;
+t909=v37==="Int.Int"?$cmp(v12,{t:0,a:v6,b:v40.b,c:v40.c,d:v46,e:v46,g:v40.g,h:v40.h,i:v40.i,j:v40.j,k:v40.k,l:v40.l,m:v40.m})===0?1:0:0;
 }
 else {
-t908=$cmp(v12,{t:0,a:v6,b:v40.b,c:v40.c,d:v40.d,e:v40.e,g:v40.g,h:v40.h,i:v40.i,j:v40.j,k:v40.k,l:v40.l,m:v40.m})===0?1:0;
+t909=$cmp(v12,{t:0,a:v6,b:v40.b,c:v40.c,d:v40.d,e:v40.e,g:v40.g,h:v40.h,i:v40.i,j:v40.j,k:v40.k,l:v40.l,m:v40.m})===0?1:0;
 }
 }
 else {
-t908=0;
+t909=0;
 }
-if(t908){
+if(t909){
 v100={t:1,a:0};
-break S907;
+break S908;
 }
 }
 if(typeof v36!=="number"&&(v36.t&65535)===2){
 let v73=v36.a;
 if(v73<v6){
 v100={t:1,a:{t:1,a:v73,b:0}};
-break S907;
+break S908;
 }
 }
 if(v36===1){
 let v78=f73(v0.d,v6);
-S909:{
+S910:{
 if(typeof v78!=="number"){
 let v79=v78.a.a;
 let v80=v78.a.b;
@@ -55960,16 +55967,16 @@ break L86;
 }
 let v95=f5(v94,0);
 v100=f102(v95)===v79.b?{t:1,a:v95}:0;
-break S909;
+break S910;
 }
+}
+v100=0;
+}
+break S908;
 }
 v100=0;
 }
 break S907;
-}
-v100=0;
-}
-break S906;
 }
 }
 v100=0;
@@ -56010,7 +56017,7 @@ return {t:0,a:0,b:v0,c:4,d:v1,e:v2,g:1,h:0,i:0,j:0,k:0,l:0,m:{t:0,a:0,b:0}};
 }
 // IrRepr.child_id
 function f1829(v0,v1,v2){
-let v11=f51(v0.b,f1831(v2));
+let v11=f53(v0.b,f1831(v2));
 if(typeof v11!=="number"){
 let v7=v11.a;
 if(v7<v1&&f1830(v2))return {t:1,a:v7};
@@ -56071,17 +56078,17 @@ return x;
 function q1831(v0,d){
 if((v0.t&65535)===0&&v0.a==="()"&&v0.b===0)return "Unit";
 if((v0.t&65535)===0&&v0.a==="()"){
-let t914=($used=d,f122(v0.b,f1831));
-return "Tup("+($used=d,f19(t914,","))+")";
+let t915=($used=d,f122(v0.b,f1831));
+return "Tup("+($used=d,f19(t915,","))+")";
 }
 if((v0.t&65535)===0&&v0.b===0)return v0.a;
 if((v0.t&65535)===0){
-let t915=($used=d,f122(v0.b,f1831));
-return v0.a+"["+($used=d,f19(t915,","))+"]";
+let t916=($used=d,f122(v0.b,f1831));
+return v0.a+"["+($used=d,f19(t916,","))+"]";
 }
 if((v0.t&65535)===1){
-let t916=($used=d,f122(v0.a,f1831));
-return "Fn("+($used=d,f19(t916,","))+"->"+r1831(v0.b,d)+")";
+let t917=($used=d,f122(v0.a,f1831));
+return "Fn("+($used=d,f19(t917,","))+"->"+r1831(v0.b,d)+")";
 }
 return "Unit";
 }
@@ -56090,17 +56097,17 @@ if(d>250000)return m1831(v0,d);
 d=d+432|0;
 if((v0.t&65535)===0&&v0.a==="()"&&v0.b===0)return "Unit";
 if((v0.t&65535)===0&&v0.a==="()"){
-let t911=($used=d,f122(v0.b,f1831));
-return "Tup("+($used=d,f19(t911,","))+")";
+let t912=($used=d,f122(v0.b,f1831));
+return "Tup("+($used=d,f19(t912,","))+")";
 }
 if((v0.t&65535)===0&&v0.b===0)return v0.a;
 if((v0.t&65535)===0){
-let t912=($used=d,f122(v0.b,f1831));
-return v0.a+"["+($used=d,f19(t912,","))+"]";
+let t913=($used=d,f122(v0.b,f1831));
+return v0.a+"["+($used=d,f19(t913,","))+"]";
 }
 if((v0.t&65535)===1){
-let t913=($used=d,f122(v0.a,f1831));
-return "Fn("+($used=d,f19(t913,","))+"->"+q1831(v0.b,d)+")";
+let t914=($used=d,f122(v0.a,f1831));
+return "Fn("+($used=d,f19(t914,","))+"->"+q1831(v0.b,d)+")";
 }
 return "Unit";
 }
@@ -56115,8 +56122,8 @@ break W;
 }
 if((v0.t&65535)===0&&v0.a==="()"){
 v1=v0.b;
-let t917=($used=d,f122(v1,f1831));
-result="Tup("+($used=d,f19(t917,","))+")";
+let t918=($used=d,f122(v1,f1831));
+result="Tup("+($used=d,f19(t918,","))+")";
 break W;
 }
 if((v0.t&65535)===0&&v0.b===0){
@@ -56127,15 +56134,15 @@ break W;
 if((v0.t&65535)===0){
 v7=v0.a;
 v8=v0.b;
-let t918=($used=d,f122(v8,f1831));
-result=v7+"["+($used=d,f19(t918,","))+"]";
+let t919=($used=d,f122(v8,f1831));
+result=v7+"["+($used=d,f19(t919,","))+"]";
 break W;
 }
 if((v0.t&65535)===1){
 v13=v0.a;
 v14=v0.b;
-let t919=($used=d,f122(v13,f1831));
-v15=($used=d,f19(t919,","));
+let t920=($used=d,f122(v13,f1831));
+v15=($used=d,f19(t920,","));
 stack.push(v15,1);
 v0=v14;
 state=0;
@@ -56164,7 +56171,7 @@ return x;
 function f1832(v0,v1,v2,v3,v4){
 let v5=f1831(v2);
 let v6=v0.b;
-let v14=$cmp(f51(v6,v5),{t:1,a:v3})===0?1:v5==="Int.Int"?$cmp(f51(v6,"Array[Int].slot"),{t:1,a:v3})===0?1:0:0;
+let v14=$cmp(f53(v6,v5),{t:1,a:v3})===0?1:v5==="Int.Int"?$cmp(f53(v6,"Array[Int].slot"),{t:1,a:v3})===0?1:0:0;
 let v16=f73(v0.c,v3);
 if(typeof v16!=="number"){
 if(v4>0&&f1830(v2)&&v14&&v16.a.b===v5)return f1833(v0,v1,v2,v3,v4);
@@ -56245,7 +56252,7 @@ return {t:0,a:v0,b:0,c:0,d:0,e:0};
 function f1837(v0,v1,v2){
 let v3=v0.e;
 let v15={t:0,a:v3,b:v2.b,c:v2.c,d:v2.d,e:v2.e,g:v2.g,h:v2.h,i:v2.i,j:v2.j,k:v2.k,l:v2.l,m:v2.m};
-return {t:0,a:v15,b:{t:0,a:v0.a,b:f48(v0.b,v1,v3),c:f72(v0.c,v3,v3,v15),d:v0.d,e:v3+1|0}};
+return {t:0,a:v15,b:{t:0,a:v0.a,b:f50(v0.b,v1,v3),c:f72(v0.c,v3,v3,v15),d:v0.d,e:v3+1|0}};
 }
 // IrFacts.fill_site
 function f1838(v0){
@@ -56261,7 +56268,7 @@ let v2=v0.a;
 let v4=f1841(v1,v0.b);
 if(typeof v4!=="number"){
 let v5=v4.a.a;
-let t925;
+let t926;
 if(v2>=0){
 let v8=v0.c;
 let v9=f1787(v1);
@@ -56269,22 +56276,22 @@ let v10=v8.a;
 let v12=typeof v10!=="number"?v10.a:0;
 let v13=v8.b;
 let v15=typeof v13!=="number"?v13.a:v9;
-t925=v8.c&&v12>=0&&v12<v15?v15<=v9?1:0:0;
+t926=v8.c&&v12>=0&&v12<v15?v15<=v9?1:0:0;
 }
 else {
-t925=0;
+t926=0;
 }
-if(t925&&v5.d>0&&$rem(v5.d,v5.e)===0&&f1824(v4.a.b,v5.a)){
+if(t926&&v5.d>0&&$rem(v5.d,v5.e)===0&&f1824(v4.a.b,v5.a)){
 let v33=(v60,v61)=>typeof v60!=="number"?{t:0,a:v60.a}:v61;
 let v34=v0.c;
 let v35=v34.a;
 let v36=v34.b;
 let v46;
-S924:{
+S925:{
 if(typeof v35!=="number"){
 if(typeof v36!=="number"?1:0){
 v46={t:0,a:v36.a-v35.a|0};
-break S924;
+break S925;
 }
 }
 v46=3;
@@ -56364,14 +56371,14 @@ let v7=typeof v4!=="number"?$cmp(v4,v2)===0?1:0:0;
 let v12=f1751(v0.b,v1);
 if(typeof v12!=="number"){
 let v13=v12.a;
-let t928;
+let t929;
 if(v3>=0){
-t928=!(typeof v4!=="number"?!v7?1:0:0)?1:0;
+t929=!(typeof v4!=="number"?!v7?1:0:0)?1:0;
 }
 else {
-t928=0;
+t929=0;
 }
-if(t928&&f102(v0.c)>=2){
+if(t929&&f102(v0.c)>=2){
 let v20=v0.c;
 let v47;
 let v22=v20;
@@ -56479,7 +56486,7 @@ return {t:0,a:0,b:0,c:0,d:0,e:f1850(f1850(f1850(f1850(f1850(f1850(0,"Eq.Eq",{t:0
 }
 // Table.insert$Scope.TraitInfo
 function f1850(v0,v1,v2){
-return f1851(v0,f44(v1),v1,v2);
+return f1851(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Scope.TraitInfo
 function q1851(v0,v1,v2,v3,d){
@@ -56630,7 +56637,7 @@ continue L27;
 }
 let v54=v51.a;
 let v55=v51.b;
-if(f43(v24,v54)){
+if(f45(v24,v54)){
 let v58=v52;
 L57:for(;;){
 if(v58===0){
@@ -56684,19 +56691,19 @@ continue L73;
 let v81=v79.a;
 let v82=v79.b;
 if(v81!==v68){
-if(f43(v80,v81)){
+if(f45(v80,v81)){
 v79=v82;
 continue L78;
 }
 let v85=f288(v64,v81);
 v79=f40(typeof v85!=="number"?v85.a:0,v82);
-v80=f52(v80,v81,1);
+v80=f54(v80,v81,1);
 continue L78;
 }
 break L78;
 }
 v66=v69;
-v67=f52(v67,v68,1);
+v67=f54(v67,v68,1);
 continue L65;
 }
 }
@@ -56713,7 +56720,7 @@ v109=v96;
 else {
 let v97=v95.a;
 let v108;
-if(f43(v92,v97)&&!f43(v96.b,v97)){
+if(f45(v92,v97)&&!f45(v96.b,v97)){
 let v105=f1856(v96,v97,f1858(5,v97,v93,1,0));
 v108=v105.b;
 }
@@ -56732,7 +56739,7 @@ L110:for(;;){
 if(v111===0)return v112;
 let v113=v111.a;
 let v123;
-if(f43(v112.b,v113)||v113==="Std.Array.Array"){
+if(f45(v112.b,v113)||v113==="Std.Array.Array"){
 v123=v112;
 }
 else {
@@ -56749,7 +56756,7 @@ function f1853(v0,v1,v2,v3,v4){
 let v5=f1859(v2,v4);
 if(!f1830(v5))return f1882(v1);
 let v9=f1831(v5);
-let v11=f51(v1.b,v9);
+let v11=f53(v1.b,v9);
 if(typeof v11!=="number"){
 let v14=f73(v1.c,v11.a);
 return typeof v14!=="number"?{t:0,a:v14.a,b:v1}:f1854(v0,v1,v2,v3,v5,v9);
@@ -56812,7 +56819,7 @@ let v7=v1.a;
 let v8=f1826(v4,v7);
 if(typeof v8!=="number")return v5===0?f1856(v1,v6,v8.a):f1857(v0,v1,v2,v3,v4,v5,v6);
 if(v4==="Option.Option")return typeof v5!=="number"&&v5.b===0?f1881(v0,v1,v2,v3,v5.a,v6):f1857(v0,v1,v2,v3,v4,v5,v6);
-let v17=f51(v1.b,v4);
+let v17=f53(v1.b,v4);
 let v23;
 if(typeof v17!=="number"){
 let v20=f73(v1.c,v17.a);
@@ -56821,12 +56828,12 @@ v23=typeof v20!=="number"?v20.a.j:0;
 else {
 v23=0;
 }
-if(v23||f43(v3,v6))return f1856(v1,v6,f1858(5,v6,v7===4?4:8,1,0));
+if(v23||f45(v3,v6))return f1856(v1,v6,f1858(5,v6,v7===4?4:8,1,0));
 return f1857(v0,v1,v2,v3,v4,v5,v6);
 }
 // IrRepr.store_layout
 function f1856(v0,v1,v2){
-let v4=f51(v0.b,v1);
+let v4=f53(v0.b,v1);
 if(typeof v4!=="number"){
 let v7=f73(v0.c,v4.a);
 return typeof v7!=="number"?{t:0,a:v7.a,b:v0}:f1837(v0,v1,v2);
@@ -56842,19 +56849,19 @@ if(v10===0)return f1856(v1,v6,f1858(7,v6,v8,0,0));
 let v13=v10.a;
 let v14=v13.c;
 if($cmp(v14,2)===0)return f1856(v1,v6,f1858(5,v6,v8,0,0));
-let t932;
+let t933;
 if(v13.i){
 let v19=v13.g;
-t932=v19===0?1:0;
+t933=v19===0?1:0;
 }
 else {
-t932=0;
+t933=0;
 }
-if(t932)return f1856(v1,v6,f1858(7,v6,v8,0,1));
+if(t933)return f1856(v1,v6,f1858(7,v6,v8,0,1));
 let v23=v13.g;
 if(v23===0)return f1856(v1,v6,f1858(7,v6,v8,0,0));
 let v27=f1877(v13.d,v5);
-let v28=f52(v3,v6,1);
+let v28=f54(v3,v6,1);
 let v31=v14===0?f1861(v0,v1,v27,v28,v13,v6):f1875(v0,v1,v27,v28,v13,v6);
 let v32=v31.a;
 let v33=v31.b;
@@ -56905,7 +56912,7 @@ return v1;
 // Table.get$Core.Ty
 function f1860(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -57396,7 +57403,7 @@ continue L2;
 }
 // Table.insert$Core.Ty
 function f1878(v0,v1,v2){
-return f1879(v0,f44(v1),v1,v2);
+return f1879(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Core.Ty
 function q1879(v0,v1,v2,v3,d){
@@ -57477,7 +57484,7 @@ return r1879(v0,v1,v2,v3,$used);
 // Table.get$Scope.TypeInfo
 function f1880(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -57553,41 +57560,41 @@ let v12=f1885(v0,v1,v3);
 let v13=v12.a;
 let v14=v12.b;
 let v15=v10.d;
-let t933;
+let t934;
 if(v15===8&&v10.e===8&&$rem(v15,v10.e)===0&&$cmp(v10.c,0)===0&&v10.b===v13.b&&!v10.g&&!v10.h&&!v10.i&&!v10.k&&!v10.j&&v13.d>=0&&v13.e>0&&v13.d<=v15&&$cmp(v14.a,v2)===0&&f1824(v11,v10.a)){
 let v61=v13.a;
 let v63=f73(v14.c,v61);
 if(v63===0){
-t933=0;
+t934=0;
 }
 else {
 let v64=v63.a;
-let t936;
+let t937;
 if(!f1830(v3)){
-t936=1;
+t937=1;
 }
 else {
 let v67=v64.c;
 if(v64.d>=0&&v64.e>0&&!v64.g&&!v64.h&&!v64.i&&!v64.k&&!v64.j){
 if(v67===0){
-t936=$cmp(v14.a,v2)!==0?1:0;
+t937=$cmp(v14.a,v2)!==0?1:0;
 }
 else if(v67===1){
-t936=$cmp(v14.a,v2)!==0?1:0;
+t937=$cmp(v14.a,v2)!==0?1:0;
 }
 else if(typeof v67!=="number"&&(v67.t&65535)===2){
-t936=$cmp(v14.a,v2)!==0?1:0;
+t937=$cmp(v14.a,v2)!==0?1:0;
 }
 else {
-t936=1;
+t937=1;
 }
 }
 else {
-t936=1;
+t937=1;
 }
 }
-if(t936||v64.a!==v61||$cmp(f51(v14.b,f1831(v3)),{t:1,a:v61})!==0||v64.b!==f1831(v3)){
-t933=0;
+if(t937||v64.a!==v61||$cmp(f53(v14.b,f1831(v3)),{t:1,a:v61})!==0||v64.b!==f1831(v3)){
+t934=0;
 }
 else {
 let v112={t:1,a:{t:0,a:v3,b:0},b:0};
@@ -57595,7 +57602,7 @@ let p113=0;
 L111:for(;;){
 let v113=p113;
 if(v112===0){
-t933=1;
+t934=1;
 }
 else {
 let v114=v112.a.a;
@@ -57603,14 +57610,14 @@ let v116=v112.b;
 let v117=f1831(v114);
 if(v112.a.b){
 v112=v116;
-p113=f52(v113,v117,1);
+p113=f54(v113,v117,1);
 continue L111;
 }
 if(!f1830(v114)){
-t933=0;
+t934=0;
 }
 else {
-let v121=f57(v113,v117);
+let v121=f58(v113,v117);
 let v207;
 if(typeof v121!=="number"&&v121.a===1){
 v207={t:1,a:{t:0,a:v116,b:v113}};
@@ -57621,11 +57628,11 @@ v207=0;
 else if((v114.t&65535)===0){
 let v124=v114.a;
 let v125=v114.b;
-if(f12(v124,"'")||f43(v0.g,v124+":Eq.Eq")){
+if(f12(v124,"'")||f45(v0.g,v124+":Eq.Eq")){
 v207=0;
 }
 else {
-let v131=v204=>({t:0,a:v204,b:f52(v113,v117,0)});
+let v131=v204=>({t:0,a:v204,b:f54(v113,v117,0)});
 let v132=v193=>{
 let v197=v193;
 let v198={t:1,a:{t:0,a:v114,b:1},b:v116};
@@ -57687,23 +57694,23 @@ break;
 }
 default:{
 let v155=f1880(v0.a,v124);
-S934:{
+S935:{
 if(typeof v155!=="number"){
 let v156=v155.a;
-let t935;
+let t936;
 if($cmp(v156.c,2)!==0){
 let v159=v156.g;
 if(v159===0){
-t935=0;
+t936=0;
 }
 else {
 let v162=v156.e;
 L161:for(;;){
 if(v162===0){
-t935=0;
+t936=0;
 }
 else if(v162.a==="Eq"){
-t935=f102(v156.d)===f102(v125)?1:0;
+t936=f102(v156.d)===f102(v125)?1:0;
 }
 else {
 v162=v162.b;
@@ -57714,9 +57721,9 @@ break L161;
 }
 }
 else {
-t935=0;
+t936=0;
 }
-if(t935){
+if(t936){
 let v171=f1877(v156.d,v125);
 let v174=v156.g;
 let v175=0;
@@ -57742,7 +57749,7 @@ continue L183;
 }
 break L173;
 }
-break S934;
+break S935;
 }
 }
 v207=0;
@@ -57756,7 +57763,7 @@ else {
 v207=0;
 }
 if(v207===0){
-t933=0;
+t934=0;
 }
 else {
 v112=v207.a.a;
@@ -57771,9 +57778,9 @@ break L111;
 }
 }
 else {
-t933=0;
+t934=0;
 }
-return t933?{t:1,a:{t:0,a:v10,b:v11}}:0;
+return t934?{t:1,a:{t:0,a:v10,b:v11}}:0;
 }
 return 0;
 }
@@ -57796,7 +57803,7 @@ return typeof v0!=="number"?1:{t:8,a:$cmp(v0,1)===0||$cmp(v0,2)===0||$cmp(v0,3)=
 // IrFacts.adjust
 function f1889(v0,v1,v2,v3,v4,v5){
 let v6=f1807(v0,v1);
-let v18=f1890(v0.e,f44(v1),v1,{t:0,a:v6.a+v2|0,b:v6.b+v3|0,c:v6.c+v4|0,d:v6.d+v5|0});
+let v18=f1890(v0.e,f46(v1),v1,{t:0,a:v6.a+v2|0,b:v6.b+v3|0,c:v6.c+v4|0,d:v6.d+v5|0});
 return {t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v18,g:v0.g,h:v0.h};
 }
 // Table.place$String.String$IrFacts.FuncFactCounters
@@ -57897,7 +57904,7 @@ if((v25.t&65535)===4){
 v24=v24.b;
 continue L23;
 }
-return {t:1,a:s937,b:0};
+return {t:1,a:s938,b:0};
 }
 }
 let v17=v16.a;
@@ -57905,19 +57912,19 @@ if((v17.t&65535)===1){
 v16=v16.b;
 continue L15;
 }
-return {t:1,a:s937,b:0};
+return {t:1,a:s938,b:0};
 }
 }
 if($cmp(v9.a,v3)===0){
 v9=v9.b;
 continue L8;
 }
-return {t:1,a:s937,b:0};
+return {t:1,a:s938,b:0};
 }
 }
-return {t:1,a:s937,b:0};
+return {t:1,a:s938,b:0};
 }
-return {t:1,a:s937,b:0};
+return {t:1,a:s938,b:0};
 }
 // IrFacts.post_repr_problems
 function f1892(v0){
@@ -57932,18 +57939,18 @@ L19:for(;;){
 if(v20===0)return 0;
 let v21=v20.a;
 let v26=(v21.t&65535)===0?$cmp(v21.a.b,1)===0?1:0:0;
-if(v26)return {t:1,a:s938,b:0};
+if(v26)return {t:1,a:s939,b:0};
 v20=v20.b;
 continue L19;
 }
 }
 let v13=v12.a;
-if((v13.t&65535)===0)return {t:1,a:s938,b:0};
+if((v13.t&65535)===0)return {t:1,a:s939,b:0};
 v12=v12.b;
 continue L11;
 }
 }
-if(v4.a.a!==0)return {t:1,a:s938,b:0};
+if(v4.a.a!==0)return {t:1,a:s939,b:0};
 v4=v4.b;
 continue L3;
 }
@@ -57969,7 +57976,7 @@ v14=0;
 }
 break L4;
 }
-return v14&&f1808(v0,1)?0:{t:1,a:s939,b:0};
+return v14&&f1808(v0,1)?0:{t:1,a:s940,b:0};
 }
 // IrFacts.satisfies_required
 function f1894(v0,v1,v2,v3){
@@ -58008,7 +58015,7 @@ default:return f1821(v1);
 // Table.get$IrFactRemap.Entry
 function f1899(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -58043,14 +58050,14 @@ if(v3===0)return 0;
 let v4=v3.a.a;
 let v5=v3.a.b;
 let v6=f1903(v0,v1);
-let t941;
+let t942;
 if(v2===f1794(v4,v5)){
-t941=!(v6===0?1:0)?1:0;
+t942=!(v6===0?1:0)?1:0;
 }
 else {
-t941=0;
+t942=0;
 }
-if(t941&&f102(v6)===f1817(v0,v1)&&f1818(v6)){
+if(t942&&f102(v6)===f1817(v0,v1)&&f1818(v6)){
 let v19=v6;
 L18:for(;;){
 if(v19===0)return 1;
@@ -58120,13 +58127,13 @@ if((v7.t&65535)===3?typeof v8!=="number"&&typeof v8.b!=="number"&&v8.b.b===0?1:0
 if((v7.t&65535)===6){
 let v112=v7.a;
 let v113=v7.b;
-let t944;
+let t945;
 if($cmp(v112.b,v6)===0&&v112.a===v4&&$cmp(v113.l,v2)===0&&$cmp(v112.d,{t:1,a:v4})===0){
 let v127=v8;
 let v128=0;
 L126:for(;;){
 if(v127===0){
-t944=$cmp(f5(v128,0),v112.c)===0?1:0;
+t945=$cmp(f5(v128,0),v112.c)===0?1:0;
 }
 else {
 let v129=v127.a;
@@ -58144,9 +58151,9 @@ break L126;
 }
 }
 else {
-t944=0;
+t945=0;
 }
-if(t944){
+if(t945){
 let v143=f1749(f40(v8,{t:1,a:{t:0,a:v4},b:0}));
 return typeof v143!=="number"?$cmp(f1909(v1,v4,v112,v113),0)===0?1:0:0;
 }
@@ -58191,7 +58198,7 @@ return f1812(v0,f1886(v1),{t:10,a:v2});
 // Table.get$List.List[IrFactRemap.Entry]
 function f1912(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -58299,7 +58306,7 @@ v54=v7;
 }
 else {
 let v8=v6.a;
-let v10=f55(v8,v6.b);
+let v10=f43(v8,v6.b);
 let v39;
 if((v8.t&65535)===12&&v8.a==="$ir.array_zero"){
 v39={t:1,a:{t:0,a:0,b:v8.b}};
@@ -58337,9 +58344,9 @@ else {
 let v40=v39.a.a;
 let v42=v7.a;
 let v44=f1897(v40,0);
-let v45=f51(v42,v44);
+let v45=f53(v42,v44);
 let v47=typeof v45!=="number"?v45.a:0;
-v53={t:0,a:f48(v42,v44,v47+1|0),b:{t:1,a:{t:0,a:v40,b:v0,c:v47,d:v39.a.b},b:v7.b}};
+v53={t:0,a:f50(v42,v44,v47+1|0),b:{t:1,a:{t:0,a:v40,b:v0,c:v47,d:v39.a.b},b:v7.b}};
 }
 v6=v10;
 v7=v53;
@@ -58363,7 +58370,7 @@ else {
 let v7=v5.a;
 let v12=f1920(v7.a,v7.b,v7.c);
 v5=v5.b;
-v6=f1922(v6,f44(v12),v12,v7);
+v6=f1922(v6,f46(v12),v12,v7);
 continue L4;
 }
 break L4;
@@ -58387,7 +58394,7 @@ let v42=f1920(v32,v33,v38);
 if(v38!==v30.c)return 0;
 let v59;
 let v47=v15;
-let v48=f44(v42);
+let v48=f46(v42);
 L46:for(;;){
 if(v47===0){
 v59=0;
@@ -58425,7 +58432,7 @@ continue L22;
 }
 // Table.insert$Tup(Int.Int,Int.Int)
 function f1917(v0,v1,v2){
-return f1918(v0,f44(v1),v1,v2);
+return f1918(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Tup(Int.Int,Int.Int)
 function q1918(v0,v1,v2,v3,d){
@@ -58514,7 +58521,7 @@ return f1896({t:0,a:v0,b:v1,c:v2,d:0});
 // Table.get$Tup(Int.Int,Int.Int)
 function f1921(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -58640,7 +58647,7 @@ else {
 let v40=v38.a;
 let v44=f1794(v40.a,v40.b);
 v38=v38.b;
-v39=f1928(v39,f44(v44),v44,v40);
+v39=f1928(v39,f46(v44),v44,v40);
 continue L37;
 }
 break L37;
@@ -58661,7 +58668,7 @@ let v58=v52.a;
 if(typeof v58!=="number"){
 let v60=f1794(v55.a,v55.b);
 let v63=v47;
-let v64=f44(v60);
+let v64=f46(v60);
 L62:for(;;){
 if(v63===0){
 v50=v53;
@@ -58759,12 +58766,12 @@ let v3=f1896(v2);
 let v4=v2.a;
 let v7=f1898(v4,v1.c.b);
 let v10=f1898(v4,v1.b.b);
-if(!f1900(v0,v1)||f43(v0.c,v3)||f43(v0.d,v7))return 0;
+if(!f1900(v0,v1)||f45(v0.c,v3)||f45(v0.d,v7))return 0;
 let v19=v0.e;
 let v20=f1912(v19,v10);
-let v25=f1927(v0.c,f44(v3),v3,v1);
-let v28=f1926(v0.d,f44(v7),v7,v2);
-let v31=f1925(v19,f44(v10),v10,{t:1,a:v1,b:typeof v20!=="number"?v20.a:0});
+let v25=f1927(v0.c,f46(v3),v3,v1);
+let v28=f1926(v0.d,f46(v7),v7,v2);
+let v31=f1925(v19,f46(v10),v10,{t:1,a:v1,b:typeof v20!=="number"?v20.a:0});
 return {t:1,a:{t:0,a:v0.a,b:v0.b,c:v25,d:v28,e:v31}};
 }
 // Table.place$String.String$List.List[IrFactRemap.Entry]
@@ -59128,7 +59135,7 @@ return f1889({t:0,a:v71.a,b:v71.b,c:v71.c,d:v71.d,e:v71.e,g:v74,h:v71.h},v1,1,0,
 }
 // Table.insert$IrFacts.FastPathPlanState
 function f1930(v0,v1,v2){
-return f1931(v0,f44(v1),v1,v2);
+return f1931(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$IrFacts.FastPathPlanState
 function q1931(v0,v1,v2,v3,d){
@@ -59223,11 +59230,11 @@ let v12=v8.a.a;
 let v13=f288(v9,v12);
 let v15=typeof v13!=="number"?v13.a:0;
 let v21;
-S948:{
+S949:{
 if(typeof v15!=="number"){
 if(v15.a===v1){
 v21=v9;
-break S948;
+break S949;
 }
 }
 v21=f289(v9,v12,{t:1,a:v1,b:v15});
@@ -59241,13 +59248,13 @@ break L7;
 let v23=v2.a;
 let v24=f1817(v0,v23);
 let v26=f1933(v3,v1,{t:0,a:v2});
-let v29=f48(v0.d,v23,v24+1|0);
+let v29=f50(v0.d,v23,v24+1|0);
 let v35={t:0,a:v26,b:v0.b,c:v22,d:v29,e:v0.e,g:v0.g,h:v0.h+1|0};
 return v24===0?f1889(v35,v2.e.b,0,0,0,1):v35;
 }
 // Table.insert$IrFacts.FactContract
 function f1933(v0,v1,v2){
-return f1934(v0,f44(v1),v1,v2);
+return f1934(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$IrFacts.FactContract
 function q1934(v0,v1,v2,v3,d){
@@ -59525,11 +59532,11 @@ v59=v50;
 else {
 let v51=v49.a;
 let v52=v49.b;
-let v53=f51(v46,v51);
+let v53=f53(v46,v51);
 if(typeof v53!=="number"){
 if(v51!==v40){
 v49=v52;
-v50=f48(v50,v51,v53.a);
+v50=f50(v50,v51,v53.a);
 continue L48;
 }
 }
@@ -59540,7 +59547,7 @@ break L48;
 }
 }
 else {
-v59=f48(v0.d,v40,v42);
+v59=f50(v0.d,v40,v42);
 }
 let v64=v0.g;
 let v65={t:0,a:v44,b:v0.b,c:v38,d:v59,e:v0.e,g:v64,h:v0.h-1|0};
@@ -59650,37 +59657,37 @@ let v18=v13;
 L16:for(;;){
 if(v17===0)return v18;
 let v19=v17.a;
-let v21=f56(v12,v19);
+let v21=f57(v12,v19);
 let v57;
-S955:{
+S956:{
 if(typeof v21!=="number"){
 let v22=v21.a;
-let t957;
+let t958;
 if(!f1595(v22.a)){
 let v28=f1742(v22.d);
 let v33=typeof v28!=="number"?f1628(v0.b.c,v11,v19,v28.a):0;
-t957=typeof v33!=="number"?1:0;
+t958=typeof v33!=="number"?1:0;
 }
 else {
-t957=0;
+t958=0;
 }
-if(t957){
+if(t958){
 let v42;
-S956:{
+S957:{
 if(typeof v2!=="number"){
 v42=v2.a;
-break S956;
+break S957;
 }
 if(v2===0){
 if(v19===v22.a){
 v42=f1943(v0,v11,v22,f102(v18.b));
-break S956;
+break S957;
 }
 }
 v42={t:1,a:"owner_mismatch",b:"Check the symbol table key"};
 }
 v57=(v42.t&65535)===0?{t:0,a:v18.a,b:{t:1,a:v42.a,b:v18.b},c:v18.c}:{t:0,a:v18.a,b:v18.b,c:{t:1,a:{t:0,a:v11,b:v19,c:v42.a,d:v42.b},b:v18.c}};
-break S955;
+break S956;
 }
 }
 v57=v18;
@@ -59721,7 +59728,7 @@ let v34=v33.a;
 let v39=v0.l;
 let v42=f1631(v10,{t:0,a:v24},{t:0,a:v4,b:v7.b,c:v0.c,d:v1,e:v5,g:v30,h:v31,i:{t:1,a:v32}},{t:0,a:v39,b:v4,c:0},v39);
 if((v42.t&65535)===0){
-if($cmp(v42.a.a,2)===0)return {t:1,a:"ordered_fold",b:s961};
+if($cmp(v42.a.a,2)===0)return {t:1,a:"ordered_fold",b:s962};
 }
 if((v42.t&65535)===0){
 let v47=v42.a;
@@ -59744,9 +59751,9 @@ v60=0;
 }
 break L55;
 }
-if(!v60)return {t:1,a:"missing_fact",b:s962};
+if(!v60)return {t:1,a:"missing_fact",b:s963};
 let v156;
-S963:{
+S964:{
 if(v48===0){
 if(typeof v34!=="number"&&(v34.a.t&65535)===7&&typeof v34.b!=="number"&&(v34.b.a.t&65535)===20&&typeof v34.b.a.b!=="number"&&v34.b.a.b.b===0&&v34.b.a.d===0&&v34.b.b===0?(v10.t&65535)===16&&(v10.c.t&65535)===16&&(v10.c.c.t&65535)===21?1:0:0){
 let v65=v34.a.a;
@@ -59757,15 +59764,15 @@ let v69=v10.b;
 let v70=v10.c.a;
 let v71=v10.c.b;
 let v72=v148=>({t:16,a:v68,b:v69,c:{t:16,a:v70,b:v71,c:{t:12,a:v148,b:{t:1,a:{t:7,a:v65},b:{t:1,a:{t:7,a:v70},b:0}}}}});
-let t964;
+let t965;
 if($cmp(v67,{t:7,a:v66})===0){
 let v84={t:1,a:c44(),b:{t:1,a:c50(),b:{t:1,a:c51(),b:{t:1,a:c45(),b:0}}}};
 L83:for(;;){
 if(v84===0){
-t964=0;
+t965=0;
 }
 else if($cmp(v84.a,v25)===0){
-t964=1;
+t965=1;
 }
 else {
 v84=v84.b;
@@ -59775,15 +59782,15 @@ break L83;
 }
 }
 else {
-t964=0;
+t965=0;
 }
-if(t964){
+if(t965){
 v156={t:1,a:$run(v72("$ir.dense_copy_words"))};
 }
 else {
 v156=$cmp(v25,c44())===0&&$cmp(v67,{t:12,a:"+",b:{t:1,a:{t:7,a:v66},b:{t:1,a:{t:0,a:1},b:0}}})===0?{t:1,a:$run(v72("$ir.dense_inc32"))}:$cmp(v25,c51())===0&&$cmp(v67,{t:12,a:"not",b:{t:1,a:{t:7,a:v66},b:0}})===0?{t:1,a:$run(v72("$ir.dense_not_bool"))}:0;
 }
-break S963;
+break S964;
 }
 }
 if(v48===3){
@@ -59791,7 +59798,7 @@ if(typeof v34!=="number"&&(v34.a.t&65535)===7&&typeof v34.b!=="number"&&typeof v
 let v118=v34.b.a;
 let v119=v34.b.b.a.b.a;
 let v124=v47.b;
-S965:{
+S966:{
 if(typeof v124!=="number"&&typeof v124.a.a!=="number"&&typeof v124.a.b!=="number"){
 let v125=v124.a.a.a;
 if($cmp(v125,v124.a.b.a)===0&&$cmp(v124.a.c,v118)===0&&v124.a.d===v119){
@@ -59839,12 +59846,12 @@ v156={t:1,a:{t:16,a:v10.a,b:v10.b,c:{t:12,a:v140,b:{t:1,a:{t:7,a:v34.a.a},b:{t:1
 else {
 v156=0;
 }
-break S965;
+break S966;
 }
 }
 v156=0;
 }
-break S963;
+break S964;
 }
 }
 v156=0;
@@ -59859,10 +59866,10 @@ return {t:1,a:"unsupported_payload",b:"Keep the canonical loop"};
 if((v42.t&65535)===2)return {t:1,a:v42.a,b:v42.b};
 return {t:1,a:v42.b,b:v42.c};
 }
-return {t:1,a:"origin_mismatch",b:s966};
+return {t:1,a:"origin_mismatch",b:s967};
 }
 }
-return {t:1,a:"kernel_or_type_mismatch",b:s967};
+return {t:1,a:"kernel_or_type_mismatch",b:s968};
 }
 }
 return {t:1,a:"unstable_owner",b:"Check owner identity and body"};
@@ -59873,18 +59880,18 @@ let v10=f1916(v3,v4,v1);
 let v12=typeof v10!=="number"?v10.a:0;
 let v13=f1913(v5);
 let v14=f102(v13);
-let t969;
-let t974;
+let t970;
+let t975;
 if((typeof v10!=="number"?v0.a===v1&&v1>=0&&v0.b>v1?v0.b===v2?1:0:0:0)&&v14===f102(v12)&&v14===f102(f164(v0.c,0))&&v14===f102(f164(v0.d,0))){
 let v39=v0.e;
 let v41=f39(f1134(v39,0));
-let t975;
+let t976;
 if(f102(v41)===v14){
 let v45=v41;
 let v46=0;
 L44:for(;;){
 if(v45===0){
-t975=f1818(f5(v46,0));
+t976=f1818(f5(v46,0));
 }
 else {
 v46={t:1,a:f1896(v45.a.a),b:v46};
@@ -59895,9 +59902,9 @@ break L44;
 }
 }
 else {
-t975=0;
+t976=0;
 }
-if(t975){
+if(t976){
 let v57=f164(v39,0);
 L56:for(;;){
 if(v57===0){
@@ -59905,7 +59912,7 @@ let v59=v13;
 let v60=0;
 L58:for(;;){
 if(v59===0){
-t974=f1818(f5(v60,0));
+t975=f1818(f5(v60,0));
 }
 else {
 v60={t:1,a:f1896(v59.a),b:v60};
@@ -59935,56 +59942,56 @@ continue L74;
 }
 break L74;
 }
-t974=0;
+t975=0;
 }
 else {
-t974=0;
+t975=0;
 }
 }
 break L56;
 }
 }
 else {
-t974=0;
+t975=0;
 }
 }
 else {
-t974=0;
+t975=0;
 }
-if(t974){
+if(t975){
 let v93=v13;
 let v94=v12;
 L92:for(;;){
 if(v93===0){
-t969=f1798(v5,v6,v7);
+t970=f1798(v5,v6,v7);
 }
 else {
 let v96=v93.a;
 if(v94===0){
-t969=f1798(v5,v6,v7);
+t970=f1798(v5,v6,v7);
 }
 else {
 let v101=v96.a;
-let t970;
-let t972;
+let t971;
+let t973;
 if(!(typeof v101!=="number"?1:0)){
-t972=1;
+t973=1;
 }
 else {
 let v106=f1895(v96.b);
-let v112=f56(v106.a?v5.b:v5.a,v106.b);
+let v112=f57(v106.a?v5.b:v5.a,v106.b);
 let v115=f1899(v0.c,f1896(v96));
-S973:{
+S974:{
 if(typeof v115!=="number"&&(v115.a.d.t&65535)===0){
 if(typeof v112!=="number"?1:0){
-t972=$cmp(v112.a.d,v115.a.d.b.m)===0?1:0;
-break S973;
+t973=$cmp(v112.a.d,v115.a.d.b.m)===0?1:0;
+break S974;
 }
 }
-t972=0;
+t973=0;
 }
 }
-if(t972){
+if(t973){
 let v123=v96.b;
 let v124=f1895(v123);
 let v125=v124.a;
@@ -59992,21 +59999,21 @@ let v126=v124.b;
 let v127=f1794(v125,v126);
 let v130=f1899(v0.c,f1896(v96));
 if(v130===0){
-t970=0;
+t971=0;
 }
 else {
 let v131=v130.a;
-let t971;
+let t972;
 if(f1900(v0,v131)&&$cmp(v131.a,v96)===0){
 let v139=f1898(v101,v131.c.b);
 let v142=v0.d;
-let v143=f44(v139);
+let v143=f46(v139);
 L141:for(;;){
 if(v142===0){
-t971=$cmp(0,{t:1,a:v96})===0?1:0;
+t972=$cmp(0,{t:1,a:v96})===0?1:0;
 }
 else if(v142.a===v139){
-t971=$cmp({t:1,a:v142.b},{t:1,a:v96})===0?1:0;
+t972=$cmp({t:1,a:v142.b},{t:1,a:v96})===0?1:0;
 }
 else {
 if((v143&1)===0){
@@ -60022,30 +60029,30 @@ break L141;
 }
 }
 else {
-t971=0;
+t972=0;
 }
-t970=t971&&$cmp(v94.a,{t:0,a:v101,b:v123,c:v96.c,d:v131.b})===0&&$cmp(f1901(v6,f1898(v101,v131.c.b)),{t:1,a:{t:0,a:v125,b:v126}})===0&&f1902(v6,f1898(v101,v131.c.b),v127)?f1904(v131,v6,v7):0;
+t971=t972&&$cmp(v94.a,{t:0,a:v101,b:v123,c:v96.c,d:v131.b})===0&&$cmp(f1901(v6,f1898(v101,v131.c.b)),{t:1,a:{t:0,a:v125,b:v126}})===0&&f1902(v6,f1898(v101,v131.c.b),v127)?f1904(v131,v6,v7):0;
 }
 }
 else {
-t970=0;
+t971=0;
 }
-if(t970){
+if(t971){
 v93=v93.b;
 v94=v94.b;
 continue L92;
 }
-t969=0;
+t970=0;
 }
 }
 break L92;
 }
 }
 else {
-t969=0;
+t970=0;
 }
-if(!t969){
-throw new $Fail({t:677,a:s968});
+if(!t970){
+throw new $Fail({t:677,a:s969});
 }
 return 0;
 }
@@ -60157,7 +60164,7 @@ break L86;
 }
 let v95=f5(v94,0);
 if(f102(v95)!==f102(v85)){
-throw new $Fail({t:677,a:s976});
+throw new $Fail({t:677,a:s977});
 }
 let v124;
 let v101=v85;
@@ -60176,7 +60183,7 @@ else {
 let v106=v102.a;
 let v112={t:0,a:v104.a,b:v104.b,c:v104.c,d:v106.d};
 if($cmp(v112,v106)!==0){
-throw new $Fail({t:677,a:s977});
+throw new $Fail({t:677,a:s978});
 }
 let v121=f1924(v103,{t:0,a:v112,b:{t:0,a:v1,b:v104.d},c:{t:0,a:v2,b:v104.e},d:v104.g});
 if(typeof v121!=="number"){
@@ -60185,7 +60192,7 @@ v102=v102.b;
 v103=v121.a;
 continue L100;
 }
-throw new $Fail({t:677,a:s978});
+throw new $Fail({t:677,a:s979});
 }
 }
 break L100;
@@ -60230,7 +60237,7 @@ v279={t:0,a:v12,b:v13};
 else {
 let v19=v18.a;
 if(!f1950(v19)){
-v18=f55(v19,v18.b);
+v18=f43(v19,v18.b);
 continue L17;
 }
 let v30=f1947(f1758(v14));
@@ -60256,7 +60263,7 @@ v225=0;
 else {
 let v214=v213.a;
 if($cmp(v214.a,v210)===0){
-v225=!v202.d?1:f43(v2.a,f1597(f1815(v210)));
+v225=!v202.d?1:f45(v2.a,f1597(f1815(v210)));
 }
 else {
 v213=v213.b;
@@ -60298,16 +60305,16 @@ return {t:0,a:v194,b:{t:0,a:v195.a,b:v195.b,c:v201,d:0}};
 },(v190,v191)=>({t:0,a:v190,b:v191}));
 let v40=v39.a;
 let v41=v39.b;
-let t987;
+let t988;
 if(!v41.d){
-t987=1;
+t988=1;
 }
 else {
 let v44=v41.c;
-t987=!(v44===0?1:0)?1:0;
+t988=!(v44===0?1:0)?1:0;
 }
-if(t987){
-throw new $Fail({t:677,a:v10.a+s980});
+if(t988){
+throw new $Fail({t:677,a:v10.a+s981});
 }
 let v55=v1?{t:1,a:v10.a}:{t:0,a:v10.a};
 let v56=v41.a;
@@ -60319,19 +60326,19 @@ L61:for(;;){
 if(v62===0){
 let v117=f1585(v40,0,(v186,v187)=>({t:0,a:v186,b:v187}),(v175,v176)=>{
 let v183;
-S981:{
+S982:{
 if((v175.t&65535)===18){
-let t982;
+let t983;
 if(f1755(v175.a)){
 let v181=f1956(v175.b);
-t982=typeof v181!=="number"?1:0;
+t983=typeof v181!=="number"?1:0;
 }
 else {
-t982=0;
+t983=0;
 }
-if(t982){
+if(t983){
 v183=v175.c;
-break S981;
+break S982;
 }
 }
 v183=v175;
@@ -60351,14 +60358,14 @@ let v124=v10.c;
 let v126=f1947(f1744(v124,v123,v31));
 let v129=f1585(v123,0,(v152,v153)=>({t:0,a:v152,b:v153}),(v140,v141)=>{
 let v149;
-S983:{
+S984:{
 if((v140.t&65535)===12){
 let v142=v140.a;
 let v144=f1752(v142);
 if(typeof v144!=="number"?1:0){
 let v146=f1749(v140.b);
 v149=typeof v146!=="number"?{t:12,a:v142,b:v146.a.a}:v140;
-break S983;
+break S984;
 }
 }
 v149=v140;
@@ -60386,7 +60393,7 @@ v65=v77;
 continue L61;
 }
 let v80=v72.a;
-let v82=f55(v80,v72.b);
+let v82=f43(v80,v72.b);
 if((v80.t&65535)===12){
 if(v80.a===f1951(v67)){
 let v87=f66(v80.b);
@@ -60567,9 +60574,9 @@ let v13=f1607(v8);
 let v17=$cmp(v8,5)===0?c52():{t:0,a:"Std.Bytes.Bytes",b:0};
 let v19=$cmp(v8,5)===0?"String.String":"Std.Bytes.Bytes";
 let v21=f1586(v2.c,v13);
-let v23=f43(v2.a,v19);
+let v23=f45(v2.a,v19);
 let v62;
-S990:{
+S991:{
 if(typeof v21!=="number"){
 let v24=v21.a;
 if(v23===1?1:0){
@@ -60589,15 +60596,15 @@ continue L26;
 break L26;
 }
 let v35=f5(v34,0);
-let t991;
+let t992;
 if(v24.s&&v24.a===v13){
 let v40=v24.c;
-t991=v40===0?$cmp(v35,{t:1,a:f1962(v17),b:0})===0?1:0:0;
+t992=v40===0?$cmp(v35,{t:1,a:f1962(v17),b:0})===0?1:0:0;
 }
 else {
-t991=0;
+t992=0;
 }
-if(t991&&$cmp(v24.e,v17)===0){
+if(t992&&$cmp(v24.e,v17)===0){
 if(v24.g===0&&v24.j===0){
 let v53=v24.y;
 if(v53===0){
@@ -60608,7 +60615,7 @@ if(v55===0){
 let v56=v24.r;
 if(v56===0){
 let v57=v24.u;
-v62=v57===0?!!f43(v0.a,v13)?1:0:1;
+v62=v57===0?!!f45(v0.a,v13)?1:0:1;
 }
 else {
 v62=1;
@@ -60633,7 +60640,7 @@ v62=1;
 else {
 v62=1;
 }
-break S990;
+break S991;
 }
 }
 v62=2;
@@ -60666,7 +60673,7 @@ continue L70;
 }
 // Table.insert$IrContract.Contract
 function f1960(v0,v1,v2){
-return f1961(v0,f44(v1),v1,v2);
+return f1961(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$IrContract.Contract
 function q1961(v0,v1,v2,v3,d){
@@ -60835,7 +60842,7 @@ let v16=v13.a;
 let v17=v13.b;
 let v18=v13.c;
 let v19=v14.a;
-let v20=f56(v1,v19);
+let v20=f57(v1,v19);
 if(typeof v20!=="number"){
 let v21=v20.a;
 let v22=v14.d;
@@ -60851,15 +60858,15 @@ let v34=1;
 L31:for(;;){
 if(v32===0){
 if(!v34){
-throw new $Fail({t:677,a:s992});
+throw new $Fail({t:677,a:s993});
 }
 if(v33&&f1756(v29,v22)){
-throw new $Fail({t:677,a:s815});
+throw new $Fail({t:677,a:s816});
 }
 }
 else {
 let v40=v32.a;
-let v42=f55(v40,v32.b);
+let v42=f43(v40,v32.b);
 if((v40.t&65535)===12&&v40.a==="$ir.array_scan"&&typeof v40.b!=="number"&&typeof v40.b.b!=="number"&&typeof v40.b.b.b!=="number"&&(v40.b.b.b.a.t&65535)===0&&v40.b.b.b.b===0){
 if(v40.b.b.b.a.a>=0){
 v32=v42;
@@ -60898,39 +60905,39 @@ let v147=v2.g;
 let v149=f73(v147.b,v146);
 if(typeof v149!=="number"){
 let v150=v149.a;
-let t995;
-if(v6){
 let t996;
+if(v6){
+let t997;
 if($cmp(v150.s,v5)===0&&$cmp(f1910(v147.c,v150),0)===0){
 let v162=f1681(v147.c.a,f1848(v150.a));
-t996=typeof v162!=="number"&&(v162.a.t&65535)===0?f1679(v142.c,v162.a.a):0;
+t997=typeof v162!=="number"&&(v162.a.t&65535)===0?f1679(v142.c,v162.a.a):0;
 }
 else {
-t996=0;
+t997=0;
 }
-if(t996&&$cmp(f1969(v4,v5,v150.l),{t:1,a:{t:0,a:v150.u,b:v150.v}})===0){
+if(t997&&$cmp(f1969(v4,v5,v150.l),{t:1,a:{t:0,a:v150.u,b:v150.v}})===0){
 let v174=v150.n;
 if((v174.t&65535)===7){
 if((v145.t&65535)===0){
 let v178=f1847(v150.l,v145,v145);
-t995=typeof v178!=="number"?1:0;
+t996=typeof v178!=="number"?1:0;
 }
 else {
-t995=1;
-}
-}
-else {
-t995=$cmp(v174,v145)===0?1:0;
+t996=1;
 }
 }
 else {
-t995=0;
+t996=$cmp(v174,v145)===0?1:0;
 }
 }
 else {
-t995=0;
+t996=0;
 }
-if(t995){
+}
+else {
+t996=0;
+}
+if(t996){
 let v181=v142.a;
 let v203=f1966(v142,v7,v19,{t:0,a:v181,b:v150.b,c:v150.c,d:v150.d,e:v150.e,g:v150.g,h:v150.h,i:v150.i,j:v150.j,k:v150.k,l:v150.l,m:v150.m,n:v150.n,o:v150.o,p:v150.p,q:v150.q,r:v150.r,s:v150.s,u:v150.u,v:v150.v,w:v150.w},v4);
 if(typeof v203!=="number")return {t:0,a:{t:12,a:"$ir.array_scan",b:{t:1,a:v139.b.a,b:{t:1,a:v145,b:{t:1,a:{t:0,a:v181},b:0}}}},b:{t:0,a:v140.a,b:v203.a,c:f72(v143,v181,v181,v146)}};
@@ -60954,7 +60961,7 @@ let v75=v18;
 L72:for(;;){
 if(v73===0){
 if(v74!==f102(f164(v63,0))){
-throw new $Fail({t:677,a:v19+s997});
+throw new $Fail({t:677,a:v19+s998});
 }
 let v107=f1585(v60,0,(v131,v132)=>({t:0,a:v131,b:v132}),(v119,v120)=>{
 if((v119.t&65535)===12){
@@ -60968,7 +60975,7 @@ v218={t:0,a:f827(v16,v19,{t:0,a:v19,b:v14.b,c:v14.c,d:v107.a,e:v14.e,g:v14.g}),b
 }
 else {
 let v77=v73.a;
-let v79=f55(v77,v73.b);
+let v79=f43(v77,v73.b);
 if((v77.t&65535)===12){
 if(v77.a==="$ir.array_scan"){
 let v83=f66(v77.b);
@@ -61045,15 +61052,15 @@ let v6=v5.c;
 if(typeof v6!=="number"&&v6.b===0){
 let v11=v6.a;
 if(typeof v7!=="number"&&typeof v7.b!=="number"&&v7.b.b===0?1:0){
-let t1003;
+let t1004;
 if(v5.a===v1&&v5.b==="Std.Array"){
 let v21=v11.b;
-t1003=v21===0?$cmp(v7.b.a.b,{t:1,a:{t:1,a:{t:0,a:"'"+v11.a,b:0},b:0},b:c51(),c:-1,d:-1})===0?1:0:0;
+t1004=v21===0?$cmp(v7.b.a.b,{t:1,a:{t:1,a:{t:0,a:"'"+v11.a,b:0},b:0},b:c51(),c:-1,d:-1})===0?1:0:0;
 }
 else {
-t1003=0;
+t1004=0;
 }
-if(t1003){
+if(t1004){
 if(v5.g===1&&v5.j===1){
 let v35=v5.r;
 if(v35===0){
@@ -61096,20 +61103,20 @@ return 0;
 }
 // IrBulkScan.layout
 function f1969(v0,v1,v2){
-let t1004;
+let t1005;
 if(!f1577(v1)){
-t1004=1;
+t1005=1;
 }
 else {
 let v85;
-let t1005;
+let t1006;
 if(($cmp(v2,c50())===0||$cmp(v2,c51())===0)&&f1967(v0,"Std.Array.find_index")&&f1970(v0,"Std.Array.size",1)&&f1970(v0,"Std.Array.item_at",0)&&f1971(v0,v2)){
 let v19=f1880(v0.a,"Option.Option");
 if(typeof v19!=="number"){
 let v20=v19.a;
 let v21=v20.g;
 let v22=v20.d;
-S1006:{
+S1007:{
 if(typeof v22!=="number"&&v22.b===0){
 if(typeof v21!=="number"&&typeof v21.b!=="number"&&v21.b.b===0?1:0){
 let v25=v21.a;
@@ -61132,29 +61139,29 @@ continue L42;
 }
 break L42;
 }
-t1005=$cmp(f5(v50,0),{t:1,a:{t:0,a:"'"+v22.a,b:0},b:0})===0?1:0;
+t1006=$cmp(f5(v50,0),{t:1,a:{t:0,a:"'"+v22.a,b:0},b:0})===0?1:0;
 }
 else {
-t1005=0;
-}
-}
-else {
-t1005=0;
-}
-break S1006;
-}
-}
-t1005=0;
+t1006=0;
 }
 }
 else {
-t1005=0;
+t1006=0;
+}
+break S1007;
+}
+}
+t1006=0;
 }
 }
 else {
-t1005=0;
+t1006=0;
 }
-if(t1005){
+}
+else {
+t1006=0;
+}
+if(t1006){
 if($cmp(v2,c51())!==0){
 v85=1;
 }
@@ -61179,9 +61186,9 @@ v85=0;
 else {
 v85=0;
 }
-t1004=!v85?1:0;
+t1005=!v85?1:0;
 }
-if(t1004)return 0;
+if(t1005)return 0;
 let v89=f1885(v0,f1852(v0,v1),v2);
 let v93=f1884(v0,v89.b,v1,v2);
 return typeof v93!=="number"?{t:1,a:{t:0,a:v89.a.a,b:v93.a.a.a}}:0;
@@ -61191,15 +61198,15 @@ function f1970(v0,v1,v2){
 let v4=f1586(v0.c,v1);
 if(typeof v4!=="number"){
 let v5=v4.a;
-let t1008;
+let t1009;
 if(v5.a===v1&&v5.b==="Std.Array"&&v5.s){
 let v13=v5.r;
-t1008=v13===0?1:0;
+t1009=v13===0?1:0;
 }
 else {
-t1008=0;
+t1009=0;
 }
-if(t1008){
+if(t1009){
 let v14=v5.c;
 if(typeof v14!=="number"&&v14.b===0){
 let v18={t:0,a:"'"+v14.a.a,b:0};
@@ -61231,26 +61238,26 @@ return 0;
 function f1971(v0,v1){
 let v3=f1880(v0.a,"Std.Array.Array");
 let v19;
-S1009:{
+S1010:{
 if(typeof v3!=="number"){
 let v4=v3.a;
-let t1010;
 let t1011;
+let t1012;
 if($cmp(v4.c,1)===0){
 let v7=v4.g;
-t1011=v7===0?f102(v4.d)===1?1:0:0;
+t1012=v7===0?f102(v4.d)===1?1:0:0;
 }
 else {
-t1011=0;
+t1012=0;
 }
-if(t1011){
+if(t1012){
 let v14=v4.e;
 L13:for(;;){
 if(v14===0){
-t1010=0;
+t1011=0;
 }
 else if(v14.a==="Eq"){
-t1010=f1973(v0,"Std.Array.Array");
+t1011=f1973(v0,"Std.Array.Array");
 }
 else {
 v14=v14.b;
@@ -61260,11 +61267,11 @@ break L13;
 }
 }
 else {
-t1010=0;
+t1011=0;
 }
-if(t1010){
+if(t1011){
 v19=1;
-break S1009;
+break S1010;
 }
 }
 v19=0;
@@ -61341,7 +61348,7 @@ return 0;
 }
 // IrBulkCompare.no_custom_eq
 function f1973(v0,v1){
-return !f43(v0.g,v1+":Eq.Eq")?1:0;
+return !f45(v0.g,v1+":Eq.Eq")?1:0;
 }
 // IrBulkScan.has_scan
 function f1974(v0){
@@ -61357,7 +61364,7 @@ if((v5.t&65535)===12&&v5.a==="$ir.array_scan"){
 v9=0;
 }
 else {
-v4=f55(v5,v4.b);
+v4=f43(v5,v4.b);
 continue L3;
 }
 }
@@ -61378,7 +61385,7 @@ let v10=0;
 L8:for(;;){
 if(v9===0)return v10;
 let v11=v9.a;
-let v13=f55(v11,v9.b);
+let v13=f43(v11,v9.b);
 v9=v13;
 v10=(v11.t&65535)===12&&v11.a==="$ir.array_scan"?{t:1,a:v11,b:v10}:v10;
 continue L8;
@@ -61411,9 +61418,9 @@ let v36=v34.b;
 let v37=v5.b;
 let v39=f102(f164(v37,0));
 let v40=v5.a;
-let t1013;
+let t1014;
 if(v39!==v40||v36.a!==v40){
-t1013=1;
+t1014=1;
 }
 else {
 let v58;
@@ -61432,10 +61439,10 @@ v58=0;
 }
 break L46;
 }
-t1013=!v58?1:0;
+t1014=!v58?1:0;
 }
-if(t1013||!f1978(v35.a,v1.a)||!f1978(v35.b,v1.b)){
-throw new $Fail({t:677,a:s1012});
+if(t1014||!f1978(v35.a,v1.a)||!f1978(v35.b,v1.b)){
+throw new $Fail({t:677,a:s1013});
 }
 return 0;
 }
@@ -61446,7 +61453,7 @@ let v9=f1134(v0,0);
 L8:for(;;){
 if(v9===0)return 1;
 let v10=v9.a;
-let v13=f56(v1,v10.a);
+let v13=f57(v1,v10.a);
 let v25=typeof v13!=="number"?$cmp(v10.c,v13.a.c)===0&&$cmp(v10.d,v13.a.d)===0?v10.e===v13.a.e?1:0:0:0;
 if(v25){
 v9=v9.b;
@@ -61520,7 +61527,7 @@ let v13=v1.a;
 let v14=f1982(v2,v13,v11);
 let v29;
 let v17=v0.c;
-let v18=f44(v14);
+let v18=f46(v14);
 L16:for(;;){
 if(v17===0){
 v29=0;
@@ -61550,127 +61557,127 @@ let v35=v33.c.a;
 let v36=v33.c.b.a.b.a;
 let v37=v33.c.b.a.c.b;
 let v39=v33.c.b.a.c.d;
-let t1019;
+let t1020;
 if(v36===v33.c.b.a.c.c.a&&$cmp(v34,v37)===0){
 let v44=v0.a;
 let v46={t:0,a:"Std.Array.Array",b:{t:1,a:v34,b:0}};
-S1020:{
+S1021:{
 switch(v35.t&65535){
 case 7:{
 let v47=v35.a;
 if(f1981(v44,v1,v47,v46)){
-t1019=1;
+t1020=1;
 }
 else {
 let v52={t:1,a:v1.d,b:0};
 L51:for(;;){
 if(v52===0){
-t1019=0;
+t1020=0;
 }
 else {
 let v53=v52.a;
 let v54=v52.b;
-S1021:{
+S1022:{
 if((v53.t&65535)===16){
 let v56=v53.b;
 if(v53.a===v47){
 let v78;
-S1022:{
+S1023:{
 switch(v56.t&65535){
 case 10:{
 if(v56.a==="Std.Array.repeat"&&typeof v56.b!=="number"&&v56.b.b===0&&v56.d===0){
 v78=$cmp(v56.b.a,v34)===0?1:0;
-break S1022;
+break S1023;
 }
 if(v56.a==="Std.Array.set"&&v56.d===0){
 v78=1;
-break S1022;
+break S1023;
 }
 if(v56.d===0){
 let v68=f1586(v44.c,v56.a);
 v78=typeof v68!=="number"?$cmp(v68.a.e,v46)===0?1:0:0;
-break S1022;
+break S1023;
 }
 break;
 }
 case 12:{
 if(v56.a==="Std.Array.from_list"){
 v78=1;
-break S1022;
+break S1023;
 }
 break;
 }
 case 14:{
 let v75=v56.a.c;
 v78=v75===0?1:0;
-break S1022;
+break S1023;
 }
 case 7:{
 v78=f1981(v44,v1,v56.a,v46);
-break S1022;
+break S1023;
 }
 }
 v78=0;
 }
 if(!v78){
-v52=f55(v53,v54);
+v52=f43(v53,v54);
 continue L51;
 }
 let v83={t:1,a:v53.c,b:0};
 L82:for(;;){
 if(v83===0){
-v52=f55(v53,v54);
+v52=f43(v53,v54);
 continue L51;
 }
 let v85=v83.a;
 if($cmp(v85,v3)!==0){
-v83=f55(v85,v83.b);
+v83=f43(v85,v83.b);
 continue L82;
 }
 break L82;
 }
-t1019=1;
-break S1021;
+t1020=1;
+break S1022;
 }
 }
-v52=f55(v53,v54);
+v52=f43(v53,v54);
 continue L51;
 }
 }
 break L51;
 }
 }
-break S1020;
+break S1021;
 }
 case 10:{
 if(v35.a==="Std.Array.repeat"&&typeof v35.b!=="number"&&v35.b.b===0&&v35.d===0){
-t1019=$cmp(v35.b.a,v34)===0?1:0;
-break S1020;
+t1020=$cmp(v35.b.a,v34)===0?1:0;
+break S1021;
 }
 let v99=f1586(v44.c,v35.a);
-t1019=typeof v99!=="number"?$cmp(v99.a.e,v46)===0?1:0:0;
-break S1020;
+t1020=typeof v99!=="number"?$cmp(v99.a.e,v46)===0?1:0:0;
+break S1021;
 }
 case 12:{
 if(v35.a==="Std.Array.from_list"){
-t1019=1;
-break S1020;
+t1020=1;
+break S1021;
 }
 break;
 }
 case 14:{
 let v106=v35.a.c;
-t1019=v106===0?1:0;
-break S1020;
+t1020=v106===0?1:0;
+break S1021;
 }
 }
-t1019=0;
+t1020=0;
 }
 }
 else {
-t1019=0;
+t1020=0;
 }
-if(t1019){
+if(t1020){
 let v111=v0.a;
 let v159;
 if((v39.t&65535)===0){
@@ -61690,31 +61697,31 @@ v159=v121;
 }
 else {
 let v122=v120.a;
-let v124=f55(v122,v120.b);
+let v124=f43(v122,v120.b);
 if((v122.t&65535)===16&&(v122.b.t&65535)===10&&v122.b.d===0){
 let v126=v122.b.a;
-let t1017;
+let t1018;
 if(v122.a===v114){
 let v133={t:1,a:v122.c,b:0};
 L132:for(;;){
 if(v133===0){
-t1017=0;
+t1018=0;
 }
 else {
 let v134=v133.a;
 if($cmp(v134,v3)!==0){
-v133=f55(v134,v133.b);
+v133=f43(v134,v133.b);
 continue L132;
 }
-t1017=1;
+t1018=1;
 }
 break L132;
 }
 }
 else {
-t1017=0;
+t1018=0;
 }
-if(t1017){
+if(t1018){
 let v139=f1586(v111.c,v126);
 if(typeof v139!=="number"){
 let v140=v139.a;
@@ -61739,28 +61746,28 @@ continue L119;
 }
 }
 if((v122.t&65535)===16&&(v122.b.t&65535)===0){
-let t1018;
+let t1019;
 if(v122.a===v114){
 let v152={t:1,a:v122.c,b:0};
 L151:for(;;){
 if(v152===0){
-t1018=0;
+t1019=0;
 }
 else {
 let v153=v152.a;
 if($cmp(v153,v3)!==0){
-v152=f55(v153,v152.b);
+v152=f43(v153,v152.b);
 continue L151;
 }
-t1018=1;
+t1019=1;
 }
 break L151;
 }
 }
 else {
-t1018=0;
+t1019=0;
 }
-if(t1018){
+if(t1019){
 v120=v124;
 v121={t:1,a:{t:0,a:v122.b.a}};
 continue L119;
@@ -61876,7 +61883,7 @@ v41=v35;
 else {
 let v36=v34.a;
 v34=v34.b;
-v35=f52(v35,v36.a,v36.e);
+v35=f54(v35,v36.a,v36.e);
 continue L33;
 }
 break L33;
@@ -61896,10 +61903,10 @@ let v58=v48.a;
 let v59=v48.b;
 let v56={t:0,a:v50,b:v51,c:v52,d:v53,e:v54,g:v55};
 let v60=v49.a;
-let v61=f56(v60,v58);
+let v61=f57(v60,v58);
 let v76;
 let v64=v31;
-let v65=f44(v58);
+let v65=f46(v58);
 L63:for(;;){
 if(v64===0){
 v76=0;
@@ -61928,7 +61935,7 @@ continue L47;
 if(typeof v61!=="number"){
 let v80=v61.a;
 if(typeof v76!=="number"?1:0){
-let v83=f43(v29,v58);
+let v83=f45(v29,v58);
 let v86=v44&&v83?f256(v80):0;
 let v92;
 if(v83&&v44){
@@ -62074,7 +62081,7 @@ continue L160;
 if(v61===0){
 if(typeof v76!=="number"?1:0){
 let v232=v49.b;
-let v233=f56(v232,v58);
+let v233=f57(v232,v58);
 if(typeof v233!=="number"){
 let v236=f2006(v56,v233.a,v76.a,0,0,v2).a;
 let v237=v236.d;
@@ -62098,7 +62105,7 @@ break L240;
 else {
 v246=f2002(v237);
 }
-let v249=v246?f2179(v51,f44(v58),v58,v237):v51;
+let v249=v246?f2179(v51,f46(v58),v58,v237):v51;
 v48=v59;
 v49={t:0,a:v60,b:f827(v232,v58,v236)};
 v51=v249;
@@ -62116,7 +62123,7 @@ return v0;
 }
 // Table.insert$IrReduce.Info
 function f1984(v0,v1,v2){
-return f1985(v0,f44(v1),v1,v2);
+return f1985(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$IrReduce.Info
 function q1985(v0,v1,v2,v3,d){
@@ -62197,7 +62204,7 @@ return r1985(v0,v1,v2,v3,$used);
 // Table.get$IrReduce.Info
 function f1986(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -62225,24 +62232,24 @@ let v8=v6.a.a;
 let v9=v6.a.b;
 let v10=v6.b;
 let v49;
-S1025:{
+S1026:{
 switch(v8.t&65535){
 case 13:{
 if((v8.a.t&65535)===7){
 let v11=v8.a.a;
 v49=v9?f1988(v7,v11,2):f1988(v7,v11,1);
-break S1025;
+break S1026;
 }
 break;
 }
 case 19:{
 v49=f1989(v7,v8.a);
-break S1025;
+break S1026;
 }
 case 15:{
 if((v8.a.t&65535)===7){
 v49=f1989(v7,v8.a.a);
-break S1025;
+break S1026;
 }
 break;
 }
@@ -62264,24 +62271,24 @@ v49=v33;
 else {
 let v36=v32.a;
 let v48;
-S1026:{
+S1027:{
 if((v34.t&65535)===7){
 if(v36===2?1:0){
 v48=f1988(v33,v34.a,2);
-break S1026;
+break S1027;
 }
 }
 if((v34.t&65535)===7){
 let v43=v34.a;
 if(v36===1?1:0){
 v48=v9?f1988(v33,v43,2):f1988(v33,v43,1);
-break S1026;
+break S1027;
 }
 }
 if((v34.t&65535)===7){
 if(v36===3?1:0){
 v48=f1989(v33,v34.a);
-break S1026;
+break S1027;
 }
 }
 v48=v33;
@@ -62298,7 +62305,7 @@ break L30;
 else {
 v49=v7;
 }
-break S1025;
+break S1026;
 }
 }
 v49=v7;
@@ -62761,9 +62768,9 @@ continue S;
 }
 case 19:{
 let v28=v1.a;
-let t1029={t:19,a:v28,b:v1.b};
-let t1030={t:0,a:f1995(v0.a,v28,1),b:f1995(v0.b,v28,1),c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h};
-return ++$depth>500?$later(f192,[t1029,t1030,f1994]):f192(t1029,t1030,f1994);
+let t1030={t:19,a:v28,b:v1.b};
+let t1031={t:0,a:f1995(v0.a,v28,1),b:f1995(v0.b,v28,1),c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h};
+return ++$depth>500?$later(f192,[t1030,t1031,f1994]):f192(t1030,t1031,f1994);
 }
 case 10:return f193(v1.c,{t:0,a:v0.a,b:v0.b,c:v0.c,d:{t:1,a:{t:0,a:v1.a},b:v0.d},e:v0.e,g:v0.g,h:v0.h},f1994);
 case 9:return {t:0,a:v0.a,b:v0.b,c:v0.c,d:{t:1,a:{t:1,a:v1.a},b:v0.d},e:v0.e,g:v0.g,h:v0.h};
@@ -62816,12 +62823,12 @@ v1=v1.c;
 continue S;
 }
 case 27:{
-let t1031={t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:1,g:v0.g,h:v0.h};
-return ++$depth>500?$later(f192,[v1,t1031,f1994]):f192(v1,t1031,f1994);
-}
-case 28:{
 let t1032={t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:1,g:v0.g,h:v0.h};
 return ++$depth>500?$later(f192,[v1,t1032,f1994]):f192(v1,t1032,f1994);
+}
+case 28:{
+let t1033={t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:1,g:v0.g,h:v0.h};
+return ++$depth>500?$later(f192,[v1,t1033,f1994]):f192(v1,t1033,f1994);
 }
 }
 return ++$depth>500?$later(f192,[v1,v0,f1994]):f192(v1,v0,f1994);
@@ -62898,7 +62905,7 @@ v46=v7;
 }
 else {
 let v8=v6.a;
-let v10=f55(v8,v6.b);
+let v10=f43(v8,v6.b);
 let v45;
 if(v7===0){
 v45=0;
@@ -63049,7 +63056,7 @@ return typeof v9!=="number"?v9.a.e:0;
 }
 // IrInline.number_in
 function f2005(v0,v1){
-let v2=f51(v0,v1);
+let v2=f53(v0,v1);
 return typeof v2!=="number"?v2.a:0;
 }
 // IrInline.improved
@@ -63144,22 +63151,22 @@ v62={t:0,a:v1,b:v2};
 }
 let v63=v62.a;
 let v64=v62.b;
-let t1037;
+let t1038;
 if(v64.e){
-t1037=1;
+t1038=1;
 }
 else {
 let v68=v64.d;
 L67:for(;;){
 if(v68===0){
-t1037=0;
+t1038=0;
 }
 else {
 let v69=v68.a;
 let v70=v68.b;
 if((v69.t&65535)===2){
-if(f43(v0.b,v69.a)){
-t1037=1;
+if(f45(v0.b,v69.a)){
+t1038=1;
 }
 else {
 v68=v70;
@@ -63175,11 +63182,11 @@ let v77=f1986(v0.a,v69.a);
 if(typeof v77!=="number"){
 let v78=v77.a;
 if(v78.e){
-t1037=1;
+t1038=1;
 }
 else if(v78.g){
 if(v78.d===1||v78.c<=(v0.d.a+f102(v78.a.c)|0)||v78.h&&v78.c<=(v0.d.b+f102(v78.a.c)|0)){
-t1037=1;
+t1038=1;
 }
 else {
 let v104=v78.i;
@@ -63194,7 +63201,7 @@ continue L103;
 }
 break L103;
 }
-t1037=1;
+t1038=1;
 }
 }
 else {
@@ -63211,7 +63218,7 @@ continue L67;
 break L67;
 }
 }
-if(!t1037)return f2007(v0,v63,v64);
+if(!t1038)return f2007(v0,v63,v64);
 let v122;
 if(v64.h){
 v122=1;
@@ -63305,13 +63312,13 @@ if(v214===0){
 v273=0;
 }
 else {
-S1035:{
+S1036:{
 switch(v211.t&65535){
 case 16:{
 let v217=v211.b;
 if(!f167(v217,v203)){
 v273={t:1,a:{t:0,a:{t:0,a:v211.a,b:v217},b:v211.c}};
-break S1035;
+break S1036;
 }
 break;
 }
@@ -63319,7 +63326,7 @@ case 17:{
 let v224=v211.a;
 if(!f167(v224,v203)){
 v273={t:1,a:{t:0,a:{t:1,a:v224},b:v211.b}};
-break S1035;
+break S1036;
 }
 break;
 }
@@ -63328,13 +63335,13 @@ let v231=v211.a;
 let v233=v211.c;
 if(!f167(v231,v203)&&!f167(v233,v203)){
 v273={t:1,a:{t:0,a:{t:2,a:v231,b:v233},b:v211.b}};
-break S1035;
+break S1036;
 }
 let v241=v211.a;
 let v242=v211.b;
 if(!f167(v241,v203)&&!f167(v242,v203)){
 v273={t:1,a:{t:0,a:{t:3,a:v241,b:v242},b:v211.c}};
-break S1035;
+break S1036;
 }
 break;
 }
@@ -63374,7 +63381,7 @@ v273=v268?0:{t:1,a:{t:0,a:{t:4,a:v251,b:v255,c:v257,d:v258},b:v257.c}};
 }
 break L254;
 }
-break S1035;
+break S1036;
 }
 break;
 }
@@ -63494,7 +63501,7 @@ return {t:0,a:v201,b:v202};
 v359=v196.a;
 }
 else {
-v190=f55(v191,v190.b);
+v190=f43(v191,v190.b);
 continue L189;
 }
 }
@@ -63524,15 +63531,15 @@ let v398;
 if(v385.g){
 let v387=f1743(v166,v377,v5);
 let v388=v387.b;
-let t1036;
+let t1037;
 if(!(v388===0?1:0)){
-t1036=1;
+t1037=1;
 }
 else {
 let v391=v387.a;
-t1036=v391>0?v391>f1743(v129,v148,3).a?1:0:0;
+t1037=v391>0?v391>f1743(v129,v148,3).a?1:0:0;
 }
-v398=t1036?-1:v387.a;
+v398=t1037?-1:v387.a;
 }
 else {
 v398=0;
@@ -63841,22 +63848,22 @@ return {t:0,a:v9.b,b:v9.c,c:v9.d,d:v2};
 }
 let v14=v2.c;
 let v56;
-S1041:{
+S1042:{
 if(v14===0){
 v56=0;
-break S1041;
+break S1042;
 }
 if(typeof v14!=="number"){
 let v15=v14.a;
 if(v15.a===v5){
 v56=v4||!f2012(v15.b)?{t:1,a:{t:0,a:v15,b:{t:0,a:v2.a,b:v2.b,c:v14.b,d:v2.d}}}:0;
-break S1041;
+break S1042;
 }
 }
 let v30=v14;
 let v31=0;
 L29:for(;;){
-S1042:{
+S1043:{
 if(typeof v30!=="number"){
 let v32=v30.a;
 let v33=v30.b;
@@ -63883,7 +63890,7 @@ v30=v33;
 v31={t:1,a:v32,b:v31};
 continue L29;
 }
-break S1042;
+break S1043;
 }
 }
 v56=0;
@@ -63907,11 +63914,11 @@ let v21;
 let v10=v2;
 let v11=0;
 L9:for(;;){
-S1043:{
+S1044:{
 if(typeof v10!=="number"){
 if(v10.a.a===v1){
 v21={t:0,a:v11,b:v10};
-break S1043;
+break S1044;
 }
 }
 if(typeof v10!=="number"){
@@ -64941,7 +64948,7 @@ return typeof v3!=="number"?1:0;
 }
 // IrReduce.does_nothing
 function f2054(v0,v1){
-return (v1.t&65535)===8?f43(v0.b,v1.a):$cmp(f2029(v1),2)!==0?1:0;
+return (v1.t&65535)===8?f45(v0.b,v1.a):$cmp(f2029(v1),2)!==0?1:0;
 }
 // IrReduce.function_value
 function f2055(v0,v1,v2){
@@ -65022,33 +65029,33 @@ switch(v3.t&65535){
 case 7:return {t:0,a:{t:0,a:($used=d,f2059(v1,v3.a))},b:v2};
 case 16:{
 let v11=$run(r2058(v0,v1,v2,v3.b,d));
-let t1048={t:0,a:v1,b:v3.a,c:v3.c};
+let t1049={t:0,a:v1,b:v3.a,c:v3.c};
 $used=d;
-return ++$depth>500?$later(f2061,[v0,v11.b,v11.a,t1048]):f2061(v0,v11.b,v11.a,t1048);
+return ++$depth>500?$later(f2061,[v0,v11.b,v11.a,t1049]):f2061(v0,v11.b,v11.a,t1049);
 }
 case 17:{
 let v18=$run(r2058(v0,v1,v2,v3.a,d));
-let t1049=($used=d,f2124(v18.a));
-let t1050={t:1,a:v1,b:v3.b};
+let t1050=($used=d,f2124(v18.a));
+let t1051={t:1,a:v1,b:v3.b};
 $used=d;
-return ++$depth>500?$later(f2061,[v0,v18.b,t1049,t1050]):f2061(v0,v18.b,t1049,t1050);
+return ++$depth>500?$later(f2061,[v0,v18.b,t1050,t1051]):f2061(v0,v18.b,t1050,t1051);
 }
 case 18:{
 let v27=$run(r2058(v0,v1,v2,v3.a,d));
-let t1051={t:2,a:v1,b:v3.b,c:v3.c};
+let t1052={t:2,a:v1,b:v3.b,c:v3.c};
 $used=d;
-return ++$depth>500?$later(f2061,[v0,v27.b,v27.a,t1051]):f2061(v0,v27.b,v27.a,t1051);
+return ++$depth>500?$later(f2061,[v0,v27.b,v27.a,t1052]):f2061(v0,v27.b,v27.a,t1052);
 }
 case 19:{
-let t1052=($used=d,f2059(v1,v3.a));
+let t1053=($used=d,f2059(v1,v3.a));
 $used=d;
-return ++$depth>500?$later(f2126,[v0,v1,v2,t1052,v3.b]):f2126(v0,v1,v2,t1052,v3.b);
+return ++$depth>500?$later(f2126,[v0,v1,v2,t1053,v3.b]):f2126(v0,v1,v2,t1053,v3.b);
 }
 case 15:{
 let v38=$run(r2058(v0,v1,v2,v3.a,d));
-let t1053={t:3,a:v3.b};
+let t1054={t:3,a:v3.b};
 $used=d;
-return ++$depth>500?$later(f2061,[v0,v38.b,v38.a,t1053]):f2061(v0,v38.b,v38.a,t1053);
+return ++$depth>500?$later(f2061,[v0,v38.b,v38.a,t1054]):f2061(v0,v38.b,v38.a,t1054);
 }
 case 20:{
 let v49={t:0,a:v1,b:v3.a,c:v3.b,d:v3.c,e:v3.d,g:v2.b,h:1,i:v2.g};
@@ -65075,9 +65082,9 @@ $used=d;
 return ++$depth>500?$later(f2147,[v0,v1,v2,v3,0,v3.b,0]):f2147(v0,v1,v2,v3,0,v3.b,0);
 }
 case 23:{
-let t1054={t:1,a:v3.c,b:{t:1,a:v3.d,b:0}};
+let t1055={t:1,a:v3.c,b:{t:1,a:v3.d,b:0}};
 $used=d;
-return ++$depth>500?$later(f2147,[v0,v1,v2,v3,0,t1054,0]):f2147(v0,v1,v2,v3,0,t1054,0);
+return ++$depth>500?$later(f2147,[v0,v1,v2,v3,0,t1055,0]):f2147(v0,v1,v2,v3,0,t1055,0);
 }
 case 14:{
 if(v3.b===0)return {t:0,a:{t:0,a:v3},b:v2};
@@ -65085,14 +65092,14 @@ $used=d;
 return ++$depth>500?$later(f2147,[v0,v1,v2,v3,0,v3.b,0]):f2147(v0,v1,v2,v3,0,v3.b,0);
 }
 case 13:{
-let t1055={t:1,a:v3.a,b:v3.b};
-$used=d;
-return ++$depth>500?$later(f2147,[v0,v1,v2,v3,0,t1055,0]):f2147(v0,v1,v2,v3,0,t1055,0);
-}
-case 21:{
-let t1056=($used=d,f122(v3.b,v125=>v125.b));
+let t1056={t:1,a:v3.a,b:v3.b};
 $used=d;
 return ++$depth>500?$later(f2147,[v0,v1,v2,v3,0,t1056,0]):f2147(v0,v1,v2,v3,0,t1056,0);
+}
+case 21:{
+let t1057=($used=d,f122(v3.b,v125=>v125.b));
+$used=d;
+return ++$depth>500?$later(f2147,[v0,v1,v2,v3,0,t1057,0]):f2147(v0,v1,v2,v3,0,t1057,0);
 }
 case 22:{
 $used=d;
@@ -65103,9 +65110,9 @@ $used=d;
 return ++$depth>500?$later(f2147,[v0,v1,v2,v3,0,v3.a,0]):f2147(v0,v1,v2,v3,0,v3.a,0);
 }
 case 26:{
-let t1057={t:1,a:v3.a,b:0};
+let t1058={t:1,a:v3.a,b:0};
 $used=d;
-return ++$depth>500?$later(f2147,[v0,v1,v2,v3,0,t1057,0]):f2147(v0,v1,v2,v3,0,t1057,0);
+return ++$depth>500?$later(f2147,[v0,v1,v2,v3,0,t1058,0]):f2147(v0,v1,v2,v3,0,t1058,0);
 }
 default:return {t:0,a:{t:0,a:v3},b:v2};
 }
@@ -65150,10 +65157,10 @@ continue S;
 case 19:{
 v32=v3.a;
 v33=v3.b;
-let t1058=($used=d,f2059(v1,v32));
+let t1059=($used=d,f2059(v1,v32));
 $used=d;
-if(stack.length===0)return $later(f2126,[v0,v1,v2,t1058,v33]);
-result=$run(f2126(v0,v1,v2,t1058,v33));
+if(stack.length===0)return $later(f2126,[v0,v1,v2,t1059,v33]);
+result=$run(f2126(v0,v1,v2,t1059,v33));
 break W;
 }
 case 15:{
@@ -65224,10 +65231,10 @@ break W;
 case 23:{
 v89=v3.c;
 v90=v3.d;
-let t1059={t:1,a:v89,b:{t:1,a:v90,b:0}};
+let t1060={t:1,a:v89,b:{t:1,a:v90,b:0}};
 $used=d;
-if(stack.length===0)return $later(f2147,[v0,v1,v2,v3,0,t1059,0]);
-result=$run(f2147(v0,v1,v2,v3,0,t1059,0));
+if(stack.length===0)return $later(f2147,[v0,v1,v2,v3,0,t1060,0]);
+result=$run(f2147(v0,v1,v2,v3,0,t1060,0));
 break W;
 }
 case 14:{
@@ -65251,10 +65258,10 @@ break W;
 }
 case 21:{
 v106=v3.b;
-let t1060=($used=d,f122(v106,v125=>v125.b));
+let t1061=($used=d,f122(v106,v125=>v125.b));
 $used=d;
-if(stack.length===0)return $later(f2147,[v0,v1,v2,v3,0,t1060,0]);
-result=$run(f2147(v0,v1,v2,v3,0,t1060,0));
+if(stack.length===0)return $later(f2147,[v0,v1,v2,v3,0,t1061,0]);
+result=$run(f2147(v0,v1,v2,v3,0,t1061,0));
 break W;
 }
 case 22:{
@@ -65304,10 +65311,10 @@ v0=stack.pop();
 v18=result;
 v19=v18.a;
 v20=v18.b;
-let t1061=($used=d,f2124(v19));
+let t1062=($used=d,f2124(v19));
 $used=d;
-if(stack.length===0)return $later(f2061,[v0,v20,t1061,{t:1,a:v1,b:v17}]);
-result=$run(f2061(v0,v20,t1061,{t:1,a:v1,b:v17}));
+if(stack.length===0)return $later(f2061,[v0,v20,t1062,{t:1,a:v1,b:v17}]);
+result=$run(f2061(v0,v20,t1062,{t:1,a:v1,b:v17}));
 break W;
 }
 case 3:{
@@ -65382,8 +65389,8 @@ let v4=v3.a;
 let v5=v3.b;
 let v7=v4.c;
 let v12=f2063(v7.a,v5)>1?f2064(v1,v2):v1;
-let t1062={t:0,a:f72(v4.a,v5,v5,v2),b:v4.b,c:v7,d:v4.d};
-return ++$depth>500?$later(f2058,[v0,t1062,v12,v3.c]):f2058(v0,t1062,v12,v3.c);
+let t1063={t:0,a:f72(v4.a,v5,v5,v2),b:v4.b,c:v7,d:v4.d};
+return ++$depth>500?$later(f2058,[v0,t1063,v12,v3.c]):f2058(v0,t1063,v12,v3.c);
 }
 case 1:return ++$depth>500?$later(f2058,[v0,v3.a,v1,v3.b]):f2058(v0,v3.a,v1,v3.b);
 case 2:{
@@ -65393,8 +65400,8 @@ let v24=v3.c;
 let v25=v1.b;
 let v26=f2079(v25,v2);
 if(typeof v26!=="number"){
-let t1063=v26.a?v23:v24;
-return ++$depth>500?$later(f2067,[v0,v22,v1,t1063]):f2067(v0,v22,v1,t1063);
+let t1064=v26.a?v23:v24;
+return ++$depth>500?$later(f2067,[v0,v22,v1,t1064]):f2067(v0,v22,v1,t1064);
 }
 let v31=f2056(v0,v22,v1,f2076(v25,v2,1),v23);
 let v33=v31.b;
@@ -65406,8 +65413,8 @@ default:{
 let v42=v3.a;
 let v44=f2086(v42,v3.b,v2);
 let v46=v42.b;
-let t1064=v46.a.a;
-return ++$depth>500?$later(f2082,[v0,v1,v42.a,{t:1,a:v46},t1064,v44,v42.d]):f2082(v0,v1,v42.a,{t:1,a:v46},t1064,v44,v42.d);
+let t1065=v46.a.a;
+return ++$depth>500?$later(f2082,[v0,v1,v42.a,{t:1,a:v46},t1065,v44,v42.d]):f2082(v0,v1,v42.a,{t:1,a:v46},t1065,v44,v42.d);
 }
 }
 }
@@ -65441,8 +65448,8 @@ return {t:0,a:f72(v0.a,v1,v1,v2),b:v0.b,c:v0.c};
 // IrReduce.run_there
 function f2067(v0,v1,v2,v3){
 let v6=v2.h?1:f2068(v0,v3);
-let t1066={t:0,a:v2.a,b:v2.b,c:v2.c,d:v2.d,e:v2.e,g:v2.g,h:v6,i:v2.i,j:v2.j,k:v2.k,l:v2.l};
-return ++$depth>500?$later(f2058,[v0,v1,t1066,v3]):f2058(v0,v1,t1066,v3);
+let t1067={t:0,a:v2.a,b:v2.b,c:v2.c,d:v2.d,e:v2.e,g:v2.g,h:v6,i:v2.i,j:v2.j,k:v2.k,l:v2.l};
+return ++$depth>500?$later(f2058,[v0,v1,t1067,v3]):f2058(v0,v1,t1067,v3);
 }
 // IrReduce.leads_to_end
 function f2068(v0,v1){
@@ -65494,21 +65501,21 @@ return {t:0,a:v6,b:f2071(v33.b,{t:4,a:v2,b:v33.a},v4)};
 }
 }
 if((v5.t&65535)===0){
-let t1071;
+let t1072;
 if((v6.t&65535)===0){
 let v41=v3.a;
 if(v41===0){
 let v42=v4.a;
-t1071=v42===0?1:0;
+t1072=v42===0?1:0;
 }
 else {
-t1071=0;
+t1072=0;
 }
 }
 else {
-t1071=0;
+t1072=0;
 }
-if(t1071){
+if(t1072){
 let v44=f2072(v1,v2,v5.a,v6.a);
 return typeof v44!=="number"?v44.a:{t:0,a:{t:2,a:v2,b:v3,c:v4},b:v1};
 }
@@ -65656,8 +65663,8 @@ if(f2084(v0,v1,v13,v7,v5)){
 let v29=v7.a;
 let v31=v7.b;
 let v32=f2083({t:0,a:v1.a,b:v1.b,c:v1.c,d:v1.d,e:v1.e-v7.c|0,g:v1.g,h:v1.h,i:v1.i,j:v1.j,k:v1.k,l:v1.l},v29.c,v5,v31,0);
-let t1073={t:0,a:v32.a,b:0,c:v31,d:v13};
-return ++$depth>500?$later(f2058,[v0,t1073,v32.b,v29.d]):f2058(v0,t1073,v32.b,v29.d);
+let t1074={t:0,a:v32.a,b:0,c:v31,d:v13};
+return ++$depth>500?$later(f2058,[v0,t1074,v32.b,v29.d]):f2058(v0,t1074,v32.b,v29.d);
 }
 if(v7.e)return f2070({t:0,a:v1.a,b:v1.b,c:v1.c,d:v1.d,e:v1.e,g:v1.g,h:v1.h,i:v1.i?1:v6,j:v1.j,k:v1.k,l:v1.l},{t:10,a:v4,b:0,c:v5,d:v6});
 return f2081({t:0,a:v1.a,b:v1.b,c:v1.c,d:v1.d,e:v1.e,g:v1.g,h:v1.h,i:v1.i?1:v6,j:v1.j,k:v1.k,l:v1.l},{t:10,a:v4,b:0,c:v5,d:v6});
@@ -65752,7 +65759,7 @@ return 0;
 // IrReduce.with_argument
 function f2086(v0,v1,v2){
 let v3=v0.c;
-return f40(f99(v3,v1),{t:1,a:v2,b:f50(v3,v1)});
+return f40(f99(v3,v1),{t:1,a:v2,b:f52(v3,v1)});
 }
 // IrReduce.is_only_opened
 function f2087(v0){
@@ -65844,7 +65851,7 @@ let v42=v1;
 L39:for(;;){
 if(v40===0){
 let v73=f2092(v2,{t:7,a:v36});
-return (v73.t&65535)===7?f2096(v0,v42,v73.a,f5(v41,0)):$panic(s1075);
+return (v73.t&65535)===7?f2096(v0,v42,v73.a,f5(v41,0)):$panic(s1076);
 }
 let v44=v40.a;
 let v49=f2101(v44.a,{t:0,a:v2,b:v42.c});
@@ -65856,7 +65863,7 @@ v42=v66.b;
 continue L39;
 }
 }
-return $panic(s1076);
+return $panic(s1077);
 }
 // IrReduce.copied
 function f2092(v0,v1){
@@ -65912,7 +65919,7 @@ p21=f72(v21,v26,v26,{t:7,a:v50});
 v22=f2075(v49,{t:0,a:v50,b:v29.a});
 continue L19;
 }
-return $panic(s1077);
+return $panic(s1078);
 }
 }
 // IrReduce.needs_steps
@@ -65951,7 +65958,7 @@ return f2070(v8.b,{t:19,a:v2,b:v8.a});
 if(typeof v6!=="number"){
 let v13=v6.a;
 let v14=v6.b;
-let t1079;
+let t1080;
 if(v1.j<150){
 let v26;
 let v18=v14;
@@ -65971,12 +65978,12 @@ continue L17;
 }
 break L17;
 }
-t1079=!v26?1:0;
+t1080=!v26?1:0;
 }
 else {
-t1079=0;
+t1080=0;
 }
-if(t1079){
+if(t1080){
 let v29=f2098(v0,v1,f5(v4.a,0));
 let v32=f2098(v0,v29.b,v14);
 let v35=v13.c;
@@ -66072,8 +66079,8 @@ function f2102(v0,v1){
 if(v1>12)return v1;
 if((v0.t&65535)===0)return v1+1|0;
 if((v0.t&65535)===2){
-let t1081=$run(f2103(v0.b,v1));
-return ++$depth>500?$later(f2103,[v0.c,t1081]):f2103(v0.c,t1081);
+let t1082=$run(f2103(v0.b,v1));
+return ++$depth>500?$later(f2103,[v0.c,t1082]):f2103(v0.c,t1082);
 }
 if((v0.t&65535)===3){
 let v13=v0.b;
@@ -66098,19 +66105,19 @@ L3:for(;;){
 if(v4===0)return ++$depth>500?$later(f2102,[v0.c,v5]):f2102(v0.c,v5);
 let v6=v4.a;
 let v16;
-S1082:{
+S1083:{
 if((v6.t&65535)===0&&(v6.b.t&65535)===14){
 v16=v5;
-break S1082;
+break S1083;
 }
 if((v6.t&65535)===0&&(v6.b.t&65535)===15){
 v16=v5+1|0;
-break S1082;
+break S1083;
 }
 if((v6.t&65535)===0){
 if($cmp(f2029(v6.b),0)===0){
 v16=v5+1|0;
-break S1082;
+break S1083;
 }
 }
 v16=13;
@@ -66180,14 +66187,14 @@ let v15=r2106(v11.b,v11.c,v2,d);
 let v18=r2106(v12.b,v12.c,v2,d);
 if(typeof v15!=="number"){
 if(v18===0?1:0){
-let t1087=($used=d,f2073(v0,v10,1));
-return {t:1,a:($used=d,f40(t1087,v15.a))};
+let t1088=($used=d,f2073(v0,v10,1));
+return {t:1,a:($used=d,f40(t1088,v15.a))};
 }
 }
 if(v15===0){
 if(typeof v18!=="number"?1:0){
-let t1088=($used=d,f2073(v0,v10,0));
-return {t:1,a:($used=d,f40(t1088,v18.a))};
+let t1089=($used=d,f2073(v0,v10,0));
+return {t:1,a:($used=d,f40(t1089,v18.a))};
 }
 }
 if(v15===0){
@@ -66211,14 +66218,14 @@ let v15=q2106(v11.b,v11.c,v2,d);
 let v18=q2106(v12.b,v12.c,v2,d);
 if(typeof v15!=="number"){
 if(v18===0?1:0){
-let t1084=($used=d,f2073(v0,v10,1));
-return {t:1,a:($used=d,f40(t1084,v15.a))};
+let t1085=($used=d,f2073(v0,v10,1));
+return {t:1,a:($used=d,f40(t1085,v15.a))};
 }
 }
 if(v15===0){
 if(typeof v18!=="number"?1:0){
-let t1085=($used=d,f2073(v0,v10,0));
-return {t:1,a:($used=d,f40(t1085,v18.a))};
+let t1086=($used=d,f2073(v0,v10,0));
+return {t:1,a:($used=d,f40(t1086,v18.a))};
 }
 }
 if(v15===0){
@@ -66285,16 +66292,16 @@ v18=result;
 if(typeof v15!=="number"){
 v22=v15.a;
 if(v18===0?1:0){
-let t1090=($used=d,f2073(v0,v10,1));
-result={t:1,a:($used=d,f40(t1090,v22))};
+let t1091=($used=d,f2073(v0,v10,1));
+result={t:1,a:($used=d,f40(t1091,v22))};
 break W;
 }
 }
 if(v15===0){
 if(typeof v18!=="number"?1:0){
 v27=v18.a;
-let t1091=($used=d,f2073(v0,v10,0));
-result={t:1,a:($used=d,f40(t1091,v27))};
+let t1092=($used=d,f2073(v0,v10,0));
+result={t:1,a:($used=d,f40(t1092,v27))};
 break W;
 }
 }
@@ -66545,9 +66552,9 @@ let v9=v1;
 let v10=1;
 L7:for(;;){
 if(v9===0)return v10;
-let t1095;
+let t1096;
 if($cmp(v10,0)===0){
-t1095=1;
+t1096=1;
 }
 else {
 let v23;
@@ -66569,9 +66576,9 @@ continue L16;
 }
 break L16;
 }
-t1095=v23<=1?1:0;
+t1096=v23<=1?1:0;
 }
-let v27=t1095?v10:f2115(v9.a,6)?2:0;
+let v27=t1096?v10:f2115(v9.a,6)?2:0;
 v8=v8+1|0;
 v9=v9.b;
 v10=v27;
@@ -66692,14 +66699,14 @@ if(typeof v6!=="number"&&(v6.a.t&65535)===0)return v6.a.a.a===v4.a?f2121(v0,v6.a
 if(typeof v6!=="number"&&(v6.a.t&65535)===2&&(v6.a.a.t&65535)===0)return v4.b===0&&v6.a.a.a===v4.a?{t:1,a:v3}:0;
 if(typeof v6!=="number"&&(v6.a.t&65535)===2&&(v6.a.a.t&65535)===14&&v6.a.a.b===0)return v4.b===0&&v6.a.a.a.a===v4.a?{t:1,a:v3}:0;
 if(typeof v6!=="number"&&(v6.a.t&65535)===7){
-let t1097;
+let t1098;
 let v30=v6.a.a;
 L29:for(;;){
 if(v30===0){
-t1097=0;
+t1098=0;
 }
 else if(v30.a===v4.a){
-t1097=1;
+t1098=1;
 }
 else {
 v30=v30.b;
@@ -66707,7 +66714,7 @@ continue L29;
 }
 break L29;
 }
-if(t1097)return 0;
+if(t1098)return 0;
 }
 return {t:1,a:{t:0,a:{t:1,a:{t:0,a:v1,b:v2},b:v3.a},b:v3.b}};
 }
@@ -66808,13 +66815,13 @@ let v32=v1.c;
 let v33=v1.d;
 if(v29===0)return f2097(v2);
 if(typeof v29!=="number"&&v29.a.a===0&&v29.a.b===0){
-let t1100=v29.a.c;
-return ++$depth>500?$later(f2067,[v0,{t:0,a:v30,b:v31,c:v32,d:v33},v2,t1100]):f2067(v0,{t:0,a:v30,b:v31,c:v32,d:v33},v2,t1100);
+let t1101=v29.a.c;
+return ++$depth>500?$later(f2067,[v0,{t:0,a:v30,b:v31,c:v32,d:v33},v2,t1101]):f2067(v0,{t:0,a:v30,b:v31,c:v32,d:v33},v2,t1101);
 }
 let v39=f2139(v2,v29,v30);
-let t1101={t:0,a:v39.b,b:v31,c:v32,d:v33};
-let t1102=f2134(v39.a);
-return ++$depth>500?$later(f2058,[v0,t1101,v39.c,t1102]):f2058(v0,t1101,v39.c,t1102);
+let t1102={t:0,a:v39.b,b:v31,c:v32,d:v33};
+let t1103=f2134(v39.a);
+return ++$depth>500?$later(f2058,[v0,t1102,v39.c,t1103]):f2058(v0,t1102,v39.c,t1103);
 }
 // IrReduce.way
 function f2127(v0,v1,v2,v3,v4,v5,v6){
@@ -67013,15 +67020,15 @@ if(typeof v0!=="number"&&v0.a.a===0&&typeof v0.a.b!=="number"&&v0.b===0)return v
 if(typeof v0!=="number"&&v0.a.a===0&&typeof v0.a.b!=="number")return {t:18,a:v0.a.b.a,b:v0.a.c,c:r2134(v0.b,d)};
 let v11=($used=d,f2137(v0.a.a.a.a));
 let v12=($used=d,f2135(v0,v11,0));
-let t1108;
+let t1109;
 if(v12.b===0){
-t1108={t:19,a:v11,b:($used=d,f40(v12.a,0))};
+t1109={t:19,a:v11,b:($used=d,f40(v12.a,0))};
 }
 else {
-let t1107={t:1,a:{t:0,a:0,b:0,c:r2134(v12.b,d)},b:0};
-t1108={t:19,a:v11,b:($used=d,f40(v12.a,t1107))};
+let t1108={t:1,a:{t:0,a:0,b:0,c:r2134(v12.b,d)},b:0};
+t1109={t:19,a:v11,b:($used=d,f40(v12.a,t1108))};
 }
-return t1108;
+return t1109;
 }
 function r2134(v0,d){
 if(d>250000)return m2134(v0,d);
@@ -67032,15 +67039,15 @@ if(typeof v0!=="number"&&v0.a.a===0&&typeof v0.a.b!=="number"&&v0.b===0)return v
 if(typeof v0!=="number"&&v0.a.a===0&&typeof v0.a.b!=="number")return {t:18,a:v0.a.b.a,b:v0.a.c,c:q2134(v0.b,d)};
 let v11=($used=d,f2137(v0.a.a.a.a));
 let v12=($used=d,f2135(v0,v11,0));
-let t1106;
+let t1107;
 if(v12.b===0){
-t1106={t:19,a:v11,b:($used=d,f40(v12.a,0))};
+t1107={t:19,a:v11,b:($used=d,f40(v12.a,0))};
 }
 else {
-let t1105={t:1,a:{t:0,a:0,b:0,c:q2134(v12.b,d)},b:0};
-t1106={t:19,a:v11,b:($used=d,f40(v12.a,t1105))};
+let t1106={t:1,a:{t:0,a:0,b:0,c:q2134(v12.b,d)},b:0};
+t1107={t:19,a:v11,b:($used=d,f40(v12.a,t1106))};
 }
-return t1106;
+return t1107;
 }
 function m2134(v0,d){
 let stack=[],state=0,result,v1,v3,v4,v5,v6,v9,v11,v12,v13,v14,v15,v16,v17,v18,v19;
@@ -67177,7 +67184,7 @@ return x;
 }
 // IrReduce.number_of
 function f2137(v0){
-return (v0.t&65535)===7?v0.a:$panic(s1075);
+return (v0.t&65535)===7?v0.a:$panic(s1076);
 }
 // IrReduce.test_of
 function q2138(v0,v1,d){
@@ -67413,7 +67420,7 @@ return f2142(v36.b,v43,{t:28,a:v10.a,b:v13,c:v36.a});
 function f2144(v0,v1,v2,v3){
 let v19;
 let v7=v0.b;
-let v8=f44(v3);
+let v8=f46(v3);
 L6:for(;;){
 if(v7===0){
 v19=0;
@@ -67447,8 +67454,8 @@ let v8=v6.b;
 let v9=v6.c;
 if(typeof v8!=="number")return {t:0,a:{t:1,a:v8.a},b:v9};
 let v14=$run(f2058(v0,v1,v9,v4.c));
-let t1111={t:4,a:{t:0,a:v1.d,b:v4.a,c:v6.a,d:(v3.t&65535)===10?v3.d:0},b:v4.b};
-return ++$depth>500?$later(f2061,[v0,v14.b,v14.a,t1111]):f2061(v0,v14.b,v14.a,t1111);
+let t1112={t:4,a:{t:0,a:v1.d,b:v4.a,c:v6.a,d:(v3.t&65535)===10?v3.d:0},b:v4.b};
+return ++$depth>500?$later(f2061,[v0,v14.b,v14.a,t1112]):f2061(v0,v14.b,v14.a,t1112);
 }
 // IrReduce.atoms_with
 function f2146(v0,v1,v2,v3,v4){
@@ -67511,7 +67518,7 @@ if(typeof v5!=="number"&&v5.b===0?1:0)return f2070({t:0,a:v2.a,b:v2.b,c:v2.c,d:v
 break;
 }
 }
-return $panic(s1113);
+return $panic(s1114);
 }
 // IrReduce.operation
 function f2149(v0,v1,v2){
@@ -67564,10 +67571,10 @@ break;
 let v96=f2151(v1,v2);
 if((v96.t&65535)===0)return {t:0,a:{t:0,a:{t:0,a:v96.a}},b:v0};
 let v116;
-S1115:{
+S1116:{
 if((v96.t&65535)===12){
 let v101=v96.a;
-if($cmp(f2029(v96),2)!==0||f43(c48(),v101)||f43(c49(),v101)){
+if($cmp(f2029(v96),2)!==0||f45(c48(),v101)||f45(c49(),v101)){
 let v110=v96.b;
 let v111=0;
 L109:for(;;){
@@ -67587,7 +67594,7 @@ continue L109;
 }
 break L109;
 }
-break S1115;
+break S1116;
 }
 }
 v116=0;
@@ -67629,64 +67636,64 @@ v36=v0==="neg"?{t:1,a:-v2|0}:v0==="not"?{t:1,a:v2===0?1:0}:0;
 else if(typeof v1!=="number"&&(v1.a.t&65535)===0&&typeof v1.b!=="number"&&(v1.b.a.t&65535)===0&&v1.b.b===0){
 let v7=v1.a.a;
 let v8=v1.b.a.a;
-S1116:{
+S1117:{
 switch(v0){
 case "+":{
 v36={t:1,a:v7+v8|0};
-break S1116;
+break S1117;
 }
 case "-":{
 v36={t:1,a:v7-v8|0};
-break S1116;
+break S1117;
 }
 case "*":{
 v36={t:1,a:Math.imul(v7,v8)};
-break S1116;
+break S1117;
 }
 case "/":{
 if(v8!==0){
 v36={t:1,a:$div(v7,v8)};
-break S1116;
+break S1117;
 }
 break;
 }
 case "%":{
 if(v8!==0){
 v36={t:1,a:$rem(v7,v8)};
-break S1116;
+break S1117;
 }
 break;
 }
 case "Int.bit_and":{
 v36={t:1,a:v7&v8};
-break S1116;
+break S1117;
 }
 case "Int.bit_or":{
 v36={t:1,a:v7|v8};
-break S1116;
+break S1117;
 }
 case "Int.bit_xor":{
 v36={t:1,a:v7^v8};
-break S1116;
+break S1117;
 }
 case "Int.shift_left":{
 if(v8>=0){
 v36={t:1,a:$shl(v7,v8)};
-break S1116;
+break S1117;
 }
 break;
 }
 case "Int.shift_right":{
 if(v8>=0){
 v36={t:1,a:$shr(v7,v8)};
-break S1116;
+break S1117;
 }
 break;
 }
 case "Int.shift_right_unsigned":{
 if(v8>=0){
 v36={t:1,a:$shru(v7,v8)};
-break S1116;
+break S1117;
 }
 break;
 }
@@ -67744,42 +67751,42 @@ let v4=v0.b;
 let v5=f2150(v4,v2);
 let v6=f2150(v4,v3);
 let v57;
-S1119:{
+S1120:{
 if((v5.t&65535)===0){
 if((v6.t&65535)===0?1:0){
 v57={t:1,a:f2155(v1,v5.a,v6.a)};
-break S1119;
+break S1120;
 }
 }
 if((v5.t&65535)===0){
 if((v6.t&65535)===7?1:0){
 let v16=f73(v4.b,v6.a);
 v57=typeof v16!=="number"?f2156(v16.a,f1472(v1),v5):f2156(0,f1472(v1),v5);
-break S1119;
+break S1120;
 }
 }
 if((v5.t&65535)===0){
 if((v6.t&65535)===12?1:0){
 v57=f2158(f1472(v1),v5.a);
-break S1119;
+break S1120;
 }
 }
 if((v5.t&65535)===12){
 if((v6.t&65535)===0?1:0){
 v57=f2158(v1,v6.a);
-break S1119;
+break S1120;
 }
 }
 if((v5.t&65535)===7){
 let v36=f73(v4.b,v5.a);
 v57=$cmp(v6,v5)===0?{t:1,a:f2155(v1,0,0)}:typeof v36!=="number"?f2156(v36.a,v1,v6):f2156(0,v1,v6);
-break S1119;
+break S1120;
 }
 if((v5.t&65535)===12){
 if((v6.t&65535)===7?1:0){
 let v48=f73(v4.b,v6.a);
 v57=typeof v48!=="number"?f2156(v48.a,f1472(v1),v5):f2156(0,f1472(v1),v5);
-break S1119;
+break S1120;
 }
 }
 v57=$cmp(v5,v6)===0?{t:1,a:f2155(v1,0,0)}:0;
@@ -67830,77 +67837,77 @@ else if(v9===f2154(v1)){
 v27={t:1,a:0};
 }
 else {
-S1120:{
+S1121:{
 if(v9==="<"){
 if(v1==="<="?1:0){
 v27={t:1,a:1};
-break S1120;
+break S1121;
 }
 }
 if(v9==="<"){
 if(v1==="!="?1:0){
 v27={t:1,a:1};
-break S1120;
+break S1121;
 }
 }
 if(v9==="<"){
 if(v1===">"?1:0){
 v27={t:1,a:0};
-break S1120;
+break S1121;
 }
 }
 if(v9==="<"){
 if(v1==="=="?1:0){
 v27={t:1,a:0};
-break S1120;
+break S1121;
 }
 }
 if(v9===">"){
 if(v1===">="?1:0){
 v27={t:1,a:1};
-break S1120;
+break S1121;
 }
 }
 if(v9===">"){
 if(v1==="!="?1:0){
 v27={t:1,a:1};
-break S1120;
+break S1121;
 }
 }
 if(v9===">"){
 if(v1==="<"?1:0){
 v27={t:1,a:0};
-break S1120;
+break S1121;
 }
 }
 if(v9===">"){
 if(v1==="=="?1:0){
 v27={t:1,a:0};
-break S1120;
+break S1121;
 }
 }
 if(v9==="=="){
 if(v1==="<="?1:0){
 v27={t:1,a:1};
-break S1120;
+break S1121;
 }
 }
 if(v9==="=="){
 if(v1===">="?1:0){
 v27={t:1,a:1};
-break S1120;
+break S1121;
 }
 }
 if(v9==="=="){
 if(v1==="<"?1:0){
 v27={t:1,a:0};
-break S1120;
+break S1121;
 }
 }
 if(v9==="=="){
 if(v1===">"?1:0){
 v27={t:1,a:0};
-break S1120;
+break S1121;
 }
 }
 v4=v6;
@@ -68043,10 +68050,10 @@ function f2159(v0,v1,v2,v3,v4){
 let v9=(v2.t&65535)===7?f73(v1.b.a,v2.a):0;
 if(typeof v9!=="number"&&(v9.a.t&65535)===2&&(v9.a.a.t&65535)===9){
 let v10=v9.a.a.a;
-let v12=f57(v0.c,v10);
-let t1124=f1986(v0.a,v10);
-let t1125=typeof v12!=="number"?v12.a:v4;
-return ++$depth>500?$later(f2082,[v0,v1,0,t1124,v10,v3,t1125]):f2082(v0,v1,0,t1124,v10,v3,t1125);
+let v12=f58(v0.c,v10);
+let t1125=f1986(v0.a,v10);
+let t1126=typeof v12!=="number"?v12.a:v4;
+return ++$depth>500?$later(f2082,[v0,v1,0,t1125,v10,v3,t1126]):f2082(v0,v1,0,t1125,v10,v3,t1126);
 }
 if(typeof v9!=="number"&&(v9.a.t&65535)===3){
 let v18=v9.a.a;
@@ -68544,9 +68551,9 @@ v11=v11.b;
 v12=v21;
 continue L8;
 }
-let t1131;
+let t1132;
 if(f2176(v20)){
-t1131=1;
+t1132=1;
 }
 else {
 let v31;
@@ -68564,9 +68571,9 @@ v31=0;
 }
 break L26;
 }
-t1131=!v31?1:0;
+t1132=!v31?1:0;
 }
-return t1131?0:{t:1,a:{t:0,a:v0,b:v9,c:v20,d:f40(f5(v10,0),v21)}};
+return t1132?0:{t:1,a:{t:0,a:v0,b:v9,c:v20,d:f40(f5(v10,0),v21)}};
 }
 }
 return 0;
@@ -68688,7 +68695,7 @@ return r2179(v0,v1,v2,v3,$used);
 }
 // IrInline.visit
 function f2180(v0,v1,v2){
-if(f43(v1.a,v2))return v1;
+if(f45(v1.a,v2))return v1;
 let v5=f2189(v0,v2);
 return v5===0?v1:f2181(v0,v1,v2,v5.a);
 }
@@ -68713,28 +68720,28 @@ let v29=v25.b;
 let v30=v28.a;
 let v31=f2185(v30,v26);
 let v58;
-S1133:{
+S1134:{
 if(typeof v31!=="number"){
 if(v26===v2){
-let v35=f52(v28.e,v2,1);
+let v35=f54(v28.e,v2,1);
 v58={t:0,a:{t:0,a:v30,b:v28.b,c:v28.c,d:v28.d,e:v35,g:v28.g,h:v28.h},b:v29};
-break S1133;
+break S1134;
 }
 }
 if(typeof v31!=="number"){
 let v43=v31.a;
 let v47=v43.c?f17(v29,v43.a):v29;
 v58={t:0,a:v28,b:v47};
-break S1133;
+break S1134;
 }
 let v49=f2180(v0,v28,v26);
 let v51=f2185(v49.a,v26);
-S1134:{
+S1135:{
 if(typeof v51!=="number"){
 let v52=v51.a;
 if(v52.c){
 v58={t:0,a:v49,b:f17(v29,v52.b)};
-break S1134;
+break S1135;
 }
 }
 v58={t:0,a:v49,b:v29};
@@ -68752,7 +68759,7 @@ return v61===v4?f2184(v60,v2):{t:0,a:f2182(v60.a,v2,{t:0,a:v4,b:v61,c:1}),b:v60.
 }
 // Table.insert$IrInline.Mark
 function f2182(v0,v1,v2){
-return f2183(v0,f44(v1),v1,v2);
+return f2183(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$IrInline.Mark
 function q2183(v0,v1,v2,v3,d){
@@ -68845,7 +68852,7 @@ L13:for(;;){
 if(v15===0)return {t:0,a:v14,b:v15,c:v16,d:v17,e:v18,g:v19,h:v20};
 let v22=v15.a;
 let v23=v15.b;
-let v25=v6?v18:f52(v18,v22,1);
+let v25=v6?v18:f54(v18,v22,1);
 let v27=f2182(v14,v22,{t:0,a:0,b:0,c:0});
 let v28={t:1,a:v22,b:v17};
 if(v22===v1)return {t:0,a:v27,b:v23,c:v16,d:v28,e:v25,g:v19,h:v20};
@@ -68859,7 +68866,7 @@ continue L13;
 // Table.get$IrInline.Mark
 function f2185(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -68875,7 +68882,7 @@ continue L3;
 }
 // Table.insert$IrReduce.Survey
 function f2186(v0,v1,v2){
-return f2187(v0,f44(v1),v1,v2);
+return f2187(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$IrReduce.Survey
 function q2187(v0,v1,v2,v3,d){
@@ -68963,23 +68970,23 @@ let v8=v6.a;
 let v10=v7.a;
 let v11=v7.b;
 let v31;
-S1135:{
+S1136:{
 if((v8.t&65535)===0){
 let v12=v8.a;
 if(v12===v0){
 v31={t:0,a:{t:1,a:v12,b:v10},b:v11};
-break S1135;
+break S1136;
 }
 }
 if((v8.t&65535)===0){
 let v16=v8.a;
-v31={t:0,a:{t:1,a:v16,b:v10},b:f48(v11,v16,f2005(v11,v16)+1|0)};
-break S1135;
+v31={t:0,a:{t:1,a:v16,b:v10},b:f50(v11,v16,f2005(v11,v16)+1|0)};
+break S1136;
 }
 if((v8.t&65535)===1){
 let v22=v8.a;
-v31={t:0,a:{t:1,a:v22,b:v10},b:f48(v11,v22,f2005(v11,v22)+2|0)};
-break S1135;
+v31={t:0,a:{t:1,a:v22,b:v10},b:f50(v11,v22,f2005(v11,v22)+2|0)};
+break S1136;
 }
 v31={t:0,a:{t:1,a:v8.a,b:v10},b:v11};
 }
@@ -68990,13 +68997,13 @@ continue L5;
 }
 // IrInline.body_of
 function f2189(v0,v1){
-let v11=f56(v0.a,v1);
-return typeof v11!=="number"?{t:1,a:v11.a}:f56(v0.b,v1);
+let v11=f57(v0.a,v1);
+return typeof v11!=="number"?{t:1,a:v11.a}:f57(v0.b,v1);
 }
 // IrShare.mark
 function f2190(v0,v1){
 let v2=v0.a;
-if(f43(v2,f1597(3))){
+if(f45(v2,f1597(3))){
 let v10={t:1,a:v1,b:{t:1,a:"Prelude.panic",b:{t:1,a:"Prelude.panic_neg_shift",b:{t:1,a:"Prelude.panic_const_cycle",b:0}}}};
 let v11=0;
 let v12=0;
@@ -69016,7 +69023,7 @@ continue L34;
 }
 let v42=v41.a;
 if((v42.t&65535)===12?v42.a!=="$ir.array_set"?1:0:1){
-v41=f55(v42,v41.b);
+v41=f43(v42,v41.b);
 continue L40;
 }
 break L40;
@@ -69163,11 +69170,11 @@ continue L132;
 }
 let v14=v10.a;
 let v15=v10.b;
-if(f43(v11,v14)||f43(v12,v14)){
+if(f45(v11,v14)||f45(v12,v14)){
 v10=v15;
 continue L9;
 }
-let v19=f56(v2,v14);
+let v19=f57(v2,v14);
 if(typeof v19!=="number"){
 let v21=f2300(v0,v19.a);
 let v22=f827(v11,v14,v21);
@@ -69175,7 +69182,7 @@ v10=f2299(v21.d,v15);
 v11=v22;
 continue L9;
 }
-let v26=f56(v0.b,v14);
+let v26=f57(v0.b,v14);
 if(typeof v26!=="number"){
 let v28=f2300(v0,v26.a);
 v10=f2299(v28.d,v15);
@@ -69191,9 +69198,9 @@ return v0;
 // IrClasses.home
 function f2191(v0,v1){
 let v5=v0.a;
-let v6=f44(v1);
+let v6=f46(v1);
 L4:for(;;){
-if(v5===0)return $panic("internal error: "+v1+s1136);
+if(v5===0)return $panic("internal error: "+v1+s1137);
 if(v5.a===v1)return v5.b;
 if((v6&1)===0){
 v5=v5.c;
@@ -69218,10 +69225,10 @@ case 6:return {t:0,a:v1,b:f2193(),c:v4};
 case 9:return {t:0,a:v1,b:f2193(),c:v4};
 case 14:{
 if(v1.b===0)return {t:0,a:v1,b:f2193(),c:v4};
-let t1137=($used=d,f2257(v1));
-let v84=($used=d,f2258(t1137));
-let t1138=($used=d,f122(v84.b,v279=>v279||f2196(v2)?2:1));
-let v89=($used=d,f2208(v0,v84.a,t1138,v3,v4));
+let t1138=($used=d,f2257(v1));
+let v84=($used=d,f2258(t1138));
+let t1139=($used=d,f122(v84.b,v279=>v279||f2196(v2)?2:1));
+let v89=($used=d,f2208(v0,v84.a,t1139,v3,v4));
 return f2252(v89,($used=d,f2256(v1,v89.a)));
 }
 case 8:return {t:0,a:($used=d,f2194(v0,v1,v1,v2)),b:f2193(),c:v4};
@@ -69234,15 +69241,15 @@ return ++$depth>500?$later(f2250,[v0,v1,v2,v3,v4]):f2250(v0,v1,v2,v3,v4);
 }
 case 10:{
 let v43=v1.a;
-let t1139=($used=d,f2253(v0,v43));
-let v48=($used=d,f2208(v0,v1.c,t1139,v3,v4));
+let t1140=($used=d,f2253(v0,v43));
+let v48=($used=d,f2208(v0,v1.c,t1140,v3,v4));
 return f2252(v48,{t:10,a:v43,b:v1.b,c:v48.a,d:v1.d});
 }
 case 12:{
 let v52=v1.a;
 let v53=v1.b;
-let t1140=($used=d,f2255(v52,v53));
-let v55=($used=d,f2208(v0,v53,t1140,v3,v4));
+let t1141=($used=d,f2255(v52,v53));
+let v55=($used=d,f2208(v0,v53,t1141,v3,v4));
 let v57={t:12,a:v52,b:v55.a};
 return v52==="Std.Array.item_at"?f2252(v55,($used=d,f2194(v0,v1,v57,v2))):f2252(v55,v57);
 }
@@ -69252,9 +69259,9 @@ let v63=v1.b;
 let v65=v0.a;
 let v66=v65.a;
 let v68=($used=d,f2249(v66,v0.c,v62));
-let t1141=($used=d,f120(v63));
-let t1142={t:1,a:1,b:($used=d,f122(t1141,v273=>f2254(v65,f2247(v66,v68,v273.a))))};
-let v74=($used=d,f2208(v0,{t:1,a:v62,b:v63},t1142,v3,v4));
+let t1142=($used=d,f120(v63));
+let t1143={t:1,a:1,b:($used=d,f122(t1142,v273=>f2254(v65,f2247(v66,v68,v273.a))))};
+let v74=($used=d,f2208(v0,{t:1,a:v62,b:v63},t1143,v3,v4));
 let v75=v74.a;
 return typeof v75!=="number"?f2252(v74,{t:13,a:v75.a,b:v75.b,c:v1.c}):f2252(v74,v1);
 }
@@ -69278,8 +69285,8 @@ let v129=v1.b;
 let v130=v1.c;
 let v132=v0.a;
 let v135=v0.c+v128|0;
-let t1143=($used=d,f2248(v132.a,v135));
-let v137=($used=d,f2254(v132,t1143));
+let t1144=($used=d,f2248(v132.a,v135));
+let v137=($used=d,f2254(v132,t1144));
 let v139=$run(r2192(($used=d,f2264(v0,v128,v129)),v130,v137,0,v4,d));
 let v140=($used=d,f2231(v0,v130));
 let v142={t:20,a:v128,b:v129,c:v139.a,d:v1.d};
@@ -69294,9 +69301,9 @@ let v161=($used=d,f2267(v157.a,v0.c+v155|0));
 let v163=f73(v0.h,v155);
 let v164=f2193();
 let v169=typeof v163!=="number"?v163.a.a:v164;
-let t1144=($used=d,f122(v161,v283=>f2254(v157,v283)));
-let t1145={t:1,a:v169,b:($used=d,f40(v0.i,typeof v163!=="number"?v163.a.b:v3))};
-let v179=($used=d,f2208(v0,v1.b,t1144,t1145,v4));
+let t1145=($used=d,f122(v161,v283=>f2254(v157,v283)));
+let t1146={t:1,a:v169,b:($used=d,f40(v0.i,typeof v163!=="number"?v163.a.b:v3))};
+let v179=($used=d,f2208(v0,v1.b,t1145,t1146,v4));
 let v182=f2252(v179,{t:22,a:v155,b:v179.a});
 let v184=($used=d,f2210(v169,v182.b));
 return {t:0,a:v182.a,b:v184,c:v182.c};
@@ -69308,8 +69315,8 @@ return typeof v197!=="number"&&typeof v197.b!=="number"&&v197.b.b===0?f2252(v196
 }
 case 25:{
 let v203=v1.a;
-let t1146=($used=d,f122(v203,v286=>1));
-let v206=($used=d,f2208(v0,v203,t1146,v3,v4));
+let t1147=($used=d,f122(v203,v286=>1));
+let v206=($used=d,f2208(v0,v203,t1147,v3,v4));
 return f2252(v206,{t:25,a:v206.a});
 }
 case 26:{
@@ -69319,9 +69326,9 @@ return {t:0,a:{t:26,a:v212.a},b:v212.b,c:v212.c};
 case 27:{
 let v219=v1.b;
 let v221={t:0,a:v219,b:0};
-let t1147=($used=d,f2238(v0,v219,{t:0,a:v221}));
-let t1148={t:1,a:($used=d,f2225(v221)),b:v3};
-let v226=($used=d,f2261(t1147,v219,v1.c,v2,v3,t1148,v4));
+let t1148=($used=d,f2238(v0,v219,{t:0,a:v221}));
+let t1149={t:1,a:($used=d,f2225(v221)),b:v3};
+let v226=($used=d,f2261(t1148,v219,v1.c,v2,v3,t1149,v4));
 let v228=v226.b;
 let v240=$run(r2192({t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:{t:1,a:v228,b:v3}},v1.a,v2,{t:1,a:v228,b:v3},v226.c,d));
 return {t:0,a:{t:27,a:v240.a,b:v219,c:v226.a},b:($used=d,f2210(v240.b,v228)),c:v240.c};
@@ -69332,7 +69339,7 @@ let v251=v250.b;
 let v264=$run(r2192({t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:{t:1,a:v251,b:v0.i}},v1.a,v2,{t:1,a:v251,b:v3},v250.c,d));
 return {t:0,a:{t:28,a:v264.a,b:v1.b,c:v250.a},b:($used=d,f2210(v264.b,v251)),c:v264.c};
 }
-default:return $panic(s1149);
+default:return $panic(s1150);
 }
 }
 function m2192(v0,v1,v2,v3,v4,d){
@@ -69370,12 +69377,12 @@ if(v1.b===0){
 result={t:0,a:v1,b:f2193(),c:v4};
 break W;
 }
-let t1150=($used=d,f2257(v1));
-v84=($used=d,f2258(t1150));
+let t1151=($used=d,f2257(v1));
+v84=($used=d,f2258(t1151));
 v85=v84.a;
 v86=v84.b;
-let t1151=($used=d,f122(v86,((v2)=>v279=>v279||f2196(v2)?2:1)(v2)));
-v89=($used=d,f2208(v0,v85,t1151,v3,v4));
+let t1152=($used=d,f122(v86,((v2)=>v279=>v279||f2196(v2)?2:1)(v2)));
+v89=($used=d,f2208(v0,v85,t1152,v3,v4));
 result=f2252(v89,($used=d,f2256(v1,v89.a)));
 break W;
 }
@@ -69403,16 +69410,16 @@ v43=v1.a;
 v44=v1.b;
 v45=v1.c;
 v46=v1.d;
-let t1152=($used=d,f2253(v0,v43));
-v48=($used=d,f2208(v0,v45,t1152,v3,v4));
+let t1153=($used=d,f2253(v0,v43));
+v48=($used=d,f2208(v0,v45,t1153,v3,v4));
 result=f2252(v48,{t:10,a:v43,b:v44,c:v48.a,d:v46});
 break W;
 }
 case 12:{
 v52=v1.a;
 v53=v1.b;
-let t1153=($used=d,f2255(v52,v53));
-v55=($used=d,f2208(v0,v53,t1153,v3,v4));
+let t1154=($used=d,f2255(v52,v53));
+v55=($used=d,f2208(v0,v53,t1154,v3,v4));
 v57={t:12,a:v52,b:v55.a};
 if(v52==="Std.Array.item_at"){
 result=f2252(v55,($used=d,f2194(v0,v1,v57,v2)));
@@ -69428,9 +69435,9 @@ v64=v1.c;
 v65=v0.a;
 v66=v65.a;
 v68=($used=d,f2249(v66,v0.c,v62));
-let t1154=($used=d,f120(v63));
-let t1155={t:1,a:1,b:($used=d,f122(t1154,((v68,v66,v65)=>v273=>f2254(v65,f2247(v66,v68,v273.a)))(v68,v66,v65)))};
-v74=($used=d,f2208(v0,{t:1,a:v62,b:v63},t1155,v3,v4));
+let t1155=($used=d,f120(v63));
+let t1156={t:1,a:1,b:($used=d,f122(t1155,((v68,v66,v65)=>v273=>f2254(v65,f2247(v66,v68,v273.a)))(v68,v66,v65)))};
+v74=($used=d,f2208(v0,{t:1,a:v62,b:v63},t1156,v3,v4));
 v75=v74.a;
 if(typeof v75!=="number"){
 v76=v75.a;
@@ -69475,8 +69482,8 @@ v130=v1.c;
 v131=v1.d;
 v132=v0.a;
 v135=v0.c+v128|0;
-let t1156=($used=d,f2248(v132.a,v135));
-v137=($used=d,f2254(v132,t1156));
+let t1157=($used=d,f2248(v132.a,v135));
+v137=($used=d,f2254(v132,t1157));
 stack.push(v128,v132,v2,v130,v0,v129,v131,v3,v135,4);
 v0=($used=d,f2264(v0,v128,v129));
 v1=v130;
@@ -69501,9 +69508,9 @@ v163=f73(v0.h,v155);
 v164=f2193();
 v169=typeof v163!=="number"?v163.a.a:v164;
 v172=typeof v163!=="number"?v163.a.b:v3;
-let t1157=($used=d,f122(v161,((v157)=>v283=>f2254(v157,v283))(v157)));
-let t1158={t:1,a:v169,b:($used=d,f40(v0.i,v172))};
-v179=($used=d,f2208(v0,v156,t1157,t1158,v4));
+let t1158=($used=d,f122(v161,((v157)=>v283=>f2254(v157,v283))(v157)));
+let t1159={t:1,a:v169,b:($used=d,f40(v0.i,v172))};
+v179=($used=d,f2208(v0,v156,t1158,t1159,v4));
 v182=f2252(v179,{t:22,a:v155,b:v179.a});
 v184=($used=d,f2210(v169,v182.b));
 result={t:0,a:v182.a,b:v184,c:v182.c};
@@ -69527,8 +69534,8 @@ break W;
 }
 case 25:{
 v203=v1.a;
-let t1159=($used=d,f122(v203,v286=>1));
-v206=($used=d,f2208(v0,v203,t1159,v3,v4));
+let t1160=($used=d,f122(v203,v286=>1));
+v206=($used=d,f2208(v0,v203,t1160,v3,v4));
 result=f2252(v206,{t:25,a:v206.a});
 break W;
 }
@@ -69546,9 +69553,9 @@ v218=v1.a;
 v219=v1.b;
 v220=v1.c;
 v221={t:0,a:v219,b:0};
-let t1160=($used=d,f2238(v0,v219,{t:0,a:v221}));
-let t1161={t:1,a:($used=d,f2225(v221)),b:v3};
-v226=($used=d,f2261(t1160,v219,v220,v2,v3,t1161,v4));
+let t1161=($used=d,f2238(v0,v219,{t:0,a:v221}));
+let t1162={t:1,a:($used=d,f2225(v221)),b:v3};
+v226=($used=d,f2261(t1161,v219,v220,v2,v3,t1162,v4));
 v227=v226.a;
 v228=v226.b;
 v229=v226.c;
@@ -69570,7 +69577,7 @@ state=0;
 continue S;
 }
 default:{
-result=$panic(s1149);
+result=$panic(s1150);
 break W;
 }
 }
@@ -69720,15 +69727,15 @@ switch(v1.t&65535){
 case 7:return {t:1,a:v0.c+v1.a|0};
 case 15:{
 let v9=v1.b;
-let t1166=r2200(v0,v1.a,d);
-return ($used=d,f1086(t1166,v30=>f2201(v3,v30,v9)));
+let t1167=r2200(v0,v1.a,d);
+return ($used=d,f1086(t1167,v30=>f2201(v3,v30,v9)));
 }
 case 8:return {t:1,a:($used=d,f2191(v3,v1.a)).d};
 case 10:return {t:1,a:($used=d,f2191(v3,v1.a)).d};
 case 12:{
 if(v1.a==="Std.Array.item_at"&&typeof v1.b!=="number"&&typeof v1.b.b!=="number"&&v1.b.b.b===0){
-let t1167=r2200(v0,v1.b.a,d);
-return ($used=d,f1086(t1167,v33=>f2206(v3,v33)));
+let t1168=r2200(v0,v1.b.a,d);
+return ($used=d,f1086(t1168,v33=>f2206(v3,v33)));
 }
 break;
 }
@@ -69743,15 +69750,15 @@ switch(v1.t&65535){
 case 7:return {t:1,a:v0.c+v1.a|0};
 case 15:{
 let v9=v1.b;
-let t1163=q2200(v0,v1.a,d);
-return ($used=d,f1086(t1163,v30=>f2201(v3,v30,v9)));
+let t1164=q2200(v0,v1.a,d);
+return ($used=d,f1086(t1164,v30=>f2201(v3,v30,v9)));
 }
 case 8:return {t:1,a:($used=d,f2191(v3,v1.a)).d};
 case 10:return {t:1,a:($used=d,f2191(v3,v1.a)).d};
 case 12:{
 if(v1.a==="Std.Array.item_at"&&typeof v1.b!=="number"&&typeof v1.b.b!=="number"&&v1.b.b.b===0){
-let t1164=q2200(v0,v1.b.a,d);
-return ($used=d,f1086(t1164,v33=>f2206(v3,v33)));
+let t1165=q2200(v0,v1.b.a,d);
+return ($used=d,f1086(t1165,v33=>f2206(v3,v33)));
 }
 break;
 }
@@ -69946,32 +69953,32 @@ if(v13){
 v101=v12;
 }
 else {
-S1169:{
+S1170:{
 switch(v12.t&65535){
 case 0:{
 v101=v12;
-break S1169;
+break S1170;
 }
 case 1:{
 v101=v12;
-break S1169;
+break S1170;
 }
 case 2:{
 v101=v12;
-break S1169;
+break S1170;
 }
 case 3:{
 v101=v12;
-break S1169;
+break S1170;
 }
 case 6:{
 v101=v12;
-break S1169;
+break S1170;
 }
 case 14:{
 if(v12.b===0){
 v101=v12;
-break S1169;
+break S1170;
 }
 break;
 }
@@ -69984,32 +69991,32 @@ if(v13){
 v131=v6;
 }
 else {
-S1170:{
+S1171:{
 switch(v12.t&65535){
 case 0:{
 v131=v6;
-break S1170;
+break S1171;
 }
 case 1:{
 v131=v6;
-break S1170;
+break S1171;
 }
 case 2:{
 v131=v6;
-break S1170;
+break S1171;
 }
 case 3:{
 v131=v6;
-break S1170;
+break S1171;
 }
 case 6:{
 v131=v6;
-break S1170;
+break S1171;
 }
 case 14:{
 if(v12.b===0){
 v131=v6;
-break S1170;
+break S1171;
 }
 break;
 }
@@ -70022,32 +70029,32 @@ if(v13){
 v162=v7;
 }
 else {
-S1171:{
+S1172:{
 switch(v12.t&65535){
 case 0:{
 v162=v7;
-break S1171;
+break S1172;
 }
 case 1:{
 v162=v7;
-break S1171;
+break S1172;
 }
 case 2:{
 v162=v7;
-break S1171;
+break S1172;
 }
 case 3:{
 v162=v7;
-break S1171;
+break S1172;
 }
 case 6:{
 v162=v7;
-break S1171;
+break S1172;
 }
 case 14:{
 if(v12.b===0){
 v162=v7;
-break S1171;
+break S1172;
 }
 break;
 }
@@ -70060,32 +70067,32 @@ if(v13){
 v192=v8;
 }
 else {
-S1172:{
+S1173:{
 switch(v12.t&65535){
 case 0:{
 v192=v8;
-break S1172;
+break S1173;
 }
 case 1:{
 v192=v8;
-break S1172;
+break S1173;
 }
 case 2:{
 v192=v8;
-break S1172;
+break S1173;
 }
 case 3:{
 v192=v8;
-break S1172;
+break S1173;
 }
 case 6:{
 v192=v8;
-break S1172;
+break S1173;
 }
 case 14:{
 if(v12.b===0){
 v192=v8;
-break S1172;
+break S1173;
 }
 break;
 }
@@ -70209,7 +70216,7 @@ let v8=v0.a.a;
 if(f2223(v8,v6)){
 let v10=f2198(v8,v6);
 let v11=f2222(v0,v2,v3);
-if(typeof v11!=="number"&&(v11.t&65535)===1)return $panic(s1175);
+if(typeof v11!=="number"&&(v11.t&65535)===1)return $panic(s1176);
 if(typeof v11!=="number"&&(v11.t&65535)===0){
 let v13=v11.a;
 if(!f2216(v5,v13))return v10&&$cmp(v13.b,0)!==0?{t:0,a:f2215(v13,v1),b:{t:1,a:v13}}:{t:0,a:v1,b:0};
@@ -71156,17 +71163,17 @@ L6:for(;;){
 if(v7===0)return 1;
 let v8=v7.a;
 let v17;
-S1179:{
+S1180:{
 if((v8.t&65535)===22){
 if(v8.a===v0){
 v17=$cmp(f35(v8.b,v1),{t:1,a:{t:7,a:v2}})===0?1:0;
-break S1179;
+break S1180;
 }
 }
 v17=1;
 }
 if(v17){
-v7=f55(v8,v7.b);
+v7=f43(v8,v7.b);
 continue L6;
 }
 return 0;
@@ -71239,7 +71246,7 @@ v8=v8.b;
 continue L7;
 }
 }
-return $panic(s1180);
+return $panic(s1181);
 }
 // IrShare.go_part
 function f2250(v0,v1,v2,v3,v4){
@@ -71447,7 +71454,7 @@ continue L4;
 }
 if(typeof v5!=="number"&&(v5.a.t&65535)===1){
 let v34=v5.a.b;
-v7={t:1,a:{t:14,a:v5.a.a,b:f5(f99(v7,v34),0)},b:f50(v7,v34)};
+v7={t:1,a:{t:14,a:v5.a.a,b:f5(f99(v7,v34),0)},b:f52(v7,v34)};
 v5=v5.b;
 continue L4;
 }
@@ -71594,16 +71601,16 @@ if(v6===0)return v7;
 let v8=v6.a;
 let v12=f2222(v0,v8.a,v8.b);
 let v20;
-S1182:{
+S1183:{
 if(typeof v12!=="number"&&(v12.t&65535)===1){
-v20=$panic(s1183);
-break S1182;
+v20=$panic(s1184);
+break S1183;
 }
 if(typeof v12!=="number"&&(v12.t&65535)===0){
 let v14=v12.a;
 if(f2216(v2,v14)&&f2263(v0,v8)){
 v20={t:17,a:f2220(v0,v2,v14,f2251(v8),2),b:v7};
-break S1182;
+break S1183;
 }
 }
 v20=v7;
@@ -71701,7 +71708,7 @@ v74=v20;
 }
 else {
 let v21=v19.a;
-let v23=f55(v21,v19.b);
+let v23=f43(v21,v19.b);
 if((v21.t&65535)===20){
 let v25=v21.b;
 let v26=v21.c;
@@ -71747,7 +71754,7 @@ break L38;
 }
 else {
 let v47=v34.a;
-let v49=f55(v47,v34.b);
+let v49=f43(v47,v34.b);
 let v55=(v47.t&65535)===7?f72(v36,v47.a,v47.a,1):(v47.t&65535)===19?f72(v36,v47.a,v47.a,1):v36;
 v34=v49;
 v35=$run(v29(v35,f1729(v47)));
@@ -72183,7 +72190,7 @@ v201=v183;
 }
 else {
 let v184=v182.a;
-let v186=f55(v184,v182.b);
+let v186=f43(v184,v182.b);
 let v196=(v184.t&65535)===7?f73(v183.c,v1+v184.a|0):(v184.t&65535)===19?f73(v183.c,v1+v184.a|0):0;
 if(typeof v196!=="number"){
 let v197=v196.a;
@@ -72567,7 +72574,7 @@ break L12;
 }
 let v20=f274(v8.d,v18)+1|0;
 let v21=v8.a;
-let v24=f43(v1,v21)?0:v6+v20|0;
+let v24=f45(v1,v21)?0:v6+v20|0;
 let v32;
 let v26=v11;
 let v27=0;
@@ -72584,7 +72591,7 @@ break L25;
 }
 let v34={t:0,a:v6,b:f5(v32,0),c:v20,d:v24};
 v4=v4.b;
-v5=f2296(v5,f44(v21),v21,v34);
+v5=f2296(v5,f46(v21),v21,v34);
 v6=v6+v20+1|0;
 continue L3;
 }
@@ -72797,7 +72804,7 @@ case 1:return {t:0,a:v2,b:v3};
 case 2:return {t:0,a:v2,b:v3};
 case 3:return {t:0,a:v2,b:v3};
 case 6:return {t:0,a:v2,b:v3};
-default:return $panic(s1149);
+default:return $panic(s1150);
 }
 }
 // IrClasses.part
@@ -72994,7 +73001,7 @@ break;
 }
 }
 let v163=f12(v1,"Std.Array.")?1:f12(v1,"$ir.array");
-return !v163||v1==="Std.Array.size"||v1==="$ir.array_same"||v1==="$ir.array_scan"?{t:0,a:f2293(v2,v4),b:v5}:$panic(s1188+v1+" does with its arguments");
+return !v163||v1==="Std.Array.size"||v1==="$ir.array_same"||v1==="$ir.array_scan"?{t:0,a:f2293(v2,v4),b:v5}:$panic(s1189+v1+" does with its arguments");
 }
 // IrClasses.elements_of
 function f2291(v0,v1,v2,v3){
@@ -73164,7 +73171,7 @@ if(v20===0){
 v26=v21;
 }
 else {
-v21=f52(v21,v20.a.a,1);
+v21=f54(v21,v20.a.a,1);
 v20=v20.b;
 continue L19;
 }
@@ -73221,7 +73228,7 @@ continue S;
 return 0;
 }
 case 19:return f216(v1.b,v30=>f2298(v0,v30.c));
-case 10:return f43(v0,v1.a);
+case 10:return f45(v0,v1.a);
 case 12:return v1.a==="Prelude.exit"?1:0;
 case 26:return 1;
 default:return 0;
@@ -73235,7 +73242,7 @@ let v6=v1;
 L4:for(;;){
 if(v5===0)return v6;
 let v7=v5.a;
-let v9=f55(v7,v5.b);
+let v9=f43(v7,v5.b);
 let v21;
 if((v7.t&65535)===10){
 v21={t:1,a:v7.a,b:v6};
@@ -73280,13 +73287,13 @@ v25=0;
 else if((v15.t&65535)===13){
 let v21=f2230(v15.a);
 if(typeof v21!=="number"){
-v14=f55(v15,v16);
+v14=f43(v15,v16);
 continue L13;
 }
 v25=0;
 }
 else {
-v14=f55(v15,v16);
+v14=f43(v15,v16);
 continue L13;
 }
 }
@@ -73404,7 +73411,7 @@ let v145;
 if(typeof v1!=="number"){
 let v127=v1.a;
 let v130=f73(v2.b,v125);
-S1191:{
+S1192:{
 if(typeof v130!=="number"){
 let v131=v130.a;
 if($cmp(f1911(v2.d,v125,v131),0)===0){
@@ -73416,7 +73423,7 @@ v145=v142.a;
 else {
 v145=0;
 }
-break S1191;
+break S1192;
 }
 }
 v145=0;
@@ -73438,7 +73445,7 @@ let v37=v36.a;
 let v39=v36.b.b;
 let v40=v36.b.c;
 if(!v36.b.a){
-throw new $Fail({t:677,a:v11.a+s1192});
+throw new $Fail({t:677,a:v11.a+s1193});
 }
 let v45=v11.a;
 let v49=v4?{t:1,a:v45}:{t:0,a:v45};
@@ -73448,7 +73455,7 @@ let v55=v15;
 L52:for(;;){
 if(v53===0){
 if(v54!==f102(f164(v40,0))){
-throw new $Fail({t:677,a:v45+s1193});
+throw new $Fail({t:677,a:v45+s1194});
 }
 let v87=f1585(v37,0,(v110,v111)=>({t:0,a:v110,b:v111}),(v98,v99)=>{
 if((v98.t&65535)===12){
@@ -73462,7 +73469,7 @@ v163={t:0,a:f827(v13,v45,{t:0,a:v45,b:v11.b,c:v26,d:v87.a,e:v11.e,g:v11.g}),b:v3
 }
 else {
 let v57=v53.a;
-let v59=f55(v57,v53.b);
+let v59=f43(v57,v53.b);
 if((v57.t&65535)===12){
 if(v57.a==="$ir.array_same"){
 let v63=f66(v57.b);
@@ -73493,7 +73500,7 @@ break L52;
 }
 }
 else {
-v20=f55(v21,v20.b);
+v20=f43(v21,v20.b);
 continue L19;
 }
 }
@@ -73515,18 +73522,18 @@ v19=v7;
 }
 else {
 let v8=v6.a;
-let v10=f55(v8,v6.b);
+let v10=f43(v8,v6.b);
 let v18;
-S1197:{
+S1198:{
 if((v8.t&65535)===12&&v8.a==="$ir.array_same"&&typeof v8.b!=="number"&&typeof v8.b.b!=="number"&&typeof v8.b.b.b!=="number"&&(v8.b.b.b.a.t&65535)===0&&v8.b.b.b.b===0){
 if(v8.b.b.b.a.a>=0){
 v18={t:0,a:1,b:v7.b};
-break S1197;
+break S1198;
 }
 }
 if((v8.t&65535)===12&&v8.a==="$ir.array_same"){
 v18={t:0,a:1,b:0};
-break S1197;
+break S1198;
 }
 v18=v7;
 }
@@ -73536,7 +73543,7 @@ continue L5;
 }
 break L5;
 }
-return !v19.b?{t:1,a:s1198,b:0}:v19.a&&f1756(v0,v1)?{t:1,a:s815,b:0}:0;
+return !v19.b?{t:1,a:s1199,b:0}:v19.a&&f1756(v0,v1)?{t:1,a:s816,b:0}:0;
 }
 // IrBulkCompare.claim_for
 function f2308(v0,v1,v2){
@@ -73660,13 +73667,13 @@ let v128=v121.b.b.b.a.a;
 let v144;
 if(typeof v1!=="number"){
 let v133=f73(v2.b,v128);
-S1201:{
+S1202:{
 if(typeof v133!=="number"){
 let v134=v133.a.a;
 if($cmp(f1908(v2.d,v128,v134,v133.a.b),0)===0){
 let v140=f2318(v1.a,v124,v4,v12.a,"Std.Array.append",v134.b);
 v144=v140.a;
-break S1201;
+break S1202;
 }
 }
 v144=0;
@@ -73688,7 +73695,7 @@ let v38=v37.a;
 let v40=v37.b.b;
 let v41=v37.b.c;
 if(!v37.b.a){
-throw new $Fail({t:677,a:v12.a+s1202});
+throw new $Fail({t:677,a:v12.a+s1203});
 }
 let v46=v12.a;
 let v50=v4?{t:1,a:v46}:{t:0,a:v46};
@@ -73698,7 +73705,7 @@ let v56=v16;
 L53:for(;;){
 if(v54===0){
 if(v55!==f102(f164(v41,0))){
-throw new $Fail({t:677,a:v46+s1203});
+throw new $Fail({t:677,a:v46+s1204});
 }
 let v90=f1585(v38,0,(v113,v114)=>({t:0,a:v113,b:v114}),(v101,v102)=>{
 if((v101.t&65535)===12){
@@ -73712,7 +73719,7 @@ v162={t:0,a:f827(v14,v46,{t:0,a:v46,b:v12.b,c:v27,d:v90.a,e:v12.e,g:v12.g}),b:v4
 }
 else {
 let v58=v54.a;
-let v60=f55(v58,v54.b);
+let v60=f43(v58,v54.b);
 if((v58.t&65535)===12){
 if(v58.a==="$ir.array_append"){
 let v64=f66(v58.b);
@@ -73743,7 +73750,7 @@ break L53;
 }
 }
 else {
-v21=f55(v22,v21.b);
+v21=f43(v22,v21.b);
 continue L20;
 }
 }
@@ -73768,14 +73775,14 @@ if((v7.t&65535)===12&&v7.a==="$ir.array_append"){
 v11=0;
 }
 else {
-v6=f55(v7,v6.b);
+v6=f43(v7,v6.b);
 continue L5;
 }
 }
 break L5;
 }
 if(v11)return 0;
-if(f1756(v0,v1))return {t:1,a:s815,b:0};
+if(f1756(v0,v1))return {t:1,a:s816,b:0};
 let v18={t:1,a:{t:0,a:v1,b:f1781()},b:0};
 let v19=0;
 L17:for(;;){
@@ -73786,7 +73793,7 @@ let v22=v18.b;
 if((v20.t&65535)===12&&v20.a==="$ir.array_append"){
 if(!f1785(v20.b,v21,v2)){
 v18=f1760(v20,v21,v22);
-v19={t:1,a:s1208,b:v19};
+v19={t:1,a:s1209,b:v19};
 continue L17;
 }
 }
@@ -73849,7 +73856,7 @@ v17=v8;
 }
 else {
 let v11=v7.a.a;
-let v13=f56(v0.a,v11);
+let v13=f57(v0.a,v11);
 let v16=typeof v13!=="number"?f827(v8,v11,v13.a):v8;
 v7=v7.b;
 v8=v16;
@@ -73857,11 +73864,11 @@ continue L6;
 }
 break L6;
 }
-let v25=f56(f2404(f2321({t:0,a:v17,b:0},v3.c,v4).a,v3,1).a.a,"Std.Array.append");
-let v27=f56(v1.a,"Std.Array.append");
+let v25=f57(f2404(f2321({t:0,a:v17,b:0},v3.c,v4).a,v3,1).a.a,"Std.Array.append");
+let v27=f57(v1.a,"Std.Array.append");
 if(typeof v27!=="number"){
 let v31=v27.a;
-let t1210;
+let t1211;
 if(typeof v25!=="number"){
 let v32=v25.a;
 let v33=v31.c;
@@ -73876,11 +73883,11 @@ v65=2;
 }
 else {
 let v60=v51.h;
-S1211:{
+S1212:{
 if(typeof v60!=="number"&&(v60.t&65535)===2){
 if($cmp(v60.a,26)===0){
 v65=f1646(v0,v47,26);
-break S1211;
+break S1212;
 }
 }
 v65=2;
@@ -73893,16 +73900,16 @@ v65=1;
 else {
 v65=2;
 }
-t1210=$cmp(v65,0)===0?1:0;
+t1211=$cmp(v65,0)===0?1:0;
 }
 else {
-t1210=0;
+t1211=0;
 }
 }
 else {
-t1210=0;
+t1211=0;
 }
-if(t1210)return {t:1,a:{t:0,a:v4,b:f2302(v0,25)}};
+if(t1211)return {t:1,a:{t:0,a:v4,b:f2302(v0,25)}};
 }
 return 0;
 }
@@ -73957,7 +73964,7 @@ if(v16===0){
 v22=v17;
 }
 else {
-v17=f52(v17,v16.a.a,1);
+v17=f54(v17,v16.a.a,1);
 v16=v16.b;
 continue L15;
 }
@@ -73973,28 +73980,28 @@ let v31=v27.b;
 let v32=v27.c;
 let v33=v28.a;
 let v76;
-let t1212;
-if(f43(v22,f1599(v33))){
-t1212=1;
+let t1213;
+if(f45(v22,f1599(v33))){
+t1213=1;
 }
 else {
 let v40={t:1,a:v28.d,b:0};
 L39:for(;;){
 if(v40===0){
-t1212=1;
+t1213=1;
 }
 else {
 let v41=v40.a;
 if(!f2323(v0,v41)){
-v40=f55(v41,v40.b);
+v40=f43(v41,v40.b);
 continue L39;
 }
-t1212=f2324(v28,v2);
+t1213=f2324(v28,v2);
 }
 break L39;
 }
 }
-if(t1212){
+if(t1213){
 v76={t:0,a:v30,b:v31,c:v32};
 }
 else {
@@ -74017,7 +74024,7 @@ continue L25;
 }
 // IrFusion.is_end
 function f2323(v0,v1){
-return (v1.t&65535)===12&&v1.a==="Std.Array.from_list"?1:(v1.t&65535)===10?f43(v0.a,v1.a):0;
+return (v1.t&65535)===12&&v1.a==="Std.Array.from_list"?1:(v1.t&65535)===10?f45(v0.a,v1.a):0;
 }
 // IrFusion.needs_a_small_frame
 function f2324(v0,v1){
@@ -74216,7 +74223,7 @@ return f2329(v4,v2,{t:21,a:v5,b:{t:1,a:{t:0,a:v6,b:{t:0,a:0}},b:0},c:{t:18,a:f23
 // Table.get$IrContract.Contract
 function f2338(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -74249,22 +74256,22 @@ let v11=v9.a.a;
 let v12=v9.a.b;
 let v13=v9.b;
 let v29;
-S1214:{
+S1215:{
 if((v11.t&65535)===16){
 let v14=v11.a;
 let v15=v11.b;
 if((v15.t&65535)===14?$cmp(v15.a,f458())===0?1:0:f2323(v0,v15)){
 v29=f72(v10,v14,v14,{t:0,a:v12,b:0,c:0,d:0});
-break S1214;
+break S1215;
 }
 }
 if((v11.t&65535)===7){
 v29=$run(v5(v10,v11.a));
-break S1214;
+break S1215;
 }
 if((v11.t&65535)===19){
 v29=$run(v5(v10,v11.a));
-break S1214;
+break S1215;
 }
 v29=v10;
 }
@@ -74787,16 +74794,16 @@ let v412={t:1,a:v402,b:0};
 let v413=v407.a;
 L411:for(;;){
 if(v412===0){
-let t1216;
+let t1217;
 if($cmp(v413,0)===0&&v405.d){
-t1216=1;
+t1217=1;
 }
 else {
 let v418=v403;
 L417:for(;;){
 switch(v418.t&65535){
 case 7:{
-t1216=v418.a===v401?1:0;
+t1217=v418.a===v401?1:0;
 break;
 }
 case 16:{
@@ -74824,14 +74831,14 @@ v418=f2397(v418.b,v401);
 continue L417;
 }
 default:{
-t1216=0;
+t1217=0;
 break;
 }
 }
 break L417;
 }
 }
-if(t1216){
+if(t1217){
 v397=v403;
 v398=f72(v398,v401,v401,{t:0,a:v402,b:v413});
 v399=v409;
@@ -74840,7 +74847,7 @@ continue L396;
 return {t:0,a:v397,b:{t:0,a:v398,b:v409}};
 }
 let v445=v412.a;
-let v447=f55(v445,v412.b);
+let v447=f43(v445,v412.b);
 if((v445.t&65535)===7){
 let v449=f73(v398,v445.a);
 if(typeof v449!=="number"){
@@ -74881,7 +74888,7 @@ v43=v11;
 }
 else {
 let v12=v10.a;
-let v14=f55(v12,v10.b);
+let v14=f43(v12,v10.b);
 switch(v12.t&65535){
 case 16:{
 v10=v14;
@@ -74963,89 +74970,89 @@ let v77=f2342(v0,v2);
 if(typeof v77!=="number"){
 let v78=v77.a.a;
 let v79=v77.a.b;
-S1217:{
+S1218:{
 switch(v78){
 case 16:{
 if(typeof v79!=="number"&&v79.b===0?1:0){
 v153=f2346(v0,v1,v79.a,1,{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
 case 17:{
 if(typeof v79!=="number"&&v79.b===0?1:0){
 v153=f2346(v0,v1,v79.a,9,{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
 case 18:{
 if(typeof v79!=="number"&&typeof v79.b!=="number"&&typeof v79.b.b!=="number"&&v79.b.b.b===0?1:0){
 v153=f2346(v0,v1,v79.a,{t:3,a:v79.b.a,b:v79.b.b.a},{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
 case 19:{
 if(typeof v79!=="number"&&typeof v79.b!=="number"&&v79.b.b===0?1:0){
 v153=f2346(v0,v1,v79.a,{t:4,a:v79.b.a},{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
 case 20:{
 if(typeof v79!=="number"&&typeof v79.b!=="number"&&v79.b.b===0?1:0){
 v153=f2346(v0,v1,v79.a,{t:5,a:v79.b.a},{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
 case 21:{
 if(typeof v79!=="number"&&typeof v79.b!=="number"&&v79.b.b===0?1:0){
 v153=f2346(v0,v1,v79.a,{t:6,a:v79.b.a},{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
 case 22:{
 if(typeof v79!=="number"&&typeof v79.b!=="number"&&v79.b.b===0?1:0){
 v153=f2346(v0,v1,v79.a,{t:7,a:v79.b.a},{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
 case 23:{
 if(typeof v79!=="number"&&typeof v79.b!=="number"&&v79.b.b===0?1:0){
 v153=f2346(v0,v1,v79.a,{t:8,a:v79.b.a,b:-1},{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
 case 5:{
 if(typeof v79!=="number"&&typeof v79.b!=="number"&&typeof v79.b.b!=="number"&&v79.b.b.b===0?1:0){
 v153=f2396(v0,v1,v79.a,{t:3,a:v79.b.a,b:v79.b.b.a},0,{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
 case 6:{
 if(typeof v79!=="number"&&typeof v79.b!=="number"&&v79.b.b===0?1:0){
 v153=f2396(v0,v1,v79.a,{t:4,a:v79.b.a},0,{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
 case 7:{
 if(typeof v79!=="number"&&typeof v79.b!=="number"&&v79.b.b===0?1:0){
 v153=f2396(v0,v1,v79.a,{t:8,a:v79.b.a,b:-1},0,{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
 case 4:{
 if(typeof v79!=="number"&&typeof v79.b!=="number"&&v79.b.b===0?1:0){
 v153=f2396(v0,v1,v79.a,2,{t:1,a:{t:0,a:v79.b.a},b:0},{t:1,a:v78,b:0},v2,v48);
-break S1217;
+break S1218;
 }
 break;
 }
@@ -75144,23 +75151,23 @@ let v12=(v2.t&65535)===2?1:0;
 let v13=v3.a;
 let v14=v3.b;
 let v26;
-S1219:{
+S1220:{
 if(v13===0){
 if(v14===0?1:0){
 v26=(v2.t&65535)===3?f2394(v2):0;
-break S1219;
+break S1220;
 }
 }
 if(v13===0){
 if(typeof v14!=="number"&&v14.b===0?1:0){
 v26=!v12?1:f2395(f2371(v14.a));
-break S1219;
+break S1220;
 }
 }
 if(v13===9){
 if(v14===0?1:0){
 v26=0;
-break S1219;
+break S1220;
 }
 }
 v26=v14===0?!v12?1:f2395(f2368(v13)):1;
@@ -75395,7 +75402,7 @@ let v170=v74.b;
 let v176=$run(f2355(v124,v152,{t:0,a:{t:12,a:"Std.Array.item_at",b:{t:1,a:v74.a,b:{t:1,a:{t:7,a:v142},b:0}}}},v79,v148));
 return {t:0,a:f2351(v121,$run(v153({t:7,a:v170},$run(v154({t:18,a:f2331(v142,v170),b:{t:7,a:v143},c:v176.a}))))),b:v176.b};
 }
-return $panic(s1220);
+return $panic(s1221);
 }
 let v194=f2352(v124,v74,v79,typeof v120!=="number"&&(v120.t&65535)===3?v120.a:{t:0,a:0},v122);
 let v195=v194.a;
@@ -75446,7 +75453,7 @@ let v31=v26;
 L30:for(;;){
 if(v31===0)return {t:10,a:v1,b:0,c:v2,d:0};
 let v32=v31.a;
-if(f43(v0.a.b,v32))return {t:10,a:v32,b:0,c:v2,d:0};
+if(f45(v0.a.b,v32))return {t:10,a:v32,b:0,c:v2,d:0};
 v31=v31.b;
 continue L30;
 }
@@ -75455,17 +75462,17 @@ continue L30;
 function q2350(v0,d){
 S:for(;;){
 if((v0.t&65535)===0&&v0.a==="()"){
-let t1224=($used=d,f122(v0.b,f2350));
-return "("+($used=d,f19(t1224,","))+")";
+let t1225=($used=d,f122(v0.b,f2350));
+return "("+($used=d,f19(t1225,","))+")";
 }
 if((v0.t&65535)===0&&v0.b===0)return v0.a;
 if((v0.t&65535)===0){
-let t1225=($used=d,f122(v0.b,f2350));
-return v0.a+"["+($used=d,f19(t1225,","))+"]";
+let t1226=($used=d,f122(v0.b,f2350));
+return v0.a+"["+($used=d,f19(t1226,","))+"]";
 }
 if((v0.t&65535)===1){
-let t1226=($used=d,f122(v0.a,f2350));
-return "fn("+($used=d,f19(t1226,","))+")->"+r2350(v0.b,d);
+let t1227=($used=d,f122(v0.a,f2350));
+return "fn("+($used=d,f19(t1227,","))+")->"+r2350(v0.b,d);
 }
 v0=($used=d,c53());
 continue S;
@@ -75476,17 +75483,17 @@ if(d>250000)return m2350(v0,d);
 d=d+432|0;
 S:for(;;){
 if((v0.t&65535)===0&&v0.a==="()"){
-let t1221=($used=d,f122(v0.b,f2350));
-return "("+($used=d,f19(t1221,","))+")";
+let t1222=($used=d,f122(v0.b,f2350));
+return "("+($used=d,f19(t1222,","))+")";
 }
 if((v0.t&65535)===0&&v0.b===0)return v0.a;
 if((v0.t&65535)===0){
-let t1222=($used=d,f122(v0.b,f2350));
-return v0.a+"["+($used=d,f19(t1222,","))+"]";
+let t1223=($used=d,f122(v0.b,f2350));
+return v0.a+"["+($used=d,f19(t1223,","))+"]";
 }
 if((v0.t&65535)===1){
-let t1223=($used=d,f122(v0.a,f2350));
-return "fn("+($used=d,f19(t1223,","))+")->"+q2350(v0.b,d);
+let t1224=($used=d,f122(v0.a,f2350));
+return "fn("+($used=d,f19(t1224,","))+")->"+q2350(v0.b,d);
 }
 v0=($used=d,c53());
 continue S;
@@ -75499,8 +75506,8 @@ W:switch(state){
 case 0:{
 if((v0.t&65535)===0&&v0.a==="()"){
 v1=v0.b;
-let t1227=($used=d,f122(v1,f2350));
-result="("+($used=d,f19(t1227,","))+")";
+let t1228=($used=d,f122(v1,f2350));
+result="("+($used=d,f19(t1228,","))+")";
 break W;
 }
 if((v0.t&65535)===0&&v0.b===0){
@@ -75511,15 +75518,15 @@ break W;
 if((v0.t&65535)===0){
 v7=v0.a;
 v8=v0.b;
-let t1228=($used=d,f122(v8,f2350));
-result=v7+"["+($used=d,f19(t1228,","))+"]";
+let t1229=($used=d,f122(v8,f2350));
+result=v7+"["+($used=d,f19(t1229,","))+"]";
 break W;
 }
 if((v0.t&65535)===1){
 v13=v0.a;
 v14=v0.b;
-let t1229=($used=d,f122(v13,f2350));
-v15=($used=d,f19(t1229,","));
+let t1230=($used=d,f122(v13,f2350));
+v15=($used=d,f19(t1230,","));
 stack.push(v15,1);
 v0=v14;
 state=0;
@@ -75724,18 +75731,18 @@ let v48=$run(r2355(v0,{t:0,a:v1.a,b:v1.b,c:v1.c,d:v1.d,e:{t:1,a:v30,b:v1.e},g:v1
 return {t:0,a:f2362(v33.b,v48.a),b:v48.b};
 }
 if(typeof v3!=="number"&&typeof v3.a!=="number"&&(v3.a.t&65535)===2){
-let t1230=($used=d,f2360(v0.a,v3.a.a,{t:1,a:v2,b:0}));
-$used=d;
-return ++$depth>500?$later(f2365,[v0,v1,t1230,v3.b,0,v4]):f2365(v0,v1,t1230,v3.b,0,v4);
-}
-if(typeof v3!=="number"&&typeof v3.a!=="number"&&(v3.a.t&65535)===3){
 let t1231=($used=d,f2360(v0.a,v3.a.a,{t:1,a:v2,b:0}));
 $used=d;
-return ++$depth>500?$later(f2365,[v0,v1,t1231,v3.b,1,v4]):f2365(v0,v1,t1231,v3.b,1,v4);
+return ++$depth>500?$later(f2365,[v0,v1,t1231,v3.b,0,v4]):f2365(v0,v1,t1231,v3.b,0,v4);
 }
-let t1232=($used=d,f2357(v2));
+if(typeof v3!=="number"&&typeof v3.a!=="number"&&(v3.a.t&65535)===3){
+let t1232=($used=d,f2360(v0.a,v3.a.a,{t:1,a:v2,b:0}));
 $used=d;
 return ++$depth>500?$later(f2365,[v0,v1,t1232,v3.b,1,v4]):f2365(v0,v1,t1232,v3.b,1,v4);
+}
+let t1233=($used=d,f2357(v2));
+$used=d;
+return ++$depth>500?$later(f2365,[v0,v1,t1233,v3.b,1,v4]):f2365(v0,v1,t1233,v3.b,1,v4);
 }
 }
 function m2355(v0,v1,v2,v3,v4,d){
@@ -75787,26 +75794,26 @@ continue S;
 if(typeof v3!=="number"&&typeof v3.a!=="number"&&(v3.a.t&65535)===2){
 v53=v3.a.a;
 v54=v3.b;
-let t1233=($used=d,f2360(v0.a,v53,{t:1,a:v2,b:0}));
+let t1234=($used=d,f2360(v0.a,v53,{t:1,a:v2,b:0}));
 $used=d;
-if(stack.length===0)return $later(f2365,[v0,v1,t1233,v54,0,v4]);
-result=$run(f2365(v0,v1,t1233,v54,0,v4));
+if(stack.length===0)return $later(f2365,[v0,v1,t1234,v54,0,v4]);
+result=$run(f2365(v0,v1,t1234,v54,0,v4));
 break W;
 }
 if(typeof v3!=="number"&&typeof v3.a!=="number"&&(v3.a.t&65535)===3){
 v59=v3.a.a;
 v60=v3.b;
-let t1234=($used=d,f2360(v0.a,v59,{t:1,a:v2,b:0}));
+let t1235=($used=d,f2360(v0.a,v59,{t:1,a:v2,b:0}));
 $used=d;
-if(stack.length===0)return $later(f2365,[v0,v1,t1234,v60,1,v4]);
-result=$run(f2365(v0,v1,t1234,v60,1,v4));
+if(stack.length===0)return $later(f2365,[v0,v1,t1235,v60,1,v4]);
+result=$run(f2365(v0,v1,t1235,v60,1,v4));
 break W;
 }
 v65=v3.b;
-let t1235=($used=d,f2357(v2));
+let t1236=($used=d,f2357(v2));
 $used=d;
-if(stack.length===0)return $later(f2365,[v0,v1,t1235,v65,1,v4]);
-result=$run(f2365(v0,v1,t1235,v65,1,v4));
+if(stack.length===0)return $later(f2365,[v0,v1,t1236,v65,1,v4]);
+result=$run(f2365(v0,v1,t1236,v65,1,v4));
 break W;
 }
 case 1:{
@@ -76003,16 +76010,16 @@ let v21=v19.a;
 let v23=v21.a;
 let v24=v21.b;
 let v36;
-S1238:{
+S1239:{
 if((v24.t&65535)===0&&(v24.a.t&65535)===7){
 if(v24.a.a===v23){
 v36=v20;
-break S1238;
+break S1239;
 }
 }
 if((v24.t&65535)===0){
 v36={t:16,a:v23,b:v24.a,c:v20};
-break S1238;
+break S1239;
 }
 let v32=$run(f2361({t:1,a:v23},v24,v20));
 let v34={t:16,a:v23,b:f2357(v24),c:v20};
@@ -76025,7 +76032,7 @@ continue L18;
 }
 if((v1.t&65535)===9){
 let v37=v1.a;
-let v40=f56(v0.b,v37);
+let v40=f57(v0.b,v37);
 if(typeof v40!=="number"){
 let v49;
 let v43=v2;
@@ -76100,8 +76107,8 @@ if(typeof v0!=="number"&&(v0.t&65535)===7&&typeof v0.b!=="number"&&typeof v0.b.b
 let v27=v0.b.a;
 if((v1.t&65535)===1?1:0){
 let v31=v1.a;
-let t1241=$run(f2361(v0.b.b.a,v1.b,v2));
-return ++$depth>500?$later(f1136,[t1241,v45=>++$depth>500?$later(f2361,[v27,v31,v45]):f2361(v27,v31,v45)]):f1136(t1241,v45=>++$depth>500?$later(f2361,[v27,v31,v45]):f2361(v27,v31,v45));
+let t1242=$run(f2361(v0.b.b.a,v1.b,v2));
+return ++$depth>500?$later(f1136,[t1242,v45=>++$depth>500?$later(f2361,[v27,v31,v45]):f2361(v27,v31,v45)]):f1136(t1242,v45=>++$depth>500?$later(f2361,[v27,v31,v45]):f2361(v27,v31,v45));
 }
 }
 if(typeof v0!=="number"&&(v0.t&65535)===7){
@@ -76483,39 +76490,39 @@ let v4=(v45,v46,v47)=>{
 let v48=f2378(v45,v1,v3);
 let v50=v48.b;
 if(v48.a){
-let t1243={t:0,a:v3.a,b:{t:1,a:v45,b:v3.b},c:{t:1,a:v46,b:v3.c},d:v50};
-return ++$depth>500?$later(f2375,[v0,v1,v47,t1243]):f2375(v0,v1,v47,t1243);
+let t1244={t:0,a:v3.a,b:{t:1,a:v45,b:v3.b},c:{t:1,a:v46,b:v3.c},d:v50};
+return ++$depth>500?$later(f2375,[v0,v1,v47,t1244]):f2375(v0,v1,v47,t1244);
 }
 return {t:0,a:{t:2,a:v2},b:{t:0,a:v3.a,b:v3.b,c:v3.c,d:v50}};
 };
 let v5=f2342(v0,v2);
 if(typeof v5!=="number"&&v5.a.a===9&&typeof v5.a.b!=="number"&&typeof v5.a.b.b!=="number"&&v5.a.b.b.b===0){
-let t1244={t:0,a:v5.a.b.b.a};
-let t1245=v5.a.b.a;
-return ++$depth>500?$later(v4,[t1244,9,t1245]):v4(t1244,9,t1245);
+let t1245={t:0,a:v5.a.b.b.a};
+let t1246=v5.a.b.a;
+return ++$depth>500?$later(v4,[t1245,9,t1246]):v4(t1245,9,t1246);
 }
 if(typeof v5!=="number"&&v5.a.a===10&&typeof v5.a.b!=="number"&&typeof v5.a.b.b!=="number"&&v5.a.b.b.b===0){
-let t1246={t:1,a:v5.a.b.b.a};
-let t1247=v5.a.b.a;
-return ++$depth>500?$later(v4,[t1246,10,t1247]):v4(t1246,10,t1247);
+let t1247={t:1,a:v5.a.b.b.a};
+let t1248=v5.a.b.a;
+return ++$depth>500?$later(v4,[t1247,10,t1248]):v4(t1247,10,t1248);
 }
 if(typeof v5!=="number"&&v5.a.a===11&&typeof v5.a.b!=="number"&&typeof v5.a.b.b!=="number"&&v5.a.b.b.b===0){
-let t1248={t:2,a:v5.a.b.b.a};
-let t1249=v5.a.b.a;
-return ++$depth>500?$later(v4,[t1248,11,t1249]):v4(t1248,11,t1249);
+let t1249={t:2,a:v5.a.b.b.a};
+let t1250=v5.a.b.a;
+return ++$depth>500?$later(v4,[t1249,11,t1250]):v4(t1249,11,t1250);
 }
 if(typeof v5!=="number"&&v5.a.a===12&&typeof v5.a.b!=="number"&&typeof v5.a.b.b!=="number"&&v5.a.b.b.b===0){
-let t1250={t:3,a:v5.a.b.b.a};
-let t1251=v5.a.b.a;
-return ++$depth>500?$later(v4,[t1250,12,t1251]):v4(t1250,12,t1251);
+let t1251={t:3,a:v5.a.b.b.a};
+let t1252=v5.a.b.a;
+return ++$depth>500?$later(v4,[t1251,12,t1252]):v4(t1251,12,t1252);
 }
 if(typeof v5!=="number"&&v5.a.a===13&&typeof v5.a.b!=="number"&&v5.a.b.b===0){
-let t1252=v5.a.b.a;
-return ++$depth>500?$later(v4,[4,13,t1252]):v4(4,13,t1252);
+let t1253=v5.a.b.a;
+return ++$depth>500?$later(v4,[4,13,t1253]):v4(4,13,t1253);
 }
 if(typeof v5!=="number"&&v5.a.a===14&&typeof v5.a.b!=="number"&&v5.a.b.b===0){
-let t1253=v5.a.b.a;
-return ++$depth>500?$later(v4,[{t:5,a:-1},14,t1253]):v4({t:5,a:-1},14,t1253);
+let t1254=v5.a.b.a;
+return ++$depth>500?$later(v4,[{t:5,a:-1},14,t1254]):v4({t:5,a:-1},14,t1254);
 }
 if(typeof v5!=="number"&&v5.a.a===24&&typeof v5.a.b!=="number"&&v5.a.b.b===0)return f2376(v0,v1,v5.a.b.a,{t:0,a:v3.a,b:v3.b,c:{t:1,a:24,b:v3.c},d:v3.d});
 let v36=f2382(v0,v2,v3.c);
@@ -76564,20 +76571,20 @@ return typeof v1!=="number"?1:0;
 // IrFusion.can_come_before
 function f2378(v0,v1,v2){
 let v3=f2371(v0);
-let t1256;
+let t1257;
 if(!(typeof v0!=="number"&&(v0.t&65535)===3?1:v0===4?1:0)){
-t1256=1;
+t1257=1;
 }
 else if(!f2381(v2.a)){
 let v12=v2.b;
 L11:for(;;){
 if(v12===0){
-t1256=1;
+t1257=1;
 }
 else {
 let v13=v12.a;
 if(typeof v13!=="number"&&(v13.t&65535)===5){
-t1256=0;
+t1257=0;
 }
 else {
 v12=v12.b;
@@ -76588,33 +76595,33 @@ break L11;
 }
 }
 else {
-t1256=0;
+t1257=0;
 }
-if(!t1256)return {t:0,a:0,b:v2.d};
-let t1255;
+if(!t1257)return {t:0,a:0,b:v2.d};
+let t1256;
 if($cmp(v3,{t:0,a:0})===0){
-t1255=1;
+t1256=1;
 }
 else if($cmp(f2368(v2.a),{t:0,a:0})===0){
 let v28=v2.b;
 L27:for(;;){
 if(v28===0){
-t1255=1;
+t1256=1;
 }
 else {
 if($cmp(f2371(v28.a),{t:0,a:0})===0){
 v28=v28.b;
 continue L27;
 }
-t1255=0;
+t1256=0;
 }
 break L27;
 }
 }
 else {
-t1255=0;
+t1256=0;
 }
-if(t1255)return {t:0,a:1,b:v2.d};
+if(t1256)return {t:0,a:1,b:v2.d};
 let v38=f2380(v3,v1,v2.d);
 let v39=v38.a;
 let v40=v38.b;
@@ -76668,14 +76675,14 @@ let v10={t:0,a:v1,b:0};
 let v13={t:1,a:v0,b:0};
 let v14=v5;
 L12:for(;;){
-S1257:{
+S1258:{
 if($cmp(v14.a,2)===0){
 v179=v14;
-break S1257;
+break S1258;
 }
 if(v13===0){
 v179=v14;
-break S1257;
+break S1258;
 }
 let v17=v13.a;
 let v18=v13.b;
@@ -77040,13 +77047,13 @@ break;
 case 14:{
 if(typeof v2.b!=="number"&&v2.b.b===0){
 if(!v4){
-let t1259={t:0,a:v2.b.a};
-return ++$depth>500?$later(f2355,[v0,v1,t1259,v3,v5]):f2355(v0,v1,t1259,v3,v5);
+let t1260={t:0,a:v2.b.a};
+return ++$depth>500?$later(f2355,[v0,v1,t1260,v3,v5]):f2355(v0,v1,t1260,v3,v5);
 }
 }
 if(typeof v2.b!=="number"&&typeof v2.b.b!=="number"&&(v2.b.b.a.t&65535)===0&&v2.b.b.a.a===0&&v2.b.b.b===0){
-let t1260={t:0,a:v2.b.a};
-return ++$depth>500?$later(f2355,[v0,v1,t1260,v3,v5]):f2355(v0,v1,t1260,v3,v5);
+let t1261={t:0,a:v2.b.a};
+return ++$depth>500?$later(f2355,[v0,v1,t1261,v3,v5]):f2355(v0,v1,t1261,v3,v5);
 }
 if(typeof v2.b!=="number"&&typeof v2.b.b!=="number"&&v2.b.b.b===0){
 let v29=v1.b;
@@ -77163,9 +77170,9 @@ if(v2)return {t:0,a:{t:0,a:{t:7,a:v1}},b:{t:0,a:v5.a,b:v5.b,c:v5.c,d:{t:1,a:{t:0
 }
 let v35=f2359(v6);
 let v36=v35.a;
-let t1265=($used=d,f40(v5.a,{t:1,a:{t:0,a:v36,b:v0.a},b:0}));
-let t1264={t:1,a:f2334({t:7,a:v36},1),b:0};
-return {t:0,a:{t:0,a:{t:7,a:v36}},b:{t:0,a:t1265,b:($used=d,f40(v5.b,t1264)),c:v5.c,d:{t:1,a:{t:0,a:{t:7,a:v36},b:v0.b},b:v5.d},e:v5.e,g:v5.g},c:v35.b};
+let t1266=($used=d,f40(v5.a,{t:1,a:{t:0,a:v36,b:v0.a},b:0}));
+let t1265={t:1,a:f2334({t:7,a:v36},1),b:0};
+return {t:0,a:{t:0,a:{t:7,a:v36}},b:{t:0,a:t1266,b:($used=d,f40(v5.b,t1265)),c:v5.c,d:{t:1,a:{t:0,a:{t:7,a:v36},b:v0.b},b:v5.d},e:v5.e,g:v5.g},c:v35.b};
 }
 case 1:return ($used=d,$run(v7({t:12,a:"Std.Array.item_at",b:{t:1,a:v0.a,b:{t:1,a:{t:7,a:v1},b:0}}},{t:0,a:v5.a,b:v5.b,c:{t:1,a:v0.b,b:v5.c},d:v5.d,e:v5.e,g:v5.g},v6)));
 case 2:{
@@ -77221,9 +77228,9 @@ v34=v0.b;
 v35=f2359(v6);
 v36=v35.a;
 v37=v35.b;
-let t1268=($used=d,f40(v5.a,{t:1,a:{t:0,a:v36,b:v33},b:0}));
-let t1267={t:1,a:f2334({t:7,a:v36},1),b:0};
-result={t:0,a:{t:0,a:{t:7,a:v36}},b:{t:0,a:t1268,b:($used=d,f40(v5.b,t1267)),c:v5.c,d:{t:1,a:{t:0,a:{t:7,a:v36},b:v34},b:v5.d},e:v5.e,g:v5.g},c:v37};
+let t1269=($used=d,f40(v5.a,{t:1,a:{t:0,a:v36,b:v33},b:0}));
+let t1268={t:1,a:f2334({t:7,a:v36},1),b:0};
+result={t:0,a:{t:0,a:{t:7,a:v36}},b:{t:0,a:t1269,b:($used=d,f40(v5.b,t1268)),c:v5.c,d:{t:1,a:{t:0,a:{t:7,a:v36},b:v34},b:v5.d},e:v5.e,g:v5.g},c:v37};
 break W;
 }
 case 1:{
@@ -77431,15 +77438,15 @@ return {t:0,a:v10,b:{t:1,a:{t:0,a:v10,b:v13.a},b:v1},c:{t:0,a:v13.b,b:v11.b,c:v1
 }
 case 2:{
 let v24=v2.a;
-let t1271=($used=d,f2345(v0.a,v24));
-return ($used=d,$run(v3(t1271,v1,{t:0,a:v24+4|0,b:v2.b,c:v2.c,d:v2.d})));
+let t1272=($used=d,f2345(v0.a,v24));
+return ($used=d,$run(v3(t1272,v1,{t:0,a:v24+4|0,b:v2.b,c:v2.c,d:v2.d})));
 }
 default:{
 let v34=r2390(v0.a,v1,v2,d);
 let v35=v34.a;
 let v38=r2390(v0.b,v34.b,v34.c,d);
-let t1272={t:18,a:($used=d,f2330({t:7,a:v35},{t:7,a:v38.a})),b:{t:7,a:v35},c:{t:7,a:v38.a}};
-return ($used=d,$run(v3(t1272,v38.b,v38.c)));
+let t1273={t:18,a:($used=d,f2330({t:7,a:v35},{t:7,a:v38.a})),b:{t:7,a:v35},c:{t:7,a:v38.a}};
+return ($used=d,$run(v3(t1273,v38.b,v38.c)));
 }
 }
 }
@@ -77461,15 +77468,15 @@ return {t:0,a:v10,b:{t:1,a:{t:0,a:v10,b:v13.a},b:v1},c:{t:0,a:v13.b,b:v11.b,c:v1
 }
 case 2:{
 let v24=v2.a;
-let t1269=($used=d,f2345(v0.a,v24));
-return ($used=d,$run(v3(t1269,v1,{t:0,a:v24+4|0,b:v2.b,c:v2.c,d:v2.d})));
+let t1270=($used=d,f2345(v0.a,v24));
+return ($used=d,$run(v3(t1270,v1,{t:0,a:v24+4|0,b:v2.b,c:v2.c,d:v2.d})));
 }
 default:{
 let v34=q2390(v0.a,v1,v2,d);
 let v35=v34.a;
 let v38=q2390(v0.b,v34.b,v34.c,d);
-let t1270={t:18,a:($used=d,f2330({t:7,a:v35},{t:7,a:v38.a})),b:{t:7,a:v35},c:{t:7,a:v38.a}};
-return ($used=d,$run(v3(t1270,v38.b,v38.c)));
+let t1271={t:18,a:($used=d,f2330({t:7,a:v35},{t:7,a:v38.a})),b:{t:7,a:v35},c:{t:7,a:v38.a}};
+return ($used=d,$run(v3(t1271,v38.b,v38.c)));
 }
 }
 }
@@ -77503,8 +77510,8 @@ break W;
 case 2:{
 v23=v0.a;
 v24=v2.a;
-let t1273=($used=d,f2345(v23,v24));
-result=($used=d,$run(v3(t1273,v1,{t:0,a:v24+4|0,b:v2.b,c:v2.c,d:v2.d})));
+let t1274=($used=d,f2345(v23,v24));
+result=($used=d,$run(v3(t1274,v1,{t:0,a:v24+4|0,b:v2.b,c:v2.c,d:v2.d})));
 break W;
 }
 default:{
@@ -77538,8 +77545,8 @@ v38=result;
 v39=v38.a;
 v40=v38.b;
 v41=v38.c;
-let t1274={t:18,a:($used=d,f2330({t:7,a:v35},{t:7,a:v39})),b:{t:7,a:v35},c:{t:7,a:v39}};
-result=($used=d,$run(v3(t1274,v40,v41)));
+let t1275={t:18,a:($used=d,f2330({t:7,a:v35},{t:7,a:v39})),b:{t:7,a:v35},c:{t:7,a:v39}};
+result=($used=d,$run(v3(t1275,v40,v41)));
 break W;
 }
 }
@@ -77776,7 +77783,7 @@ v22=v16;
 else {
 let v17=v15.a;
 let v18=v15.b;
-if(f43(v2,f1597(v17))){
+if(f45(v2,f1597(v17))){
 v15=v18;
 v16={t:1,a:v17,b:v16};
 continue L14;
@@ -77885,7 +77892,7 @@ v60=v12;
 }
 else {
 let v56=f1629(v1,v42.a);
-v60={t:0,a:f2407(v12.a,f44(v56),v56,v53)};
+v60={t:0,a:f2407(v12.a,f46(v56),v56,v53)};
 }
 let v61=v50.e;
 let v75;
@@ -77901,7 +77908,7 @@ let v68=f73(v61,v66);
 let v74;
 if(typeof v68!=="number"){
 let v71=f1982(v1,v42.a,v66);
-v74=f2406(v65,f44(v71),v71,v68.a);
+v74=f2406(v65,f46(v71),v71,v68.a);
 }
 else {
 v74=v65;
@@ -78112,7 +78119,7 @@ v42=v35;
 }
 else {
 let v36=v34.a;
-v34=f55(v36,v34.b);
+v34=f43(v36,v34.b);
 v35=v35+f102(f1729(v36))|0;
 continue L33;
 }
@@ -78145,12 +78152,12 @@ let v64=v53.c+v58-v55|0;
 let v67=f2411(v0.d,v1.a);
 let v68=f66(v6);
 let v76;
-S1279:{
+S1280:{
 if(typeof v67!=="number"){
 if(typeof v68!=="number"&&(v68.a.t&65535)===20?1:0){
 let v71=f73(v67.a,v68.a.a);
 v76=typeof v71!=="number"?f17(v71.a,2000):f17(2000,2000);
-break S1279;
+break S1280;
 }
 }
 v76=f17(2000,2000);
@@ -78158,19 +78165,19 @@ v76=f17(2000,2000);
 if(v61>v76)return ++$depth>500?$later(v54,[v2,v53,{t:1,a:2}]):v54(v2,v53,{t:1,a:2});
 let v80=v0.e;
 if(v64>v80){
-let t1280={t:1,a:{t:3,a:v64,b:v80}};
-return ++$depth>500?$later(v54,[v2,v53,t1280]):v54(v2,v53,t1280);
+let t1281={t:1,a:{t:3,a:v64,b:v80}};
+return ++$depth>500?$later(v54,[v2,v53,t1281]):v54(v2,v53,t1281);
 }
 let v86=$run(v54(v57,{t:0,a:v58,b:v61,c:v64},0));
 let v88=v86.b;
 let v89=f2410(v57);
 let v96;
-S1281:{
+S1282:{
 if(typeof v89!=="number"){
 let v90=v89.a;
 if($cmp(v25,7)===0){
 v96=f72(v88.e,v90,v90,{t:0,a:v2,b:v57});
-break S1281;
+break S1282;
 }
 }
 v96=v88.e;
@@ -78229,7 +78236,7 @@ return 0;
 // Table.get$Table.Table[Int.Int,Int.Int]
 function f2411(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -78341,7 +78348,7 @@ function f2414(v0,v1){
 if((v1.t&65535)===25)return {t:1,a:v1.a};
 if((v1.t&65535)===12&&v1.a==="String.concat"&&typeof v1.b!=="number"&&v1.b.b===0)return f2415(v1.b.a);
 if((v1.t&65535)===10&&v1.a==="String.append"){
-if(f43(v0,"String.append"))return {t:1,a:v1.c};
+if(f45(v0,"String.append"))return {t:1,a:v1.c};
 }
 return 0;
 }
@@ -78365,7 +78372,7 @@ return 0;
 function f2416(v0,v1){
 if((v1.t&65535)===12&&v1.a==="Std.Bytes.concat"&&typeof v1.b!=="number"&&v1.b.b===0)return f2415(v1.b.a);
 if((v1.t&65535)===10&&v1.a==="Std.Bytes.append"){
-if(f43(v0,"Std.Bytes.append"))return {t:1,a:v1.c};
+if(f45(v0,"Std.Bytes.append"))return {t:1,a:v1.c};
 }
 return 0;
 }
@@ -78495,7 +78502,7 @@ let v6=v0;
 L4:for(;;){
 if(v5===0)return v6;
 let v7=v5.a;
-let v9=f55(v7,v5.b);
+let v9=f43(v7,v5.b);
 let v15=(v7.t&65535)===7?f2419(v6,v7.a,-1):(v7.t&65535)===19?f2419(v6,v7.a,-1):v6;
 v5=v9;
 v6=v15;
@@ -78509,7 +78516,7 @@ L3:for(;;){
 if(v4===0)return 1;
 let v5=v4.a;
 if(f2417(v5)){
-v4=f55(v5,v4.b);
+v4=f43(v5,v4.b);
 continue L3;
 }
 return 0;
@@ -78531,7 +78538,7 @@ continue L8;
 let v17=v16.a;
 let v19=f2432(v1,v17);
 if(!(typeof v19!=="number")){
-v16=f55(v17,v16.b);
+v16=f43(v17,v16.b);
 continue L15;
 }
 break L15;
@@ -78551,7 +78558,7 @@ if(v29===0){
 let v33=v30;
 let v34=0;
 L32:for(;;){
-S1288:{
+S1289:{
 if(v33===0){
 let v35={t:0,a:v25,b:v26,c:v34};
 let v38=v6;
@@ -78564,7 +78571,7 @@ else {
 let v40=v38.a;
 let v41=v38.b;
 let v42=v40.a;
-let v43=f51(v25,v42);
+let v43=f53(v25,v42);
 let v45=typeof v43!=="number"?v43.a:0;
 let v56;
 let v48=v40.c;
@@ -78601,7 +78608,7 @@ continue L61;
 }
 break L37;
 }
-break S1288;
+break S1289;
 }
 if(typeof v33!=="number"){
 if(f2424(v34,v33.a)){
@@ -78620,7 +78627,7 @@ break L32;
 else {
 let v79=v29.a;
 let v80=v29.b;
-let v82=f51(v25,v79.a);
+let v82=f53(v25,v79.a);
 let v84=typeof v82!=="number"?v82.a:0;
 let v85=v130=>{
 let v133=v79.c;
@@ -78642,7 +78649,7 @@ v31=v91;
 continue L28;
 }
 let v92=v89.a;
-let v94=f55(v92,v89.b);
+let v94=f43(v92,v89.b);
 if((v92.t&65535)===13&&(v92.a.t&65535)===7){
 let v95=v92.a.a;
 if($run(v85(v95))){
@@ -78654,7 +78661,7 @@ continue L88;
 if((v92.t&65535)===10){
 let v102=v92.a;
 let v106=f307(v26,v102);
-let v109=f51(v25,v102);
+let v109=f53(v25,v102);
 let v112=(typeof v109!=="number"?v109.a:0)+1|0;
 let v114=v92.c;
 let v115=typeof v106!=="number"?v106.a:0;
@@ -78715,7 +78722,7 @@ break L141;
 let v148=f274(v137.d,v147);
 let v149=v137.a;
 v24=v24.b;
-v25=f48(v25,v149,v27);
+v25=f50(v25,v149,v27);
 v26=f326(v26,v149,v139);
 v27=v27+1+v148+1|0;
 continue L23;
@@ -78928,7 +78935,7 @@ let v281=f2411(v265,v280);
 let v284=v266.b;
 let v285=f72(typeof v281!=="number"?v281.a:0,v284,v284,v279);
 v264=v267;
-v265=f2423(v265,f44(v280),v280,v285);
+v265=f2423(v265,f46(v280),v280,v285);
 continue L263;
 }
 v271=v271.b;
@@ -79040,12 +79047,12 @@ let v39;
 if(typeof v22!=="number"&&(v22.a.t&65535)===20){
 let v23=v22.a.a;
 let v24=f2338(v1,v11);
-S1291:{
+S1292:{
 if(typeof v24!=="number"){
 if(f2412(v24.a)){
 let v28=v21.a;
 v39={t:0,a:{t:0,a:v28.a,b:{t:1,a:{t:0,a:v2,b:v23,c:v6+v23|0,d:v3.b},b:v28.b}},b:v21.b,c:v21.c};
-break S1291;
+break S1292;
 }
 }
 v39=v21;
@@ -79309,7 +79316,7 @@ return 0;
 }
 // IrDepth.node_of
 function f2428(v0,v1){
-let v3=f51(v0.a,v1);
+let v3=f53(v0.a,v1);
 return typeof v3!=="number"?v3.a:0;
 }
 // IrDepth.with_way
@@ -79420,7 +79427,7 @@ if(typeof v1!=="number"){
 let v130=v1.a;
 let v131=v11.a;
 let v133=f73(v2.b,v128);
-S1293:{
+S1294:{
 if(typeof v133!=="number"){
 let v134=v133.a.a;
 if($cmp(f1906(v2.c,v128,v134,v133.a.b),0)===0){
@@ -79433,7 +79440,7 @@ else {
 let v149=f2438(v130,v123,v4,v131,v139,{t:0,a:0,b:0,c:1});
 v152=v149.a;
 }
-break S1293;
+break S1294;
 }
 }
 v152=0;
@@ -79455,7 +79462,7 @@ let v37=v36.a;
 let v39=v36.b.b;
 let v40=v36.b.c;
 if(!v36.b.a){
-throw new $Fail({t:677,a:v11.a+s1294});
+throw new $Fail({t:677,a:v11.a+s1295});
 }
 let v45=v11.a;
 let v49=v4?{t:1,a:v45}:{t:0,a:v45};
@@ -79465,7 +79472,7 @@ let v55=v15;
 L52:for(;;){
 if(v53===0){
 if(v54!==f102(f164(v40,0))){
-throw new $Fail({t:677,a:v45+s1295});
+throw new $Fail({t:677,a:v45+s1296});
 }
 let v89=f1585(v37,0,(v112,v113)=>({t:0,a:v112,b:v113}),(v100,v101)=>{
 if((v100.t&65535)===12){
@@ -79479,7 +79486,7 @@ v171={t:0,a:f827(v13,v45,{t:0,a:v45,b:v11.b,c:v26,d:v89.a,e:v11.e,g:v11.g}),b:v3
 }
 else {
 let v57=v53.a;
-let v59=f55(v57,v53.b);
+let v59=f43(v57,v53.b);
 if((v57.t&65535)===12){
 if(v57.a==="$ir.array_slice"){
 let v63=f66(v57.b);
@@ -79510,7 +79517,7 @@ break L52;
 }
 }
 else {
-v20=f55(v21,v20.b);
+v20=f43(v21,v20.b);
 continue L19;
 }
 }
@@ -79535,14 +79542,14 @@ if((v6.t&65535)===12&&v6.a==="$ir.array_slice"){
 v10=0;
 }
 else {
-v5=f55(v6,v5.b);
+v5=f43(v6,v5.b);
 continue L4;
 }
 }
 break L4;
 }
 if(v10)return 0;
-if(f1756(v0,v1))return {t:1,a:s815,b:0};
+if(f1756(v0,v1))return {t:1,a:s816,b:0};
 let v17={t:1,a:{t:0,a:v1,b:f1781()},b:0};
 let v18=0;
 L16:for(;;){
@@ -79553,7 +79560,7 @@ let v21=v17.b;
 if((v19.t&65535)===12&&v19.a==="$ir.array_slice"){
 if(!f1790(v19.b,v20)){
 v17=f1760(v19,v20,v21);
-v18={t:1,a:s1300,b:v18};
+v18={t:1,a:s1301,b:v18};
 continue L16;
 }
 }
@@ -79601,7 +79608,7 @@ v17=v8;
 }
 else {
 let v11=v7.a.a;
-let v13=f56(v0.a,v11);
+let v13=f57(v0.a,v11);
 let v16=typeof v13!=="number"?f827(v8,v11,v13.a):v8;
 v7=v7.b;
 v8=v16;
@@ -79609,11 +79616,11 @@ continue L6;
 }
 break L6;
 }
-let v25=f56(f2404(f2321({t:0,a:v17,b:0},v3.c,v4).a,v3,1).a.a,"Std.Array.slice");
-let v27=f56(v1.a,"Std.Array.slice");
+let v25=f57(f2404(f2321({t:0,a:v17,b:0},v3.c,v4).a,v3,1).a.a,"Std.Array.slice");
+let v27=f57(v1.a,"Std.Array.slice");
 if(typeof v27!=="number"){
 let v31=v27.a;
-let t1302;
+let t1303;
 if(typeof v25!=="number"){
 let v32=v25.a;
 let v33=v31.c;
@@ -79628,11 +79635,11 @@ v65=2;
 }
 else {
 let v60=v51.h;
-S1303:{
+S1304:{
 if(typeof v60!=="number"&&(v60.t&65535)===2){
 if($cmp(v60.a,27)===0){
 v65=f1646(v0,v47,27);
-break S1303;
+break S1304;
 }
 }
 v65=2;
@@ -79645,16 +79652,16 @@ v65=1;
 else {
 v65=2;
 }
-t1302=$cmp(v65,0)===0?1:0;
+t1303=$cmp(v65,0)===0?1:0;
 }
 else {
-t1302=0;
+t1303=0;
 }
 }
 else {
-t1302=0;
+t1303=0;
 }
-if(t1302)return {t:1,a:{t:0,a:v4}};
+if(t1303)return {t:1,a:{t:0,a:v4}};
 }
 return 0;
 }
@@ -79662,7 +79669,7 @@ return 0;
 function f2441(v0,v1){
 let v2=v1.c;
 if(!f1808(v2,1)){
-throw new $Fail({t:677,a:s643});
+throw new $Fail({t:677,a:s644});
 }
 let v6=f1800(v0,v2,0);
 if(typeof v6!=="number"){
@@ -79685,7 +79692,7 @@ v32=v25;
 }
 else {
 let v26=v24.a;
-let v28=f55(v26,v24.b);
+let v28=f43(v26,v24.b);
 v24=v28;
 v25=(v26.t&65535)===12&&v26.a==="$ir.array_zero"?v25+1|0:v25;
 continue L23;
@@ -79765,7 +79772,7 @@ let v31=v29.b;
 let v33=v31.b;
 let v34=v31.c;
 if(!v31.a){
-throw new $Fail({t:677,a:v11.a+s1305});
+throw new $Fail({t:677,a:v11.a+s1306});
 }
 let v39=v11.a;
 let v43=v4?{t:1,a:v39}:{t:0,a:v39};
@@ -79775,7 +79782,7 @@ let v49=v15;
 L46:for(;;){
 if(v47===0){
 if(v48!==f102(f164(v34,0))){
-throw new $Fail({t:677,a:v39+s1306});
+throw new $Fail({t:677,a:v39+s1307});
 }
 let v81=f1585(v30,0,(v105,v106)=>({t:0,a:v105,b:v106}),(v93,v94)=>{
 if((v93.t&65535)===12){
@@ -79789,7 +79796,7 @@ v181={t:0,a:f827(v13,v39,{t:0,a:v39,b:v11.b,c:v11.c,d:v81.a,e:v11.e,g:v11.g}),b:
 }
 else {
 let v51=v47.a;
-let v53=f55(v51,v47.b);
+let v53=f43(v51,v47.b);
 if((v51.t&65535)===12){
 if(v51.a==="$ir.array_zero"){
 let v57=f66(v51.b);
@@ -79820,7 +79827,7 @@ break L46;
 }
 }
 else {
-v20=f55(v21,v20.b);
+v20=f43(v21,v20.b);
 continue L19;
 }
 }
@@ -79849,11 +79856,11 @@ return 0;
 }
 // IrBulkFill.fresh_repeat
 function f2446(v0,v1,v2,v3){
-let v6=f56(v1.a,f1597(2));
+let v6=f57(v1.a,f1597(2));
 if(typeof v6!=="number"&&typeof v6.a.c!=="number"&&typeof v6.a.c.b!=="number"&&v6.a.c.b.b===0&&(v6.a.d.t&65535)===12&&v6.a.d.a==="$ir.array_fill"&&typeof v6.a.d.b!=="number"&&(v6.a.d.b.a.t&65535)===7&&typeof v6.a.d.b.b!=="number"&&(v6.a.d.b.b.a.t&65535)===7&&v6.a.d.b.b.b===0&&v6.a.e===0){
 let v7=v6.a.c.a;
 let v8=v6.a.c.b.a;
-let t1312;
+let t1313;
 if(v7===v6.a.d.b.a.a&&v8===v6.a.d.b.b.a.a&&v7!==v8){
 let v17=f1644(v0.a);
 let v20=f1681(v2.a,f1597(2));
@@ -79865,11 +79872,11 @@ v35=2;
 }
 else {
 let v30=v21.h;
-S1313:{
+S1314:{
 if(typeof v30!=="number"&&(v30.t&65535)===2){
 if($cmp(v30.a,2)===0){
 v35=f1646(v0,v17,2);
-break S1313;
+break S1314;
 }
 }
 v35=2;
@@ -79882,12 +79889,12 @@ v35=1;
 else {
 v35=2;
 }
-t1312=$cmp(v35,0)===0?1:0;
+t1313=$cmp(v35,0)===0?1:0;
 }
 else {
-t1312=0;
+t1313=0;
 }
-if(t1312){
+if(t1313){
 let v37=f1835(v3);
 return {t:1,a:{t:0,a:v37.a,b:v37.b}};
 }
@@ -79905,7 +79912,7 @@ return f40(f1134(v0.a,0),f1134(v0.b,0));
 // IrBulkAppend.verify_counts
 function f2449(v0,v1){
 if(!f1808(v1,1)){
-throw new $Fail({t:677,a:s643});
+throw new $Fail({t:677,a:s644});
 }
 return f2314(f1800(v0,v1,2));
 }
@@ -79916,7 +79923,7 @@ return f40(f1134(v0.a,0),f1134(v0.b,0));
 // IrBulkCopy.verify_counts
 function f2451(v0,v1){
 if(!f1808(v1,1)){
-throw new $Fail({t:677,a:s643});
+throw new $Fail({t:677,a:s644});
 }
 return f2433(f1800(v0,v1,1));
 }
@@ -79965,7 +79972,7 @@ v38=v31;
 }
 else {
 let v32=v30.a;
-v30=f55(v32,v30.b);
+v30=f43(v32,v30.b);
 v31=v31+f102(f1729(v32))|0;
 continue L29;
 }
@@ -80131,9 +80138,9 @@ let v105=f1599(v2);
 let v106=v48.c;
 let v107=f1606(v106,v105);
 let v109=typeof v107!=="number"?v107.a:0;
-let v110=f51(v109,v104);
-let v114=f48(v109,v104,f18(v54,typeof v110!=="number"?v110.a:0));
-let v116=f2457(v106,f44(v105),v105,v114);
+let v110=f53(v109,v104);
+let v114=f50(v109,v104,f18(v54,typeof v110!=="number"?v110.a:0));
+let v116=f2457(v106,f46(v105),v105,v114);
 return {t:0,a:v3,b:{t:0,a:v47,b:{t:0,a:v48.a,b:v48.b,c:v116},c:v49,d:v50,e:v51}};
 }
 let v52={t:0,a:v47,b:v48,c:v49,d:v50,e:v51};
@@ -80208,7 +80215,7 @@ let v3=f1608(v0,v1);
 let v5=typeof v3!=="number"?v3.a:0;
 let v7=v5;
 L6:for(;;){
-if(v7===0)return f2456(v0,f44(v1),v1,{t:1,a:v2,b:v5});
+if(v7===0)return f2456(v0,f46(v1),v1,{t:1,a:v2,b:v5});
 if($cmp(v7.a,v2)===0)return v0;
 v7=v7.b;
 continue L6;
@@ -80393,7 +80400,7 @@ continue L13;
 function f2459(v0,v1,v2){
 if((v2.t&65535)===10&&typeof v2.c!=="number"&&typeof v2.c.b!=="number"&&v2.c.b.b===0&&v2.d===0){
 let v3=v2.a;
-if(v3===f1597(f1815(v1))&&f43(v0.a,v3))return {t:1,a:{t:0,a:{t:1,a:v2.c.a,b:{t:1,a:v2.c.b.a,b:0}},b:1}};
+if(v3===f1597(f1815(v1))&&f45(v0.a,v3))return {t:1,a:{t:0,a:{t:1,a:v2.c.a,b:{t:1,a:v2.c.b.a,b:0}},b:1}};
 }
 if((v2.t&65535)===12&&typeof v2.b!=="number"&&v2.b.b===0){
 if(v2.a===f1607(v1)){
@@ -80440,12 +80447,12 @@ if(typeof v15!=="number"){
 v19=0;
 }
 else {
-v4=f55(v5,v6);
+v4=f43(v5,v6);
 continue L3;
 }
 }
 else {
-v4=f55(v5,v6);
+v4=f43(v5,v6);
 continue L3;
 }
 }
@@ -80468,7 +80475,7 @@ let v13=v11.b;
 let v16=v13.c-v10.c|0;
 let v18=v8.a;
 let v24=f827(v7.a,v18,{t:0,a:v18,b:v8.b,c:v8.c,d:v11.a.a,e:v8.e,g:v8.g});
-let v29=v16===0?v7.c:f48(v7.c,v18,v16);
+let v29=v16===0?v7.c:f50(v7.c,v18,v16);
 v35={t:0,a:v24,b:v13,c:v29};
 }
 else {
@@ -80508,7 +80515,7 @@ v30=v23;
 }
 else {
 let v24=v22.a;
-v22=f55(v24,v22.b);
+v22=f43(v24,v22.b);
 v23=v23+f102(f1729(v24))|0;
 continue L21;
 }
@@ -80557,15 +80564,15 @@ return {t:0,a:v71,b:v72};
 let v35=v34.a;
 let v37=v34.b.a;
 let v39=v2.c;
-let t1318;
+let t1319;
 if(v37.c>v39){
 let v41=f2307(v8,v35);
-t1318=v41===0?1:0;
+t1319=v41===0?1:0;
 }
 else {
-t1318=0;
+t1319=0;
 }
-if(t1318)return {t:0,a:{t:1,a:v35},b:v37};
+if(t1319)return {t:0,a:{t:1,a:v35},b:v37};
 let v45=v37.e;
 if(typeof v45!=="number"){
 let v47=v1.a;
@@ -80599,15 +80606,15 @@ v12=1;
 }
 else {
 let v5=v4.a;
-S1319:{
+S1320:{
 if((v5.t&65535)===10&&typeof v5.b!=="number"&&v5.b.b===0&&v5.d===0){
 let v7=v5.a;
 if(v7==="Std.Array.append"||v7==="Std.Array.concat"){
 v12=0;
-break S1319;
+break S1320;
 }
 }
-v4=f55(v5,v4.b);
+v4=f43(v5,v4.b);
 continue L3;
 }
 }
@@ -80654,7 +80661,7 @@ v39=v32;
 }
 else {
 let v33=v31.a;
-v31=f55(v33,v31.b);
+v31=f43(v33,v31.b);
 v32=v32+f102(f1729(v33))|0;
 continue L30;
 }
@@ -80662,17 +80669,17 @@ break L30;
 }
 let v43=f1585(v11,{t:0,a:v10,b:v27,c:v39},(v64,v65)=>{
 let v89;
-S1320:{
+S1321:{
 if((v64.t&65535)===10&&typeof v64.b!=="number"&&v64.b.b===0&&typeof v64.c!=="number"&&typeof v64.c.b!=="number"&&v64.c.b.b===0&&v64.d===0){
 if(v64.a==="Std.Array.append"){
 v89={t:1,a:{t:0,a:"Std.Array.append",b:v64.b.a,c:v64.c.a,d:v64.c.b.a}};
-break S1320;
+break S1321;
 }
 }
 if((v64.t&65535)===10&&typeof v64.b!=="number"&&v64.b.b===0&&typeof v64.c!=="number"&&(v64.c.a.t&65535)===14&&typeof v64.c.a.b!=="number"&&typeof v64.c.a.b.b!=="number"&&(v64.c.a.b.b.a.t&65535)===14&&typeof v64.c.a.b.b.a.b!=="number"&&typeof v64.c.a.b.b.a.b.b!=="number"&&(v64.c.a.b.b.a.b.b.a.t&65535)===0&&v64.c.a.b.b.a.b.b.a.a===0&&v64.c.a.b.b.a.b.b.b===0&&v64.c.a.b.b.b===0&&v64.c.b===0&&v64.d===0){
 if(v64.a==="Std.Array.concat"&&v0.b&&$cmp(v64.c.a.a,f458())===0&&$cmp(v64.c.a.b.b.a.a,f458())===0){
 v89={t:1,a:{t:0,a:"Std.Array.concat",b:v64.b.a,c:v64.c.a.b.a,d:v64.c.a.b.b.a.b.a}};
-break S1320;
+break S1321;
 }
 }
 v89=0;
@@ -80742,7 +80749,7 @@ if((v5.t&65535)===10&&v5.a==="Std.Array.slice"&&typeof v5.b!=="number"&&v5.b.b==
 v10=0;
 }
 else {
-v4=f55(v5,v4.b);
+v4=f43(v5,v4.b);
 continue L3;
 }
 }
@@ -80815,7 +80822,7 @@ v33=v26;
 }
 else {
 let v27=v25.a;
-v25=f55(v27,v25.b);
+v25=f43(v27,v25.b);
 v26=v26+f102(f1729(v27))|0;
 continue L24;
 }
@@ -80850,15 +80857,15 @@ let v38=v37.a;
 let v40=v37.b.a;
 let v41=v40.a;
 let v42=v2.a;
-let t1323;
+let t1324;
 if(v41>v42){
 let v44=f2436(v11,v38);
-t1323=v44===0?1:0;
+t1324=v44===0?1:0;
 }
 else {
-t1323=0;
+t1324=0;
 }
-if(t1323)return {t:0,a:{t:1,a:v38},b:v40};
+if(t1324)return {t:0,a:{t:1,a:v38},b:v40};
 let v48=v40.d;
 if(typeof v48!=="number"){
 let v50=v1.a;
@@ -80912,11 +80919,11 @@ let v66=v48.b;
 let v67=v48.c;
 let v68=v48.d;
 let v78;
-S1325:{
+S1326:{
 if(v65==="Std.Array.repeat"){
 if(typeof v66!=="number"&&v66.b===0?typeof v67!=="number"&&(v67.a.t&65535)===0&&v67.a.a===0&&typeof v67.b!=="number"&&(v67.b.a.t&65535)===0&&v67.b.b===0?v68===0?$cmp(v66.a,c44())===0?1:0:0:0:0){
 v78=f1822(v1.b,v1.a,v54,v67.b.a.a);
-break S1325;
+break S1326;
 }
 }
 v78=0;
@@ -81013,7 +81020,7 @@ else {
 let v7=v5.a;
 let v8=v5.b;
 let v9=v7.a;
-let v10=f56(v0,v9);
+let v10=f57(v0,v9);
 let v21;
 let v13=f1589(v2,v9);
 let v14=0;
@@ -81066,7 +81073,7 @@ v45=v39;
 }
 else {
 let v40=v38.a;
-let v42=f55(v40,v38.b);
+let v42=f43(v40,v38.b);
 if((v40.t&65535)===12&&v40.a==="Std.Array.item_at"){
 v38=v42;
 v39=v39+1|0;
@@ -81139,7 +81146,7 @@ v76=f2481(v57)?1:f2481(v58);
 }
 else {
 let v61=v56.a;
-let v63=f55(v61,v56.b);
+let v63=f43(v61,v56.b);
 if((v61.t&65535)===21){
 v56=v63;
 v57=f40(f1729(v61),v57);
@@ -81163,7 +81170,7 @@ else {
 v76=0;
 }
 let v95;
-let v85={t:1,a:{t:0,a:v31>v45?1:0,b:s1328},b:{t:1,a:{t:0,a:v51,b:s1329},b:{t:1,a:{t:0,a:v76,b:s815},b:0}}};
+let v85={t:1,a:{t:0,a:v31>v45?1:0,b:s1329},b:{t:1,a:{t:0,a:v51,b:s1330},b:{t:1,a:{t:0,a:v76,b:s816},b:0}}};
 let v86=0;
 L84:for(;;){
 if(v85===0){
@@ -81221,7 +81228,7 @@ continue L6;
 }
 let v23=v9?1:f12(v16,"$ir.array_");
 let v115;
-S1330:{
+S1331:{
 switch(v16){
 case "$ir.float_min":{
 if(typeof v17!=="number"&&typeof v17.b!=="number"&&v17.b.b===0?1:0){
@@ -81239,7 +81246,7 @@ continue L27;
 }
 break L27;
 }
-break S1330;
+break S1331;
 }
 break;
 }
@@ -81259,7 +81266,7 @@ continue L35;
 }
 break L35;
 }
-break S1330;
+break S1331;
 }
 break;
 }
@@ -81279,7 +81286,7 @@ continue L43;
 }
 break L43;
 }
-break S1330;
+break S1331;
 }
 break;
 }
@@ -81299,28 +81306,28 @@ continue L51;
 }
 break L51;
 }
-break S1330;
+break S1331;
 }
 break;
 }
 case "Std.Array.item_at":{
 if(typeof v17!=="number"&&(v17.a.t&65535)===7&&typeof v17.b!=="number"&&(v17.b.a.t&65535)===7&&v17.b.b===0?1:0){
 v115=f2480(v17.a.a,v17.b.a.a,v14);
-break S1330;
+break S1331;
 }
 break;
 }
 case "$ir.array_fill":{
 if(typeof v17!=="number"&&typeof v17.b!=="number"&&v17.b.b===0?1:0){
 v115=1;
-break S1330;
+break S1331;
 }
 break;
 }
 case "$ir.array_copy":{
 if(typeof v17!=="number"&&v17.b===0?1:0){
 v115=1;
-break S1330;
+break S1331;
 }
 break;
 }
@@ -81342,70 +81349,70 @@ continue L66;
 }
 break L66;
 }
-break S1330;
+break S1331;
 }
 break;
 }
 case "$ir.div_unchecked":{
 if(typeof v17!=="number"&&typeof v17.b!=="number"&&(v17.b.a.t&65535)===0&&v17.b.b===0?1:0){
 v115=v17.b.a.a!==0?v17.b.a.a!==-1?1:0:0;
-break S1330;
+break S1331;
 }
 break;
 }
 case "$ir.rem_unchecked":{
 if(typeof v17!=="number"&&typeof v17.b!=="number"&&(v17.b.a.t&65535)===0&&v17.b.b===0?1:0){
 v115=v17.b.a.a!==0?v17.b.a.a!==-1?1:0:0;
-break S1330;
+break S1331;
 }
 break;
 }
 case "$ir.udiv_unchecked":{
 if(typeof v17!=="number"&&typeof v17.b!=="number"&&(v17.b.a.t&65535)===1&&v17.b.b===0?1:0){
 v115=v17.b.a.a!==0?1:0;
-break S1330;
+break S1331;
 }
 break;
 }
 case "$ir.urem_unchecked":{
 if(typeof v17!=="number"&&typeof v17.b!=="number"&&(v17.b.a.t&65535)===1&&v17.b.b===0?1:0){
 v115=v17.b.a.a!==0?1:0;
-break S1330;
+break S1331;
 }
 break;
 }
 case "$ir.shl_in_range":{
 if(typeof v17!=="number"&&typeof v17.b!=="number"&&(v17.b.a.t&65535)===0&&v17.b.b===0?1:0){
 v115=v17.b.a.a>=0?v17.b.a.a<32?1:0:0;
-break S1330;
+break S1331;
 }
 break;
 }
 case "$ir.shr_arith_in_range":{
 if(typeof v17!=="number"&&typeof v17.b!=="number"&&(v17.b.a.t&65535)===0&&v17.b.b===0?1:0){
 v115=v17.b.a.a>=0?v17.b.a.a<32?1:0:0;
-break S1330;
+break S1331;
 }
 break;
 }
 case "$ir.shr_logical_in_range":{
 if(typeof v17!=="number"&&typeof v17.b!=="number"&&(v17.b.a.t&65535)===0&&v17.b.b===0?1:0){
 v115=v17.b.a.a>=0?v17.b.a.a<32?1:0:0;
-break S1330;
+break S1331;
 }
 break;
 }
 case "$ir.ushl_in_range":{
 if(typeof v17!=="number"&&typeof v17.b!=="number"&&(v17.b.a.t&65535)===0&&v17.b.b===0?1:0){
 v115=v17.b.a.a>=0?v17.b.a.a<32?1:0:0;
-break S1330;
+break S1331;
 }
 break;
 }
 case "$ir.ushr_in_range":{
 if(typeof v17!=="number"&&typeof v17.b!=="number"&&(v17.b.a.t&65535)===0&&v17.b.b===0?1:0){
 v115=v17.b.a.a>=0?v17.b.a.a<32?1:0:0;
-break S1330;
+break S1331;
 }
 break;
 }
@@ -81421,7 +81428,7 @@ continue L6;
 if(v18){
 v7=f2475(v13,v14,v15);
 v9=v23;
-v11={t:1,a:v16+s830,b:v11};
+v11={t:1,a:v16+s831,b:v11};
 continue L6;
 }
 v7=f2475(v13,v14,v15);
@@ -81500,17 +81507,17 @@ let v64=v61.b;
 let v65=v63.a;
 let v66=v63.b;
 if((v66.t&65535)===0){
-let t1332;
+let t1333;
 if(v66.a>=0){
 let v71=v62.d;
 L70:for(;;){
 if(v71===0){
-t1332=0;
+t1333=0;
 }
 else {
 let v72=v71.a;
 if(v72.a===v65){
-t1332=1;
+t1333=1;
 }
 else {
 v71=v71.b;
@@ -81521,9 +81528,9 @@ break L70;
 }
 }
 else {
-t1332=0;
+t1333=0;
 }
-if(t1332){
+if(t1333){
 let v81={t:12,a:"+",b:{t:1,a:{t:7,a:v65},b:{t:1,a:{t:0,a:1},b:0}}};
 let v82=(v110,v111)=>{
 let v114={t:1,a:v110,b:0};
@@ -81532,7 +81539,7 @@ if(v114===0)return 1;
 let v115=v114.a;
 let v121=(v115.t&65535)===22?v115.a!==v51?1:$run(v111(v115.b)):1;
 if(v121){
-v114=f55(v115,v114.b);
+v114=f43(v115,v114.b);
 continue L113;
 }
 return 0;
@@ -82500,7 +82507,7 @@ v91=1;
 else {
 let v81=v80.a;
 if((v81.t&65535)===12?v81.a!=="$ir.concat_fits"&&v81.a!=="$ir.string_concat"?v81.a!=="$ir.bytes_concat"?1:0:0:1){
-v80=f55(v81,v80.b);
+v80=f43(v81,v80.b);
 continue L79;
 }
 v91=0;
@@ -82508,7 +82515,7 @@ v91=0;
 break L79;
 }
 if(!v91){
-throw new $Fail({t:677,a:s1341});
+throw new $Fail({t:677,a:s1342});
 }
 let v94=v6.a;
 v4=v4.b;
@@ -82609,7 +82616,7 @@ else {
 let v13=v12.a;
 let v16=(v13.t&65535)===21&&typeof v13.b!=="number"&&(v13.b.a.b.t&65535)===0&&v13.b.a.b.a===0&&typeof v13.b.b!=="number"&&(v13.b.b.a.b.t&65535)===7&&typeof v13.b.b.b!=="number"&&typeof v13.b.b.b.b!=="number"&&v13.b.b.b.b.b===0&&(v13.c.t&65535)===18?1:0;
 if(!v16){
-v12=f55(v13,v12.b);
+v12=f43(v13,v12.b);
 continue L11;
 }
 let v19=v6.c;
@@ -82629,7 +82636,7 @@ break L20;
 }
 let v31=f1585(v8,f274(v8,v26)+1|0,(v161,v162)=>({t:0,a:v161,b:v162}),(v41,v42)=>{
 if((v41.t&65535)===21&&typeof v41.b!=="number"&&(v41.b.a.b.t&65535)===0&&v41.b.a.b.a===0&&typeof v41.b.b!=="number"&&(v41.b.b.a.b.t&65535)===7&&typeof v41.b.b.b!=="number"&&typeof v41.b.b.b.b!=="number"&&v41.b.b.b.b.b===0&&(v41.c.t&65535)===18){
-let t1342=$used;
+let t1343=$used;
 try{
 let v44=f2487(v41);
 let v45=v44.a;
@@ -82654,10 +82661,10 @@ let v107={t:18,a:v68,b:v71,c:{t:21,a:v45.a,b:{t:1,a:{t:0,a:v87,b:{t:0,a:0}},b:{t
 let v108=v149=>v149===v73?v42+1|0:v149===v74?v42+2|0:v149===v75?v42+3|0:v149;
 let v111=f1585(v83,0,(v145,v146)=>({t:0,a:v145,b:v146}),(v132,v133)=>(v132.t&65535)===7?{t:0,a:{t:7,a:$run(v108(v132.a))},b:v133}:(v132.t&65535)===19?{t:0,a:{t:19,a:$run(v108(v132.a)),b:v132.b},b:v133}:{t:0,a:v132,b:v133});
 return {t:0,a:{t:16,a:v42,b:v107,c:{t:19,a:v42,b:{t:1,a:{t:0,a:{t:7,a:f1657(3),b:{t:1,a:{t:1,a:v42+1|0},b:{t:1,a:{t:1,a:v42+2|0},b:{t:1,a:{t:1,a:v42+3|0},b:0}}}},b:0,c:v111.a},b:0}}},b:v42+4|0};
-}catch(t1343){
-let v156=$error(t1343,t1342);
+}catch(t1344){
+let v156=$error(t1344,t1343);
 if(v156===358)return {t:0,a:v41,b:v42};
-throw t1343;
+throw t1344;
 }
 }
 return {t:0,a:v41,b:v42};
@@ -82753,16 +82760,16 @@ else {
 throw new $Fail(358);
 }
 let v142=v140.b;
-let t1346;
+let t1347;
 if($cmp(v125,v116)!==0){
 let v149={t:7,a:{t:0,a:1,b:0,c:{t:1,a:{t:0,a:0,b:0},b:{t:1,a:{t:0,a:1,b:0},b:0}}},b:0};
 let v150=(v176,v177)=>({t:19,a:v142,b:{t:1,a:{t:0,a:v149,b:0,c:v176},b:{t:1,a:{t:0,a:0,b:0,c:v177},b:0}}});
-t1346=$cmp(v125,{t:19,a:v140.a,b:{t:1,a:{t:0,a:v149,b:{t:1,a:$run(v150({t:0,a:1},{t:0,a:0}))},c:{t:19,a:v142,b:{t:1,a:{t:0,a:v149,b:0,c:v108},b:0}}},b:{t:1,a:{t:0,a:v149,b:0,c:v109},b:{t:1,a:{t:0,a:0,b:0,c:$run(v150(v108,{t:18,a:{t:12,a:"Float.<",b:{t:1,a:v108,b:{t:1,a:v109,b:0}}},b:v108,c:{t:18,a:{t:12,a:"Float.>",b:{t:1,a:v108,b:{t:1,a:v109,b:0}}},b:v109,c:v108}}))},b:0}}}})!==0?1:0;
+t1347=$cmp(v125,{t:19,a:v140.a,b:{t:1,a:{t:0,a:v149,b:{t:1,a:$run(v150({t:0,a:1},{t:0,a:0}))},c:{t:19,a:v142,b:{t:1,a:{t:0,a:v149,b:0,c:v108},b:0}}},b:{t:1,a:{t:0,a:v149,b:0,c:v109},b:{t:1,a:{t:0,a:0,b:0,c:$run(v150(v108,{t:18,a:{t:12,a:"Float.<",b:{t:1,a:v108,b:{t:1,a:v109,b:0}}},b:v108,c:{t:18,a:{t:12,a:"Float.>",b:{t:1,a:v108,b:{t:1,a:v109,b:0}}},b:v109,c:v108}}))},b:0}}}})!==0?1:0;
 }
 else {
-t1346=0;
+t1347=0;
 }
-if(t1346){
+if(t1347){
 throw new $Fail(358);
 }
 v190={t:0,a:v123.a,b:v123.c};
@@ -82785,12 +82792,12 @@ function f2489(v0,v1){
 let v23=f2488((v0.t&65535)===18?v0.b:v0);
 let v25=v23.b;
 let v33;
-S1347:{
+S1348:{
 if((v25.t&65535)===12&&v25.a==="Float.-"&&typeof v25.b!=="number"&&typeof v25.b.b!=="number"&&v25.b.b.b===0){
 let v28=v25.b.b.a;
 if(f2492(v28)){
 v33={t:0,a:v25.b.a,b:{t:1,a:v28}};
-break S1347;
+break S1348;
 }
 }
 v33={t:0,a:v25,b:0};
@@ -82931,7 +82938,7 @@ else {
 let v64=v62.a;
 let v66=v64.a;
 let v147;
-S1350:{
+S1351:{
 switch(typeof v66!=="number"?v66.t&65535:v66){
 case 0:{
 if(v3.a>=0){
@@ -82981,7 +82988,7 @@ let v96=v94.b;
 let v99=f1729(v95);
 L98:for(;;){
 if(v99===0){
-v94=f55(v95,v96);
+v94=f43(v95,v96);
 continue L93;
 }
 if($run(v88(v99.a))){
@@ -83012,40 +83019,40 @@ v147=0;
 else {
 v147=0;
 }
-break S1350;
+break S1351;
 }
 case 13:{
 v147=f2511(v56);
-break S1350;
+break S1351;
 }
 case 6:{
 v147=f2529(v0)?f2496(v4):0;
-break S1350;
+break S1351;
 }
 case 7:{
 v147=v27.e===12?v28.e===4?1:0:0;
-break S1350;
+break S1351;
 }
 case 8:{
 v147=v64.b===0?f2506(v27):f2506(v28);
-break S1350;
+break S1351;
 }
 case 9:{
 v147=f2520(v56.e)?v27.a!==v28.a?1:0:0;
-break S1350;
+break S1351;
 }
 case 4:{
 v147=$cmp(v56.g,{t:1,a:v28.a,b:0})===0?$cmp(v28.j,2)===0?1:0:0;
-break S1350;
+break S1351;
 }
 case 10:{
 v147=f2530(v0)&&f2529(v0)?$cmp(v56.e,{t:1,a:v27.a,b:{t:1,a:v28.a,b:0}})===0?1:0:0;
-break S1350;
+break S1351;
 }
 case 12:{
 if(v66.a===1){
 v147=f2529(v0);
-break S1350;
+break S1351;
 }
 break;
 }
@@ -83105,7 +83112,7 @@ break L194;
 let v204=f2501(v2,v192,{t:0,a:v158,b:0,c:4,d:v59,e:v152,g:f5(v201,0),h:1,i:0,j:0,k:4});
 if(typeof v204!=="number"){
 let v205=v204.a;
-let t1352;
+let t1353;
 if(v205.c===2&&v205.d===4){
 let v211=f2498(v0);
 let v228;
@@ -83174,12 +83181,12 @@ continue L253;
 break L253;
 }
 let v271=f2499({t:0,a:v192,b:{t:1,a:v205},c:v229,d:v250},{t:0,a:v2,b:v240,c:0,d:0,e:1,g:0,h:{t:0,a:{t:1,a:{t:0,a:f5(v260,0),b:{t:1,a:{t:0,a:v251.b},b:0}},b:0},b:3},i:0});
-t1352=v271===0?0:$cmp(v271.a.b,{t:1,a:v205})===0?f102(v271.a.c)===2?1:0:0;
+t1353=v271===0?0:$cmp(v271.a.b,{t:1,a:v205})===0?f102(v271.a.c)===2?1:0:0;
 }
 else {
-t1352=0;
+t1353=0;
 }
-if(t1352)return 0;
+if(t1353)return 0;
 }
 throw new $Fail(358);
 }
@@ -83193,9 +83200,9 @@ return {t:1,a:{t:7,a:v6.a},b:{t:1,a:{t:7,a:v3.h},b:{t:1,a:v3.g,b:{t:1,a:v6.b,b:{
 }
 // Ir2Machine.prepare
 function f2499(v0,v1){
-let t1354;
+let t1355;
 if(!v1.a.c&&($cmp(v0.a.d.a,0)!==0||$cmp(v0.c,0)!==0)){
-t1354=1;
+t1355=1;
 }
 else {
 let v12=v1.h;
@@ -83210,9 +83217,9 @@ let v21=v20.a;
 let v22=v0.d;
 v29=$cmp(v21.a,v22.a)===0?$cmp(v21.b,v22.b)===0?1:0:0;
 }
-t1354=!v29?1:0;
+t1355=!v29?1:0;
 }
-if(t1354||!f2512(v0.a))return 0;
+if(t1355||!f2512(v0.a))return 0;
 let v36=v0.a;
 let v37=v1.b;
 let v38=v1.c;
@@ -83274,9 +83281,9 @@ v79=0;
 }
 break L59;
 }
-let t1353;
+let t1354;
 if(!f2513(v36)){
-t1353=1;
+t1354=1;
 }
 else {
 let v82=v36.c;
@@ -83287,7 +83294,7 @@ let v106=v82;
 let v107=0;
 L105:for(;;){
 if(v106===0){
-t1353=$cmp(v49,f5(v107,0))!==0?1:0;
+t1354=$cmp(v49,f5(v107,0))!==0?1:0;
 }
 else {
 v107={t:1,a:v106.a.b,b:v107};
@@ -83326,12 +83333,12 @@ continue L87;
 }
 break L87;
 }
-t1353=1;
+t1354=1;
 }
 break L83;
 }
 }
-if(t1353||!f2521(v58)||!v79||v36.b===2147483647)return 0;
+if(t1354||!f2521(v58)||!v79||v36.b===2147483647)return 0;
 let v123=v36.d;
 let v124=v123.d;
 let v126=v124;
@@ -83648,20 +83655,20 @@ let v9=v7.a;
 let v10=v7.b;
 let v11=v9.a;
 let v69;
-let t1355;
+let t1356;
 if(v10.a!==v11.a.a){
-t1355=1;
+t1356=1;
 }
 else {
 let v20=v0.a.d.d;
 L19:for(;;){
 if(v20===0){
-t1355=1;
+t1356=1;
 }
 else if($cmp(v20.a,v9)===0){
 let v24=v1.b;
 if(!f2524(v24,v11).c){
-t1355=0;
+t1356=0;
 }
 else {
 let v28=f2525(v24,v9);
@@ -83669,10 +83676,10 @@ let v38={t:0,a:v28,b:{t:0,a:v28.a.a.a,b:v10.b,c:v10.c,d:v10.d,e:v10.e},c:v7.c};
 let v41=v1.d;
 L40:for(;;){
 if(v41===0){
-t1355=1;
+t1356=1;
 }
 else if($cmp(v41.a,v38)===0){
-t1355=0;
+t1356=0;
 }
 else {
 v41=v41.b;
@@ -83689,7 +83696,7 @@ continue L19;
 break L19;
 }
 }
-if(t1355){
+if(t1356){
 v69=v6;
 }
 else {
@@ -83714,9 +83721,9 @@ continue L4;
 }
 break L4;
 }
-let t1356;
+let t1357;
 if(f102(v70)!==f102(v3)){
-t1356=1;
+t1357=1;
 }
 else {
 let v106;
@@ -83736,26 +83743,26 @@ continue L74;
 }
 let v82=v76.b;
 let v83=v79.a.b;
-let t1357;
+let t1358;
 if($cmp(v82,v83)===0){
-t1357=1;
+t1358=1;
 }
 else if(v82===0){
-t1357=1;
+t1358=1;
 }
 else {
 let v87=v82.c;
 let v88=v82.d;
 if(v83===0){
-t1357=1;
+t1358=1;
 }
 else {
 let v91=v83.c;
 let v92=v83.d;
-t1357=v82.a!==v83.a||v87>=v88||v91>=v92||v88<=v91||v92<=v87?1:$cmp(v82.b,1)===0?$cmp(v83.b,1)===0?1:0:0;
+t1358=v82.a!==v83.a||v87>=v88||v91>=v92||v88<=v91||v92<=v87?1:$cmp(v82.b,1)===0?$cmp(v83.b,1)===0?1:0:0;
 }
 }
-if(t1357){
+if(t1358){
 v79=v79.b;
 continue L78;
 }
@@ -83765,9 +83772,9 @@ v106=0;
 }
 break L74;
 }
-t1356=!v106?1:0;
+t1357=!v106?1:0;
 }
-if(t1356)return 0;
+if(t1357)return 0;
 let v109=v0.b;
 if(v109===0)return {t:1,a:{t:0,a:v2,b:0,c:f5(v70,0)}};
 let v113=v109.a;
@@ -83808,15 +83815,15 @@ v24=0;
 }
 else {
 let v13=v12.a;
-let t1358;
+let t1359;
 if($cmp(v13.b.b,v2.a.b)===0){
 let v20=v13.d;
-t1358=$cmp(v20,2)===0?1:$cmp(v20,1)===0?1:0;
+t1359=$cmp(v20,2)===0?1:$cmp(v20,1)===0?1:0;
 }
 else {
-t1358=0;
+t1359=0;
 }
-if(t1358){
+if(t1359){
 v24=1;
 }
 else {
@@ -83913,9 +83920,9 @@ continue L142;
 }
 break L142;
 }
-let t1359;
+let t1360;
 if($cmp(f2504(v3,f5(v152,0),1,v9),{t:1,a:v9})!==0){
-t1359=1;
+t1360=1;
 }
 else {
 let v157=v3.h;
@@ -83927,18 +83934,18 @@ v232=v6===16&&$cmp(v2.c,4)===0&&v157.l.e===v2.k&&v158.i===4&&v158.h>=8?v157.l.h>
 else {
 let v179=v157.l;
 let v194=v158.a!==v179.a||(v158.c+v158.d|0)<=v179.c?1:(v179.c+v179.d|0)<=v158.c?1:0;
-let t1360;
+let t1361;
 if($cmp(v7,{t:6,a:0})!==0){
-t1360=1;
+t1361=1;
 }
 else {
-t1360=v194&&v179.e===v158.e&&v179.i===v158.i&&v179.g===v158.g?$rem(v179.h,v6)===0?1:0:0;
+t1361=v194&&v179.e===v158.e&&v179.i===v158.i&&v179.g===v158.g?$rem(v179.h,v6)===0?1:0:0;
 }
-v232=t1360&&$cmp(v2.c,5)!==0&&v158.e===v2.k&&v158.g===f2503(v2.c)&&v157.b===v158.g?$rem(v158.h,v6)===0?1:0:0;
+v232=t1361&&$cmp(v2.c,5)!==0&&v158.e===v2.k&&v158.g===f2503(v2.c)&&v157.b===v158.g?$rem(v158.h,v6)===0?1:0:0;
 }
-t1359=!v232?1:0;
+t1360=!v232?1:0;
 }
-if(t1359)return 0;
+if(t1360)return 0;
 let v237=$div(v6,f2503(v2.c));
 let v238=v2.k;
 let v239=$rem(v238,v237);
@@ -84074,7 +84081,7 @@ break;
 else {
 v94={t:0,a:0,b:f2508(v0)};
 }
-let t1361;
+let t1362;
 if(v94.a&&f2505(v0)){
 let v105;
 let v100=f2508(v0);
@@ -84091,12 +84098,12 @@ continue L99;
 }
 break L99;
 }
-t1361=!v105?1:f2511(v0.h.a);
+t1362=!v105?1:f2511(v0.h.a);
 }
 else {
-t1361=0;
+t1362=0;
 }
-if(t1361){
+if(t1362){
 let v112=v1;
 L111:for(;;){
 if(v112===0){
@@ -84198,15 +84205,15 @@ return 0;
 // Ir2Facts.range_ok
 function f2506(v0){
 let v1=v0.h;
-let t1362;
+let t1363;
 if(f2507(v1)&&v0.c>=0&&$rem(v0.c,v1)===0&&v0.c<=v0.b&&v0.g>=0&&v0.e>=0){
 let v20=v0.g;
-t1362=v20===0?1:v0.e<=$div(v0.b-v0.c|0,v20)?1:0;
+t1363=v20===0?1:v0.e<=$div(v0.b-v0.c|0,v20)?1:0;
 }
 else {
-t1362=0;
+t1363=0;
 }
-return t1362?v0.d===Math.imul(v0.e,v0.g)?1:0:0;
+return t1363?v0.d===Math.imul(v0.e,v0.g)?1:0:0;
 }
 // Ir2Facts.aligned
 function f2507(v0){
@@ -84459,29 +84466,29 @@ v61=0;
 }
 break L27;
 }
-let t1363;
 let t1364;
 let t1365;
+let t1366;
 if(v61&&v0.b>=0){
 let v66=v14;
 L65:for(;;){
 if(v66===0){
-t1365=f2517(v0);
+t1366=f2517(v0);
 }
 else {
 if(v66.a.b>=0){
 v66=v66.b;
 continue L65;
 }
-t1365=0;
+t1366=0;
 }
 break L65;
 }
 }
 else {
-t1365=0;
+t1366=0;
 }
-if(t1365){
+if(t1366){
 let v80;
 let v74=v2;
 let v75=0;
@@ -84625,12 +84632,12 @@ v144=0;
 break L103;
 }
 let v146=f2514(v2,v0.a);
-t1364=v102&&v144?f102(f2516(v146,0,0))===f102(v146)?1:0:0;
+t1365=v102&&v144?f102(f2516(v146,0,0))===f102(v146)?1:0:0;
 }
 else {
-t1364=0;
+t1365=0;
 }
-if(t1364&&v26&&f2521(v11)&&$cmp(v1.e,v15.e)===0&&$cmp(v15.g,v1.g)===0&&$cmp(v15.c,v1.c)===0){
+if(t1365&&v26&&f2521(v11)&&$cmp(v1.e,v15.e)===0&&$cmp(v15.g,v1.g)===0&&$cmp(v15.c,v1.c)===0){
 let v175;
 let v169=v14;
 let v170=0;
@@ -84645,12 +84652,12 @@ continue L168;
 }
 break L168;
 }
-t1363=$cmp(f5(v175,0),v11)===0?1:0;
+t1364=$cmp(f5(v175,0),v11)===0?1:0;
 }
 else {
-t1363=0;
+t1364=0;
 }
-return t1363?$cmp(v0.e,{t:1,a:f2515(v0.b,f2514(v2,v0.a))})===0?1:0:0;
+return t1364?$cmp(v0.e,{t:1,a:f2515(v0.b,f2514(v2,v0.a))})===0?1:0:0;
 }
 // Ir2Flatten.cfg
 function f2514(v0,v1){
@@ -84758,7 +84765,7 @@ else {
 let v30=v28.a;
 let v31=v28.b;
 let v32=v30.a;
-let t1366;
+let t1367;
 if($cmp(v32,v25)!==0){
 let v40;
 let v36=v30.b;
@@ -84775,12 +84782,12 @@ continue L35;
 }
 break L35;
 }
-t1366=!v40?1:0;
+t1367=!v40?1:0;
 }
 else {
-t1366=0;
+t1367=0;
 }
-if(t1366){
+if(t1367){
 v28=v31;
 v29={t:1,a:v32,b:v29};
 continue L27;
@@ -84813,16 +84820,16 @@ v50=v10;
 }
 else {
 let v11=v9.a;
-let t1367;
 let t1368;
+let t1369;
 if(v11.b){
-t1368=1;
+t1369=1;
 }
 else {
 let v15=v0;
 L14:for(;;){
 if(v15===0){
-t1368=0;
+t1369=0;
 }
 else {
 let v16=v15.a;
@@ -84853,12 +84860,12 @@ continue L19;
 }
 break L19;
 }
-t1368=1;
+t1369=1;
 }
 break L14;
 }
 }
-if(t1368&&$cmp(v1,{t:1,a:v11.a})!==0){
+if(t1369&&$cmp(v1,{t:1,a:v11.a})!==0){
 let v44;
 let v39=v10;
 L38:for(;;){
@@ -84874,12 +84881,12 @@ continue L38;
 }
 break L38;
 }
-t1367=!v44?1:0;
+t1368=!v44?1:0;
 }
 else {
-t1367=0;
+t1368=0;
 }
-let v49=t1367?{t:1,a:v11.a,b:v10}:v10;
+let v49=t1368?{t:1,a:v11.a,b:v10}:v10;
 v9=v9.b;
 v10=v49;
 continue L8;
@@ -85058,7 +85065,7 @@ v31=0;
 }
 break L1;
 }
-let t1369;
+let t1370;
 if(v31){
 let v40;
 let v33=v0;
@@ -85074,12 +85081,12 @@ continue L32;
 }
 break L32;
 }
-t1369=f2520(f5(v40,0));
+t1370=f2520(f5(v40,0));
 }
 else {
-t1369=0;
+t1370=0;
 }
-if(t1369){
+if(t1370){
 let v52;
 let v45=v0;
 let v46=0;
@@ -85350,14 +85357,14 @@ let v51={t:0,a:v24,b:v25,c:1,d:v42};
 let v53=f2533(v51,v33,v50,v41);
 if(typeof v53!=="number"){
 let v54=v53.a;
-let t1371;
+let t1372;
 if(v24>=0){
-t1371=!f2507(8)||v25<0?$cmp(0,{t:1,a:v54.d})===0?1:0:v25>268435455?$cmp(0,{t:1,a:v54.d})===0?1:0:$cmp({t:1,a:Math.imul(v25,8)},{t:1,a:v54.d})===0?1:0;
+t1372=!f2507(8)||v25<0?$cmp(0,{t:1,a:v54.d})===0?1:0:v25>268435455?$cmp(0,{t:1,a:v54.d})===0?1:0:$cmp({t:1,a:Math.imul(v25,8)},{t:1,a:v54.d})===0?1:0;
 }
 else {
-t1371=0;
+t1372=0;
 }
-if(t1371&&$cmp(f2533(v51,v33,v50,v41),{t:1,a:v54})===0&&$cmp(2,0)!==0&&f2506(v54)&&($cmp(2,2)===0||$cmp(2,3)===0)&&$cmp(0,0)===0)return v54;
+if(t1372&&$cmp(f2533(v51,v33,v50,v41),{t:1,a:v54})===0&&$cmp(2,0)!==0&&f2506(v54)&&($cmp(2,2)===0||$cmp(2,3)===0)&&$cmp(0,0)===0)return v54;
 }
 throw new $Fail(358);
 }
@@ -85367,17 +85374,17 @@ if(v2===0)return 0;
 let v4=v2.a;
 let v5=v0.a;
 let v6=v0.c;
-let t1372;
+let t1373;
 if(v4.b===v5&&$cmp(v4.c,{t:3,a:v6})===0&&v4.d===v3.c&&$cmp(v4.e,v3.d)===0){
 let v22=v4.a.a;
 if(v22!==v3.a){
 let v27=v3.b;
 L26:for(;;){
 if(v27===0){
-t1372=0;
+t1373=0;
 }
 else if(v27.a===v22){
-t1372=$cmp(0,2)!==0?1:0;
+t1373=$cmp(0,2)!==0?1:0;
 }
 else {
 v27=v27.b;
@@ -85387,32 +85394,32 @@ break L26;
 }
 }
 else {
-t1372=0;
+t1373=0;
 }
-}
-else {
-t1372=0;
-}
-let v34=t1372?$cmp(0,3)!==0?1:0:0;
-let v38=v0.d;
-let t1374;
-if(!(v38>=0&&v5===v1.a&&v38===v4.a.a&&v34?v34:0)){
-t1374=1;
-}
-else {
-t1374=v1.d>=0&&f2507(v1.e)&&v0.b>=0&&v6>=0?!(v1.c>=0)?1:0:1;
-}
-if(t1374)return 0;
-let v62=v1.d;
-let t1373;
-if(v62>0){
-let v65=$div(v1.c,v62);
-t1373=v6>v65?1:v0.b>(v65-v6|0)?1:0;
 }
 else {
 t1373=0;
 }
-if(t1373)return 0;
+let v34=t1373?$cmp(0,3)!==0?1:0:0;
+let v38=v0.d;
+let t1375;
+if(!(v38>=0&&v5===v1.a&&v38===v4.a.a&&v34?v34:0)){
+t1375=1;
+}
+else {
+t1375=v1.d>=0&&f2507(v1.e)&&v0.b>=0&&v6>=0?!(v1.c>=0)?1:0:1;
+}
+if(t1375)return 0;
+let v62=v1.d;
+let t1374;
+if(v62>0){
+let v65=$div(v1.c,v62);
+t1374=v6>v65?1:v0.b>(v65-v6|0)?1:0;
+}
+else {
+t1374=0;
+}
+if(t1374)return 0;
 let v71=Math.imul(v6,v62);
 let v72=v1.e;
 if($rem(v71,v72)!==0)return 0;
@@ -85446,22 +85453,22 @@ return {t:0,a:{t:18,a:v33.a,b:v36.a,c:v39.a},b:v39.b};
 }
 if((v1.t&65535)===19){
 let v45=v1.b;
-let t1376;
+let t1377;
 let v47=v45;
 L46:for(;;){
 if(v47===0){
-t1376=1;
+t1377=1;
 }
 else {
 if($cmp(v47.a.b,0)===0){
 v47=v47.b;
 continue L46;
 }
-t1376=0;
+t1377=0;
 }
 break L46;
 }
-if(t1376)return f2032({t:19,a:v1.a,b:v45},v2,v5);
+if(t1377)return f2032({t:19,a:v1.a,b:v45},v2,v5);
 }
 return ++$depth>500?$later(v3,[v1,v2]):v3(v1,v2);
 }
@@ -85475,15 +85482,15 @@ if(v1.a===v0.a)return v2;
 }
 if((v1.t&65535)===18){
 let v7=v1.a;
-let t1378;
+let t1379;
 if($run(f2536(v0,v7,v2))){
 let v12=v2?1:f2537(v0,v7,1);
-t1378=$run(f2536(v0,v1.b,v12));
+t1379=$run(f2536(v0,v1.b,v12));
 }
 else {
-t1378=0;
+t1379=0;
 }
-if(t1378){
+if(t1379){
 let v16=v2?1:f2537(v0,v7,0);
 p0=v0;
 v1=v1.c;
@@ -85701,39 +85708,39 @@ let v11=v4.a;
 let v12=v4.b;
 let v15=(v11.t&65535)===7?f72(v5,v11.a,v11.a,1):v5;
 let v64;
-S1384:{
+S1385:{
 switch(v11.t&65535){
 case 7:{
 let v18=f73(v0.d,v11.a);
 v64=typeof v18!=="number"?{t:1,a:{t:1,a:v18.a,b:0}}:0;
-break S1384;
+break S1385;
 }
 case 12:{
 if(v11.a==="$ir.array_set"&&typeof v11.b!=="number"){
 v64={t:1,a:{t:1,a:v11.b.a,b:0}};
-break S1384;
+break S1385;
 }
 if(v11.a==="$ir.array_copy"&&typeof v11.b!=="number"&&v11.b.b===0){
 v64={t:1,a:{t:1,a:v11.b.a,b:0}};
-break S1384;
+break S1385;
 }
 if(v11.a==="$ir.share"&&typeof v11.b!=="number"&&v11.b.b===0){
 v64={t:1,a:{t:1,a:v11.b.a,b:0}};
-break S1384;
+break S1385;
 }
 break;
 }
 case 16:{
 v64={t:1,a:{t:1,a:v11.c,b:0}};
-break S1384;
+break S1385;
 }
 case 17:{
 v64={t:1,a:{t:1,a:v11.b,b:0}};
-break S1384;
+break S1385;
 }
 case 18:{
 v64={t:1,a:{t:1,a:v11.b,b:{t:1,a:v11.c,b:0}}};
-break S1384;
+break S1385;
 }
 case 19:{
 let v49=v11.b;
@@ -85749,12 +85756,12 @@ continue L48;
 }
 break L48;
 }
-break S1384;
+break S1385;
 }
 case 10:{
-if(f43(v0.h,v11.a)){
+if(f45(v0.h,v11.a)){
 v64={t:1,a:0};
-break S1384;
+break S1385;
 }
 break;
 }
@@ -85829,24 +85836,24 @@ function f2542(v0,v1){
 if((v1.t&65535)===7){
 let v2=v1.a;
 if(v2===v0.b)return {t:1,a:{t:0,a:1,b:0}};
-let t1386=f73(v0.d,v2);
-return ++$depth>500?$later(f1136,[t1386,v28=>++$depth>500?$later(f2542,[v0,v28]):f2542(v0,v28)]):f1136(t1386,v28=>++$depth>500?$later(f2542,[v0,v28]):f2542(v0,v28));
+let t1387=f73(v0.d,v2);
+return ++$depth>500?$later(f1136,[t1387,v28=>++$depth>500?$later(f2542,[v0,v28]):f2542(v0,v28)]):f1136(t1387,v28=>++$depth>500?$later(f2542,[v0,v28]):f2542(v0,v28));
 }
 if((v1.t&65535)===12&&typeof v1.b!=="number"&&typeof v1.b.b!=="number"&&(v1.b.b.a.t&65535)===0&&v1.b.b.b===0){
 let v11=v1.a;
 let v13=v1.b.b.a.a;
-let t1387=$run(f2542(v0,v1.b.a));
-return ++$depth>500?$later(f1136,[t1387,v31=>f2543(v11,v31,v13)]):f1136(t1387,v31=>f2543(v11,v31,v13));
+let t1388=$run(f2542(v0,v1.b.a));
+return ++$depth>500?$later(f1136,[t1388,v31=>f2543(v11,v31,v13)]):f1136(t1388,v31=>f2543(v11,v31,v13));
 }
 if((v1.t&65535)===12&&v1.a==="+"&&typeof v1.b!=="number"&&(v1.b.a.t&65535)===0&&typeof v1.b.b!=="number"&&v1.b.b.b===0){
 let v17=v1.b.a.a;
-let t1388=$run(f2542(v0,v1.b.b.a));
-return ++$depth>500?$later(f1136,[t1388,v34=>f2543("+",v34,v17)]):f1136(t1388,v34=>f2543("+",v34,v17));
+let t1389=$run(f2542(v0,v1.b.b.a));
+return ++$depth>500?$later(f1136,[t1389,v34=>f2543("+",v34,v17)]):f1136(t1389,v34=>f2543("+",v34,v17));
 }
 if((v1.t&65535)===12&&v1.a==="*"&&typeof v1.b!=="number"&&(v1.b.a.t&65535)===0&&typeof v1.b.b!=="number"&&v1.b.b.b===0){
 let v22=v1.b.a.a;
-let t1389=$run(f2542(v0,v1.b.b.a));
-return ++$depth>500?$later(f1136,[t1389,v37=>f2543("*",v37,v22)]):f1136(t1389,v37=>f2543("*",v37,v22));
+let t1390=$run(f2542(v0,v1.b.b.a));
+return ++$depth>500?$later(f1136,[t1390,v37=>f2543("*",v37,v22)]):f1136(t1390,v37=>f2543("*",v37,v22));
 }
 return 0;
 }
@@ -85856,22 +85863,22 @@ let v4=v1.a;
 let v5=v1.b;
 let v3=v24=>v24>=-4096?v24<=4096?1:0:0;
 let v18;
-S1390:{
+S1391:{
 if(!$run(v3(v2))){
 v18=0;
-break S1390;
+break S1391;
 }
 if(v0==="+"){
 v18={t:1,a:{t:0,a:v4,b:v5+v2|0}};
-break S1390;
+break S1391;
 }
 if(v0==="-"){
 v18={t:1,a:{t:0,a:v4,b:v5-v2|0}};
-break S1390;
+break S1391;
 }
 if(v0==="*"){
 v18={t:1,a:{t:0,a:Math.imul(v4,v2),b:Math.imul(v5,v2)}};
-break S1390;
+break S1391;
 }
 v18=0;
 }
@@ -86047,7 +86054,7 @@ else {
 let v38=v37.a;
 let v43=(v38.t&65535)===12&&v38.a==="$ir.array_set"&&typeof v38.b!=="number"?!$run(v13(v38.b.a))?1:0:1;
 if(v43){
-v37=f55(v38,v37.b);
+v37=f43(v38,v37.b);
 continue L36;
 }
 v45=0;
@@ -86072,14 +86079,14 @@ if(v60===0)return {t:0,a:v315,b:v316};
 return f1585(v315,v316,(v347,v348)=>({t:0,a:v347,b:v348}),(v322,v323)=>{
 if((v322.t&65535)===12&&v322.a==="$ir.array_set"&&typeof v322.b!=="number"&&typeof v322.b.b!=="number"&&typeof v322.b.b.b!=="number"&&v322.b.b.b.b===0){
 let v324=v322.b.a;
-let t1396;
+let t1397;
 let v328=v60;
 L327:for(;;){
 if(v328===0){
-t1396=0;
+t1397=0;
 }
 else if($cmp(f2541(v0,v324),{t:1,a:{t:7,a:v328.a}})===0){
-t1396=1;
+t1397=1;
 }
 else {
 v328=v328.b;
@@ -86087,7 +86094,7 @@ continue L327;
 }
 break L327;
 }
-if(t1396)return {t:0,a:{t:16,a:v323,b:v324,c:{t:17,a:{t:12,a:"$ir.array_put",b:{t:1,a:{t:7,a:v323},b:{t:1,a:v322.b.b.a,b:{t:1,a:v322.b.b.b.a,b:0}}}},b:{t:7,a:v323}}},b:v323+1|0};
+if(t1397)return {t:0,a:{t:16,a:v323,b:v324,c:{t:17,a:{t:12,a:"$ir.array_put",b:{t:1,a:{t:7,a:v323},b:{t:1,a:v322.b.b.a,b:{t:1,a:v322.b.b.b.a,b:0}}}},b:{t:7,a:v323}}},b:v323+1|0};
 }
 return {t:0,a:v322,b:v323};
 });
@@ -86130,14 +86137,14 @@ let v113=v111.b;
 if(typeof v113!=="number"){
 let v115=v111.a;
 let v124;
-S1397:{
+S1398:{
 if(v115===1){
 v124=v96;
-break S1397;
+break S1398;
 }
 if((v96.t&65535)===0){
 v124={t:0,a:Math.imul(v96.a,v115)};
-break S1397;
+break S1398;
 }
 v124={t:12,a:"*",b:{t:1,a:v96,b:{t:1,a:{t:0,a:v115},b:0}}};
 }
@@ -86157,16 +86164,16 @@ if($cmp(v94,v96)===0){
 v164=f2555(f2555(v132,{t:0,a:0}),v130);
 }
 else {
-S1398:{
+S1399:{
 if((v94.t&65535)===0){
 if((v96.t&65535)===0?1:0){
 v164=f2555(f2555(v132,{t:0,a:v94.a<v96.a?1:0}),v130);
-break S1398;
+break S1399;
 }
 }
 if((v94.t&65535)===0){
 v164=f2555(f2555(v132,{t:23,a:">",b:c44(),c:v96,d:v94}),v130);
-break S1398;
+break S1399;
 }
 v164=f2555(f2555(v132,{t:23,a:"<",b:c44(),c:v94,d:v96}),v130);
 }
@@ -86219,7 +86226,7 @@ v196=v191;
 }
 else {
 let v192=v190.a;
-v190=f55(v192,v190.b);
+v190=f43(v192,v190.b);
 v191=f2553(v191,v192);
 continue L189;
 }
@@ -86450,8 +86457,8 @@ continue S;
 return 0;
 }
 if(v1.a==="Std.Array.size"&&typeof v1.b!=="number"&&v1.b.b===0){
-let t1401=v1.b.a;
-return ++$depth>500?$later(f2560,[v0,t1401]):f2560(v0,t1401);
+let t1402=v1.b.a;
+return ++$depth>500?$later(f2560,[v0,t1402]):f2560(v0,t1402);
 }
 break;
 }
@@ -86489,9 +86496,9 @@ if(v1.a==="$ir.array_set"&&typeof v1.b!=="number"&&typeof v1.b.b!=="number"&&typ
 let v7=($used=d,f2548(v0.a,v1.b.b.a));
 let v10=typeof v7!=="number"?$run(r2560(v0,v1.b.a,d)):0;
 if(v10){
-let t1405=v1.b.b.b.a;
+let t1406=v1.b.b.b.a;
 $used=d;
-return ++$depth>500?$later(f2558,[v0,t1405]):f2558(v0,t1405);
+return ++$depth>500?$later(f2558,[v0,t1406]):f2558(v0,t1406);
 }
 return 0;
 }
@@ -86552,9 +86559,9 @@ if(v1.a==="$ir.array_set"&&typeof v1.b!=="number"&&typeof v1.b.b!=="number"&&typ
 let v7=($used=d,f2548(v0.a,v1.b.b.a));
 let v10=typeof v7!=="number"?$run(q2560(v0,v1.b.a,d)):0;
 if(v10){
-let t1403=v1.b.b.b.a;
+let t1404=v1.b.b.b.a;
 $used=d;
-return ++$depth>500?$later(f2558,[v0,t1403]):f2558(v0,t1403);
+return ++$depth>500?$later(f2558,[v0,t1404]):f2558(v0,t1404);
 }
 return 0;
 }
@@ -86781,7 +86788,7 @@ return 0;
 // IrBce.is_end
 function f2564(v0,v1){
 if((v1.t&65535)===10){
-if(f43(v0.h,v1.a)){
+if(f45(v0.h,v1.a)){
 let v9=v1.c;
 L8:for(;;){
 if(v9===0)return 1;
@@ -87171,8 +87178,8 @@ return 0;
 function q2569(v0,v1,d){
 S:for(;;){
 if((v1.t&65535)===12&&v1.a==="not"&&typeof v1.b!=="number"&&v1.b.b===0){
-let t1409=r2569(v0,v1.b.a,d);
-return ($used=d,f1086(t1409,v23=>!v23?1:0));
+let t1410=r2569(v0,v1.b.a,d);
+return ($used=d,f1086(t1410,v23=>!v23?1:0));
 }
 if((v1.t&65535)===18&&(v1.c.t&65535)===0&&v1.c.a===0){
 let v8=r2569(v0,v1.a,d);
@@ -87204,8 +87211,8 @@ if(d>250000)return m2569(v0,v1,d);
 d=d+528|0;
 S:for(;;){
 if((v1.t&65535)===12&&v1.a==="not"&&typeof v1.b!=="number"&&v1.b.b===0){
-let t1407=q2569(v0,v1.b.a,d);
-return ($used=d,f1086(t1407,v23=>!v23?1:0));
+let t1408=q2569(v0,v1.b.a,d);
+return ($used=d,f1086(t1408,v23=>!v23?1:0));
 }
 if((v1.t&65535)===18&&(v1.c.t&65535)===0&&v1.c.a===0){
 let v8=q2569(v0,v1.a,d);
@@ -87330,7 +87337,7 @@ v15=v7;
 }
 else {
 let v8=v6.a;
-let v10=f55(v8,v6.b);
+let v10=f43(v8,v6.b);
 if((v8.t&65535)===22){
 if(v8.a===v0){
 v6=v10;
@@ -87353,7 +87360,7 @@ v30=v19;
 }
 else {
 let v20=v18.a;
-let v22=f55(v20,v18.b);
+let v22=f43(v20,v18.b);
 let v25=f1729(v20);
 let v26=v19;
 L24:for(;;){
@@ -87396,7 +87403,7 @@ v52=v44;
 }
 else {
 let v45=v43.a;
-let v47=f55(v45,v43.b);
+let v47=f43(v45,v43.b);
 if((v45.t&65535)===16){
 let v48=v45.a;
 v43=v47;
@@ -87480,7 +87487,7 @@ v203=v79;
 }
 else {
 let v80=v78.a;
-let v82=f55(v80,v78.b);
+let v82=f43(v80,v78.b);
 if(typeof v79!=="number"){
 v78=v82;
 continue L77;
@@ -87691,7 +87698,7 @@ return f318(f5(v208,0));
 // Holders.of_types
 function f2571(v0){
 let v1=f164(v0,0);
-let v4=f52(0,"$held",1);
+let v4=f54(0,"$held",1);
 L3:for(;;){
 let v37;
 let v7=v1;
@@ -87705,7 +87712,7 @@ let v9=v7.a;
 let v11=v8.a;
 let v12=v8.b;
 let v36;
-if(!f43(v11,v9)){
+if(!f45(v11,v9)){
 let v15=f1880(v0,v9);
 if(typeof v15!=="number"){
 let v19=v15.a.g;
@@ -87728,7 +87735,7 @@ continue L23;
 }
 break L23;
 }
-v36={t:0,a:f52(v11,v9,1),b:1};
+v36={t:0,a:f54(v11,v9,1),b:1};
 }
 break L18;
 }
@@ -87758,7 +87765,7 @@ return v38;
 function f2572(v0,v1){
 if((v1.t&65535)===0&&v1.a==="Std.Array.Array")return 1;
 if((v1.t&65535)===0){
-if(f43(v0,v1.a))return 1;
+if(f45(v0,v1.a))return 1;
 let v7=v1.b;
 L6:for(;;){
 if(v7===0)return 0;
@@ -87815,7 +87822,7 @@ return {t:0,a:{t:10,a:v102.a,b:0,c:{t:1,a:v3,b:0},d:0},b:v102.b};
 }
 if((v2.t&65535)===0){
 let v108=v2.a;
-if(f12(v108,"'"))return {t:0,a:{t:17,a:v3,b:{t:6,a:"<value>"}},b:f2579(v0,s1414+v108+" reached Show lowering")};
+if(f12(v108,"'"))return {t:0,a:{t:17,a:v3,b:{t:6,a:"<value>"}},b:f2579(v0,s1415+v108+" reached Show lowering")};
 let v116=f2584(v0,"Show.Show","show",v2);
 if(typeof v116!=="number")return {t:0,a:{t:10,a:v116.a,b:0,c:{t:1,a:v3,b:0},d:0},b:v0};
 let v123=f1880(v0.a.a,v108);
@@ -87846,7 +87853,7 @@ continue L5;
 break L5;
 }
 let v18=f2576(v4,f5(v16,0));
-let v21=f43(v0.b,v18)?v18:v4;
+let v21=f45(v0.b,v18)?v18:v4;
 return {t:10,a:v21,b:0,c:{t:1,a:v3,b:0},d:0};
 }
 // Holders.copy_name
@@ -87883,10 +87890,10 @@ return v0+"$held|"+f19(v1,"|");
 function f2578(v0,v1){
 let v3="$show$List["+f1831(v1)+"]";
 let v4=v0.g;
-let v8=typeof v4!=="number"?1:f43(v0.c,v3);
+let v8=typeof v4!=="number"?1:f45(v0.c,v3);
 if(v8)return {t:0,a:v3,b:v0};
-if(f2580(v1)>32||v0.d>=2000)return {t:0,a:v3,b:f2579(v0,s1415)};
-let v18=f52(v0.c,v3,1);
+if(f2580(v1)>32||v0.d>=2000)return {t:0,a:v3,b:f2579(v0,s1416)};
+let v18=f54(v0.c,v3,1);
 let v26=f2573({t:0,a:v0.a,b:v0.b,c:v18,d:v0.d+1|0,e:v0.e,g:v4,h:v0.h});
 let v27=v26.a;
 let v30=f2574(v26.b,1,v1,{t:7,a:4});
@@ -87917,10 +87924,10 @@ let v3=v1.a;
 let v4={t:0,a:v3,b:v2};
 let v6="$show$"+f1831(v4);
 let v7=v0.g;
-let v11=typeof v7!=="number"?1:f43(v0.c,v6);
+let v11=typeof v7!=="number"?1:f45(v0.c,v6);
 if(v11)return {t:0,a:v6,b:v0};
-if(f2580(v4)>32||v0.d>=2000)return {t:0,a:v6,b:f2579(v0,s1416+f65(v3)+"`")};
-let v23=f52(v0.c,v6,1);
+if(f2580(v4)>32||v0.d>=2000)return {t:0,a:v6,b:f2579(v0,s1417+f65(v3)+"`")};
+let v23=f54(v0.c,v6,1);
 let v32=f2583(v1.d,v2);
 let v36=v1.g;
 let v37=0;
@@ -88007,7 +88014,7 @@ let v14=f555(v9.a.e,v2);
 if(typeof v14!=="number"){
 let v15=v14.a;
 let v17=v5===0?v15:f2585(v15,v5);
-let v23=!(v5===0?1:0)&&f43(v0.b,v17)?v17:v15;
+let v23=!(v5===0?1:0)&&f45(v0.b,v17)?v17:v15;
 return {t:1,a:v23};
 }
 return 0;
@@ -88059,7 +88066,7 @@ return 0;
 }
 return 0;
 }
-if((v7.t&65535)===0&&v7.a==="Float.Float"&&v7.b===0)return v3==="OrdOrFloat"?1:v6==="Eq.Eq"||v6==="Show.Show"?1:f43(v1.g,"Float.Float:"+v6);
+if((v7.t&65535)===0&&v7.a==="Float.Float"&&v7.b===0)return v3==="OrdOrFloat"?1:v6==="Eq.Eq"||v6==="Show.Show"?1:f45(v1.g,"Float.Float:"+v6);
 if((v7.t&65535)===0&&v7.a==="Std.Map.Map"){
 let v31=v7.b;
 if(v6==="Eq.Eq"||v6==="Show.Show"){
@@ -88114,7 +88121,7 @@ return 0;
 // Table.get$Scope.ImplInfo
 function f2589(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -88163,16 +88170,16 @@ return 0;
 }
 // Infer.derives_trait
 function f2591(v0,v1){
-let t1418;
 let t1419;
+let t1420;
 if(v1==="Eq.Eq"){
 let v4=v0;
 L3:for(;;){
 if(v4===0){
-t1419=0;
+t1420=0;
 }
 else if(v4.a==="Eq"){
-t1419=1;
+t1420=1;
 }
 else {
 v4=v4.b;
@@ -88182,19 +88189,19 @@ break L3;
 }
 }
 else {
-t1419=0;
+t1420=0;
 }
-if(t1419){
-t1418=1;
+if(t1420){
+t1419=1;
 }
 else if(v1==="Ord.Ord"){
 let v11=v0;
 L10:for(;;){
 if(v11===0){
-t1418=0;
+t1419=0;
 }
 else if(v11.a==="Ord"){
-t1418=1;
+t1419=1;
 }
 else {
 v11=v11.b;
@@ -88204,9 +88211,9 @@ break L10;
 }
 }
 else {
-t1418=0;
+t1419=0;
 }
-if(t1418)return 1;
+if(t1419)return 1;
 if(v1==="Show.Show"){
 let v18=v0;
 L17:for(;;){
@@ -88238,7 +88245,7 @@ return 0;
 // Table.get$Scope.TraitInfo
 function f2593(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -88366,7 +88373,7 @@ default:return {t:0,a:v1,b:v0};
 function f2596(v0,v1,v2,v3,v4){
 if((v2.t&65535)===0){
 let v5=v2.a;
-if(f12(v5,"'"))return {t:0,a:{t:23,a:v1,b:v2,c:v3,d:v4},b:f2579(v0,s1414+v5+" reached Compare lowering")};
+if(f12(v5,"'"))return {t:0,a:{t:23,a:v1,b:v2,c:v3,d:v4},b:f2579(v0,s1415+v5+" reached Compare lowering")};
 }
 if((v2.t&65535)===0&&v2.a==="Float.Float"&&v2.b===0)return v1==="ord"?{t:0,a:{t:10,a:"Float.compare",b:0,c:{t:1,a:v3,b:{t:1,a:v4,b:0}},d:0},b:v0}:{t:0,a:{t:12,a:"Float."+v1,b:{t:1,a:v3,b:{t:1,a:v4,b:0}}},b:v0};
 if((v2.t&65535)===0&&v2.a==="UInt.UInt"&&v2.b===0)return v1==="=="||v1==="!="?{t:0,a:{t:23,a:v1,b:c44(),c:v3,d:v4},b:v0}:{t:0,a:{t:12,a:"UInt."+v1,b:{t:1,a:v3,b:{t:1,a:v4,b:0}}},b:v0};
@@ -88409,10 +88416,10 @@ return v1==="ord"?{t:0,a:{t:12,a:"Ord.compare",b:{t:1,a:v3,b:{t:1,a:v4,b:0}}},b:
 function f2597(v0,v1){
 let v3="$cmp$"+f1831(v1);
 let v4=v0.g;
-let v8=typeof v4!=="number"?1:f43(v0.c,v3);
+let v8=typeof v4!=="number"?1:f45(v0.c,v3);
 if(v8)return {t:0,a:v3,b:v0};
-if(f2580(v1)>32||v0.d>=2000)return {t:0,a:v3,b:f2579(v0,s1421)};
-let v18=f52(v0.c,v3,1);
+if(f2580(v1)>32||v0.d>=2000)return {t:0,a:v3,b:f2579(v0,s1422)};
+let v18=f54(v0.c,v3,1);
 let v26=f2598({t:0,a:v0.a,b:v0.b,c:v18,d:v0.d+1|0,e:v0.e,g:v4,h:v0.h},v1);
 let v28=v26.b;
 let v33=f827(v28.b,v3,{t:0,a:v3,b:0,c:{t:1,a:0,b:{t:1,a:1,b:0}},d:v26.a,e:0,g:0});
@@ -88616,10 +88623,10 @@ continue L5;
 function f2601(v0,v1){
 let v3="$eq$"+f1831(v1);
 let v4=v0.g;
-let v8=typeof v4!=="number"?1:f43(v0.c,v3);
+let v8=typeof v4!=="number"?1:f45(v0.c,v3);
 if(v8)return {t:0,a:v3,b:v0};
-if(f2580(v1)>32||v0.d>=2000)return {t:0,a:v3,b:f2579(v0,s1422)};
-let v18=f52(v0.c,v3,1);
+if(f2580(v1)>32||v0.d>=2000)return {t:0,a:v3,b:f2579(v0,s1423)};
+let v18=f54(v0.c,v3,1);
 let v26=f2602({t:0,a:v0.a,b:v0.b,c:v18,d:v0.d+1|0,e:v0.e,g:v4,h:v0.h},v1);
 let v28=v26.b;
 let v33=f827(v28.b,v3,{t:0,a:v3,b:0,c:{t:1,a:0,b:{t:1,a:1,b:0}},d:v26.a,e:0,g:0});
@@ -88727,12 +88734,12 @@ continue S;
 }
 if((v3.t&65535)===0){
 let v13=v3.a;
-if(f43(v0.g,v13+":"+v1))return 1;
+if(f45(v0.g,v13+":"+v1))return 1;
 let v19=v3.b;
 L18:for(;;){
 if(v19===0){
-if(f43(v2,v13))return 0;
-let v24=f52(v2,v13,1);
+if(f45(v2,v13))return 0;
+let v24=f54(v2,v13,1);
 let v26=f1880(v0.a,v13);
 if(typeof v26!=="number"){
 let v30=v26.a.g;
@@ -88871,7 +88878,7 @@ v29=v34;
 v30=v51;
 continue L28;
 }
-let v69=f43(v2,"Std.Array.set")?f2571(v0.a):0;
+let v69=f45(v2,"Std.Array.set")?f2571(v0.a):0;
 let v101;
 let v72=v3;
 let v73={t:0,a:v0,b:v34,c:v51,d:v2,e:v4,g:0,h:0,i:0,j:0,k:0,l:0,m:v69};
@@ -88883,7 +88890,7 @@ else {
 let v74=v72.a;
 let v76=v74.a;
 let v100;
-if(f43(v34,v76)){
+if(f45(v34,v76)){
 v100=v73;
 }
 else {
@@ -88909,7 +88916,7 @@ else {
 let v105=v103.a;
 let v107=v105.a;
 let v130;
-if(f43(v51,v107)){
+if(f45(v51,v107)){
 v130=v104;
 }
 else {
@@ -88971,11 +88978,11 @@ let v162={t:0,a:v146.a,b:v146.b,c:v146.c,d:v155,e:v156,g:v157,h:v158,i:v149.b,j:
 let v223;
 if(v150.a){
 let v164=v150.d;
-if(f43(v158,v164)){
+if(f45(v158,v164)){
 v223=v162;
 }
 else {
-let v167=f56(v156,v150.b);
+let v167=f57(v156,v150.b);
 if(v167===0){
 v223=v162;
 }
@@ -88991,11 +88998,11 @@ v223={t:0,a:v176.a,b:v176.b,c:v176.c,d:v176.d,e:v176.e,g:v176.g,h:v180,i:v176.i,
 }
 else {
 let v193=v150.d;
-if(f43(v157,v193)){
+if(f45(v157,v193)){
 v223=v162;
 }
 else {
-let v196=f56(v155,v150.b);
+let v196=f57(v155,v150.b);
 if(v196===0){
 v223=v162;
 }
@@ -89024,13 +89031,13 @@ return {t:0,a:v224.g,b:v224.h};
 let v54=v50.a;
 let v55=v50.b;
 let v56=v54.a;
-if(f43(v51,v56)){
+if(f45(v51,v56)){
 v50=v55;
 continue L49;
 }
 if($run(f2635(v54.g,v34,v51,v54.d))){
 v50=v55;
-v51=f52(v51,v56,1);
+v51=f54(v51,v56,1);
 v52=1;
 continue L49;
 }
@@ -89041,13 +89048,13 @@ continue L49;
 let v37=v33.a;
 let v38=v33.b;
 let v39=v37.a;
-if(f43(v34,v39)){
+if(f45(v34,v39)){
 v33=v38;
 continue L32;
 }
 if($run(f2635(v37.g,v34,v30,v37.d))){
 v33=v38;
-v34=f52(v34,v39,1);
+v34=f54(v34,v39,1);
 v35=1;
 continue L32;
 }
@@ -89064,7 +89071,7 @@ case 11:return f2626(v0,v1,v2,v3,v3.a,v3.b,v3.c,v3.d,v3.e,v3.g);
 case 9:{
 let v16=v3.a;
 let v17=v3.b;
-if(f43(v2.b,v16)){
+if(f45(v2.b,v16)){
 let v22=f2623(v2,0,v16,f122(v17,v206=>f2620(v0,v1,v206)));
 return {t:0,a:{t:9,a:v22.a,b:0},b:v22.b};
 }
@@ -89074,7 +89081,7 @@ return {t:0,a:{t:9,a:v27.a,b:0},b:v27.b};
 case 8:{
 let v32=v3.a;
 let v33=v3.b;
-if(f43(v2.c,v32)){
+if(f45(v2.c,v32)){
 let v38=f2623(v2,1,v32,f122(v33,v209=>f2620(v0,v1,v209)));
 return {t:0,a:{t:8,a:v38.a,b:0},b:v38.b};
 }
@@ -89165,7 +89172,7 @@ function f2608(v0,v1,v2,v3,v4,v5,v6){
 let v7=f2625(v0,v1,v2,v5);
 let v8=v7.a;
 let v9=v7.b;
-if(f43(v9.b,v3)){
+if(f45(v9.b,v3)){
 let v19;
 let v13=v4;
 let v14=0;
@@ -89387,11 +89394,11 @@ return f2618(v2,v3,v4,v18);
 function f2618(v0,v1,v2,v3){
 let v4=f2576(v2,v3);
 let v5=v0.j;
-if(f43(v5,v4))return {t:0,a:v4,b:v0};
-if(!f43(v1?v0.e:v0.d,v2))return {t:0,a:v2,b:v0};
+if(f45(v5,v4))return {t:0,a:v4,b:v0};
+if(!f45(v1?v0.e:v0.d,v2))return {t:0,a:v2,b:v0};
 let v16=f2576(v2,{t:1,a:c54(),b:0});
 let v17=v0.k;
-let v18=f51(v17,v16);
+let v18=f53(v17,v16);
 let v20=typeof v18!=="number"?v18.a:0;
 if(v20===64){
 let v33;
@@ -89412,13 +89419,13 @@ break L22;
 let v34=f5(v33,0);
 return f2619(v0,{t:0,a:v1,b:v2,c:v34,d:f2576(v2,v34)});
 }
-let v39=f48(v17,v16,v20+1|0);
+let v39=f50(v17,v16,v20+1|0);
 return f2619({t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:v0.i,j:v5,k:v39,l:v0.l,m:v0.m},{t:0,a:v1,b:v2,c:v3,d:v4});
 }
 // Mono.with_copy
 function f2619(v0,v1){
-if(f43(v0.j,v1.d))return {t:0,a:v1.d,b:v0};
-let v12=f52(v0.j,v1.d,1);
+if(f45(v0.j,v1.d))return {t:0,a:v1.d,b:v0};
+let v12=f54(v0.j,v1.d,1);
 return {t:0,a:v1.d,b:{t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:{t:1,a:v1,b:v0.i},j:v12,k:v0.k,l:v0.l,m:v0.m}};
 }
 // Mono.finalize_ty
@@ -89489,24 +89496,24 @@ function f2623(v0,v1,v2,v3){
 let v4=f2585(v2,v3);
 let v7=v1?"C:"+v4:"F:"+v4;
 let v8=v0.l;
-let v12=typeof v8!=="number"?1:f43(v0.j,v7);
+let v12=typeof v8!=="number"?1:f45(v0.j,v7);
 if(v12)return {t:0,a:v4,b:v0};
 let v15=v3;
 L14:for(;;){
 if(v15===0){
 let v20=v0.k;
-let v21=f51(v20,v2);
+let v21=f53(v20,v2);
 let v24=(typeof v21!=="number"?v21.a:0)+1|0;
 if(v24>512){
-let v28={t:1,a:s1425+f65(v2)+"`"};
+let v28={t:1,a:s1426+f65(v2)+"`"};
 return {t:0,a:v4,b:{t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:v0.i,j:v0.j,k:v20,l:v28,m:v0.m}};
 }
-let v45=f52(v0.j,v7,1);
-let v46=f48(v20,v2,v24);
+let v45=f54(v0.j,v7,1);
+let v46=f50(v20,v2,v24);
 return {t:0,a:v4,b:{t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:{t:1,a:{t:0,a:v1,b:v2,c:v3,d:v4},b:v0.i},j:v45,k:v46,l:v8,m:v0.m}};
 }
 if(f2624(v15.a)>24){
-let v59={t:1,a:s1426+f65(v2)+"`"};
+let v59={t:1,a:s1427+f65(v2)+"`"};
 return {t:0,a:v4,b:{t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v0.g,h:v0.h,i:v0.i,j:v0.j,k:v0.k,l:v59,m:v0.m}};
 }
 v15=v15.b;
@@ -89558,17 +89565,17 @@ let v22=f5(v21,0);
 if(v4==="Eq.Eq"&&v5==="eq"){
 let v26=f2628(v12,"Eq.Eq",0,v13);
 if(typeof v11!=="number"&&typeof v11.b!=="number"&&v11.b.b===0)return {t:0,a:{t:23,a:"==",b:v13,c:v11.a,d:v11.b.a},b:v26};
-return {t:0,a:v3,b:{t:0,a:v26.a,b:v26.b,c:v26.c,d:v26.d,e:v26.e,g:v26.g,h:v26.h,i:v26.i,j:v26.j,k:v26.k,l:{t:1,a:s1427},m:v26.m}};
+return {t:0,a:v3,b:{t:0,a:v26.a,b:v26.b,c:v26.c,d:v26.d,e:v26.e,g:v26.g,h:v26.h,i:v26.i,j:v26.j,k:v26.k,l:{t:1,a:s1428},m:v26.m}};
 }
 if(v4==="Ord.Ord"&&v5==="compare"){
 let v48=f2628(v12,"Ord.Ord",0,v13);
 if(typeof v11!=="number"&&typeof v11.b!=="number"&&v11.b.b===0)return {t:0,a:{t:23,a:"ord",b:v13,c:v11.a,d:v11.b.a},b:v48};
-return {t:0,a:v3,b:{t:0,a:v48.a,b:v48.b,c:v48.c,d:v48.d,e:v48.e,g:v48.g,h:v48.h,i:v48.i,j:v48.j,k:v48.k,l:{t:1,a:s1428},m:v48.m}};
+return {t:0,a:v3,b:{t:0,a:v48.a,b:v48.b,c:v48.c,d:v48.d,e:v48.e,g:v48.g,h:v48.h,i:v48.i,j:v48.j,k:v48.k,l:{t:1,a:s1429},m:v48.m}};
 }
 if(v4==="Show.Show"&&v5==="show"){
 let v70=f2628(v12,"Show.Show",0,v13);
 if(typeof v11!=="number"&&v11.b===0)return {t:0,a:{t:24,a:0,b:v13,c:v11.a},b:v70};
-return {t:0,a:v3,b:{t:0,a:v70.a,b:v70.b,c:v70.c,d:v70.d,e:v70.e,g:v70.g,h:v70.h,i:v70.i,j:v70.j,k:v70.k,l:{t:1,a:s1429},m:v70.m}};
+return {t:0,a:v3,b:{t:0,a:v70.a,b:v70.b,c:v70.c,d:v70.d,e:v70.e,g:v70.g,h:v70.h,i:v70.i,j:v70.j,k:v70.k,l:{t:1,a:s1430},m:v70.m}};
 }
 return f2627(v0,v1,v12,v3,v4,v5,v13,v22,v11,v9);
 }
@@ -89583,27 +89590,27 @@ let v18=f555(v15.a.e,v5);
 if(typeof v18!=="number"){
 let v19=v18.a;
 let v20=f40(v6.b,v7);
-let v23=f56(v2.d,v19);
+let v23=f57(v2.d,v19);
 let v27=typeof v23!=="number"?v23.a.e:v9;
-if(f43(v2.b,v19)){
+if(f45(v2.b,v19)){
 let v30=f2623(v2,0,v19,v20);
 return {t:0,a:{t:10,a:v30.a,b:0,c:v8,d:v27},b:v30.b};
 }
 let v35=f2617(v0,v1,v2,0,v19,v20);
 return {t:0,a:{t:10,a:v35.a,b:0,c:v8,d:v27},b:v35.b};
 }
-return {t:0,a:v3,b:{t:0,a:v12,b:v2.b,c:v2.c,d:v2.d,e:v2.e,g:v2.g,h:v2.h,i:v2.i,j:v2.j,k:v2.k,l:{t:1,a:s1430+v5+"`"},m:v2.m}};
+return {t:0,a:v3,b:{t:0,a:v12,b:v2.b,c:v2.c,d:v2.d,e:v2.e,g:v2.g,h:v2.h,i:v2.i,j:v2.j,k:v2.k,l:{t:1,a:s1431+v5+"`"},m:v2.m}};
 }
 return {t:0,a:v3,b:{t:0,a:v12,b:v2.b,c:v2.c,d:v2.d,e:v2.e,g:v2.g,h:v2.h,i:v2.i,j:v2.j,k:v2.k,l:{t:1,a:"internal error: no impl of `"+v4+"` for `"+v10+"` during monomorphization"},m:v2.m}};
 }
-return {t:0,a:v3,b:{t:0,a:v2.a,b:v2.b,c:v2.c,d:v2.d,e:v2.e,g:v2.g,h:v2.h,i:v2.i,j:v2.j,k:v2.k,l:{t:1,a:s1431},m:v2.m}};
+return {t:0,a:v3,b:{t:0,a:v2.a,b:v2.b,c:v2.c,d:v2.d,e:v2.e,g:v2.g,h:v2.h,i:v2.i,j:v2.j,k:v2.k,l:{t:1,a:s1432},m:v2.m}};
 }
 // Mono.enqueue_custom_impls_for_ty
 function f2628(v0,v1,v2,v3){
 let v4=v0.l;
 if(typeof v4!=="number")return v0;
 let v6=f1831(v3);
-return f43(v2,v6)||f2624(v3)>24?v0:f2629(v0,v1,f52(v2,v6,1),v3);
+return f45(v2,v6)||f2624(v3)>24?v0:f2629(v0,v1,f54(v2,v6,1),v3);
 }
 // Mono.enqueue_type_children
 function f2629(v0,v1,v2,v3){
@@ -89628,7 +89635,7 @@ let v19=f2630(v1);
 let v21=f555(v16.a.e,v19);
 if(typeof v21!=="number"){
 let v22=v21.a;
-if(f43(v0.b,v22)){
+if(f45(v0.b,v22)){
 let v25=f2623(v0,0,v22,v12);
 return v25.b;
 }
@@ -89825,14 +89832,14 @@ v3=v3.d;
 continue S;
 }
 case 11:{
-let t1434;
+let t1435;
 if(f2636(f1642(v0,v3.c))){
-t1434=1;
+t1435=1;
 }
 else {
-t1434=f173(v3.d,v30=>f2636(f1642(v0,v30)));
+t1435=f173(v3.d,v30=>f2636(f1642(v0,v30)));
 }
-if(t1434)return 1;
+if(t1435)return 1;
 return f173(v3.e,v51=>++$depth>500?$later(f2635,[v0,v1,v2,v51]):f2635(v0,v1,v2,v51));
 }
 case 10:{
@@ -89876,7 +89883,7 @@ return 0;
 }
 // Mono.sensitive_ref
 function f2637(v0,v1,v2,v3){
-if(f43(v1,v2)){
+if(f45(v1,v2)){
 let v6=v3;
 L5:for(;;){
 if(v6===0)return 0;
@@ -89990,8 +89997,8 @@ if(d>250000)return m2640(v0,v1,v2,v3,v4,v5,d);
 d=d+368|0;
 if(v3===0)return {t:7,a:v4};
 let v7=v3.a;
-let t1435=($used=d,f56(v1.a,v7));
-let v12=($used=d,f1086(t1435,v118=>v118.e));
+let t1436=($used=d,f57(v1.a,v7));
+let v12=($used=d,f1086(t1436,v118=>v118.e));
 let v20={t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:1},b:{t:1,a:{t:6,a:v7+" ... ok\n"},b:0}}};
 let v21=v5+1|0;
 let v22=v5+2|0;
@@ -90002,17 +90009,17 @@ if(!(typeof v12!=="number"?v12.a:0)){
 v94={t:17,a:{t:10,a:v7,b:0,c:0,d:0},b:{t:17,a:v20,b:{t:0,a:0}}};
 }
 else {
-let t1436=($used=d,f2641(v2,v50=>{
+let t1437=($used=d,f2641(v2,v50=>{
 let v51=v50.g;
 if(typeof v51!=="number"&&v51.b===0){
 let v52=v51.a;
-let v68=f173(v50.e,v92=>v92==="Show"?1:0)||f43(v0.g,v50.a+":Show.Show")?{t:24,a:0,b:{t:0,a:v50.a,b:0},c:{t:7,a:v5}}:{t:6,a:f65(v50.a)};
+let v68=f173(v50.e,v92=>v92==="Show"?1:0)||f45(v0.g,v50.a+":Show.Show")?{t:24,a:0,b:{t:0,a:v50.a,b:0},c:{t:7,a:v5}}:{t:6,a:f65(v50.a)};
 let v71=f122(v52.d,v90=>0);
 return {t:1,a:{t:0,a:{t:7,a:v52.h,b:v71},b:0,c:{t:17,a:{t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:2},b:{t:1,a:{t:25,a:{t:1,a:{t:6,a:v7+" ... FAILED: "},b:{t:1,a:v68,b:{t:1,a:{t:6,a:"\n"},b:0}}}},b:0}}},b:{t:0,a:1}}}};
 }
 return 0;
 }));
-v94={t:27,a:{t:17,a:{t:10,a:v7,b:0,c:0,d:1},b:{t:17,a:v20,b:{t:0,a:0}}},b:v5,c:($used=d,f40(t1436,{t:1,a:{t:0,a:0,b:0,c:{t:17,a:{t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:2},b:{t:1,a:{t:6,a:v7+" ... FAILED\n"},b:0}}},b:{t:0,a:1}}},b:0}))};
+v94={t:27,a:{t:17,a:{t:10,a:v7,b:0,c:0,d:1},b:{t:17,a:v20,b:{t:0,a:0}}},b:v5,c:($used=d,f40(t1437,{t:1,a:{t:0,a:0,b:0,c:{t:17,a:{t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:2},b:{t:1,a:{t:6,a:v7+" ... FAILED\n"},b:0}}},b:{t:0,a:1}}},b:0}))};
 }
 return {t:16,a:v22,b:{t:28,a:v94,b:v21,c:{t:17,a:{t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:2},b:{t:1,a:{t:25,a:{t:1,a:{t:6,a:v7+" ... FAILED: defect: "},b:{t:1,a:{t:7,a:v21},b:{t:1,a:{t:6,a:"\n"},b:0}}}},b:0}}},b:{t:0,a:1}}},c:{t:16,a:v23,b:{t:12,a:"Int.bit_or",b:{t:1,a:{t:7,a:v4},b:{t:1,a:{t:7,a:v22},b:0}}},c:v25}};
 }
@@ -90027,8 +90034,8 @@ break W;
 }
 v7=v3.a;
 v8=v3.b;
-let t1437=($used=d,f56(v1.a,v7));
-v12=($used=d,f1086(t1437,v118=>v118.e));
+let t1438=($used=d,f57(v1.a,v7));
+v12=($used=d,f1086(t1438,v118=>v118.e));
 v14=typeof v12!=="number"?v12.a:0;
 v20={t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:1},b:{t:1,a:{t:6,a:v7+" ... ok\n"},b:0}}};
 v21=v5+1|0;
@@ -90057,17 +90064,17 @@ if(!v14){
 v94={t:17,a:{t:10,a:v7,b:0,c:0,d:0},b:{t:17,a:v20,b:{t:0,a:0}}};
 }
 else {
-let t1438=($used=d,f2641(v2,((v0,v5,v7)=>v50=>{
+let t1439=($used=d,f2641(v2,((v0,v5,v7)=>v50=>{
 let v51=v50.g;
 if(typeof v51!=="number"&&v51.b===0){
 let v52=v51.a;
-let v68=f173(v50.e,v92=>v92==="Show"?1:0)||f43(v0.g,v50.a+":Show.Show")?{t:24,a:0,b:{t:0,a:v50.a,b:0},c:{t:7,a:v5}}:{t:6,a:f65(v50.a)};
+let v68=f173(v50.e,v92=>v92==="Show"?1:0)||f45(v0.g,v50.a+":Show.Show")?{t:24,a:0,b:{t:0,a:v50.a,b:0},c:{t:7,a:v5}}:{t:6,a:f65(v50.a)};
 let v71=f122(v52.d,v90=>0);
 return {t:1,a:{t:0,a:{t:7,a:v52.h,b:v71},b:0,c:{t:17,a:{t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:2},b:{t:1,a:{t:25,a:{t:1,a:{t:6,a:v7+" ... FAILED: "},b:{t:1,a:v68,b:{t:1,a:{t:6,a:"\n"},b:0}}}},b:0}}},b:{t:0,a:1}}}};
 }
 return 0;
 })(v0,v5,v7)));
-v94={t:27,a:{t:17,a:{t:10,a:v7,b:0,c:0,d:1},b:{t:17,a:v20,b:{t:0,a:0}}},b:v5,c:($used=d,f40(t1438,{t:1,a:{t:0,a:0,b:0,c:{t:17,a:{t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:2},b:{t:1,a:{t:6,a:v7+" ... FAILED\n"},b:0}}},b:{t:0,a:1}}},b:0}))};
+v94={t:27,a:{t:17,a:{t:10,a:v7,b:0,c:0,d:1},b:{t:17,a:v20,b:{t:0,a:0}}},b:v5,c:($used=d,f40(t1439,{t:1,a:{t:0,a:0,b:0,c:{t:17,a:{t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:2},b:{t:1,a:{t:6,a:v7+" ... FAILED\n"},b:0}}},b:{t:0,a:1}}},b:0}))};
 }
 result={t:16,a:v22,b:{t:28,a:v94,b:v21,c:{t:17,a:{t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:2},b:{t:1,a:{t:25,a:{t:1,a:{t:6,a:v7+" ... FAILED: defect: "},b:{t:1,a:{t:7,a:v21},b:{t:1,a:{t:6,a:"\n"},b:0}}}},b:0}}},b:{t:0,a:1}}},c:{t:16,a:v23,b:{t:12,a:"Int.bit_or",b:{t:1,a:{t:7,a:v4},b:{t:1,a:{t:7,a:v22},b:0}}},c:v25}};
 break W;
@@ -90102,7 +90109,7 @@ continue L2;
 // Table.get$Scope.CtorInfo
 function f2642(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -90228,11 +90235,11 @@ let v16;
 if(typeof v4!=="number"){
 let v7=f2650(v1,v4.a.a);
 let v8=f2650(v1,v4.a.b);
-S1439:{
+S1440:{
 if(typeof v7!=="number"){
 if(typeof v8!=="number"?1:0){
 v16={t:1,a:v7.a+":"+v8.a,b:0};
-break S1439;
+break S1440;
 }
 }
 v16=0;
@@ -90245,7 +90252,7 @@ let v18=v16;
 let v19=v0;
 L17:for(;;){
 if(v18===0)return v19;
-v19=f46(v19,v18.a,v3);
+v19=f48(v19,v18.a,v3);
 v18=v18.b;
 continue L17;
 }
@@ -90377,7 +90384,7 @@ break L2;
 }
 let v21=v20-1|0;
 let v23=f35(v0,v21);
-return typeof v23!=="number"?{t:1,a:{t:0,a:v23.a,b:f40(f99(v0,v21),f50(v0,v21+1|0))}}:0;
+return typeof v23!=="number"?{t:1,a:{t:0,a:v23.a,b:f40(f99(v0,v21),f52(v0,v21+1|0))}}:0;
 }
 // Main.check_modules
 function f2655(v0,v1){
@@ -90386,9 +90393,9 @@ let v3=v2.a;
 let v4=v2.b;
 let v6=v1;
 L5:for(;;){
-S1440:{
+S1441:{
 if(v6===0){
-break S1440;
+break S1441;
 }
 if(typeof v6!=="number"){
 if(v6.a.a.d){
@@ -90398,7 +90405,7 @@ continue L5;
 }
 let v11=v6.a;
 let v119;
-let t1441=$used;
+let t1442=$used;
 try{
 let v13=v11.c;
 let v14=v11.b;
@@ -90414,7 +90421,7 @@ let v24=v22.b;
 let v25=v18.a;
 let v26=v25+"."+v23;
 if(v25===v14.a){
-if(!(f43(v3.a,v26)||f43(v3.e,v26)||f43(v3.c,v26)||f43(v3.d,v26)||f43(v3.b,v26))){
+if(!(f45(v3.a,v26)||f45(v3.e,v26)||f45(v3.c,v26)||f45(v3.d,v26)||f45(v3.b,v26))){
 throw new $Fail({t:701,a:v18.c,b:"there is no `"+v23+"` in `"+v25+"`"});
 }
 v22=v24;
@@ -90439,19 +90446,19 @@ else {
 v76=0;
 }
 if(!((typeof v48!=="number"?v48.a.h:0)||(typeof v53!=="number"?v53.a.g:0)||(typeof v58!=="number"?v58.a.v:0)||(typeof v63!=="number"?v63.a.i:0)||v76)){
-if(f43(v52,v26)){
+if(f45(v52,v26)){
 throw new $Fail({t:701,a:v18.c,b:"the trait `"+v23+"` in `"+v25+"` is private"});
 }
-if(f43(v47,v26)){
+if(f45(v47,v26)){
 throw new $Fail({t:701,a:v18.c,b:"the type `"+v23+"` in `"+v25+"` is private"});
 }
-if(f43(v57,v26)){
+if(f45(v57,v26)){
 throw new $Fail({t:701,a:v18.c,b:"the function `"+v23+"` in `"+v25+"` is private"});
 }
-if(f43(v62,v26)){
+if(f45(v62,v26)){
 throw new $Fail({t:701,a:v18.c,b:"the constant `"+v23+"` in `"+v25+"` is private"});
 }
-if(f43(v67,v26)){
+if(f45(v67,v26)){
 throw new $Fail({t:701,a:v18.c,b:"the constructor `"+v23+"` in `"+v25+"` is private"});
 }
 let v102=v18.c;
@@ -90476,12 +90483,12 @@ continue L16;
 break L16;
 }
 v119=0;
-}catch(t1442){
-let v114=$error(t1442,t1441);
+}catch(t1443){
+let v114=$error(t1443,t1442);
 if((v114.t&65535)===701){
 throw new $Fail(f2644(v11.a,v114.a,v114.b));
 }
-throw t1442;
+throw t1443;
 }
 v6=v6.b;
 continue L5;
@@ -90497,7 +90504,7 @@ let v131=v1;
 let v132=0;
 L130:for(;;){
 let v222;
-let t1444=$used;
+let t1445=$used;
 try{
 let v149;
 let v134=v131;
@@ -90554,21 +90561,21 @@ let v162=v159.b;
 if((v161.t&65535)===0){
 let v163=v161.a;
 let v164=v163.d;
-let t1447;
+let t1448;
 if(typeof v164!=="number"){
-t1447=0;
+t1448=0;
 }
 else {
 let v166=v163.i;
 if(typeof v166!=="number"){
 let v168=v163.h;
-t1447=v168===0?1:0;
+t1448=v168===0?1:0;
 }
 else {
-t1447=0;
+t1448=0;
 }
 }
-if(t1447){
+if(t1448){
 v159=v162;
 v160={t:1,a:{t:0,a:v154.c,b:v163},b:v160};
 continue L158;
@@ -90608,11 +90615,11 @@ break L180;
 }
 let v191=v177.c;
 if(!(v191===0?1:0)){
-throw new $Fail(f2688(v190,v177.n,s1448));
+throw new $Fail(f2688(v190,v177.n,s1449));
 }
 let v196=v177.b;
 if(!(v196===0?1:0)){
-throw new $Fail(f2688(v190,v177.n,s1449));
+throw new $Fail(f2688(v190,v177.n,s1450));
 }
 v175=v178;
 continue L174;
@@ -90623,11 +90630,11 @@ continue L174;
 break L174;
 }
 let v217;
-let t1450=$used;
+let t1451=$used;
 try{
 v217=f2852(v3,v150,v173,v129,v124,v128);
-}catch(t1451){
-let v203=$error(t1451,t1450);
+}catch(t1452){
+let v203=$error(t1452,t1451);
 if((v203.t&65535)===121){
 let v204=v203.a;
 let v205=v203.b;
@@ -90645,44 +90652,44 @@ v208=v208.b;
 continue L207;
 }
 }
-throw t1451;
+throw t1452;
 }
 v222={t:0,a:v217};
-}catch(t1445){
-let v219=$error(t1445,t1444);
-S1453:{
+}catch(t1446){
+let v219=$error(t1446,t1445);
+S1454:{
 if((v219.t&65535)===708){
 v222={t:1,a:v219.a};
-break S1453;
+break S1454;
 }
-throw t1445;
+throw t1446;
 }
 }
-S1454:{
+S1455:{
 if((v222.t&65535)===0){
 if(v132===0?1:0){
 v237=v222.a;
-break S1454;
+break S1455;
 }
 }
 if((v222.t&65535)===1){
 let v224=v222.a;
-let t1455;
+let t1456;
 let v226=v224;
 L225:for(;;){
 if(v226===0){
-t1455=1;
+t1456=1;
 }
 else {
 if(v226.a.a.d){
 v226=v226.b;
 continue L225;
 }
-t1455=0;
+t1456=0;
 }
 break L225;
 }
-if(t1455){
+if(t1456){
 v131=f2643(v131,v224);
 v132=f40(v224,v132);
 continue L130;
@@ -90746,7 +90753,7 @@ continue L467;
 }
 break L460;
 }
-let t1457=$used;
+let t1458=$used;
 try{
 let v495=f40(f1134(v251.a,0),f1134(v251.b,0));
 let v503;
@@ -90822,7 +90829,7 @@ if(v539===0){
 v544=v540;
 }
 else {
-v540=f52(v540,v539.a,1);
+v540=f54(v540,v539.a,1);
 v539=v539.b;
 continue L538;
 }
@@ -90833,7 +90840,7 @@ L545:for(;;){
 if(!(v546===0)){
 let v547=v546.a;
 let v548=v546.b;
-let v549=f56(v503,v547);
+let v549=f57(v503,v547);
 if(typeof v549!=="number"){
 let v550=v549.a;
 let v554=f2682(v550.d,0);
@@ -90841,8 +90848,8 @@ L553:for(;;){
 if(!(v554===0)){
 let v555=v554.a.a;
 let v557=v554.b;
-if(f43(v544,v555)){
-let v559=f56(v503,v555);
+if(f45(v544,v555)){
+let v559=f57(v503,v555);
 if(typeof v559!=="number"){
 let v561=v559.a.b;
 if(v561===0?0:1){
@@ -90863,7 +90870,7 @@ break L562;
 let v571=f5(v570,0);
 if(!f2686(v550.b,v555===v547?1:0,v571)){
 let v576=f2687(v490,v547);
-throw new $Fail({t:121,a:typeof v576!=="number"?v576.a.a:"",b:typeof v576!=="number"?v576.a.b:0,c:s1460+f65(v547)+"`"});
+throw new $Fail({t:121,a:typeof v576!=="number"?v576.a.a:"",b:typeof v576!=="number"?v576.a.b:0,c:s1461+f65(v547)+"`"});
 }
 v554=v557;
 continue L553;
@@ -90890,8 +90897,8 @@ continue L534;
 }
 break L534;
 }
-}catch(t1458){
-let v589=$error(t1458,t1457);
+}catch(t1459){
+let v589=$error(t1459,t1458);
 if((v589.t&65535)===121){
 let v590=v589.a;
 let v591=v589.b;
@@ -90909,13 +90916,13 @@ v594=v594.b;
 continue L593;
 }
 }
-throw t1458;
+throw t1459;
 }
-let t1462=$used;
+let t1463=$used;
 try{
 f2672(v252);
-}catch(t1463){
-let v605=$error(t1463,t1462);
+}catch(t1464){
+let v605=$error(t1464,t1463);
 if((v605.t&65535)===121){
 let v606=v605.a;
 let v607=v605.b;
@@ -90933,7 +90940,7 @@ v610=v610.b;
 continue L609;
 }
 }
-throw t1463;
+throw t1464;
 }
 return {t:0,a:v250,b:f2656(v1,v253,v251)};
 }
@@ -90995,17 +91002,17 @@ let v315={t:0,a:v311,b:v310.b,c:v310.c,d:v310.d,e:v305};
 let v316=v307.a;
 let v317=v307.b;
 let v330;
-let t1465=$used;
+let t1466=$used;
 try{
 v330={t:0,a:$run(v275({t:0,a:v316,b:{t:0,a:v317.a,b:v317.b,c:{t:1,a:v308,b:0}},c:v315},v302))};
-}catch(t1466){
-let v325=$error(t1466,t1465);
-S1467:{
+}catch(t1467){
+let v325=$error(t1467,t1466);
+S1468:{
 if((v325.t&65535)===701){
 v330={t:1,a:{t:0,a:v316,b:v325.a,c:v325.b}};
-break S1467;
+break S1468;
 }
-throw t1466;
+throw t1467;
 }
 }
 if((v330.t&65535)===0){
@@ -91022,11 +91029,11 @@ let v348;
 if(typeof v337!=="number"){
 let v340=f2650(v315,v337.a.a);
 let v341=f2650(v315,v337.a.b);
-S1468:{
+S1469:{
 if(typeof v340!=="number"){
 if(typeof v341!=="number"?1:0){
 v348={t:1,a:v340.a+":"+v341.a,b:0};
-break S1468;
+break S1469;
 }
 }
 v348=0;
@@ -91043,7 +91050,7 @@ if(v350===0){
 v355=v351;
 }
 else {
-v351=f46(v351,v350.a,v336);
+v351=f48(v351,v350.a,v336);
 v350=v350.b;
 continue L349;
 }
@@ -91083,17 +91090,17 @@ let v382={t:0,a:v378,b:v377.b,c:v377.c,d:v377.d,e:v372};
 let v383=v374.a;
 let v384=v374.b;
 let v397;
-let t1469=$used;
+let t1470=$used;
 try{
 v397={t:0,a:$run(v275({t:0,a:v383,b:{t:0,a:v384.a,b:v384.b,c:{t:1,a:v375,b:0}},c:v382},v369))};
-}catch(t1470){
-let v392=$error(t1470,t1469);
-S1471:{
+}catch(t1471){
+let v392=$error(t1471,t1470);
+S1472:{
 if((v392.t&65535)===701){
 v397={t:1,a:{t:0,a:v383,b:v392.a,c:v392.b}};
-break S1471;
+break S1472;
 }
-throw t1470;
+throw t1471;
 }
 }
 if((v397.t&65535)===0){
@@ -91110,11 +91117,11 @@ let v415;
 if(typeof v404!=="number"){
 let v407=f2650(v382,v404.a.a);
 let v408=f2650(v382,v404.a.b);
-S1472:{
+S1473:{
 if(typeof v407!=="number"){
 if(typeof v408!=="number"?1:0){
 v415={t:1,a:v407.a+":"+v408.a,b:0};
-break S1472;
+break S1473;
 }
 }
 v415=0;
@@ -91131,7 +91138,7 @@ if(v417===0){
 v422=v418;
 }
 else {
-v418=f46(v418,v417.a,v403);
+v418=f48(v418,v417.a,v403);
 v417=v417.b;
 continue L416;
 }
@@ -91181,15 +91188,15 @@ continue L260;
 }
 let v444=v249.a;
 let v455;
-let t1473=$used;
+let t1474=$used;
 try{
 v455=f2691(v0,v444.b.c,v444.c,v244,v250,v251,v252,v253);
-}catch(t1474){
-let v450=$error(t1474,t1473);
+}catch(t1475){
+let v450=$error(t1475,t1474);
 if((v450.t&65535)===701){
 throw new $Fail(f2688(v444.a,v450.a,v450.b));
 }
-throw t1474;
+throw t1475;
 }
 v249=v249.b;
 v250=v455.b;
@@ -91202,7 +91209,7 @@ continue L248;
 // Main.check_and_resolve_fails
 function f2656(v0,v1,v2){
 let v158;
-let t1476=$used;
+let t1477=$used;
 try{
 let v4=f1134(v1.e,0);
 let v6=f5(v1.g,0);
@@ -91354,7 +91361,7 @@ let v100=f2663();
 let v102=typeof v99!=="number"?v99.a:v100;
 let v103=v102.a;
 if(!(v103===0?1:0)){
-throw new $Fail({t:121,a:v80.b,b:v80.c,c:s1478});
+throw new $Fail({t:121,a:v80.b,b:v80.c,c:s1479});
 }
 let v111=v102.b;
 L110:for(;;){
@@ -91364,7 +91371,7 @@ if(v112==="#r:"+f3(v97)||v112==="#n:"+f3(v97)||f12(v112,"#p:")){
 v111=v111.b;
 continue L110;
 }
-throw new $Fail({t:121,a:v80.b,b:v80.c,c:s1479});
+throw new $Fail({t:121,a:v80.b,b:v80.c,c:s1480});
 }
 break L110;
 }
@@ -91407,8 +91414,8 @@ continue L130;
 }
 break L130;
 }
-}catch(t1477){
-let v143=$error(t1477,t1476);
+}catch(t1478){
+let v143=$error(t1478,t1477);
 if((v143.t&65535)===121){
 let v144=v143.a;
 let v145=v143.b;
@@ -91426,7 +91433,7 @@ v148=v148.b;
 continue L147;
 }
 }
-throw t1477;
+throw t1478;
 }
 let v159=v2.a;
 let v177;
@@ -91451,11 +91458,11 @@ v173=0;
 }
 if(v164.e){
 v162=v165;
-v163=f52(v163,v166,1);
+v163=f54(v163,v166,1);
 continue L161;
 }
 v162=v165;
-v163=f52(v163,v166,v173);
+v163=f54(v163,v166,v173);
 continue L161;
 }
 break L161;
@@ -91471,7 +91478,7 @@ else {
 let v182=v180.a;
 let v185=f2657(v158,v177,v182.d);
 let v186=v182.a;
-let v187=f57(v177,v186);
+let v187=f58(v177,v186);
 v180=v180.b;
 v181=f827(v181,v186,{t:0,a:v186,b:v182.b,c:v182.c,d:v185,e:typeof v187!=="number"?v187.a:v182.e,g:v182.g});
 continue L179;
@@ -91503,7 +91510,7 @@ let v7=typeof v5!=="number"?1:0;
 switch(v4.t&65535){
 case 10:{
 let v8=v4.a;
-let v12=f57(v1,v8);
+let v12=f58(v1,v8);
 let v15;
 if(typeof v12!=="number"){
 v15=v12.a;
@@ -91536,7 +91543,7 @@ continue S;
 }
 case 10:{
 let v45=v2.a;
-let v49=f57(v1,v45);
+let v49=f58(v1,v45);
 return {t:10,a:v45,b:v2.b,c:f122(v2.c,v168=>f2657(v0,v1,v168)),d:typeof v49!=="number"?v49.a:v2.d};
 }
 case 11:return {t:11,a:v2.a,b:v2.b,c:v2.c,d:v2.d,e:f122(v2.e,v171=>f2657(v0,v1,v171)),g:v2.g};
@@ -91568,7 +91575,7 @@ return {t:0,a:v2.a,b:f1086(v2.b,v11=>f2657(v0,v1,v11)),c:f2657(v0,v1,v2.c)};
 // Table.get$Infer.FailDef
 function f2659(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -92139,21 +92146,21 @@ continue L2;
 }
 // Check.merge_fail_val_at
 function f2667(v0,v1,v2){
-let t1481;
+let t1482;
 if(v1<=0){
-t1481=1;
+t1482=1;
 }
 else {
 let v4=v2.a;
 if(v4===0){
 let v5=v2.b;
-t1481=v5===0?1:0;
+t1482=v5===0?1:0;
 }
 else {
-t1481=0;
+t1482=0;
 }
 }
-if(t1481)return {t:0,a:v0,b:0};
+if(t1482)return {t:0,a:v0,b:0};
 let v8=f73(v0,v1);
 let v9=f2663();
 let v11=typeof v8!=="number"?v8.a:v9;
@@ -92226,8 +92233,8 @@ return 0;
 function f2670(v0){
 let v2=v0.length;
 let v14;
-if(v2>=2&&f45(v0,0)===48){
-let v7=f45(v0,1);
+if(v2>=2&&f47(v0,0)===48){
+let v7=f47(v0,1);
 v14=v7===120?{t:0,a:16,b:2}:v7===98?{t:0,a:2,b:2}:{t:0,a:10,b:0};
 }
 else {
@@ -92244,7 +92251,7 @@ let v23=0;
 let v24=0;
 L18:for(;;){
 if(v19>=v2)return v24?{t:1,a:{t:0,a:v23<<16|v22,b:v21<<16|v20}}:0;
-let v32=f45(v0,v19);
+let v32=f47(v0,v19);
 if(v32===95){
 v19=v19+1|0;
 continue L18;
@@ -92305,10 +92312,10 @@ let v18=v15.a;
 let v19=v15.b;
 let v21=v16.a;
 let v33;
-if(f43(v0.d,v21)){
+if(f45(v0.d,v21)){
 let v23=f2675(v18,v21);
 let v25=typeof v23!=="number"?v23.a:0;
-v33={t:0,a:f2681(v18,f44(v21),v21,{t:1,a:v16,b:v25}),b:v25===0?{t:1,a:v21,b:v19}:v19};
+v33={t:0,a:f2681(v18,f46(v21),v21,{t:1,a:v16,b:v25}),b:v25===0?{t:1,a:v21,b:v19}:v19};
 }
 else {
 v33={t:0,a:v18,b:v19};
@@ -92394,16 +92401,16 @@ let v103=v99.b;
 let v104=v99.c;
 let v106=f2674(v0.d,v100);
 let v163;
-S1482:{
+S1483:{
 if(v106===0){
 v163={t:0,a:v102,b:v103,c:v104};
-break S1482;
+break S1483;
 }
 if(typeof v106!=="number"){
 let v109=v106.a.d;
 if(v109===0?1:0){
 v163={t:0,a:v102,b:v103,c:v104};
-break S1482;
+break S1483;
 }
 }
 let v111=v106.a;
@@ -92468,7 +92475,7 @@ L171:for(;;){
 if(!(v172===0)){
 let v177=f73(v54,v172.a.d);
 if(typeof v177!=="number"){
-throw new $Fail({t:121,a:v172.a.b,b:v172.a.c,c:s1483});
+throw new $Fail({t:121,a:v172.a.b,b:v172.a.c,c:s1484});
 }
 v172=v172.b;
 continue L171;
@@ -92508,7 +92515,7 @@ if(!(v205===0)){
 let v206=v205.a;
 let v208=f73(v54,v206);
 if(typeof v208!=="number"){
-throw new $Fail({t:121,a:v201.b,b:v201.c,c:s1484});
+throw new $Fail({t:121,a:v201.b,b:v201.c,c:s1485});
 }
 let v213=f2673(v206,v165,0);
 let v232;
@@ -92557,7 +92564,7 @@ v232=1;
 break L214;
 }
 if(v232){
-throw new $Fail({t:121,a:v201.b,b:v201.c,c:s1485});
+throw new $Fail({t:121,a:v201.b,b:v201.c,c:s1486});
 }
 let v237=v203;
 L236:for(;;){
@@ -92567,7 +92574,7 @@ let v239=v237.b;
 if(v238!==v206){
 let v241=f73(v213,v238);
 if(typeof v241!=="number"){
-throw new $Fail({t:121,a:v201.b,b:v201.c,c:s1486});
+throw new $Fail({t:121,a:v201.b,b:v201.c,c:s1487});
 }
 v237=v239;
 continue L236;
@@ -92656,7 +92663,7 @@ continue L11;
 // Table.get$Infer.IoDef
 function f2674(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -92673,7 +92680,7 @@ continue L3;
 // Table.get$List.List[Infer.IoInst]
 function f2675(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -92690,7 +92697,7 @@ continue L3;
 // Table.get$Table.Table[Int.Int,Bool.Bool]
 function f2676(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -92796,7 +92803,7 @@ continue L11;
 }
 // Table.insert$Table.Table[Int.Int,Bool.Bool]
 function f2679(v0,v1,v2){
-return f2680(v0,f44(v1),v1,v2);
+return f2680(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Table.Table[Int.Int,Bool.Bool]
 function q2680(v0,v1,v2,v3,d){
@@ -93094,7 +93101,7 @@ let v40=v38.a;
 let v42=v39.a;
 let v43=v39.b;
 let v51;
-if(f43(v42,v40)){
+if(f45(v42,v40)){
 v51={t:0,a:v42,b:v43};
 }
 else {
@@ -93111,8 +93118,8 @@ return v52.b;
 }
 // Check.dfs_collect
 function f2684(v0,v1,v2,v3){
-if(f43(v2,v0))return {t:0,a:v2,b:v3};
-let v6=f52(v2,v0,1);
+if(f45(v2,v0))return {t:0,a:v2,b:v3};
+let v6=f54(v2,v0,1);
 let v7=f288(v1,v0);
 let v13=typeof v7!=="number"?v7.a:0;
 let v14={t:0,a:v6,b:{t:1,a:v0,b:v3}};
@@ -93125,8 +93132,8 @@ continue L12;
 }
 // Check.dfs_post
 function f2685(v0,v1,v2,v3){
-if(f43(v2,v0))return {t:0,a:v2,b:v3};
-let v6=f52(v2,v0,1);
+if(f45(v2,v0))return {t:0,a:v2,b:v3};
+let v6=f54(v2,v0,1);
 let v7=f288(v1,v0);
 let v19;
 let v12=typeof v7!=="number"?v7.a:0;
@@ -93203,7 +93210,7 @@ return 0;
 // Table.get$Tup(String.String,Int.Int)
 function f2687(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -93223,7 +93230,7 @@ return {t:708,a:{t:1,a:{t:0,a:v0,b:v1,c:v2},b:0}};
 }
 // Table.insert$Tup(String.String,Int.Int)
 function f2689(v0,v1,v2){
-return f2690(v0,f44(v1),v1,v2);
+return f2690(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Tup(String.String,Int.Int)
 function q2690(v0,v1,v2,v3,d){
@@ -93360,18 +93367,18 @@ else {
 let v57=v40.i;
 if(typeof v57!=="number"){
 let v59=v11.a;
-if(f43(v59,v41+"."+v40.a)){
+if(f45(v59,v41+"."+v40.a)){
 v95={t:0,a:v11,b:v10,c:v12,d:v13};
 }
 else {
 if(v40.k){
 let v63=v40.c;
 if(!(v63===0?1:0)){
-throw new $Fail({t:701,a:v40.n,b:s1448});
+throw new $Fail({t:701,a:v40.n,b:s1449});
 }
 let v68=v40.b;
 if(!(v68===0?1:0)){
-throw new $Fail({t:701,a:v40.n,b:s1449});
+throw new $Fail({t:701,a:v40.n,b:s1450});
 }
 }
 let v74=f2848(v10,v2,v40,v12,v13);
@@ -93380,10 +93387,10 @@ v95={t:0,a:{t:0,a:f827(v59,v74.a.a,v74.a),b:v11.b},b:v10,c:v74.c,d:v74.d};
 }
 else {
 if(v40.k){
-throw new $Fail({t:701,a:v40.n,b:s1489});
+throw new $Fail({t:701,a:v40.n,b:s1490});
 }
 if(!f1596(v41)&&!f12(v41,"Std.")){
-throw new $Fail({t:701,a:v40.n,b:s1490});
+throw new $Fail({t:701,a:v40.n,b:s1491});
 }
 v95={t:0,a:v11,b:v10,c:v12,d:v13};
 }
@@ -93462,7 +93469,7 @@ v73=v55;
 else {
 let v56=v54.a;
 let v57=v54.b;
-let t1491;
+let t1492;
 if(!v56.h){
 let v67;
 let v61=v18;
@@ -93479,12 +93486,12 @@ continue L60;
 }
 break L60;
 }
-t1491=!v67?1:0;
+t1492=!v67?1:0;
 }
 else {
-t1491=0;
+t1492=0;
 }
-if(t1491){
+if(t1492){
 v54=v57;
 v55={t:1,a:"`"+v56.a+"`",b:v55};
 continue L53;
@@ -93496,7 +93503,7 @@ break L53;
 }
 let v74=f5(v73,0);
 if(!(v74===0?1:0)){
-throw new $Fail({t:701,a:v7,b:s1492+f65(v12)+": "+f65(v13)+"`: "+f19(v74,", ")});
+throw new $Fail({t:701,a:v7,b:s1493+f65(v12)+": "+f65(v13)+"`: "+f19(v74,", ")});
 }
 let v82=v16.d;
 let v92;
@@ -93609,7 +93616,7 @@ if(v167===0){
 let v173=v13+"::"+v104;
 let v188;
 let v176=v2;
-let v177=f44(v173);
+let v177=f46(v173);
 L175:for(;;){
 if(v176===0){
 v188=0;
@@ -93662,7 +93669,7 @@ throw new $Fail({t:701,a:v7,b:"internal error: missing impl"});
 }
 // Table.insert$Infer.FailDef
 function f2693(v0,v1,v2){
-return f2694(v0,f44(v1),v1,v2);
+return f2694(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Infer.FailDef
 function q2694(v0,v1,v2,v3,d){
@@ -93742,7 +93749,7 @@ return r2694(v0,v1,v2,v3,$used);
 }
 // Table.insert$Infer.IoDef
 function f2695(v0,v1,v2){
-return f2696(v0,f44(v1),v1,v2);
+return f2696(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Infer.IoDef
 function q2696(v0,v1,v2,v3,d){
@@ -93906,11 +93913,11 @@ let v53=v2.c;
 let v58=v53?f102(v51)===f102(v0.h)?1:0:0;
 if(v50!==v53&&!v58){
 if(v53){
-throw new $Fail({t:701,a:v14,b:"method `"+v15+s1493});
+throw new $Fail({t:701,a:v14,b:"method `"+v15+s1494});
 }
 throw new $Fail({t:701,a:v14,b:"method `"+v15+"` does not take `self`"});
 }
-let v69=v50?f50(v0.h,1):v0.h;
+let v69=v50?f52(v0.h,1):v0.h;
 if(f102(v51)!==f102(v69)){
 throw new $Fail({t:701,a:v14,b:"expected "+f3(f102(v69))+" parameter(s) for `"+v15+"`, found "+f3(f102(v51))});
 }
@@ -93948,15 +93955,15 @@ L103:for(;;){
 if(v106===0){
 let v110=f5(v107,0);
 let v161;
-let t1494=$used;
+let t1495=$used;
 try{
 v161=$run(f2719(v104,v105,v52,v0.i));
-}catch(t1495){
-let v157=$error(t1495,t1494);
+}catch(t1496){
+let v157=$error(t1496,t1495);
 if((v157.t&65535)===122){
-throw new $Fail({t:701,a:v14,b:s1497});
+throw new $Fail({t:701,a:v14,b:s1498});
 }
-throw t1495;
+throw t1496;
 }
 let v174;
 let v165=v108;
@@ -94246,7 +94253,7 @@ continue L4;
 break L4;
 }
 if(typeof v19!=="number"){
-throw new $Fail({t:701,a:v19.a.c,b:s1498+v19.a.b+"`; add a type annotation"});
+throw new $Fail({t:701,a:v19.a.c,b:s1499+v19.a.b+"`; add a type annotation"});
 }
 let v27=f5(v1.c,0);
 L26:for(;;){
@@ -94272,29 +94279,29 @@ return 0;
 // Infer.show
 function q2708(v0,d){
 if((v0.t&65535)===0&&v0.a==="()"){
-let t1505=($used=d,f122(v0.b,f2708));
-return "("+($used=d,f19(t1505,", "))+")";
+let t1506=($used=d,f122(v0.b,f2708));
+return "("+($used=d,f19(t1506,", "))+")";
 }
 if((v0.t&65535)===0&&v0.b===0){
 let v6=v0.a;
-let t1507;
+let t1508;
 if(($used=d,f12(v6,"'"))){
-let t1506=f50(($used=d,f23(v6,"'")),1);
-t1507=($used=d,f19(t1506,""));
+let t1507=f52(($used=d,f23(v6,"'")),1);
+t1508=($used=d,f19(t1507,""));
 }
 else {
-t1507=($used=d,f65(v6));
+t1508=($used=d,f65(v6));
 }
-return t1507;
+return t1508;
 }
 if((v0.t&65535)===0){
-let t1509=($used=d,f65(v0.a));
-let t1508=($used=d,f122(v0.b,f2708));
-return t1509+"["+($used=d,f19(t1508,", "))+"]";
+let t1510=($used=d,f65(v0.a));
+let t1509=($used=d,f122(v0.b,f2708));
+return t1510+"["+($used=d,f19(t1509,", "))+"]";
 }
 if((v0.t&65535)===1){
-let t1510=($used=d,f122(v0.a,f2708));
-return "fn("+($used=d,f19(t1510,", "))+") -> "+r2708(v0.b,d);
+let t1511=($used=d,f122(v0.a,f2708));
+return "fn("+($used=d,f19(t1511,", "))+") -> "+r2708(v0.b,d);
 }
 return "_";
 }
@@ -94302,29 +94309,29 @@ function r2708(v0,d){
 if(d>250000)return m2708(v0,d);
 d=d+480|0;
 if((v0.t&65535)===0&&v0.a==="()"){
-let t1499=($used=d,f122(v0.b,f2708));
-return "("+($used=d,f19(t1499,", "))+")";
+let t1500=($used=d,f122(v0.b,f2708));
+return "("+($used=d,f19(t1500,", "))+")";
 }
 if((v0.t&65535)===0&&v0.b===0){
 let v6=v0.a;
-let t1501;
+let t1502;
 if(($used=d,f12(v6,"'"))){
-let t1500=f50(($used=d,f23(v6,"'")),1);
-t1501=($used=d,f19(t1500,""));
+let t1501=f52(($used=d,f23(v6,"'")),1);
+t1502=($used=d,f19(t1501,""));
 }
 else {
-t1501=($used=d,f65(v6));
+t1502=($used=d,f65(v6));
 }
-return t1501;
+return t1502;
 }
 if((v0.t&65535)===0){
-let t1503=($used=d,f65(v0.a));
-let t1502=($used=d,f122(v0.b,f2708));
-return t1503+"["+($used=d,f19(t1502,", "))+"]";
+let t1504=($used=d,f65(v0.a));
+let t1503=($used=d,f122(v0.b,f2708));
+return t1504+"["+($used=d,f19(t1503,", "))+"]";
 }
 if((v0.t&65535)===1){
-let t1504=($used=d,f122(v0.a,f2708));
-return "fn("+($used=d,f19(t1504,", "))+") -> "+q2708(v0.b,d);
+let t1505=($used=d,f122(v0.a,f2708));
+return "fn("+($used=d,f19(t1505,", "))+") -> "+q2708(v0.b,d);
 }
 return "_";
 }
@@ -94335,15 +94342,15 @@ W:switch(state){
 case 0:{
 if((v0.t&65535)===0&&v0.a==="()"){
 v1=v0.b;
-let t1511=($used=d,f122(v1,f2708));
-result="("+($used=d,f19(t1511,", "))+")";
+let t1512=($used=d,f122(v1,f2708));
+result="("+($used=d,f19(t1512,", "))+")";
 break W;
 }
 if((v0.t&65535)===0&&v0.b===0){
 v6=v0.a;
 if(($used=d,f12(v6,"'"))){
-let t1512=f50(($used=d,f23(v6,"'")),1);
-result=($used=d,f19(t1512,""));
+let t1513=f52(($used=d,f23(v6,"'")),1);
+result=($used=d,f19(t1513,""));
 break W;
 }
 result=($used=d,f65(v6));
@@ -94352,16 +94359,16 @@ break W;
 if((v0.t&65535)===0){
 v12=v0.a;
 v13=v0.b;
-let t1514=($used=d,f65(v12));
-let t1513=($used=d,f122(v13,f2708));
-result=t1514+"["+($used=d,f19(t1513,", "))+"]";
+let t1515=($used=d,f65(v12));
+let t1514=($used=d,f122(v13,f2708));
+result=t1515+"["+($used=d,f19(t1514,", "))+"]";
 break W;
 }
 if((v0.t&65535)===1){
 v19=v0.a;
 v20=v0.b;
-let t1515=($used=d,f122(v19,f2708));
-v21=($used=d,f19(t1515,", "));
+let t1516=($used=d,f122(v19,f2708));
+v21=($used=d,f19(t1516,", "));
 stack.push(v21,1);
 v0=v20;
 state=0;
@@ -94459,7 +94466,7 @@ if(typeof v13!=="number"){
 v4=v6;
 continue L3;
 }
-throw new $Fail({t:701,a:v5.c,b:s1517});
+throw new $Fail({t:701,a:v5.c,b:s1518});
 }
 if((v9.t&65535)===0&&v9.a==="Int64.Int64"&&v9.b===0){
 let v17=f2701(v11,v12);
@@ -94467,7 +94474,7 @@ if(typeof v17!=="number"){
 v4=v6;
 continue L3;
 }
-throw new $Fail({t:701,a:v5.c,b:s1518});
+throw new $Fail({t:701,a:v5.c,b:s1519});
 }
 if((v9.t&65535)===0&&v9.a==="UInt.UInt"&&v9.b===0){
 let v21=f2703(v11,v12);
@@ -94475,7 +94482,7 @@ if(typeof v21!=="number"){
 v4=v6;
 continue L3;
 }
-throw new $Fail({t:701,a:v5.c,b:s1519});
+throw new $Fail({t:701,a:v5.c,b:s1520});
 }
 if((v9.t&65535)===0&&v9.a==="UInt64.UInt64"&&v9.b===0){
 let v25=f2702(v11,v12);
@@ -94483,7 +94490,7 @@ if(typeof v25!=="number"){
 v4=v6;
 continue L3;
 }
-throw new $Fail({t:701,a:v5.c,b:s1520});
+throw new $Fail({t:701,a:v5.c,b:s1521});
 }
 if((v9.t&65535)===0&&v9.a==="UInt8.UInt8"&&v9.b===0){
 let v29=f2704(v11,v12);
@@ -94491,7 +94498,7 @@ if(typeof v29!=="number"){
 v4=v6;
 continue L3;
 }
-throw new $Fail({t:701,a:v5.c,b:s1521});
+throw new $Fail({t:701,a:v5.c,b:s1522});
 }
 throw new $Fail({t:701,a:v5.c,b:"expected "+f2708(f1642(v7,v9))+", found an integer literal"});
 }
@@ -94579,7 +94586,7 @@ return {t:0,a:v0.a,b:v8,c:v0.c,d:v0.d,e:v0.e,g:v0.g};
 }
 // Table.insert$Check.Meaning
 function f2717(v0,v1,v2){
-return f2718(v0,f44(v1),v1,v2);
+return f2718(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Check.Meaning
 function q2718(v0,v1,v2,v3,d){
@@ -94742,7 +94749,7 @@ let v18=v13.a.c;
 let v19=v13.b;
 let v20=f128(v10,v13.a.a);
 let v21=f128(v10,v13.a.b);
-S1522:{
+S1523:{
 if((v20.t&65535)===2){
 let v22=v20.a;
 if((v21.t&65535)===2?1:0){
@@ -94766,7 +94773,7 @@ v10=f72(v10,v28,v28,v21);
 v13=v19;
 continue L9;
 }
-break S1522;
+break S1523;
 }
 if((v21.t&65535)===2){
 let v31=v21.a;
@@ -94780,7 +94787,7 @@ continue L9;
 }
 }
 else {
-S1523:{
+S1524:{
 if((v20.t&65535)===0){
 let v34=v20.a;
 let v35=v20.b;
@@ -94811,7 +94818,7 @@ v13=f40(v60,v19);
 continue L9;
 }
 v109=0;
-break S1523;
+break S1524;
 }
 }
 if((v20.t&65535)===1){
@@ -94851,7 +94858,7 @@ v13=f40(f5(v104,0),{t:1,a:{t:0,a:v20.b,b:v21.b,c:v18},b:v19});
 continue L9;
 }
 v109=0;
-break S1523;
+break S1524;
 }
 }
 v109=0;
@@ -94906,7 +94913,7 @@ if(v0==="Infinity"||v0==="+Infinity")return {t:1,a:{t:0,a:2146435072,b:0}};
 if(v0==="-Infinity")return {t:1,a:{t:0,a:-1048576,b:0}};
 let v17=v0.length;
 if(v17===0)return 0;
-let v21=f45(v0,0);
+let v21=f47(v0,0);
 let v31=v21===45?{t:0,a:1,b:1}:v21===43?{t:0,a:0,b:1}:{t:0,a:0,b:0};
 return f2726(v0,v17,v31.b,v31.a);
 }
@@ -94926,7 +94933,7 @@ if(v6>=v1){
 v56={t:0,a:v8,b:v10,c:v11,d:v6,e:v12,g:v7,h:v13,i:0};
 }
 else {
-let v16=f45(v0,v6);
+let v16=f47(v0,v6);
 if(f2734(v16)){
 let v18=v16-48|0;
 let v36;
@@ -94991,7 +94998,7 @@ v98=(v93<0?-v93|0:v93)+400|0;
 }
 let v100=v60+1|0;
 if(v100<v1){
-let v102=f45(v0,v100);
+let v102=f47(v0,v100);
 if(v102===45){
 let v106=v60+2|0;
 let v107=0;
@@ -95002,7 +95009,7 @@ if(v106>=v1){
 v197={t:0,a:0-v107|0,b:v108,c:1,d:v109};
 }
 else {
-let v113=f45(v0,v106);
+let v113=f47(v0,v106);
 if(f2734(v113)){
 if(v108){
 v106=v106+1|0;
@@ -95043,7 +95050,7 @@ if(v131>=v1){
 v197={t:0,a:v132,b:v133,c:0,d:v134};
 }
 else {
-let v137=f45(v0,v131);
+let v137=f47(v0,v131);
 if(f2734(v137)){
 if(v133){
 v131=v131+1|0;
@@ -95084,7 +95091,7 @@ if(v153>=v1){
 v197={t:0,a:v154,b:v155,c:0,d:v156};
 }
 else {
-let v159=f45(v0,v153);
+let v159=f47(v0,v153);
 if(f2734(v159)){
 if(v155){
 v153=v153+1|0;
@@ -95126,7 +95133,7 @@ if(v175>=v1){
 v197={t:0,a:v176,b:v177,c:0,d:v178};
 }
 else {
-let v181=f45(v0,v175);
+let v181=f47(v0,v175);
 if(f2734(v181)){
 if(v177){
 v175=v175+1|0;
@@ -95285,10 +95292,10 @@ let v100=v95;
 let v101=0;
 let v102=0;
 L98:for(;;){
-S1524:{
+S1525:{
 if(v99===0){
 v121=f2731(v102);
-break S1524;
+break S1525;
 }
 if(typeof v99!=="number"){
 let v105=v99.b;
@@ -95520,11 +95527,11 @@ let v8=f2740(v1,v5.a.b,1);
 return {t:0,a:{t:7,a:v5.a.a},b:f2721(v8.b,v4,v8.a,v3)};
 }
 if(typeof v5!=="number"&&(v5.a.t&65535)===1){
-throw new $Fail({t:701,a:v3,b:s1526});
+throw new $Fail({t:701,a:v3,b:s1527});
 }
 let v15=v2.a;
 if(v15===""&&v2.b==="self"){
-throw new $Fail({t:701,a:v3,b:s1527});
+throw new $Fail({t:701,a:v3,b:s1528});
 }
 let v21=v0.a;
 let v22=v21.b;
@@ -95630,7 +95637,7 @@ if(v29===0){
 if(typeof v31!=="number"?1:0){
 let v127=v31.a;
 let v128=v127.a;
-let v130=f57(v21.k,v128);
+let v130=f58(v21.k,v128);
 if(typeof v130!=="number"?v130.a:0){
 throw new $Fail({t:122,a:v21.j,b:v128});
 }
@@ -95999,7 +96006,7 @@ continue L52;
 break L52;
 }
 let v64=f35(v50,v13);
-S1530:{
+S1531:{
 if(typeof v64!=="number"){
 if(typeof v63!=="number"?1:0){
 let v70=v63.a.b;
@@ -96014,7 +96021,7 @@ throw new $Fail({t:701,a:v5,b:"the error that `"+f65(v38)+"` fails with is not k
 }
 throw new $Fail({t:701,a:v5,b:f2708(v74)+" is not an error"});
 }
-break S1530;
+break S1531;
 }
 }
 v82=v9;
@@ -96064,7 +96071,7 @@ return 0;
 // Table.get$Tup(List.List[Int.Int],Int.Int,List.List[Int.Int],Int.Int)
 function f2755(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -96121,7 +96128,7 @@ function f2760(v0,v1,v2,v3){
 let v4=v0.a;
 let v6=v2.a;
 let v9=v4.g;
-let v10=f44(v6);
+let v10=f46(v6);
 L8:for(;;){
 if(v9===0){
 let v22=v4.b.a;
@@ -96390,7 +96397,7 @@ return 0;
 // Table.get$Scope.ConstInfo
 function f2768(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -96421,7 +96428,7 @@ function f2771(v0,v1){
 if(v1.a===""){
 let v5=v1.b;
 let v8=v0.b;
-let v9=f44(v5);
+let v9=f46(v5);
 L7:for(;;){
 if(v8===0)return 0;
 if(v8.a===v5)return {t:1,a:v8.b};
@@ -96558,7 +96565,7 @@ if(typeof v37!=="number"&&(v37.a.t&65535)===0)return f2784(v0,v1,v2,v3,v4,v5);
 if(typeof v37!=="number"&&(v37.a.t&65535)===1){
 let v84=v37.a.a;
 if(v0.c!==v84){
-throw new $Fail({t:701,a:v4,b:s1534});
+throw new $Fail({t:701,a:v4,b:s1535});
 }
 let v92=f2777(v0,f2721(v1,v5,v37.a.d,v4),v37.a.b,v37.a.c,0,v3,v4);
 return {t:0,a:f2776(v92.a,{t:22,a:v84,b:v92.b}),b:v92.c};
@@ -96866,7 +96873,7 @@ let v7=v3;
 L6:for(;;){
 if(!(v7===0)){
 if(v7.a.a!==""){
-throw new $Fail({t:701,a:v4,b:s1535});
+throw new $Fail({t:701,a:v4,b:s1536});
 }
 v7=v7.b;
 continue L6;
@@ -96922,7 +96929,7 @@ continue L4;
 function f2786(v0,v1,v2,v3,v4,v5,v6,v7){
 let v8=v0.a;
 let v10=v2.a;
-let v11=f57(v8.k,v10);
+let v11=f58(v8.k,v10);
 if(typeof v11!=="number"?v11.a:0){
 throw new $Fail({t:122,a:v8.j,b:v10});
 }
@@ -96934,11 +96941,11 @@ let v21=v18.c;
 let v23=v18.e;
 let v28=f2742(f2741(v18.g,v18.d,v0.e),v23,v0.g);
 let v39;
-S1536:{
+S1537:{
 if(typeof v4!=="number"){
 if(typeof v20!=="number"?1:0){
 v39=f2721(v28,v20.a,v4.a,v6);
-break S1536;
+break S1537;
 }
 }
 v39=v28;
@@ -97013,7 +97020,7 @@ if(v28==="Eq.Eq"||v28==="Ord.Ord"||v28==="Show.Show"){
 let v36=f65(v28)+"."+v3.a;
 let v40=f1586(v0.a.a.c,v36);
 if(typeof v40!=="number")return f2786(v0,v1,v40.a,v17,v27,v5,v6,v7);
-throw new $Fail({t:701,a:v6,b:s1537+v36+"`"});
+throw new $Fail({t:701,a:v6,b:s1538+v36+"`"});
 }
 let v56;
 if(typeof v27!=="number"){
@@ -97140,12 +97147,12 @@ break L131;
 let v142=f2742(v140,v128,v0.g);
 let v144=f128(v142.a,v57);
 let v153;
-S1538:{
+S1539:{
 if((v144.t&65535)===0){
 let v145=v144.a;
 if(!f12(v145,"'")){
 v153=f2747(v142,f2788(v145,v28,v3.a),0,v0.e);
-break S1538;
+break S1539;
 }
 }
 v153=v142;
@@ -97162,7 +97169,7 @@ let v7=v0.a;
 let v10=f2774(v7.a,v7.b,v2,v5);
 let v11=v10.h;
 if(f102(v11.c)!==1){
-throw new $Fail({t:701,a:v5,b:s1539});
+throw new $Fail({t:701,a:v5,b:s1540});
 }
 let v16=f2773(v1,v10);
 let v17=v16.a;
@@ -97271,7 +97278,7 @@ let v65=v4;
 L64:for(;;){
 if(!(v65===0)){
 if(v65.a.a!==""){
-throw new $Fail({t:701,a:v5,b:s1535});
+throw new $Fail({t:701,a:v5,b:s1536});
 }
 v65=v65.b;
 continue L64;
@@ -97365,21 +97372,21 @@ v32=0;
 }
 else {
 let v13=f1586(v6.c,f2711(v3)+"."+v4);
-S1540:{
+S1541:{
 if(typeof v13!=="number"){
 let v14=v13.a;
-let t1541;
+let t1542;
 if(v14.v||v14.b===v5.b.a){
 let v21=v14.d;
-t1541=typeof v21!=="number"&&(v21.a.b.t&65535)===0?v21.a.b.a===v3?1:0:typeof v21!=="number"&&(v21.a.b.t&65535)===2?1:0;
+t1542=typeof v21!=="number"&&(v21.a.b.t&65535)===0?v21.a.b.a===v3?1:0:typeof v21!=="number"&&(v21.a.b.t&65535)===2?1:0;
 }
 else {
-t1541=0;
+t1542=0;
 }
-if(t1541){
+if(t1542){
 let v28=f2710(v5.b,v14.a);
 v32=typeof v28!=="number"?0:{t:1,a:{t:1,a:v14},b:0};
-break S1540;
+break S1541;
 }
 }
 v32=0;
@@ -97576,9 +97583,9 @@ let v62=f2712(v13,v0.a.i,v14.a);
 if(typeof v62!=="number"){
 throw new $Fail({t:701,a:v4,b:f2708({t:0,a:v62.a,b:0})+" has no fields here"});
 }
-throw new $Fail({t:701,a:v4,b:s1543+v3+"` is not known here"});
+throw new $Fail({t:701,a:v4,b:s1544+v3+"` is not known here"});
 }
-throw new $Fail({t:701,a:v4,b:s1543+v3+"` is not known here"});
+throw new $Fail({t:701,a:v4,b:s1544+v3+"` is not known here"});
 }
 // Check.check_binary
 function f2797(v0,v1,v2,v3,v4,v5,v6){
@@ -97628,7 +97635,7 @@ let v13=f2806(v0,v10.b,v3,v7,v5,0);
 let v14=v13.a;
 let v15=v13.b;
 if(f2801(f2800(v14),1)){
-throw new $Fail({t:701,a:v4,b:s1544});
+throw new $Fail({t:701,a:v4,b:s1545});
 }
 if((v11.t&65535)===7)return {t:0,a:{t:19,a:v11.a,b:v14},b:v15};
 let v22=f2715(v15);
@@ -97848,7 +97855,7 @@ f2769(v28,v25,v26);
 let v30=f2650(v28,v25);
 let v37=$run(f1136(f2768(v27.a.d,typeof v30!=="number"?v30.a:""),v116=>v116.h));
 if(typeof v37!=="number")return {t:0,a:{t:2,a:v37.a},b:v0,c:f2721(v1,v3,c44(),v26)};
-throw new $Fail({t:701,a:v26,b:s1545});
+throw new $Fail({t:701,a:v26,b:s1546});
 }
 case 5:{
 let v47=v2.d;
@@ -97934,7 +97941,7 @@ v42=0;
 else {
 let v28=v27.a;
 let v30=v28.a;
-let t1546;
+let t1547;
 if(v30!==""){
 let v38;
 let v34=v25;
@@ -97951,12 +97958,12 @@ continue L33;
 }
 break L33;
 }
-t1546=!v38?1:0;
+t1547=!v38?1:0;
 }
 else {
-t1546=0;
+t1547=0;
 }
-if(t1546){
+if(t1547){
 v42={t:1,a:v28};
 }
 else {
@@ -98006,15 +98013,15 @@ continue L47;
 break L47;
 }
 let v69=f5(v68,0);
-let t1548;
+let t1549;
 if(f102(v1)>f102(v25)){
-t1548=1;
+t1549=1;
 }
 else if(!v2){
 let v75=v69;
 L74:for(;;){
 if(v75===0){
-t1548=0;
+t1549=0;
 }
 else {
 let v76=v75.a;
@@ -98022,16 +98029,16 @@ if(typeof v76!=="number"){
 v75=v75.b;
 continue L74;
 }
-t1548=1;
+t1549=1;
 }
 break L74;
 }
 }
 else {
-t1548=0;
+t1549=0;
 }
-if(t1548){
-throw new $Fail({t:701,a:v3,b:s1547+f65(v0.a)+"`"});
+if(t1549){
+throw new $Fail({t:701,a:v3,b:s1548+f65(v0.a)+"`"});
 }
 let v92;
 let v85=v69;
@@ -98138,7 +98145,7 @@ continue L7;
 }
 throw new $Fail({t:701,a:v3,b:"`"+f65(v53)+"` is not an error"});
 }
-throw new $Fail({t:701,a:v3,b:s1549});
+throw new $Fail({t:701,a:v3,b:s1550});
 }
 }
 // Check.rows_of
@@ -98182,8 +98189,8 @@ throw new $Fail({t:701,a:v3,b:"`fail` takes an error"});
 function f2815(v0,v1,v2,v3,v4){
 if(v2===0)return {t:0,a:{t:0,a:0},b:f2721(v1,v4,c55(),v3)};
 if(typeof v2!=="number"&&(v2.a.t&65535)===1&&v2.b===0){
-let t1551=v2.a.a;
-return ++$depth>500?$later(f2719,[v0,v1,t1551,v4]):f2719(v0,v1,t1551,v4);
+let t1552=v2.a.a;
+return ++$depth>500?$later(f2719,[v0,v1,t1552,v4]):f2719(v0,v1,t1552,v4);
 }
 if(typeof v2!=="number"&&(v2.a.t&65535)===1){
 let v13=f2738(v1);
@@ -98218,7 +98225,7 @@ if(typeof v2!=="number"&&(v2.a.t&65535)===2){
 let v66=v2.a.a;
 let v67=v2.b;
 if(v67===0){
-throw new $Fail({t:701,a:v66.n,b:s1552});
+throw new $Fail({t:701,a:v66.n,b:s1553});
 }
 let v75=v0.a;
 let v79=v75.b;
@@ -98259,21 +98266,21 @@ let v147=f193(v145,v141,(v255,v256)=>f2757(v255,v132,v256,v79.a,v143));
 let v148=v83.e;
 let v150=f193(v148,v147,(v251,v252)=>f2742(v251,v252,v132));
 let v171;
-let t1554;
 let t1555;
+let t1556;
 if(v118){
+t1556=1;
+}
+else {
+t1556=!(v145===0?1:0)?1:0;
+}
+if(t1556){
 t1555=1;
 }
 else {
-t1555=!(v145===0?1:0)?1:0;
+t1555=!(v148===0?1:0)?1:0;
 }
 if(t1555){
-t1554=1;
-}
-else {
-t1554=!(v148===0?1:0)?1:0;
-}
-if(t1554){
 let v164;
 if(v118){
 v164=f193(v83.h,v150,(v161,v162)=>f2742(v161,v162,v132));
@@ -98281,7 +98288,7 @@ v164=f193(v83.h,v150,(v161,v162)=>f2742(v161,v162,v132));
 else {
 v164=v150;
 }
-v171=f2825(v164,{t:0,a:v132,b:v145,c:v148,d:v83.h,e:1,g:v79.a,h:v143,i:s1553+v66.a+"`"});
+v171=f2825(v164,{t:0,a:v132,b:v145,c:v148,d:v83.h,e:1,g:v79.a,h:v143,i:s1554+v66.a+"`"});
 }
 else {
 v171=v150;
@@ -98306,7 +98313,7 @@ let v222=f2650(v221,v217);
 let v224=typeof v222!=="number"?v222.a:"";
 if(f2795(v224)===""){
 f2769(v221,v217,v218);
-throw new $Fail({t:701,a:v218,b:s1556});
+throw new $Fail({t:701,a:v218,b:s1557});
 }
 f2765(v0,{t:1,a:v224,b:0},v218);
 let v231=f2715(v1);
@@ -98317,7 +98324,7 @@ return {t:0,a:{t:16,a:v232,b:{t:0,a:0},c:v236.a},b:v236.b};
 // Check.always_matches
 function f2816(v0,v1){
 if(f2801({t:1,a:{t:1,a:v0,b:0},b:0},1)){
-throw new $Fail({t:701,a:v1,b:s1557});
+throw new $Fail({t:701,a:v1,b:s1558});
 }
 return 0;
 }
@@ -98339,7 +98346,7 @@ return {t:0,a:{t:0,a:"()",b:v8.a},b:v8.b};
 if((v4.t&65535)===2){
 let v16=v4.d;
 let v17=v6.a;
-let v25=$cmp(f2822(v2,v4.c),1)===0?{t:1,a:{t:0,a:v17,b:0,c:0,d:v1.a,e:v5,g:s1558},b:v6.b}:v6.b;
+let v25=$cmp(f2822(v2,v4.c),1)===0?{t:1,a:{t:0,a:v17,b:0,c:0,d:v1.a,e:v5,g:s1559},b:v6.b}:v6.b;
 let v26=v17+1|0;
 let v27=v6.c;
 let v28=v6.d;
@@ -98350,24 +98357,24 @@ if(v16===0){
 v92={t:0,a:v27,b:{t:0,a:v26,b:v25,c:v27+1|0,d:v28,e:v29,g:v30}};
 }
 else if(typeof v16!=="number"&&v16.a===0){
-v92={t:0,a:v27,b:{t:0,a:v26,b:v25,c:v27+1|0,d:{t:1,a:{t:0,a:v27,b:0,c:0,d:0,e:0,g:v1.a,h:v5,i:s1559},b:v28},e:v29,g:v30}};
+v92={t:0,a:v27,b:{t:0,a:v26,b:v25,c:v27+1|0,d:{t:1,a:{t:0,a:v27,b:0,c:0,d:0,e:0,g:v1.a,h:v5,i:s1560},b:v28},e:v29,g:v30}};
 }
 else {
 let v42=f2820(v0,v1,v2,v16.a,v5,0,0);
 let v43=v42.a;
 let v44=v42.b;
-S1560:{
+S1561:{
 if(v43===0){
 if(typeof v44!=="number"&&v44.b===0?1:0){
 let v49=v44.a;
 let v51=f1778(v30,v68=>v68.a===v49?1:0);
 v92=typeof v51!=="number"?{t:0,a:v51.a.b,b:{t:0,a:v26,b:v25,c:v27,d:v28,e:v29,g:v30}}:{t:0,a:v27,b:{t:0,a:v26,b:v25,c:v27+1|0,d:v28,e:v29,g:v30}};
-break S1560;
+break S1561;
 }
 }
 let v58=f2641(v44,v78=>f1086(f1778(v30,v84=>v84.a===v78?1:0),v89=>v89.b));
 let v59=v1.a;
-v92={t:0,a:v27,b:{t:0,a:v26,b:v25,c:v27+1|0,d:{t:1,a:{t:0,a:v27,b:v43,c:v58,d:0,e:0,g:v59,h:v5,i:s1561},b:v28},e:f193(v43,v29,(v73,v74)=>({t:1,a:{t:0,a:v27,b:v74,c:v59,d:v5},b:v73})),g:v30}};
+v92={t:0,a:v27,b:{t:0,a:v26,b:v25,c:v27+1|0,d:{t:1,a:{t:0,a:v27,b:v43,c:v58,d:0,e:0,g:v59,h:v5,i:s1562},b:v28},e:f193(v43,v29,(v73,v74)=>({t:1,a:{t:0,a:v27,b:v74,c:v59,d:v5},b:v73})),g:v30}};
 }
 }
 let v95=f2819(v0,v1,v2,v3,v4.a,v5,v92.b,0);
@@ -98380,16 +98387,16 @@ let v105=v4.c;
 let v106=v103.a;
 if(v106===""&&v103.b==="Self"){
 if(typeof v3!=="number")return {t:0,a:v3.a,b:v6};
-throw new $Fail({t:701,a:v105,b:s1562});
+throw new $Fail({t:701,a:v105,b:s1563});
 }
-let t1563;
+let t1564;
 if(v106===""){
-t1563=f173(v2,v118=>v118===v103.b?1:0);
+t1564=f173(v2,v118=>v118===v103.b?1:0);
 }
 else {
-t1563=0;
+t1564=0;
 }
-if(t1563)return {t:0,a:{t:0,a:"'"+v103.b,b:0},b:v6};
+if(t1564)return {t:0,a:{t:0,a:"'"+v103.b,b:0},b:v6};
 let v126=f2821(v0,v1,v103,v105);
 let v127=f102(v104);
 let v128=v126.d;
@@ -98422,15 +98429,15 @@ L7:for(;;){
 if(v8===0)return {t:0,a:f5(v9,0),b:f5(v10,0)};
 let v14=v8.a;
 let v15=v8.b;
-let t1564;
+let t1565;
 if(v14.a===""){
 let v19=v2;
 L18:for(;;){
 if(v19===0){
-t1564=0;
+t1565=0;
 }
 else if(v19.a===v14.b){
-t1564=1;
+t1565=1;
 }
 else {
 v19=v19.b;
@@ -98440,9 +98447,9 @@ break L18;
 }
 }
 else {
-t1564=0;
+t1565=0;
 }
-if(t1564){
+if(t1565){
 v8=v15;
 v10={t:1,a:v14.b,b:v10};
 continue L7;
@@ -98478,7 +98485,7 @@ if(typeof v1!=="number"&&typeof v1.a.a!=="number"&&v1.a.a.b===0){
 let v2=v1.a.a.a;
 if(f2823(v0,v2))return {t:2,a:v2.b};
 }
-throw new $Fail({t:701,a:v1.a.b,b:s1566});
+throw new $Fail({t:701,a:v1.a.b,b:s1567});
 }
 // Scope.is_param
 function f2823(v0,v1){
@@ -98591,7 +98598,7 @@ let v17=v2.n;
 let v18=f2831(v1,v16,v17);
 let v19=v2.b;
 if(!(v19===0?1:0)){
-throw new $Fail({t:701,a:v17,b:s1567});
+throw new $Fail({t:701,a:v17,b:s1568});
 }
 let v30={t:0,a:v0,b:v1,c:v3,d:v4,e:v17};
 let v33=v2.c;
@@ -98662,15 +98669,15 @@ let v14=v3.b;
 let v15=v0.c;
 let v16=f2822(v15,v1.c);
 let v32;
-S1568:{
+S1569:{
 if(v16===1){
-v32={t:0,a:{t:1,a:{t:0,a:v14,b:0,c:0,d:v0.b.a,e:v0.e,g:s1558},b:v3.c},b:v3.a};
-break S1568;
+v32={t:0,a:{t:1,a:{t:0,a:v14,b:0,c:0,d:v0.b.a,e:v0.e,g:s1559},b:v3.c},b:v3.a};
+break S1569;
 }
 if(v16===0){
 if(v2){
 v32={t:0,a:v3.c,b:{t:1,a:v14,b:v3.a}};
-break S1568;
+break S1569;
 }
 }
 v32={t:0,a:v3.c,b:v3.a};
@@ -98689,7 +98696,7 @@ if(v13===0){
 v113={t:0,a:v38,b:{t:0,a:v34,b:v35,c:v33,d:v2?{t:1,a:v38,b:v36}:v36,e:v37,g:v38+1|0,h:v39,i:v40,j:v41}};
 }
 else if(typeof v13!=="number"&&v13.a===0){
-v113={t:0,a:v38,b:{t:0,a:v34,b:v35,c:v33,d:v36,e:v37,g:v38+1|0,h:{t:1,a:{t:0,a:v38,b:0,c:0,d:0,e:0,g:v0.b.a,h:v0.e,i:s1559},b:v39},i:v40,j:v41}};
+v113={t:0,a:v38,b:{t:0,a:v34,b:v35,c:v33,d:v36,e:v37,g:v38+1|0,h:{t:1,a:{t:0,a:v38,b:0,c:0,d:0,e:0,g:v0.b.a,h:v0.e,i:s1560},b:v39},i:v40,j:v41}};
 }
 else {
 let v58=v0.b;
@@ -98697,7 +98704,7 @@ let v59=v0.e;
 let v60=f2820(v0.a,v58,v15,v13.a,v59,0,0);
 let v61=v60.a;
 let v62=v60.b;
-S1569:{
+S1570:{
 if(v61===0){
 if(typeof v62!=="number"&&v62.b===0?1:0){
 let v67=v62.a;
@@ -98708,13 +98715,13 @@ v113={t:0,a:v69.a.b,b:{t:0,a:v34,b:v35,c:v33,d:v36,e:v37,g:v38,h:v39,i:v40,j:v41
 else {
 v113={t:0,a:v38,b:{t:0,a:v34,b:v35,c:v33,d:v36,e:v37,g:v38+1|0,h:v39,i:v40,j:v41}};
 }
-break S1569;
+break S1570;
 }
 }
 let v76=f2641(v62,v99=>f1086(f1778(v41,v105=>v105.a===v99?1:0),v110=>v110.b));
 let v77=v58.a;
 let v80=f193(v61,v40,(v94,v95)=>({t:1,a:{t:0,a:v38,b:v95,c:v77,d:v59},b:v94}));
-v113={t:0,a:v38,b:{t:0,a:v34,b:v35,c:v33,d:v36,e:v76===0?v37:{t:1,a:{t:0,a:v38,b:v76,c:v61},b:v37},g:v38+1|0,h:{t:1,a:{t:0,a:v38,b:v61,c:v76,d:0,e:0,g:v77,h:v59,i:s1561},b:v39},i:v80,j:v41}};
+v113={t:0,a:v38,b:{t:0,a:v34,b:v35,c:v33,d:v36,e:v76===0?v37:{t:1,a:{t:0,a:v38,b:v76,c:v61},b:v37},g:v38+1|0,h:{t:1,a:{t:0,a:v38,b:v61,c:v76,d:0,e:0,g:v77,h:v59,i:s1562},b:v39},i:v80,j:v41}};
 }
 }
 let v117=f2830(v0,v1.a,!v2?1:0,v113.b,0);
@@ -98728,16 +98735,16 @@ let v128=v125.a;
 if(v128===""&&v125.b==="Self"){
 let v133=v0.d;
 if(typeof v133!=="number")return {t:0,a:v133.a,b:v3};
-throw new $Fail({t:701,a:v127,b:s1562});
+throw new $Fail({t:701,a:v127,b:s1563});
 }
-let t1570;
+let t1571;
 if(v128===""){
-t1570=f173(v0.c,v142=>v142===v125.b?1:0);
+t1571=f173(v0.c,v142=>v142===v125.b?1:0);
 }
 else {
-t1570=0;
+t1571=0;
 }
-if(t1570)return {t:0,a:{t:0,a:"'"+v125.b,b:0},b:v3};
+if(t1571)return {t:0,a:{t:0,a:"'"+v125.b,b:0},b:v3};
 let v152=f2821(v0.a,v0.b,v125,v127);
 let v153=f102(v126);
 let v154=v152.d;
@@ -98780,7 +98787,7 @@ v5={t:1,a:v9,b:v5};
 continue L3;
 }
 }
-throw new $Fail({t:701,a:v2,b:s1572});
+throw new $Fail({t:701,a:v2,b:s1573});
 }
 break L3;
 }
@@ -98977,7 +98984,7 @@ v22={t:1,a:"Std.Console.Console",b:0};
 }
 else {
 f2769(v10,v7,v2);
-throw new $Fail({t:701,a:v2,b:s1573});
+throw new $Fail({t:701,a:v2,b:s1574});
 }
 v5=v5.b;
 v6=f40(v22,v6);
@@ -99068,11 +99075,11 @@ let v26=f5(v25,0);
 let v27=v2.c;
 let v38;
 if(v27){
-S1574:{
+S1575:{
 if(typeof v4!=="number"){
 if(typeof v17!=="number"?1:0){
 v38=f2716(v0,"self",v4.a,v17.a);
-break S1574;
+break S1575;
 }
 }
 v38=v0;
@@ -99086,20 +99093,20 @@ if((v39.t&65535)===9){
 let v40=v39.a;
 let v41=v39.b;
 if(!v27&&f2840(v40)){
-throw new $Fail({t:701,a:v6.b,b:s1575});
+throw new $Fail({t:701,a:v6.b,b:s1576});
 }
 let v47=f2738(v1);
 let v48=v47.a;
 let v56;
-let t1576=$used;
+let t1577=$used;
 try{
 v56=$run(f2719(f2735(v38),v47.b,v40,v48));
-}catch(t1577){
-let v52=$error(t1577,t1576);
+}catch(t1578){
+let v52=$error(t1578,t1577);
 if((v52.t&65535)===122){
-throw new $Fail({t:701,a:v7,b:s1497});
+throw new $Fail({t:701,a:v7,b:s1498});
 }
-throw t1577;
+throw t1578;
 }
 let v57=v56.a;
 let v58=v56.b;
@@ -99110,7 +99117,7 @@ let v61=v60.a;
 let v66=f2795(v61);
 if(v66!==""){
 if(f2840(v40)){
-throw new $Fail({t:701,a:v6.b,b:s1579});
+throw new $Fail({t:701,a:v6.b,b:s1580});
 }
 let v75=f1586(v0.a.a.c,v66+"_"+v41);
 if(typeof v75!=="number"){
@@ -99121,7 +99128,7 @@ throw new $Fail({t:701,a:v6.b,b:"the effect has no operation `"+v41+"`"});
 }
 let v85=f2793(v0,v48,v59,v41);
 let v92=f40(typeof v85!=="number"?{t:1,a:{t:0,a:v85.a.a,b:v85.a.b},b:0}:0,f2792(v0,v59,v48,v61,v41));
-let v97=v27?{t:0,a:f50(v26,1),b:f50(v17,1)}:{t:0,a:v26,b:v17};
+let v97=v27?{t:0,a:f52(v26,1),b:f52(v17,1)}:{t:0,a:v26,b:v17};
 let v98=v97.a;
 let v99=v97.b;
 if(v92===0){
@@ -99131,7 +99138,7 @@ throw new $Fail({t:701,a:v6.b,b:typeof v101!=="number"?v101.a:v104});
 }
 if(typeof v92!=="number"&&(v92.a.t&65535)===0&&v92.b===0){
 if(f2840(v6)){
-throw new $Fail({t:701,a:v6.b,b:s1580});
+throw new $Fail({t:701,a:v6.b,b:s1581});
 }
 let v113=f2740(v58,v92.a.b,1);
 let v116=f2744(v113.b);
@@ -99150,7 +99157,7 @@ if(v141==="Eq.Eq"||v141==="Ord.Ord"||v141==="Show.Show"){
 let v149=f65(v141)+"."+v138.a;
 let v153=f1586(v0.a.a.c,v149);
 if(typeof v153!=="number")return f2841(v0,v58,v153.a,v139,v140,v7,v5);
-throw new $Fail({t:701,a:v7,b:s1537+v149+"`"});
+throw new $Fail({t:701,a:v7,b:s1538+v149+"`"});
 }
 let v158=f102(v139);
 let v159=v138.d;
@@ -99260,7 +99267,7 @@ throw new $Fail({t:701,a:v6.b,b:"ambiguous method reference `"+v41+"` on "+f2708
 throw new $Fail({t:701,a:v6.b,b:"the type of the receiver of `"+v41+"` is not known here"});
 }
 if(f2840(v6)){
-throw new $Fail({t:701,a:v6.b,b:s1581});
+throw new $Fail({t:701,a:v6.b,b:s1582});
 }
 let v250=f2744(v1);
 let v251=v250.a;
@@ -99268,15 +99275,15 @@ let v253=f2743(v250.b);
 let v254=v253.a;
 let v259=f2742(f2741(v253.b,v251,v0.e),v254,v0.g);
 let v267;
-let t1582=$used;
+let t1583=$used;
 try{
 v267=$run(f2719(f2735(v0),v259,v6,{t:1,a:v17,b:v5,c:v251,d:v254}));
-}catch(t1583){
-let v263=$error(t1583,t1582);
+}catch(t1584){
+let v263=$error(t1584,t1583);
 if((v263.t&65535)===122){
-throw new $Fail({t:701,a:v7,b:s1497});
+throw new $Fail({t:701,a:v7,b:s1498});
 }
-throw t1583;
+throw t1584;
 }
 return {t:0,a:{t:29,a:v254,b:{t:13,a:v267.a,b:v26,c:0}},b:v267.b};
 }
@@ -99447,7 +99454,7 @@ throw new $Fail({t:701,a:v3,b:"there is no trait `"+f2648(v2)+"`"});
 // Main.check_external
 function f2845(v0,v1,v2,v3){
 if(v3.k){
-throw new $Fail({t:701,a:v3.n,b:s1586});
+throw new $Fail({t:701,a:v3.n,b:s1587});
 }
 let v9=v3.a;
 let v11=f1586(v1.c,v2.a+"."+v9);
@@ -99463,7 +99470,7 @@ let v26=0;
 L23:for(;;){
 if(v24===0){
 if(!v26){
-throw new $Fail({t:701,a:v3.n,b:"`@external` function `"+v9+s1587+v21+"`"});
+throw new $Fail({t:701,a:v3.n,b:"`@external` function `"+v9+s1588+v21+"`"});
 }
 }
 else {
@@ -99471,18 +99478,18 @@ let v31=v24.a;
 let v32=v24.b;
 let v33=v31.a;
 if(v33!=="js"&&v33!=="c"&&v33!=="wasm"){
-throw new $Fail({t:701,a:v3.n,b:s1588+v33+"`"});
+throw new $Fail({t:701,a:v3.n,b:s1589+v33+"`"});
 }
 let v42=v31.b;
 let v43=f102(v42);
 if(v43!==1&&v43!==2){
-throw new $Fail({t:701,a:v3.n,b:s1589+v9+"`"});
+throw new $Fail({t:701,a:v3.n,b:s1590+v9+"`"});
 }
 let v51=v25;
 L50:for(;;){
 if(!(v51===0)){
 if(v51.a===v33){
-throw new $Fail({t:701,a:v3.n,b:s1590+v33+"`"});
+throw new $Fail({t:701,a:v3.n,b:s1591+v33+"`"});
 }
 v51=v51.b;
 continue L50;
@@ -99491,7 +99498,7 @@ break L50;
 }
 let v62=v33==="js"?$cmp(v42,{t:1,a:"console.log",b:0})===0?1:0:0;
 if(!(v62||(v33==="c"?typeof v42!=="number"&&typeof v42.b!=="number"&&v42.b.a==="emela_test_print"&&v42.b.b===0?1:typeof v42!=="number"&&v42.a==="emela_test_print"&&v42.b===0?1:0:0)||(v33==="wasm"?typeof v42!=="number"&&v42.a==="env"&&typeof v42.b!=="number"&&v42.b.a==="print"&&v42.b.b===0?1:typeof v42!=="number"&&typeof v42.b!=="number"&&v42.b.a==="emela_test_print"&&v42.b.b===0?1:0:0))){
-throw new $Fail({t:701,a:v3.n,b:s1591});
+throw new $Fail({t:701,a:v3.n,b:s1592});
 }
 if(v26){
 v24=v32;
@@ -99515,18 +99522,18 @@ v83=typeof v79!=="number"&&v79.b===0?$cmp(v79.a.b,c52())===0?1:0:0;
 else {
 v83=0;
 }
-let t1592;
+let t1593;
 if(v83&&$cmp(v12.e,c55())===0){
 let v88=v12.r;
-t1592=v88===0?1:0;
+t1593=v88===0?1:0;
 }
 else {
-t1592=0;
+t1593=0;
 }
-if(t1592)return {t:0,a:v12.a,b:0,c:{t:1,a:0,b:0},d:{t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:1},b:{t:1,a:{t:25,a:{t:1,a:{t:7,a:0},b:{t:1,a:{t:6,a:"\n"},b:0}}},b:0}}},e:0,g:0};
-throw new $Fail({t:701,a:v3.n,b:s1591});
+if(t1593)return {t:0,a:v12.a,b:0,c:{t:1,a:0,b:0},d:{t:12,a:"Std.Process.write",b:{t:1,a:{t:0,a:1},b:{t:1,a:{t:25,a:{t:1,a:{t:7,a:0},b:{t:1,a:{t:6,a:"\n"},b:0}}},b:0}}},e:0,g:0};
+throw new $Fail({t:701,a:v3.n,b:s1592});
 }
-throw new $Fail({t:701,a:v3.n,b:s1593+v9+"`"});
+throw new $Fail({t:701,a:v3.n,b:s1594+v9+"`"});
 }
 // Check.register_external_io
 function f2846(v0,v1,v2){
@@ -99793,14 +99800,14 @@ let v166=v10.x;
 let v168=f2826(v165,v2,v166,f40(v135,v75),v42,v5);
 let v169=v10.p;
 let v187;
-let t1594;
+let t1595;
 if(v169){
-t1594=1;
+t1595=1;
 }
 else {
-t1594=!(v151===0?1:0)?1:0;
+t1595=!(v151===0?1:0)?1:0;
 }
-if(t1594){
+if(t1595){
 let v182;
 if(v169&&!v10.q){
 let v177=v113;
@@ -99846,15 +99853,15 @@ let v205=f2824({t:0,a:{t:0,a:v0,b:v1,c:v23,d:v33,e:0,g:0,h:0,i:0,j:"",k:0,l:0,m:
 let v207=v205.b;
 let v209=v2.i;
 let v219;
-let t1595=$used;
+let t1596=$used;
 try{
 v219=$run(f2719(v207,v205.c,typeof v209!=="number"?v209.a:{t:0,a:{t:18,a:0},b:v52},v202));
-}catch(t1596){
-let v215=$error(t1596,t1595);
+}catch(t1597){
+let v215=$error(t1597,t1596);
 if((v215.t&65535)===122){
-throw new $Fail({t:701,a:v52,b:s1497});
+throw new $Fail({t:701,a:v52,b:s1498});
 }
-throw t1596;
+throw t1597;
 }
 let v222=f2714(v219.b);
 f2713(v222);
@@ -99869,7 +99876,7 @@ let v252=f2761(v231)?{t:0,a:v222.i,b:v3.b,c:v3.c,d:v233,e:v3.e,g:v236}:{t:0,a:v2
 let v255=f2693(v4.e,v231,{t:0,a:v231,b:v5,c:v52,d:v46,e:v102,g:v91,h:v150,i:v49});
 return {t:0,a:{t:0,a:v231,b:v23,c:v205.a,d:v226,e:!(v151===0?1:0)?1:0,g:v225},b:v229,c:v252,d:{t:0,a:v222.m,b:f40(v222.n,v4.b),c:f40(v222.o,v4.c),d:f40(v222.p,v4.d),e:v255,g:f40(v222.q,v4.g)}};
 }
-throw new $Fail({t:701,a:v2.n,b:s1598+v7+"`"});
+throw new $Fail({t:701,a:v2.n,b:s1599+v7+"`"});
 }
 // Check.wire_fail_links_def
 function f2849(v0,v1,v2,v3,v4){
@@ -99940,7 +99947,7 @@ continue L4;
 }
 if(typeof v15!=="number"&&(v15.a.t&65535)===3){
 let v152;
-let t1599=$used;
+let t1600=$used;
 try{
 let v22=v10.c;
 let v23=v22.a;
@@ -100019,18 +100026,18 @@ continue L79;
 }
 break L79;
 }
-let v94=f2824({t:0,a:{t:0,a:v1,b:v22,c:v50,d:v63,e:0,g:0,h:0,i:0,j:"",k:0,l:{t:1,a:{t:0,a:"'Self",b:0}},m:0},b:0,c:-1,d:0,e:v68,g:v76},f2825(v85,{t:0,a:v76,b:v78,c:0,d:0,e:1,g:v23,h:v70,i:s1601+v71+"`"}),v37.d,0);
+let v94=f2824({t:0,a:{t:0,a:v1,b:v22,c:v50,d:v63,e:0,g:0,h:0,i:0,j:"",k:0,l:{t:1,a:{t:0,a:"'Self",b:0}},m:0},b:0,c:-1,d:0,e:v68,g:v76},f2825(v85,{t:0,a:v76,b:v78,c:0,d:0,e:1,g:v23,h:v70,i:s1602+v71+"`"}),v37.d,0);
 let v96=v94.b;
 let v104;
-let t1602=$used;
+let t1603=$used;
 try{
 v104=$run(f2719(v96,v94.c,v39.a,v37.e));
-}catch(t1603){
-let v100=$error(t1603,t1602);
+}catch(t1604){
+let v100=$error(t1604,t1603);
 if((v100.t&65535)===122){
-throw new $Fail({t:701,a:v70,b:s1497});
+throw new $Fail({t:701,a:v70,b:s1498});
 }
-throw t1603;
+throw t1604;
 }
 let v107=f2714(v104.b);
 f2713(v107);
@@ -100043,7 +100050,7 @@ let v120=f40(v107.k,v34.c);
 let v123=f40(v107.l,v34.g);
 let v141={t:0,a:v107.m,b:f40(v107.n,v35.b),c:f40(v107.o,v35.c),d:f40(v107.p,v35.d),e:v35.e,g:f40(v107.q,v35.g)};
 v32=v38;
-v33=f2851(v33,f44(v113),v113,{t:0,a:{t:0,a:v113,b:v50,c:v94.a,d:v111,e:!(v78===0?1:0)?1:0,g:v110},b:v68,c:v76});
+v33=f2851(v33,f46(v113),v113,{t:0,a:{t:0,a:v113,b:v50,c:v94.a,d:v111,e:!(v78===0?1:0)?1:0,g:v110},b:v68,c:v76});
 v34={t:0,a:v107.i,b:v117,c:v120,d:v34.d,e:v34.e,g:v123};
 v35=v141;
 continue L31;
@@ -100051,12 +100058,12 @@ continue L31;
 break L31;
 }
 }
-}catch(t1600){
-let v147=$error(t1600,t1599);
+}catch(t1601){
+let v147=$error(t1601,t1600);
 if((v147.t&65535)===701){
 throw new $Fail(f2688(v10.a,v147.a,v147.b));
 }
-throw t1600;
+throw t1601;
 }
 v15=v15.b;
 v16=v152.a;
@@ -100158,7 +100165,7 @@ else {
 let v9=v7.a;
 let v15=v9.a.a+"."+v9.b.a;
 v7=v7.b;
-v8=f2878(v8,f44(v15),v15,v9);
+v8=f2878(v8,f46(v15),v15,v9);
 continue L6;
 }
 break L6;
@@ -100174,7 +100181,7 @@ else {
 let v22=v20.a;
 let v28=v22.a.a+"."+v22.b.a;
 v20=v20.b;
-v21=f2877(v21,f44(v28),v28,v22);
+v21=f2877(v21,f46(v28),v28,v22);
 continue L19;
 }
 break L19;
@@ -100234,7 +100241,7 @@ L76:for(;;){
 if(!(v77===0)){
 let v79=v77.a;
 let v80=v77.b;
-let v81=f51(v78,v79);
+let v81=f53(v78,v79);
 if((typeof v81!=="number"?v81.a:0)===0){
 v77=v80;
 v78=f2874(v79,v62,v18,v78,0);
@@ -100295,7 +100302,7 @@ if(v162===0){
 v167=v163;
 }
 else {
-v163=f52(v163,v162.a,1);
+v163=f54(v163,v162.a,1);
 v162=v162.b;
 continue L161;
 }
@@ -100321,7 +100328,7 @@ v217=v191;
 else {
 let v192=v190.a;
 let v193=v190.b;
-let v194=f51(v175,v192);
+let v194=f53(v175,v192);
 if(v194===0){
 v190=v193;
 continue L189;
@@ -100337,7 +100344,7 @@ v191=v201;
 continue L189;
 }
 let v203=v200.b;
-let v204=f51(v175,v200.a);
+let v204=f53(v175,v200.a);
 if(typeof v204!=="number"){
 let v205=v204.a;
 if(v205!==v195){
@@ -100375,7 +100382,7 @@ v250=v220;
 else {
 let v221=v219.a;
 let v222=v219.b;
-let v223=f51(v175,v221);
+let v223=f53(v175,v221);
 if(v223===0){
 v219=v222;
 continue L218;
@@ -100391,7 +100398,7 @@ v220=v230;
 continue L218;
 }
 let v232=v229.b;
-let v233=f51(v175,v229.a);
+let v233=f53(v175,v229.a);
 if(typeof v233!=="number"){
 let v234=v233.a;
 if(v234!==v224){
@@ -100474,7 +100481,7 @@ v176=f72(v176,v173,v173,v178);
 v173=v173+1|0;
 continue L172;
 }
-v182=f48(v182,v181.a,v173);
+v182=f50(v182,v181.a,v173);
 v181=v181.b;
 continue L180;
 }
@@ -100482,7 +100489,7 @@ continue L180;
 break L172;
 }
 let v344;
-let t1608=$used;
+let t1609=$used;
 try{
 let v277=v274;
 let v278=v167;
@@ -100501,7 +100508,7 @@ if(v289===0){
 v294=v290;
 }
 else {
-v290=f52(v290,v289.a,0);
+v290=f54(v290,v289.a,0);
 v289=v289.b;
 continue L288;
 }
@@ -100539,7 +100546,7 @@ else {
 let v308=v306.a;
 let v309=v306.b;
 let v312=v31;
-let v313=f44(v308);
+let v313=f46(v308);
 L311:for(;;){
 if(v312===0){
 v306=v309;
@@ -100595,14 +100602,14 @@ continue L276;
 }
 break L276;
 }
-}catch(t1609){
-let v340=$error(t1609,t1608);
-S1610:{
+}catch(t1610){
+let v340=$error(t1610,t1609);
+S1611:{
 if((v340.t&65535)===122){
 v344={t:1,a:v340.a,b:v340.b};
-break S1610;
+break S1611;
 }
-throw t1609;
+throw t1610;
 }
 }
 if((v344.t&65535)===0)return {t:0,a:v344.a,b:v344.b,c:v344.c,d:v344.d,e:v344.e};
@@ -100614,7 +100621,7 @@ let v357=v355;
 L356:for(;;){
 if(!(v357===0)){
 if(v357.a===v352){
-throw new $Fail({t:121,a:"",b:0,c:s1611});
+throw new $Fail({t:121,a:"",b:0,c:s1612});
 }
 v357=v357.b;
 continue L356;
@@ -100651,7 +100658,7 @@ continue L88;
 // Table.get$Check.ConstItem
 function f2853(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -100891,7 +100898,7 @@ let v791=v782;
 L790:for(;;){
 if(!(v791===0)){
 if(v791.a===v789){
-throw new $Fail({t:121,a:v774,b:v778,c:s1612+v784+s1613});
+throw new $Fail({t:121,a:v774,b:v778,c:s1613+v784+s1614});
 }
 v791=v791.b;
 continue L790;
@@ -100911,30 +100918,30 @@ let v806=v509.b;
 let v807=v771.p;
 let v809=v771.r;
 let v816;
-let t1614=$used;
+let t1615=$used;
 try{
 v816=f2713({t:0,a:v805,b:v806,c:v807,d:v771.q,e:0,g:0,h:0,i:v755,j:0,k:0,l:0,m:v762,n:0,o:0,p:0,q:0,r:v809});
-}catch(t1615){
-let v812=$error(t1615,t1614);
+}catch(t1616){
+let v812=$error(t1616,t1615);
 if((v812.t&65535)===701){
 throw new $Fail({t:121,a:v774,b:v812.a,c:v812.b});
 }
-throw t1615;
+throw t1616;
 }
 let v817=v771.c;
 let v819=v771.k;
 let v821=v771.i;
 let v822=v771.l;
 let v830;
-let t1617=$used;
+let t1618=$used;
 try{
 v830=f2707({t:0,a:{t:0,a:v753,b:v773,c:v817,d:v771.e,e:0,g:0,h:0,i:0,j:"",k:0,l:0,m:v819},b:0,c:-1,d:0,e:v821,g:v822},{t:0,a:v805,b:v806,c:v807,d:0,e:0,g:0,h:0,i:v755,j:0,k:0,l:0,m:v762,n:0,o:0,p:0,q:0,r:v809});
-}catch(t1618){
-let v826=$error(t1618,t1617);
+}catch(t1619){
+let v826=$error(t1619,t1618);
 if((v826.t&65535)===701){
 throw new $Fail({t:121,a:v774,b:v826.a,c:v826.b});
 }
-throw t1618;
+throw t1619;
 }
 let v832=f1642(v805,v771.n);
 let v833=f2861(v805,v832,0);
@@ -100966,7 +100973,7 @@ else if(!v840&&((v832.t&65535)===2?1:0)){
 v847={t:0,a:"Prelude.Never",b:0};
 }
 else {
-throw new $Fail({t:121,a:v774,b:v778,c:"cannot infer return type of `"+v776+s1620});
+throw new $Fail({t:121,a:v774,b:v778,c:"cannot infer return type of `"+v776+s1621});
 }
 let v850=f2859(v771.h,v771.j,v847);
 let v852=v850.b;
@@ -100978,7 +100985,7 @@ if(typeof v855!=="number"){
 let v856=v855.a;
 let v871;
 let v859=v22;
-let v860=f44(v777);
+let v860=f46(v777);
 L858:for(;;){
 if(v859===0){
 v871=0;
@@ -101097,15 +101104,15 @@ let v620=v509.b;
 let v621=v607.g;
 let v623=v607.i;
 let v630;
-let t1621=$used;
+let t1622=$used;
 try{
 v630=f2713({t:0,a:v510,b:v620,c:v621,d:v607.h,e:0,g:0,h:0,i:v592,j:0,k:0,l:0,m:v599,n:0,o:0,p:0,q:0,r:v623});
-}catch(t1622){
-let v626=$error(t1622,t1621);
+}catch(t1623){
+let v626=$error(t1623,t1622);
 if((v626.t&65535)===701){
 throw new $Fail({t:121,a:v610,b:v626.a,c:v626.b});
 }
-throw t1622;
+throw t1623;
 }
 let v631=f307(v556,v613);
 let v633=typeof v631!=="number"?v631.a:0;
@@ -101151,7 +101158,7 @@ v676=v660;
 else {
 let v661=v659.a;
 let v664=v661.b;
-let t1624;
+let t1625;
 if(v661.a===v652){
 let v671;
 let v667=v660;
@@ -101168,12 +101175,12 @@ continue L666;
 }
 break L666;
 }
-t1624=!v671?1:0;
+t1625=!v671?1:0;
 }
 else {
-t1624=0;
+t1625=0;
 }
-let v675=t1624?{t:1,a:v664,b:v660}:v660;
+let v675=t1625?{t:1,a:v664,b:v660}:v660;
 v659=v659.b;
 v660=v675;
 continue L658;
@@ -101210,15 +101217,15 @@ let v700=f5(v699,0);
 let v702=v607.c;
 let v703=v607.d;
 let v711;
-let t1625=$used;
+let t1626=$used;
 try{
 v711=f2707({t:0,a:{t:0,a:v590,b:v609,c:v700,d:v687.c,e:0,g:0,h:0,i:0,j:"",k:0,l:0,m:0},b:0,c:-1,d:0,e:v702,g:v703},{t:0,a:v688,b:v620,c:v621,d:0,e:0,g:0,h:0,i:v592,j:0,k:0,l:0,m:v599,n:0,o:0,p:0,q:0,r:v623});
-}catch(t1626){
-let v707=$error(t1626,t1625);
+}catch(t1627){
+let v707=$error(t1627,t1626);
 if((v707.t&65535)===701){
 throw new $Fail({t:121,a:v610,b:v707.a,c:v707.b});
 }
-throw t1626;
+throw t1627;
 }
 let v713=f1642(v688,v619.d);
 let v714=v611.b;
@@ -101269,7 +101276,7 @@ break L363;
 let v371=f5(v370,0);
 let v386;
 let v374=v19;
-let v375=f44(v355);
+let v375=f46(v355);
 L373:for(;;){
 if(v374===0){
 v386=0;
@@ -101352,15 +101359,15 @@ let v456=f1860(v18,v355);
 let v457=c55();
 let v459=typeof v456!=="number"?v456.a:v457;
 let v465;
-let t1628=$used;
+let t1629=$used;
 try{
 v465=$run(f2719(v446.b,v446.c,typeof v450!=="number"?v450.a:{t:0,a:{t:18,a:0},b:v351.n},v459));
-}catch(t1629){
-let v461=$error(t1629,t1628);
+}catch(t1630){
+let v461=$error(t1630,t1629);
 if((v461.t&65535)===701){
 throw new $Fail({t:121,a:v353,b:v461.a,c:v461.b});
 }
-throw t1629;
+throw t1630;
 }
 let v467=v465.b;
 v329=v329.b;
@@ -101384,7 +101391,7 @@ v346=0;
 v348={t:1,a:{t:0,a:v350,b:v351,c:v371,d:v386,e:v441,g:v446.a,h:typeof v399!=="number"?v399.a.a:0,i:v407,j:v410,k:v430,l:v413,m:v465.a,n:v459,o:v358.r,p:v467.c,q:v467.d,r:v467.r,s:v467.h},b:v348};
 continue L328;
 }
-throw new $Fail({t:121,a:v353,b:v351.n,c:s1598+v355+"`"});
+throw new $Fail({t:121,a:v353,b:v351.n,c:s1599+v355+"`"});
 }
 }
 let v277=v256.a.a;
@@ -101397,15 +101404,15 @@ let v289=f1921(v216,v282);
 let v294=typeof v289!=="number"?v289.a.a:0;
 let v297=typeof v289!=="number"?v289.a.b:0;
 let v308;
-let t1631=$used;
+let t1632=$used;
 try{
 v308=$run(f2719({t:0,a:{t:0,a:v17,b:v277,c:0,d:0,e:0,g:v20,h:v21,i:0,j:v282,k:v3,l:0,m:0},b:0,c:-1,d:0,e:v294,g:v297},{t:0,a:v257,b:v258,c:0,d:0,e:0,g:0,h:0,i:v264,j:v265,k:v266,l:v267,m:v268,n:v269,o:v270,p:v271,q:v272,r:0},v278.c,v288));
-}catch(t1632){
-let v304=$error(t1632,t1631);
+}catch(t1633){
+let v304=$error(t1633,t1632);
 if((v304.t&65535)===701){
 throw new $Fail({t:121,a:v280,b:v304.a,c:v304.b});
 }
-throw t1632;
+throw t1633;
 }
 let v310=v308.b;
 v256=v256.b;
@@ -101594,14 +101601,14 @@ let v127=f5(v126,0);
 let v128=v71.x;
 let v129=f2826(v114,v28,v128,v127,v77,v29);
 let v150;
-let t1634;
+let t1635;
 if(!(v100===0?1:0)){
-t1634=1;
+t1635=1;
 }
 else {
-t1634=!(v89===0?1:0)?1:0;
+t1635=!(v89===0?1:0)?1:0;
 }
-if(t1634){
+if(t1635){
 let v144;
 let v137=v71.l;
 let v138=0;
@@ -101645,7 +101652,7 @@ break L152;
 }
 let v164=f5(v163,0);
 let v179=f2857(v69,v31,{t:0,a:v71.a,b:v71.b,c:v71.c,d:v164,e:v67,g:v72,h:v71.h,i:v116,j:v79,k:v71.k,l:v71.l,m:v71.m,n:v89,o:v86,p:v71.p,q:v71.q,r:v100,s:v71.s,u:v71.u,v:v71.v,w:v71.w,x:v128,y:v115});
-v196={t:0,a:{t:0,a:v17.a,b:v17.b,c:v179,d:v17.d,e:v17.e,g:v17.g},b:f2869(v22,f44(v31),v31,v151),c:v74,d:v77,e:v81,g:v84,h:v150};
+v196={t:0,a:{t:0,a:v17.a,b:v17.b,c:v179,d:v17.d,e:v17.e,g:v17.g},b:f2869(v22,f46(v31),v31,v151),c:v74,d:v77,e:v81,g:v84,h:v150};
 }
 else {
 let v189=f2744(v68);
@@ -101655,9 +101662,9 @@ v196={t:0,a:v17,b:v22,c:0,d:v189.a,e:0,g:v192.a,h:v192.b};
 v16=v16.b;
 v17=v196.a;
 v18=f1878(v18,v31,v67);
-v19=f2866(v19,f44(v31),v31,v46);
-v20=f2867(v20,f44(v31),v31,v55);
-v21=f2868(v21,f44(v31),v31,{t:0,a:v196.c,b:v196.d,c:v196.e,d:v196.g});
+v19=f2866(v19,f46(v31),v31,v46);
+v20=f2867(v20,f46(v31),v31,v55);
+v21=f2868(v21,f46(v31),v31,{t:0,a:v196.c,b:v196.d,c:v196.e,d:v196.g});
 v22=v196.b;
 v23=v196.h;
 continue L15;
@@ -101705,7 +101712,7 @@ return {t:0,a:v1.a,b:f1086(v1.b,v10=>f2855(v0,v10)),c:f2855(v0,v1.c)};
 }
 // Table.insert$Scope.FnInfo
 function f2857(v0,v1,v2){
-return f2858(v0,f44(v1),v1,v2);
+return f2858(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Scope.FnInfo
 function q2858(v0,v1,v2,v3,d){
@@ -101874,7 +101881,7 @@ continue L23;
 }
 // Table.insert$Scope.ConstInfo
 function f2862(v0,v1,v2){
-return f2863(v0,f44(v1),v1,v2);
+return f2863(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Scope.ConstInfo
 function q2863(v0,v1,v2,v3,d){
@@ -102025,19 +102032,19 @@ continue L34;
 let v51=f1880(v1.a,v27);
 if(typeof v51!=="number"){
 let v52=v51.a;
-let t1636;
 let t1637;
 let t1638;
+let t1639;
 if(v5==="Eq.Eq"){
 let v56=v52.e;
 L55:for(;;){
 if(v56===0){
-t1638=0;
+t1639=0;
 }
 else {
 let v57=v56.a;
 if(v57==="Eq"||v57==="Ord"){
-t1638=1;
+t1639=1;
 }
 else {
 v56=v56.b;
@@ -102048,19 +102055,19 @@ break L55;
 }
 }
 else {
-t1638=0;
+t1639=0;
 }
-if(t1638){
-t1637=1;
+if(t1639){
+t1638=1;
 }
 else if(v5==="Ord.Ord"){
 let v66=v52.e;
 L65:for(;;){
 if(v66===0){
-t1637=0;
+t1638=0;
 }
 else if(v66.a==="Ord"){
-t1637=1;
+t1638=1;
 }
 else {
 v66=v66.b;
@@ -102070,19 +102077,19 @@ break L65;
 }
 }
 else {
-t1637=0;
+t1638=0;
 }
-if(t1637){
-t1636=1;
+if(t1638){
+t1637=1;
 }
 else if(v5==="Show.Show"){
 let v74=v52.e;
 L73:for(;;){
 if(v74===0){
-t1636=0;
+t1637=0;
 }
 else if(v74.a==="Show"){
-t1636=1;
+t1637=1;
 }
 else {
 v74=v74.b;
@@ -102092,9 +102099,9 @@ break L73;
 }
 }
 else {
-t1636=0;
+t1637=0;
 }
-if(t1636){
+if(t1637){
 let v80=v28;
 let v81=v4;
 L79:for(;;){
@@ -102466,7 +102473,7 @@ switch(v7.t&65535){
 case 4:{
 let v9=f2650(v2,v7.a);
 let v11=typeof v9!=="number"?v9.a:"";
-return f43(v0.d,v11)||f43(v0.c,v11)?{t:0,a:{t:1,a:v11,b:v4.a},b:v4.b}:v4;
+return f45(v0.d,v11)||f45(v0.c,v11)?{t:0,a:{t:1,a:v11,b:v4.a},b:v4.b}:v4;
 }
 case 3:return f193(v7.a,v4,(v105,v106)=>f2872(v0,v1,v2,v106,v105));
 case 6:return f193(v7.b,f2872(v0,v1,v2,v7.a,v4),(v109,v110)=>f2872(v0,v1,v2,v110.b,v109));
@@ -102611,7 +102618,7 @@ switch(typeof v2!=="number"?v2.t&65535:v2){
 case 4:{
 let v6=f2650(v1,v2.a);
 let v8=typeof v6!=="number"?v6.a:"";
-return f43(v0.d,v8)?{t:1,a:v8,b:v3}:v3;
+return f45(v0.d,v8)?{t:1,a:v8,b:v3}:v3;
 }
 case 5:{
 let v17=v2.b;
@@ -102664,23 +102671,23 @@ default:return v3;
 // Check.dfs_eager_cycle
 function f2874(v0,v1,v2,v3,v4){
 let v6={t:1,a:v0,b:v4};
-let v5=f48(v3,v0,1);
+let v5=f50(v3,v0,1);
 let v7=f288(v1,v0);
 let v11=typeof v7!=="number"?v7.a:0;
 let v12=v5;
 L10:for(;;){
-if(v11===0)return f48(v12,v0,2);
+if(v11===0)return f50(v12,v0,2);
 let v13=v11.a;
 let v14=v11.b;
-let v15=f51(v12,v13);
+let v15=f53(v12,v13);
 let v17=typeof v15!=="number"?v15.a:0;
 if(v17===1){
 let v23=f19(f122(f2875(v13,v6,{t:1,a:v13,b:0}),v36=>"`"+f65(v36)+"`")," -> ");
 let v24=f2853(v2,v13);
 if(typeof v24!=="number"){
-throw new $Fail({t:121,a:v24.a.a.a,b:v24.a.b.e,c:s1639+v23});
+throw new $Fail({t:121,a:v24.a.a.a,b:v24.a.b.e,c:s1640+v23});
 }
-throw new $Fail({t:121,a:"",b:0,c:s1639+v23});
+throw new $Fail({t:121,a:"",b:0,c:s1640+v23});
 }
 if(v17===0){
 v11=v14;
@@ -102714,7 +102721,7 @@ switch(v4.t&65535){
 case 4:{
 let v6=f2650(v1,v4.a);
 let v8=typeof v6!=="number"?v6.a:"";
-return f43(v0.d,v8)?{t:1,a:v8,b:v3}:v3;
+return f45(v0.d,v8)?{t:1,a:v8,b:v3}:v3;
 }
 case 3:return f193(v4.a,v3,(v83,v84)=>f2876(v0,v1,v84,v83));
 case 6:return f193(v4.b,f2876(v0,v1,v4.a,v3),(v87,v88)=>f2876(v0,v1,v88.b,v87));
@@ -102971,9 +102978,9 @@ return r2878(v0,v1,v2,v3,$used);
 function f2879(v0,v1){
 let v3=v0;
 L2:for(;;){
-S1640:{
+S1641:{
 if(v3===0){
-break S1640;
+break S1641;
 }
 if(typeof v3!=="number"){
 if(v3.a.a.d){
@@ -103035,17 +103042,17 @@ let v63={t:0,a:v59,b:v58.b,c:v58.c,d:v58.d,e:v53};
 let v64=v55.a;
 let v65=v55.b;
 let v78;
-let t1641=$used;
+let t1642=$used;
 try{
 v78={t:0,a:$run(v23({t:0,a:v64,b:{t:0,a:v65.a,b:v65.b,c:{t:1,a:v56,b:0}},c:v63},v50))};
-}catch(t1642){
-let v73=$error(t1642,t1641);
-S1643:{
+}catch(t1643){
+let v73=$error(t1643,t1642);
+S1644:{
 if((v73.t&65535)===701){
 v78={t:1,a:{t:0,a:v64,b:v73.a,c:v73.b}};
-break S1643;
+break S1644;
 }
-throw t1642;
+throw t1643;
 }
 }
 if((v78.t&65535)===0){
@@ -103062,11 +103069,11 @@ let v96;
 if(typeof v85!=="number"){
 let v88=f2650(v63,v85.a.a);
 let v89=f2650(v63,v85.a.b);
-S1644:{
+S1645:{
 if(typeof v88!=="number"){
 if(typeof v89!=="number"?1:0){
 v96={t:1,a:v88.a+":"+v89.a,b:0};
-break S1644;
+break S1645;
 }
 }
 v96=0;
@@ -103083,7 +103090,7 @@ if(v98===0){
 v103=v99;
 }
 else {
-v99=f46(v99,v98.a,v84);
+v99=f48(v99,v98.a,v84);
 v98=v98.b;
 continue L97;
 }
@@ -103122,17 +103129,17 @@ let v130={t:0,a:v126,b:v125.b,c:v125.c,d:v125.d,e:v120};
 let v131=v122.a;
 let v132=v122.b;
 let v145;
-let t1645=$used;
+let t1646=$used;
 try{
 v145={t:0,a:$run(v23({t:0,a:v131,b:{t:0,a:v132.a,b:v132.b,c:{t:1,a:v123,b:0}},c:v130},v117))};
-}catch(t1646){
-let v140=$error(t1646,t1645);
-S1647:{
+}catch(t1647){
+let v140=$error(t1647,t1646);
+S1648:{
 if((v140.t&65535)===701){
 v145={t:1,a:{t:0,a:v131,b:v140.a,c:v140.b}};
-break S1647;
+break S1648;
 }
-throw t1646;
+throw t1647;
 }
 }
 if((v145.t&65535)===0){
@@ -103149,11 +103156,11 @@ let v163;
 if(typeof v152!=="number"){
 let v155=f2650(v130,v152.a.a);
 let v156=f2650(v130,v152.a.b);
-S1648:{
+S1649:{
 if(typeof v155!=="number"){
 if(typeof v156!=="number"?1:0){
 v163={t:1,a:v155.a+":"+v156.a,b:0};
-break S1648;
+break S1649;
 }
 }
 v163=0;
@@ -103170,7 +103177,7 @@ if(v165===0){
 v170=v166;
 }
 else {
-v166=f46(v166,v165.a,v151);
+v166=f48(v166,v165.a,v151);
 v165=v165.b;
 continue L164;
 }
@@ -103212,16 +103219,16 @@ continue L9;
 }
 let v183=v3.a;
 let v194;
-let t1649=$used;
+let t1650=$used;
 try{
 let v185=v183.b;
 v194=f2882(v1,v185.a,v185.c);
-}catch(t1650){
-let v189=$error(t1650,t1649);
+}catch(t1651){
+let v189=$error(t1651,t1650);
 if((v189.t&65535)===701){
 throw new $Fail(f2688(v183.a,v189.a,v189.b));
 }
-throw t1650;
+throw t1651;
 }
 v3=v3.b;
 continue L2;
@@ -103229,7 +103236,7 @@ continue L2;
 break L2;
 }
 let v262;
-let t1652=$used;
+let t1653=$used;
 try{
 let v199=f1134(v1.g,0);
 L198:for(;;){
@@ -103276,7 +103283,7 @@ L231:for(;;){
 if(!(v232===0)){
 let v233=v232.a;
 if(!f2587(0,v1,v216,v233,v229,1)){
-throw new $Fail({t:121,a:v200.c,b:v200.g,c:"type `"+f65(v217)+s1654+f65(v233)+"` required by `"+f65(v205.a)+"`"});
+throw new $Fail({t:121,a:v200.c,b:v200.g,c:"type `"+f65(v217)+s1655+f65(v233)+"` required by `"+f65(v205.a)+"`"});
 }
 v232=v232.b;
 continue L231;
@@ -103292,8 +103299,8 @@ continue L198;
 break L198;
 }
 v262=0;
-}catch(t1653){
-let v247=$error(t1653,t1652);
+}catch(t1654){
+let v247=$error(t1654,t1653);
 if((v247.t&65535)===121){
 let v248=v247.a;
 let v249=v247.b;
@@ -103311,7 +103318,7 @@ v252=v252.b;
 continue L251;
 }
 }
-throw t1653;
+throw t1654;
 }
 let v286;
 let v264=v0;
@@ -103345,7 +103352,7 @@ continue L263;
 }
 break L263;
 }
-let t1656=$used;
+let t1657=$used;
 try{
 let v287=v1.a;
 let v288=f1134(v287,0);
@@ -103412,7 +103419,7 @@ if(v327===0){
 v332=v328;
 }
 else {
-v328=f52(v328,v327.a,1);
+v328=f54(v328,v327.a,1);
 v327=v327.b;
 continue L326;
 }
@@ -103455,7 +103462,7 @@ break L341;
 }
 if(v356){
 let v357=f2687(v286,v335);
-throw new $Fail({t:121,a:typeof v357!=="number"?v357.a.a:"",b:typeof v357!=="number"?v357.a.b:0,c:s1659+f65(v335)+"` is not supported"});
+throw new $Fail({t:121,a:typeof v357!=="number"?v357.a.a:"",b:typeof v357!=="number"?v357.a.b:0,c:s1660+f65(v335)+"` is not supported"});
 }
 v334=v336;
 continue L333;
@@ -103472,8 +103479,8 @@ continue L322;
 break L322;
 }
 return 0;
-}catch(t1657){
-let v369=$error(t1657,t1656);
+}catch(t1658){
+let v369=$error(t1658,t1657);
 if((v369.t&65535)===121){
 let v370=v369.a;
 let v371=v369.b;
@@ -103491,7 +103498,7 @@ v374=v374.b;
 continue L373;
 }
 }
-throw t1657;
+throw t1658;
 }
 }
 // Check.collect_ty_refs
@@ -103533,7 +103540,7 @@ S:for(;;){
 if((v3.t&65535)===0){
 let v4=v3.a;
 let v5=v3.b;
-let v9=f43(v2,v4)?v5===0?1:f2686(v1,v4===v0?1:0,v5):1;
+let v9=f45(v2,v4)?v5===0?1:f2686(v1,v4===v0?1:0,v5):1;
 if(v9){
 let v11=v5;
 L10:for(;;){
@@ -103626,7 +103633,7 @@ continue L45;
 break L45;
 }
 if(!f2587(0,v0,v43,"Eq.Eq",{t:0,a:v8,b:f5(v54,0)},1)){
-throw new $Fail({t:701,a:v5.i,b:"deriving `Ord` for `"+v7+s1661});
+throw new $Fail({t:701,a:v5.i,b:"deriving `Ord` for `"+v7+s1662});
 }
 }
 let v64=f1880(v0.a,v8);
@@ -103690,7 +103697,7 @@ v52=v4;
 else {
 let v5=v3.a;
 let v51;
-let t1662=$used;
+let t1663=$used;
 try{
 let v7=v5.b;
 let v11=v7.c;
@@ -103705,7 +103712,7 @@ let v19=v11.a.a;
 let v21=v7.a;
 let v22=v19.a;
 let v23=v21+"."+v22;
-if(f43(v12,v23)){
+if(f45(v12,v23)){
 throw new $Fail({t:701,a:v19.i,b:"`"+v22+"` is defined more than once"});
 }
 let v36;
@@ -103732,12 +103739,12 @@ continue L10;
 }
 break L10;
 }
-}catch(t1663){
-let v46=$error(t1663,t1662);
+}catch(t1664){
+let v46=$error(t1664,t1663);
 if((v46.t&65535)===701){
 throw new $Fail(f2644(v5.a,v46.a,v46.b));
 }
-throw t1663;
+throw t1664;
 }
 v3=v3.b;
 v4=v51;
@@ -103755,7 +103762,7 @@ v91=v55;
 else {
 let v56=v54.a;
 let v90;
-let t1665=$used;
+let t1666=$used;
 try{
 let v58=v56.b;
 let v62=v58.c;
@@ -103770,7 +103777,7 @@ let v70=v62.a.a;
 let v72=v58.a;
 let v73=v70.a;
 let v74=v72+"."+v73;
-if(f43(v63,v74)){
+if(f45(v63,v74)){
 throw new $Fail({t:701,a:v70.e,b:"trait `"+v73+"` is defined more than once"});
 }
 v62=v62.b;
@@ -103782,12 +103789,12 @@ continue L61;
 }
 break L61;
 }
-}catch(t1666){
-let v85=$error(t1666,t1665);
+}catch(t1667){
+let v85=$error(t1667,t1666);
 if((v85.t&65535)===701){
 throw new $Fail(f2644(v56.a,v85.a,v85.b));
 }
-throw t1666;
+throw t1667;
 }
 v54=v54.b;
 v55=v90;
@@ -103801,7 +103808,7 @@ let v96={t:0,a:1,b:0,c:2,d:0,e:1,g:0,h:0};
 L93:for(;;){
 if(v94===0){
 let v346;
-let t1669=$used;
+let t1670=$used;
 try{
 let v295=v95.e;
 let v296=f1134(v295,0);
@@ -103832,7 +103839,7 @@ v346={t:0,a:v95.a,b:v95.b,c:v95.c,d:v95.d,e:v316,g:v95.g};
 else {
 let v324=v298.b;
 let v325=v298.a.a;
-let v326=f51(v299,v325);
+let v326=f53(v299,v325);
 if((typeof v326!=="number"?v326.a:0)===0){
 v298=v324;
 v299=f2905(v295,v325,v299,0);
@@ -103843,8 +103850,8 @@ continue L297;
 }
 break L297;
 }
-}catch(t1670){
-let v331=$error(t1670,t1669);
+}catch(t1671){
+let v331=$error(t1671,t1670);
 if((v331.t&65535)===747){
 let v332=v331.a;
 let v333=v331.b;
@@ -103862,7 +103869,7 @@ v336=v336.b;
 continue L335;
 }
 }
-throw t1670;
+throw t1671;
 }
 let v348=v0;
 let v349=v346;
@@ -103880,15 +103887,15 @@ let v361=f5(v359,0);
 let v362=f5(v360,0);
 let v371={t:0,a:v349,b:v350};
 let v372=(v529,v530)=>{
-let t1673=$used;
+let t1674=$used;
 try{
 return f2884(v530.a,v529.c,v529.b,v530.b);
-}catch(t1674){
-let v536=$error(t1674,t1673);
+}catch(t1675){
+let v536=$error(t1675,t1674);
 if((v536.t&65535)===752){
 throw new $Fail(f2644(v529.a,v536.a,v536.b));
 }
-throw t1674;
+throw t1675;
 }
 };
 let v373=f318(v361);
@@ -103938,17 +103945,17 @@ let v412={t:0,a:v408,b:v407.b,c:v407.c,d:v407.d,e:v402};
 let v413=v404.a;
 let v414=v404.b;
 let v427;
-let t1676=$used;
+let t1677=$used;
 try{
 v427={t:0,a:$run(v372({t:0,a:v413,b:{t:0,a:v414.a,b:v414.b,c:{t:1,a:v405,b:0}},c:v412},v399))};
-}catch(t1677){
-let v422=$error(t1677,t1676);
-S1678:{
+}catch(t1678){
+let v422=$error(t1678,t1677);
+S1679:{
 if((v422.t&65535)===701){
 v427={t:1,a:{t:0,a:v413,b:v422.a,c:v422.b}};
-break S1678;
+break S1679;
 }
-throw t1677;
+throw t1678;
 }
 }
 if((v427.t&65535)===0){
@@ -103965,11 +103972,11 @@ let v445;
 if(typeof v434!=="number"){
 let v437=f2650(v412,v434.a.a);
 let v438=f2650(v412,v434.a.b);
-S1679:{
+S1680:{
 if(typeof v437!=="number"){
 if(typeof v438!=="number"?1:0){
 v445={t:1,a:v437.a+":"+v438.a,b:0};
-break S1679;
+break S1680;
 }
 }
 v445=0;
@@ -103986,7 +103993,7 @@ if(v447===0){
 v452=v448;
 }
 else {
-v448=f46(v448,v447.a,v433);
+v448=f48(v448,v447.a,v433);
 v447=v447.b;
 continue L446;
 }
@@ -104026,17 +104033,17 @@ let v479={t:0,a:v475,b:v474.b,c:v474.c,d:v474.d,e:v469};
 let v480=v471.a;
 let v481=v471.b;
 let v494;
-let t1680=$used;
+let t1681=$used;
 try{
 v494={t:0,a:$run(v372({t:0,a:v480,b:{t:0,a:v481.a,b:v481.b,c:{t:1,a:v472,b:0}},c:v479},v466))};
-}catch(t1681){
-let v489=$error(t1681,t1680);
-S1682:{
+}catch(t1682){
+let v489=$error(t1682,t1681);
+S1683:{
 if((v489.t&65535)===701){
 v494={t:1,a:{t:0,a:v480,b:v489.a,c:v489.b}};
-break S1682;
+break S1683;
 }
-throw t1681;
+throw t1682;
 }
 }
 if((v494.t&65535)===0){
@@ -104053,11 +104060,11 @@ let v512;
 if(typeof v501!=="number"){
 let v504=f2650(v479,v501.a.a);
 let v505=f2650(v479,v501.a.b);
-S1683:{
+S1684:{
 if(typeof v504!=="number"){
 if(typeof v505!=="number"?1:0){
 v512={t:1,a:v504.a+":"+v505.a,b:0};
-break S1683;
+break S1684;
 }
 }
 v512=0;
@@ -104074,7 +104081,7 @@ if(v514===0){
 v519=v515;
 }
 else {
-v515=f46(v515,v514.a,v500);
+v515=f48(v515,v514.a,v500);
 v514=v514.b;
 continue L513;
 }
@@ -104122,18 +104129,18 @@ continue L357;
 }
 let v542=v348.a;
 let v556;
-let t1684=$used;
+let t1685=$used;
 try{
 v556=f2884(v349,v542.c,v542.b,v350);
-}catch(t1685){
-let v547=$error(t1685,t1684);
+}catch(t1686){
+let v547=$error(t1686,t1685);
 if((v547.t&65535)===701){
 throw new $Fail(f2688(v542.a,v547.a,v547.b));
 }
 if((v547.t&65535)===752){
 throw new $Fail(f2644(v542.a,v547.a,v547.b));
 }
-throw t1685;
+throw t1686;
 }
 v348=v348.b;
 v349=v556.a;
@@ -104199,17 +104206,17 @@ let v158={t:0,a:v154,b:v153.b,c:v153.c,d:v153.d,e:v148};
 let v159=v150.a;
 let v160=v150.b;
 let v173;
-let t1687=$used;
+let t1688=$used;
 try{
 v173={t:0,a:$run(v118({t:0,a:v159,b:{t:0,a:v160.a,b:v160.b,c:{t:1,a:v151,b:0}},c:v158},v145))};
-}catch(t1688){
-let v168=$error(t1688,t1687);
-S1689:{
+}catch(t1689){
+let v168=$error(t1689,t1688);
+S1690:{
 if((v168.t&65535)===701){
 v173={t:1,a:{t:0,a:v159,b:v168.a,c:v168.b}};
-break S1689;
+break S1690;
 }
-throw t1688;
+throw t1689;
 }
 }
 if((v173.t&65535)===0){
@@ -104226,11 +104233,11 @@ let v191;
 if(typeof v180!=="number"){
 let v183=f2650(v158,v180.a.a);
 let v184=f2650(v158,v180.a.b);
-S1690:{
+S1691:{
 if(typeof v183!=="number"){
 if(typeof v184!=="number"?1:0){
 v191={t:1,a:v183.a+":"+v184.a,b:0};
-break S1690;
+break S1691;
 }
 }
 v191=0;
@@ -104247,7 +104254,7 @@ if(v193===0){
 v198=v194;
 }
 else {
-v194=f46(v194,v193.a,v179);
+v194=f48(v194,v193.a,v179);
 v193=v193.b;
 continue L192;
 }
@@ -104287,17 +104294,17 @@ let v225={t:0,a:v221,b:v220.b,c:v220.c,d:v220.d,e:v215};
 let v226=v217.a;
 let v227=v217.b;
 let v240;
-let t1691=$used;
+let t1692=$used;
 try{
 v240={t:0,a:$run(v118({t:0,a:v226,b:{t:0,a:v227.a,b:v227.b,c:{t:1,a:v218,b:0}},c:v225},v212))};
-}catch(t1692){
-let v235=$error(t1692,t1691);
-S1693:{
+}catch(t1693){
+let v235=$error(t1693,t1692);
+S1694:{
 if((v235.t&65535)===701){
 v240={t:1,a:{t:0,a:v226,b:v235.a,c:v235.b}};
-break S1693;
+break S1694;
 }
-throw t1692;
+throw t1693;
 }
 }
 if((v240.t&65535)===0){
@@ -104314,11 +104321,11 @@ let v258;
 if(typeof v247!=="number"){
 let v250=f2650(v225,v247.a.a);
 let v251=f2650(v225,v247.a.b);
-S1694:{
+S1695:{
 if(typeof v250!=="number"){
 if(typeof v251!=="number"?1:0){
 v258={t:1,a:v250.a+":"+v251.a,b:0};
-break S1694;
+break S1695;
 }
 }
 v258=0;
@@ -104335,7 +104342,7 @@ if(v260===0){
 v265=v261;
 }
 else {
-v261=f46(v261,v260.a,v246);
+v261=f48(v261,v260.a,v246);
 v260=v260.b;
 continue L259;
 }
@@ -104383,15 +104390,15 @@ continue L103;
 }
 let v282=v94.a;
 let v292;
-let t1695=$used;
+let t1696=$used;
 try{
 v292=f2907(v95,v282.c,v282.b,v96);
-}catch(t1696){
-let v287=$error(t1696,t1695);
+}catch(t1697){
+let v287=$error(t1697,t1696);
 if((v287.t&65535)===701){
 throw new $Fail(f2688(v282.a,v287.a,v287.b));
 }
-throw t1696;
+throw t1697;
 }
 v94=v94.b;
 v95=v292.a;
@@ -104484,7 +104491,7 @@ continue L45;
 }
 let v92=v75.a;
 let v94=v92.b;
-let v98=f2891(v7,v1,v94,f2889(v7,v1,v28,0,v94),{t:0,a:v16,b:v10.i,c:s1698,d:s1699},v78);
+let v98=f2891(v7,v1,v94,f2889(v7,v1,v28,0,v94),{t:0,a:v16,b:v10.i,c:s1699,d:s1700},v78);
 v75=v75.b;
 v76={t:1,a:{t:0,a:v92.a,b:v98.a},b:v76};
 v77={t:1,a:v92.c,b:v77};
@@ -104498,7 +104505,7 @@ let v115=v6.a.a;
 let v118=v115.a;
 let v119=v2.a+"."+v118;
 let v120=v7.c;
-if(f43(v120,v119)){
+if(f45(v120,v119)){
 throw new $Fail({t:752,a:v115.n,b:"`"+v118+"` is defined more than once"});
 }
 let v125=f2894(v7,v1,v115,0,v8);
@@ -104516,7 +104523,7 @@ let v140=v135.b;
 let v157;
 if(typeof v140!=="number"){
 let v141=v140.a;
-v157=f2891(v7,v1,v141,f2889(v7,v1,0,0,v141),{t:0,a:v137,b:v135.e,c:s1700,d:s1701},v8);
+v157=f2891(v7,v1,v141,f2889(v7,v1,0,0,v141),{t:0,a:v137,b:v135.e,c:s1701,d:s1702},v8);
 }
 else {
 let v146=v8.b;
@@ -104541,7 +104548,7 @@ continue L5;
 }
 // Table.insert$Scope.TypeInfo
 function f2885(v0,v1,v2){
-return f2886(v0,f44(v1),v1,v2);
+return f2886(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Scope.TypeInfo
 function q2886(v0,v1,v2,v3,d){
@@ -104621,7 +104628,7 @@ return r2886(v0,v1,v2,v3,$used);
 }
 // Table.insert$Scope.CtorInfo
 function f2887(v0,v1,v2){
-return f2888(v0,f44(v1),v1,v2);
+return f2888(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Scope.CtorInfo
 function q2888(v0,v1,v2,v3,d){
@@ -104712,16 +104719,16 @@ let v18=v4.c;
 let v19=v16.a;
 if(v19===""&&v16.b==="Self"){
 if(typeof v3!=="number")return v3.a;
-throw new $Fail({t:701,a:v18,b:s1562});
+throw new $Fail({t:701,a:v18,b:s1563});
 }
-let t1702;
+let t1703;
 if(v19===""){
-t1702=f173(v2,v30=>v30===v16.b?1:0);
+t1703=f173(v2,v30=>v30===v16.b?1:0);
 }
 else {
-t1702=0;
+t1703=0;
 }
-if(t1702)return {t:0,a:"'"+v16.b,b:0};
+if(t1703)return {t:0,a:"'"+v16.b,b:0};
 let v37=f2821(v0,v1,v16,v18);
 let v38=f102(v17);
 let v39=v37.d;
@@ -104750,15 +104757,15 @@ return {t:0,a:{t:0,a:"()",b:f5(v13.a,0)},b:v13.b};
 }
 }
 if((v2.t&65535)===0){
-let t1704;
+let t1705;
 if((v3.t&65535)===0){
 let v23=v3.b;
-t1704=!(v23===0?1:0)?1:0;
+t1705=!(v23===0?1:0)?1:0;
 }
 else {
-t1704=0;
+t1705=0;
 }
-if(t1704){
+if(t1705){
 let v29=f2892(v0,v1,f422(v2.b,v3.b),v4,v5,0);
 return {t:0,a:{t:0,a:v3.a,b:f5(v29.a,0)},b:v29.b};
 }
@@ -104844,7 +104851,7 @@ let v22=f5(v20,0);
 let v23=f5(v21,0);
 let v31=v2.n;
 let v32=f2831(v1,v23,v31);
-let t1705;
+let t1706;
 if(!(v16===0?1:0)){
 let v46;
 if(!v2.k&&(v1.a!=="Main"||v2.a!=="main")){
@@ -104860,13 +104867,13 @@ v46=0;
 else {
 v46=0;
 }
-t1705=!v46?1:0;
+t1706=!v46?1:0;
 }
 else {
-t1705=0;
+t1706=0;
 }
-if(t1705){
-throw new $Fail({t:701,a:v31,b:s1572});
+if(t1706){
+throw new $Fail({t:701,a:v31,b:s1573});
 }
 let v50=f2900(v0,v1,v5,v31);
 let v57={t:0,a:v0,b:v1,c:v15,d:v31};
@@ -105002,7 +105009,7 @@ let v16=f2822(v15,v1.c);
 let v73;
 if(v16===1){
 let v17=v4.e;
-v73={t:0,a:v17,b:{t:0,a:v4.a,b:v4.b,c:v4.c,d:v4.d,e:v17+1|0,g:{t:1,a:{t:0,a:v17,b:0,c:0,d:v0.b.a,e:v0.d,g:s1558},b:v4.g},h:v4.h,i:v4.i,j:v4.j,k:v4.k,l:v4.l,m:v4.m,n:v4.n,o:v4.o}};
+v73={t:0,a:v17,b:{t:0,a:v4.a,b:v4.b,c:v4.c,d:v4.d,e:v17+1|0,g:{t:1,a:{t:0,a:v17,b:0,c:0,d:v0.b.a,e:v0.d,g:s1559},b:v4.g},h:v4.h,i:v4.i,j:v4.j,k:v4.k,l:v4.l,m:v4.m,n:v4.n,o:v4.o}};
 }
 else if(typeof v16!=="number"){
 let v40=f2895(v4,v16.a);
@@ -105020,7 +105027,7 @@ v207={t:0,a:0-v76|0,b:{t:0,a:v75.a,b:v75.b,c:v75.c,d:v75.d,e:v75.e,g:v75.g,h:v76
 }
 else if(typeof v14!=="number"&&v14.a===0){
 let v103=v75.m;
-v207={t:0,a:v103,b:{t:0,a:v75.a,b:v75.b,c:v75.c,d:v75.d,e:v75.e,g:v75.g,h:v75.h,i:v75.i,j:v75.j,k:v75.k,l:v75.l,m:v103+1|0,n:{t:1,a:{t:0,a:v103,b:0,c:0,d:0,e:0,g:v0.b.a,h:v0.d,i:s1559},b:v75.n},o:v75.o}};
+v207={t:0,a:v103,b:{t:0,a:v75.a,b:v75.b,c:v75.c,d:v75.d,e:v75.e,g:v75.g,h:v75.h,i:v75.i,j:v75.j,k:v75.k,l:v75.l,m:v103+1|0,n:{t:1,a:{t:0,a:v103,b:0,c:0,d:0,e:0,g:v0.b.a,h:v0.d,i:s1560},b:v75.n},o:v75.o}};
 }
 else {
 let v127=v0.b;
@@ -105028,19 +105035,19 @@ let v128=v0.d;
 let v129=f2820(v0.a,v127,v15,v14.a,v128,0,0);
 let v130=v129.a;
 let v131=v129.b;
-S1706:{
+S1707:{
 if(v130===0){
 if(typeof v131!=="number"&&v131.b===0?1:0){
 let v137=f2896(v75,v131.a);
 v207={t:0,a:0-(v137.a+1)|0,b:v137.b};
-break S1706;
+break S1707;
 }
 }
 if(v131===0){
 let v143=v75.m;
 let v144=v127.a;
 let v148=f193(v130,v75.o,(v193,v194)=>({t:1,a:{t:0,a:v143,b:v194,c:v144,d:v128},b:v193}));
-v207={t:0,a:v143,b:{t:0,a:v75.a,b:v75.b,c:v75.c,d:v75.d,e:v75.e,g:v75.g,h:v75.h,i:v75.i,j:v75.j,k:v75.k,l:v75.l,m:v143+1|0,n:{t:1,a:{t:0,a:v143,b:v130,c:0,d:0,e:0,g:v144,h:v128,i:s1561},b:v75.n},o:v148}};
+v207={t:0,a:v143,b:{t:0,a:v75.a,b:v75.b,c:v75.c,d:v75.d,e:v75.e,g:v75.g,h:v75.h,i:v75.i,j:v75.j,k:v75.k,l:v75.l,m:v143+1|0,n:{t:1,a:{t:0,a:v143,b:v130,c:0,d:0,e:0,g:v144,h:v128,i:s1562},b:v75.n},o:v148}};
 }
 else {
 let v167=f193(v131,{t:0,a:0,b:v75},(v198,v199)=>{
@@ -105063,16 +105070,16 @@ let v220=v1.b;
 let v221=v1.c;
 let v222=v219.a;
 if(v222===""&&v219.b==="Self"){
-throw new $Fail({t:701,a:v221,b:s1562});
+throw new $Fail({t:701,a:v221,b:s1563});
 }
-let t1707;
+let t1708;
 if(v222===""){
-t1707=f173(v0.c,v233=>v233===v219.b?1:0);
+t1708=f173(v0.c,v233=>v233===v219.b?1:0);
 }
 else {
-t1707=0;
+t1708=0;
 }
-if(t1707)return {t:0,a:{t:0,a:"'"+v219.b,b:0},b:v4};
+if(t1708)return {t:0,a:{t:0,a:"'"+v219.b,b:0},b:v4};
 let v243=f2821(v0.a,v0.b,v219,v221);
 let v244=f102(v220);
 let v245=v243.d;
@@ -105163,7 +105170,7 @@ function f2902(v0,v1,v2){
 let v4=v2.e;
 let v5=f2844(v0,v1,v2.c,v4);
 if(v5.i){
-throw new $Fail({t:701,a:v4,b:s1708+f65(v5.a)+"`"});
+throw new $Fail({t:701,a:v4,b:s1709+f65(v5.a)+"`"});
 }
 let v11=v2.a;
 let v12=f2821(v0,v1,v11,v4);
@@ -105194,7 +105201,7 @@ let v38=v26.a;
 let v40=f2650(v1,{t:0,a:"",b:v38});
 let v44=typeof v40!=="number"?f1880(v0.a,v40.a):0;
 if(typeof v44!=="number"){
-throw new $Fail({t:701,a:v4,b:s1709+v38+"`; use a type parameter"});
+throw new $Fail({t:701,a:v4,b:s1710+v38+"`; use a type parameter"});
 }
 v24=v24.b;
 v25={t:1,a:v38,b:v25};
@@ -105214,7 +105221,7 @@ let v70=v12.a;
 let v71=v5.a;
 let v72=v70+":"+v71;
 let v73=v0.g;
-if(f43(v73,v72)){
+if(f45(v73,v72)){
 throw new $Fail({t:752,a:v4,b:"duplicate `impl` of `"+f65(v71)+"` for `"+f65(v70)+"`"});
 }
 let v79=f65(v71);
@@ -105223,7 +105230,7 @@ let v87=v12.e;
 L86:for(;;){
 if(!(v87===0)){
 if(v87.a===v79){
-throw new $Fail({t:752,a:v4,b:"`"+f65(v70)+"` already derives `"+v79+s1710});
+throw new $Fail({t:752,a:v4,b:"`"+f65(v70)+"` already derives `"+v79+s1711});
 }
 v87=v87.b;
 continue L86;
@@ -105245,12 +105252,12 @@ v112=v106;
 else {
 let v109=v105.a.a;
 v105=v105.b;
-v106=f46(v106,v109,f2788(v70,v71,v109));
+v106=f48(v106,v109,f2788(v70,v71,v109));
 continue L104;
 }
 break L104;
 }
-let v115=f2903(v73,f44(v72),v72,{t:0,a:v71,b:v70,c:v51,d:v102,e:v112,g:v4});
+let v115=f2903(v73,f46(v72),v72,{t:0,a:v71,b:v70,c:v51,d:v102,e:v112,g:v4});
 return {t:0,a:v0.a,b:v0.b,c:v0.c,d:v0.d,e:v0.e,g:v115};
 }
 // Table.place$String.String$Scope.ImplInfo
@@ -105361,15 +105368,15 @@ continue L3;
 // Scope.dfs_trait_cycle
 function f2905(v0,v1,v2,v3){
 let v5={t:1,a:v1,b:v3};
-let v4=f48(v2,v1,1);
+let v4=f50(v2,v1,1);
 let v8=f1086(f2593(v0,v1),v41=>v41.c);
 let v12=typeof v8!=="number"?v8.a:0;
 let v13=v4;
 L11:for(;;){
-if(v12===0)return f48(v13,v1,2);
+if(v12===0)return f50(v13,v1,2);
 let v14=v12.a;
 let v15=v12.b;
-let v16=f51(v13,v14);
+let v16=f53(v13,v14);
 let v18=typeof v16!=="number"?v16.a:0;
 if(v18===1){
 let v24=f19(f122(f2906(v14,v5,{t:1,a:v14,b:0}),v36=>"`"+f65(v36)+"`")," -> ");
@@ -105443,7 +105450,7 @@ break L35;
 }
 let v45=v33.h;
 if(!(v45===0?1:0)){
-throw new $Fail({t:701,a:v33.j,b:s1572});
+throw new $Fail({t:701,a:v33.j,b:s1573});
 }
 let v50=v33.j;
 let v52=f2900(v0,v1,v33.b,v50);
@@ -105464,7 +105471,7 @@ break L53;
 let v61=f5(v60,0);
 let v63={t:1,a:{t:0,a:"'Self",b:0}};
 let v64=v1.a;
-let v65={t:0,a:v64,b:v50,c:s1711,d:s1712};
+let v65={t:0,a:v64,b:v50,c:s1712,d:s1713};
 let v68=v33.d;
 let v69=v28;
 let v70=0;
@@ -105521,7 +105528,7 @@ else {
 let v28=v26.a;
 let v31=v28.a.a;
 v26=v26.b;
-v27=f3009(v27,f44(v31),v31,v28);
+v27=f3009(v27,f46(v31),v31,v28);
 continue L25;
 }
 break L25;
@@ -105543,7 +105550,7 @@ v36=v39;
 v37=v44;
 continue L35;
 }
-v44=f52(v44,v43.a.a,1);
+v44=f54(v44,v43.a.a,1);
 v43=v43.b;
 continue L42;
 }
@@ -105561,7 +105568,7 @@ v65={t:0,a:f5(v53,0),b:f5(v54,0)};
 else {
 let v58=v52.a;
 let v59=v52.b;
-let v61=f43(v49,v58.a);
+let v61=f45(v49,v58.a);
 let v63=v61?{t:1,a:v58,b:v53}:v53;
 if(v61){
 v52=v59;
@@ -105597,7 +105604,7 @@ else {
 let v75=v72.b;
 let v76=v72.a.a;
 let v79=v70;
-let v80=f44(v76);
+let v80=f46(v76);
 L78:for(;;){
 if(v79===0){
 v72=v75;
@@ -105664,7 +105671,7 @@ v114=v117;
 v115=v121;
 continue L113;
 }
-v121=f52(v121,v120.a,1);
+v121=f54(v121,v120.a,1);
 v120=v120.b;
 continue L119;
 }
@@ -105696,7 +105703,7 @@ v144=v140;
 else {
 let v141=v139.a;
 v139=v139.b;
-v140=f46(v140,v141,v141);
+v140=f48(v140,v141,v141);
 continue L138;
 }
 break L138;
@@ -105711,7 +105718,7 @@ v154=v148;
 else {
 let v149=v147.a;
 v147=v147.b;
-v148=f46(v148,v149.a,v149.b);
+v148=f48(v148,v149.a,v149.b);
 continue L146;
 }
 break L146;
@@ -105726,7 +105733,7 @@ v164=v158;
 else {
 let v159=v157.a;
 v157=v157.b;
-v158=f46(v158,v159.a,v159.b);
+v158=f48(v158,v159.a,v159.b);
 continue L156;
 }
 break L156;
@@ -105756,7 +105763,7 @@ v231=v226;
 else {
 let v227=v225.a;
 v225=v225.b;
-v226=f46(v226,v227,"there is no module `"+v227+"`");
+v226=f48(v226,v227,"there is no module `"+v227+"`");
 continue L224;
 }
 break L224;
@@ -105777,11 +105784,11 @@ let v255;
 if(typeof v244!=="number"){
 let v247=f2650(v204,v244.a.a);
 let v248=f2650(v204,v244.a.b);
-S1713:{
+S1714:{
 if(typeof v247!=="number"){
 if(typeof v248!=="number"?1:0){
 v255={t:1,a:v247.a+":"+v248.a,b:0};
-break S1713;
+break S1714;
 }
 }
 v255=0;
@@ -105798,7 +105805,7 @@ if(v257===0){
 v262=v258;
 }
 else {
-v258=f46(v258,v257.a,v243);
+v258=f48(v258,v257.a,v243);
 v257=v257.b;
 continue L256;
 }
@@ -105854,7 +105861,7 @@ else {
 let v175=v168.a;
 let v176=v168.b;
 let v177=v175.a;
-let v179=f46(v170,v175.d,v177);
+let v179=f48(v170,v175.d,v177);
 let v182=v175.b;
 let v183=v171;
 let v184=v172;
@@ -105867,8 +105874,8 @@ v172=v184;
 continue L167;
 }
 let v186=v182.a;
-let v189=f43(v125,v177+"."+v186);
-let v191=f43(v125,v177+"."+v186+"()");
+let v189=f45(v125,v177+"."+v186);
+let v191=f45(v125,v177+"."+v186+"()");
 let v195=v189||!v191?f2910(v183,v177,v186):v183;
 let v199=v191||!v189?f2910(v184,v177,v186):v184;
 v182=v182.b;
@@ -105948,7 +105955,7 @@ return f40(v10,f5(v20,0));
 }
 // Scope.own_name
 function f2910(v0,v1,v2){
-return f46(v0,v2,v1+"."+v2);
+return f48(v0,v2,v1+"."+v2);
 }
 // Main.read_sources
 function f2911(v0,v1){
@@ -105962,15 +105969,15 @@ v14=v4;
 else {
 let v5=v3.a;
 let v12;
-let t1714=$used;
+let t1715=$used;
 try{
 v12=f2912(v5,v1);
-}catch(t1715){
-let v8=$error(t1715,t1714);
+}catch(t1716){
+let v8=$error(t1716,t1715);
 if((v8.t&65535)===701){
 throw new $Fail(f2644(v5,v8.a,v8.b));
 }
-throw t1715;
+throw t1716;
 }
 v3=v3.b;
 v4={t:1,a:v12,b:v4};
@@ -105997,13 +106004,13 @@ v169={t:0,a:{t:0,a:v3,b:v8,c:f5(v12,0)},b:f5(v13,0)};
 }
 else {
 let v119;
-let t1717=$used;
+let t1718=$used;
 try{
 let v21=f2920(v11,f2919());
 v119={t:0,a:{t:0,a:v21.a,b:f2916(v21.b,"declaration")}};
-}catch(t1718){
-let v27=$error(t1718,t1717);
-S1719:{
+}catch(t1719){
+let v27=$error(t1719,t1718);
+S1720:{
 if((v27.t&65535)===701){
 let v28=v27.a;
 let v98;
@@ -106018,20 +106025,20 @@ if(typeof v32!=="number"&&typeof v32.a.a!=="number"&&(v32.a.a.t&65535)===9&&v32.
 let v35=f3006(v31);
 if(typeof v35!=="number"&&typeof v35.a.a!=="number"&&(v35.a.a.t&65535)===9&&v35.a.a.a==="impl"){
 let v52;
-let t1720=$used;
+let t1721=$used;
 try{
 let v37=f2931(v35.b);
 let v40=f2964(v37.b);
 let v44=f2931(f2923(v40.b,":"));
 v52={t:1,a:{t:0,a:v37.a,b:v44.a}};
-}catch(t1721){
-let v49=$error(t1721,t1720);
-S1722:{
+}catch(t1722){
+let v49=$error(t1722,t1721);
+S1723:{
 if((v49.t&65535)===701){
 v52=0;
-break S1722;
+break S1723;
 }
-throw t1721;
+throw t1722;
 }
 }
 v98={t:0,a:0,b:0,c:v52};
@@ -106046,10 +106053,10 @@ let v58=v32.b.b;
 let v59=0;
 let v60=0;
 L57:for(;;){
-S1723:{
+S1724:{
 if(v58===0){
 v98={t:0,a:{t:1,a:v55,b:0},b:v60,c:0};
-break S1723;
+break S1724;
 }
 if(typeof v58!=="number"&&typeof v58.a.a!=="number"&&(v58.a.a.t&65535)===7){
 if(v59===1){
@@ -106069,7 +106076,7 @@ continue L57;
 if(typeof v58!=="number"&&typeof v58.a.a!=="number"&&(v58.a.a.t&65535)===10&&v58.a.a.a==="}"){
 if(v59===1){
 v98={t:0,a:{t:1,a:v55,b:0},b:v60,c:0};
-break S1723;
+break S1724;
 }
 }
 v59=v59+f3008(v58.a)|0;
@@ -106097,31 +106104,31 @@ break L30;
 }
 let v99=f3006(v11);
 if(typeof v99!=="number"&&typeof v99.a.a!=="number"&&(v99.a.a.t&65535)===9&&v99.a.a.a==="effect"){
-v119={t:1,a:{t:0,a:v98,b:v28,c:s1724}};
-}
-else if(typeof v99!=="number"&&typeof v99.a.a!=="number"&&(v99.a.a.t&65535)===9&&v99.a.a.a==="handler"){
 v119={t:1,a:{t:0,a:v98,b:v28,c:s1725}};
 }
-else if(typeof v99!=="number"&&typeof v99.a.a!=="number"&&(v99.a.a.t&65535)===9&&v99.a.a.a==="layer"){
+else if(typeof v99!=="number"&&typeof v99.a.a!=="number"&&(v99.a.a.t&65535)===9&&v99.a.a.a==="handler"){
 v119={t:1,a:{t:0,a:v98,b:v28,c:s1726}};
 }
-else if(typeof v99!=="number"&&typeof v99.a.a!=="number"&&(v99.a.a.t&65535)===9&&v99.a.a.a==="suspend"){
+else if(typeof v99!=="number"&&typeof v99.a.a!=="number"&&(v99.a.a.t&65535)===9&&v99.a.a.a==="layer"){
 v119={t:1,a:{t:0,a:v98,b:v28,c:s1727}};
 }
+else if(typeof v99!=="number"&&typeof v99.a.a!=="number"&&(v99.a.a.t&65535)===9&&v99.a.a.a==="suspend"){
+v119={t:1,a:{t:0,a:v98,b:v28,c:s1728}};
+}
 else {
-S1728:{
+S1729:{
 if(typeof v11!=="number"&&typeof v11.b!=="number"&&typeof v11.b.a.a!=="number"&&(v11.b.a.a.t&65535)===6&&v11.b.a.a.a==="external"&&typeof v11.b.b!=="number"&&v11.b.b.a.a===11){
 if(typeof v99!=="number"&&typeof v99.a.a!=="number"&&(v99.a.a.t&65535)===9&&v99.a.a.a==="type"?1:0){
-v119={t:1,a:{t:0,a:v98,b:v28,c:s1729}};
-break S1728;
+v119={t:1,a:{t:0,a:v98,b:v28,c:s1730}};
+break S1729;
 }
 }
 v119={t:1,a:{t:0,a:v98,b:v28,c:v27.b}};
 }
 }
-break S1719;
+break S1720;
 }
-throw t1718;
+throw t1719;
 }
 }
 if((v119.t&65535)===0){
@@ -106130,7 +106137,7 @@ v12={t:1,a:v119.a.a,b:v12};
 continue L10;
 }
 let v123=v119.a;
-let v127=f50(f3006(v11),1);
+let v127=f52(f3006(v11),1);
 let v128=0;
 L126:for(;;){
 if(v127===0){
@@ -106151,26 +106158,26 @@ throw new $Fail({t:701,a:v123.b,b:v123.c});
 }
 if(typeof v127!=="number"&&v127.a.a===11){
 let v140=v127.b;
-let t1731;
+let t1732;
 if(v128===0){
 if(typeof v140!=="number"&&v140.a.a===12){
-t1731=1;
+t1732=1;
 }
 else if(typeof v140!=="number"&&typeof v140.a.a!=="number"&&(v140.a.a.t&65535)===10){
-t1731=v140.a.a.a==="@"?1:0;
+t1732=v140.a.a.a==="@"?1:0;
 }
 else if(typeof v140!=="number"&&typeof v140.a.a!=="number"&&(v140.a.a.t&65535)===6&&v140.a.a.a==="pure"&&typeof v140.b!=="number"&&typeof v140.b.a.a!=="number"&&(v140.b.a.a.t&65535)===9&&v140.b.a.a.a==="fn"){
-t1731=1;
+t1732=1;
 }
 else if(typeof v140!=="number"&&typeof v140.a.a!=="number"&&(v140.a.a.t&65535)===9){
 let v146=v140.a.a.a;
 let v150=c60();
 L149:for(;;){
 if(v150===0){
-t1731=0;
+t1732=0;
 }
 else if(v150.a===v146){
-t1731=1;
+t1732=1;
 }
 else {
 v150=v150.b;
@@ -106180,13 +106187,13 @@ break L149;
 }
 }
 else {
-t1731=0;
+t1732=0;
 }
 }
 else {
-t1731=0;
+t1732=0;
 }
-if(t1731){
+if(t1732){
 v11=v140;
 v13={t:1,a:v123,b:v13};
 continue L10;
@@ -106395,7 +106402,7 @@ v293=v282;
 else {
 let v284=v281.b;
 let v285=v281.a.a;
-if(v2&&f1595(v285+".")&&!f43(v1,v285)){
+if(v2&&f1595(v285+".")&&!f45(v1,v285)){
 v281=v284;
 v282={t:1,a:v285,b:v282};
 continue L280;
@@ -106414,7 +106421,7 @@ if(v296===0){
 v301=v297;
 }
 else {
-v297=f52(v297,v296.a,1);
+v297=f54(v297,v296.a,1);
 v296=v296.b;
 continue L295;
 }
@@ -106434,18 +106441,18 @@ v324=f5(v306,0);
 else {
 let v308=v305.a;
 let v310=v308.a;
-let v311=f57(v301,v310);
+let v311=f58(v301,v310);
 let v312=f555(v303,v310);
 let v318;
-S1732:{
+S1733:{
 if(typeof v312!=="number"){
 v318=v312.a;
-break S1732;
+break S1733;
 }
 if(v312===0){
 if(typeof v311!=="number"?v311.a:0){
 v318=v310;
-break S1732;
+break S1733;
 }
 }
 throw new $Fail({t:701,a:v308.c,b:"there is no module `"+v310+"`"});
@@ -106466,7 +106473,7 @@ L330:for(;;){
 if(!(v331===0)){
 let v332=v331.a;
 let v334=v332.a;
-if(!f43(v301,v334)){
+if(!f45(v301,v334)){
 throw new $Fail({t:701,a:v332.c,b:"there is no module `"+v334+"`"});
 }
 v331=v331.b;
@@ -106482,7 +106489,7 @@ let v2=v0.h;
 if(v2&&(v1==="Decode"||v1==="ObjectKey")){
 throw new $Fail({t:701,a:v0.i,b:"cannot derive "+v1+" for "+v0.a+": it is an opaque type"});
 }
-let t1757;
+let t1758;
 if(v1==="ObjectKey"){
 let v11=v0.b;
 if($cmp(v11,0)===0){
@@ -106490,7 +106497,7 @@ let v13=v0.d;
 let v15=v13;
 L14:for(;;){
 if(v15===0){
-t1757=0;
+t1758=0;
 }
 else {
 let v18=v15.a.b;
@@ -106498,21 +106505,21 @@ if(v18===0){
 v15=v15.b;
 continue L14;
 }
-t1757=typeof v13!=="number"&&typeof v13.a.b!=="number"&&v13.a.b.b===0&&v13.b===0?!($cmp(v11,0)!==0)?1:0:1;
+t1758=typeof v13!=="number"&&typeof v13.a.b!=="number"&&v13.a.b.b===0&&v13.b===0?!($cmp(v11,0)!==0)?1:0:1;
 }
 break L14;
 }
 }
 else {
 let v20=v0.d;
-t1757=typeof v20!=="number"&&typeof v20.a.b!=="number"&&v20.a.b.b===0&&v20.b===0?!($cmp(v11,0)!==0)?1:0:1;
+t1758=typeof v20!=="number"&&typeof v20.a.b!=="number"&&v20.a.b.b===0&&v20.b===0?!($cmp(v11,0)!==0)?1:0:1;
 }
 }
 else {
-t1757=0;
+t1758=0;
 }
-if(t1757){
-throw new $Fail({t:701,a:v0.i,b:"cannot derive ObjectKey for "+v0.a+s1733});
+if(t1758){
+throw new $Fail({t:701,a:v0.i,b:"cannot derive ObjectKey for "+v0.a+s1734});
 }
 let v29=v0.b;
 let v55;
@@ -106560,7 +106567,7 @@ let v69=f19(f5(v67,0),", ");
 let v367;
 if(v1==="Encode"){
 let v75=v55.d;
-S1734:{
+S1735:{
 if(typeof v75!=="number"&&v75.b===0){
 if($cmp(v55.b,0)!==0){
 let v81=0;
@@ -106568,18 +106575,18 @@ let v82=v75.a.b;
 let v83=0;
 L80:for(;;){
 if(v82===0){
-v367=s1735+f19(f5(v83,0),", ")+"])\n}";
+v367=s1736+f19(f5(v83,0),", ")+"])\n}";
 }
 else {
 let v87=v82.a;
 v81=v81+1|0;
 v82=v82.b;
-v83={t:1,a:"("+f2991(v87)+s1736+v87.a+"))",b:v83};
+v83={t:1,a:"("+f2991(v87)+s1737+v87.a+"))",b:v83};
 continue L80;
 }
 break L80;
 }
-break S1734;
+break S1735;
 }
 }
 let v153;
@@ -106660,13 +106667,13 @@ continue L94;
 }
 break L94;
 }
-v367=s1737+$concat(f5(v153,0))+"}\n}";
+v367=s1738+$concat(f5(v153,0))+"}\n}";
 }
 }
 else if(v1==="Decode"){
 let v157=v55.d;
 let v209;
-S1738:{
+S1739:{
 if(typeof v157!=="number"&&v157.b===0){
 let v158=v157.a;
 if($cmp(v55.b,0)!==0){
@@ -106696,7 +106703,7 @@ continue L166;
 break L166;
 }
 }
-break S1738;
+break S1739;
 }
 }
 let v197;
@@ -106716,20 +106723,20 @@ v185={t:1,a:f2993(v186)+" -> "+v186.a+"\n",b:v185};
 continue L183;
 }
 v184=v187;
-v185={t:1,a:f2993(v186)+s1739+f2994(v186)+"\n})\n",b:v185};
+v185={t:1,a:f2993(v186)+s1740+f2994(v186)+"\n})\n",b:v185};
 continue L183;
 }
 break L183;
 }
 let v198=f5(v197,0);
-v209=s1740+$concat(v198)+"tag -> Derived_."+("Dynamic_.field"==="Dynamic_.field"?"unknown_tag":"unknown_tag_all")+"("+f2995(v157)+", tag)\n}\n}";
+v209=s1741+$concat(v198)+"tag -> Derived_."+("Dynamic_.field"==="Dynamic_.field"?"unknown_tag":"unknown_tag_all")+"("+f2995(v157)+", tag)\n}\n}";
 }
 let v236;
-S1741:{
+S1742:{
 if(typeof v157!=="number"&&v157.b===0){
 if($cmp(v55.b,0)!==0){
 v236="fn from_dynamic_all(value) {\n"+f2996(v157.a)+"\n}";
-break S1741;
+break S1742;
 }
 }
 let v229;
@@ -106749,13 +106756,13 @@ v217={t:1,a:f2993(v218)+" -> "+v218.a+"\n",b:v217};
 continue L215;
 }
 v216=v219;
-v217={t:1,a:f2993(v218)+s1742+f2996(v218)+"\n})\n",b:v217};
+v217={t:1,a:f2993(v218)+s1743+f2996(v218)+"\n})\n",b:v217};
 continue L215;
 }
 break L215;
 }
 let v230=f5(v229,0);
-v236=s1743+$concat(v230)+"tag -> Derived_."+("Dynamic_.field_all"==="Dynamic_.field"?"unknown_tag":"unknown_tag_all")+"("+f2995(v157)+", tag)\n}\n}";
+v236=s1744+$concat(v230)+"tag -> Derived_."+("Dynamic_.field_all"==="Dynamic_.field"?"unknown_tag":"unknown_tag_all")+"("+f2995(v157)+", tag)\n}\n}";
 }
 v367=v209+"\n"+v236;
 }
@@ -106763,7 +106770,7 @@ else if(v1==="ObjectKey"){
 let v238=v55.d;
 let v255;
 if(typeof v238!=="number"&&typeof v238.a.b!=="number"&&v238.a.b.b===0&&v238.b===0){
-v255=s1744+v238.a.b.a.a+")\n}";
+v255=s1745+v238.a.b.a.a+")\n}";
 }
 else {
 let v251;
@@ -106781,10 +106788,10 @@ continue L242;
 }
 break L242;
 }
-v255=s1745+$concat(f5(v251,0))+"}\n}";
+v255=s1746+$concat(f5(v251,0))+"}\n}";
 }
 let v291;
-S1746:{
+S1747:{
 if(typeof v238!=="number"&&v238.b===0){
 let v256=v238.a;
 let v257=v256.b;
@@ -106806,13 +106813,13 @@ else {
 let v271=v264.a.a;
 v263=v263+1|0;
 v264=v264.b;
-v265={t:1,a:v271===""?s1747:v271+s1748,b:v265};
+v265={t:1,a:v271===""?s1748:v271+s1749,b:v265};
 continue L262;
 }
 break L262;
 }
 }
-break S1746;
+break S1747;
 }
 }
 let v286;
@@ -106830,19 +106837,19 @@ continue L277;
 }
 break L277;
 }
-v291=s1749+$concat(f5(v286,0))+"key -> Derived_.unknown_key("+f2995(v238)+", key)\n}\n}";
+v291=s1750+$concat(f5(v286,0))+"key -> Derived_.unknown_key("+f2995(v238)+", key)\n}\n}";
 }
 v367=v255+"\n"+v291;
 }
 else {
 let v293=v55.d;
 let v330;
-S1750:{
+S1751:{
 if(typeof v293!=="number"&&v293.b===0){
 let v294=v293.a;
 if($cmp(v55.b,0)!==0){
 v330=f2999(v294)+"Shape_.Record(name:, fields: "+f3000(v294)+")";
-break S1750;
+break S1751;
 }
 }
 let v326;
@@ -106887,10 +106894,10 @@ continue L300;
 }
 break L300;
 }
-v330=s1751+f19(f5(v326,0),", ")+"])";
+v330=s1752+f19(f5(v326,0),", ")+"])";
 }
 if(v58===0){
-v367=s1752+f1148(v55.a)+s1753+v330+"\n})\n}";
+v367=s1753+f1148(v55.a)+s1754+v330+"\n})\n}";
 }
 else {
 let v334=f120(v58);
@@ -106926,7 +106933,7 @@ continue L348;
 break L348;
 }
 let v360=f19(f5(v358,0),", ");
-v367=s1754+$concat(v347)+"name = Shape_.generic_name("+f1148(v55.a)+", ["+v360+s1755+v330+"\n})\n}";
+v367=s1755+$concat(v347)+"name = Shape_.generic_name("+f1148(v55.a)+", ["+v360+s1756+v330+"\n})\n}";
 }
 }
 let v368="impl "+(v69===""?v55.a:v55.a+"["+v69+"]")+": "+v57+"."+v1+" {\n"+v367+"\n}\n";
@@ -107058,11 +107065,11 @@ function f2920(v0,v1){
 let v3=v0;
 let v4=v1;
 L2:for(;;){
-let v5=f50(v3,1);
+let v5=f52(v3,1);
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===10&&v3.a.a.a==="@"&&typeof v3.b!=="number"&&typeof v3.b.a.a!=="number"&&(v3.b.a.a.t&65535)===6&&v3.b.a.a.a==="test"){
 let v6=v3.b.b;
 if(f2921(v6,"(")){
-throw new $Fail({t:701,a:f2918(v6),b:s1758});
+throw new $Fail({t:701,a:f2918(v6),b:s1759});
 }
 v3=f2914(v6);
 v4={t:0,a:v4.a,b:v4.b,c:1,d:v4.d,e:v4.e,g:v4.g};
@@ -107082,7 +107089,7 @@ continue L2;
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===10&&v3.a.a.a==="@"&&typeof v3.b!=="number"&&typeof v3.b.a.a!=="number"&&(v3.b.a.a.t&65535)===6){
 let v38=v3.b.b;
 if(f2921(v38,"(")){
-v3=f2914(f2926(f50(v38,1),1));
+v3=f2914(f2926(f52(v38,1),1));
 continue L2;
 }
 v3=f2914(v38);
@@ -107101,13 +107108,13 @@ continue L2;
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===6&&v3.a.a.a==="pure"&&typeof v3.b!=="number"&&typeof v3.b.a.a!=="number"&&(v3.b.a.a.t&65535)===9&&v3.b.a.a.a==="fn"){
 let v60=v4.g;
 if(v60===0){
-throw new $Fail({t:701,a:v3.a.b,b:s1759});
+throw new $Fail({t:701,a:v3.a.b,b:s1760});
 }
 let v67=f2927(v3.b.b,{t:0,a:v4.a,b:v4.b,c:v4.c,d:v4.d,e:1,g:v60});
 return {t:0,a:{t:0,a:v67.a},b:v67.b};
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===6&&v3.a.a.a==="pure"){
-throw new $Fail({t:701,a:v3.a.b,b:s1759});
+throw new $Fail({t:701,a:v3.a.b,b:s1760});
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="fn"){
 let v76=f2927(v5,v4);
@@ -107115,16 +107122,16 @@ return {t:0,a:{t:0,a:v76.a},b:v76.b};
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="trait"){
 let v81=v3.a.b;
-let t1761;
+let t1762;
 if(v4.c||v4.b||v4.d){
-t1761=1;
+t1762=1;
 }
 else {
 let v88=v4.g;
-t1761=!(v88===0?1:0)?1:0;
+t1762=!(v88===0?1:0)?1:0;
 }
-if(t1761){
-throw new $Fail({t:701,a:v81,b:s1760});
+if(t1762){
+throw new $Fail({t:701,a:v81,b:s1761});
 }
 return f2966(v5,v4,v81);
 }
@@ -107133,44 +107140,44 @@ let v94=v3.a.b;
 if(v4.a){
 throw new $Fail({t:701,a:v94,b:"`impl` cannot be `pub`"});
 }
-let t1763;
+let t1764;
 if(v4.c||v4.b||v4.d){
-t1763=1;
+t1764=1;
 }
 else {
 let v103=v4.g;
-t1763=!(v103===0?1:0)?1:0;
+t1764=!(v103===0?1:0)?1:0;
 }
-if(t1763){
-throw new $Fail({t:701,a:v94,b:s1762});
+if(t1764){
+throw new $Fail({t:701,a:v94,b:s1763});
 }
 return f2968(v5,v94);
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="type"){
 if(v4.c){
-throw new $Fail({t:701,a:f2918(v3),b:s1764});
+throw new $Fail({t:701,a:f2918(v3),b:s1765});
 }
 return f2970(v5,1,v4);
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="error"){
 if(v4.c){
-throw new $Fail({t:701,a:f2918(v3),b:s1764});
+throw new $Fail({t:701,a:f2918(v3),b:s1765});
 }
 return f2970(v5,2,v4);
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="enum"){
 if(v4.c){
-throw new $Fail({t:701,a:f2918(v3),b:s1764});
+throw new $Fail({t:701,a:f2918(v3),b:s1765});
 }
 return f2974(v5,v4);
 }
 if(typeof v3!=="number"&&typeof v3.a.a!=="number"&&(v3.a.a.t&65535)===9&&v3.a.a.a==="const"){
 if(v4.c){
-throw new $Fail({t:701,a:f2918(v3),b:s1764});
+throw new $Fail({t:701,a:f2918(v3),b:s1765});
 }
 return f2975(v5,v4);
 }
-throw new $Fail(f2917(v3,s1765));
+throw new $Fail(f2917(v3,s1766));
 }
 }
 // Parser.is_symbol
@@ -107183,31 +107190,31 @@ let v2=f2925(f2923(v0,"("));
 let v3=v2.a;
 let v4=v2.b;
 if(f2921(v4,",")){
-let v8=f50(v4,1);
+let v8=f52(v4,1);
 let v9=0;
 L7:for(;;){
 if(f2921(v8,")")){
 let v11=f5(v9,0);
-return {t:0,a:{t:0,a:v3,b:v11},b:f50(v8,1)};
+return {t:0,a:{t:0,a:v3,b:v11},b:f52(v8,1)};
 }
 if(typeof v8!=="number"&&typeof v8.a.a!=="number"&&(v8.a.a.t&65535)===2){
 v9={t:1,a:v8.a.a.a,b:v9};
 v8=f2924(v8.b,")");
 continue L7;
 }
-throw new $Fail(f2917(v8,s1766));
+throw new $Fail(f2917(v8,s1767));
 }
 }
 return {t:0,a:{t:0,a:v3,b:0},b:f2923(v4,")")};
 }
 // Parser.symbol
 function f2923(v0,v1){
-if(f2921(v0,v1))return f50(v0,1);
+if(f2921(v0,v1))return f52(v0,1);
 throw new $Fail(f2917(v0,"`"+v1+"`"));
 }
 // Parser.separator
 function f2924(v0,v1){
-if(f2921(v0,","))return f50(v0,1);
+if(f2921(v0,","))return f52(v0,1);
 if(f2921(v0,v1))return v0;
 throw new $Fail(f2917(v0,"`,` or `"+v1+"`"));
 }
@@ -107252,14 +107259,14 @@ let v16=v12.d;
 let v17=v12.e;
 let v19=f5(v1.g,0);
 let v30;
-let t1767;
+let t1768;
 if(v1.d){
-t1767=1;
+t1768=1;
 }
 else {
-t1767=!(v19===0?1:0)?1:0;
+t1768=!(v19===0?1:0)?1:0;
 }
-if(t1767){
+if(t1768){
 v30={t:0,a:0,b:v17};
 }
 else {
@@ -107270,14 +107277,14 @@ let v31=v30.a;
 let v33=v1.e;
 if(v33){
 if(typeof v31!=="number"){
-throw new $Fail({t:701,a:f2918(v0),b:s1759});
+throw new $Fail({t:701,a:f2918(v0),b:s1760});
 }
 if(v19===0){
-throw new $Fail({t:701,a:f2918(v0),b:s1759});
+throw new $Fail({t:701,a:f2918(v0),b:s1760});
 }
 }
 if(v33&&v16){
-throw new $Fail({t:701,a:f2918(v0),b:s1768});
+throw new $Fail({t:701,a:f2918(v0),b:s1769});
 }
 return {t:0,a:{t:0,a:v2.a,b:v5.a,c:v9.a,d:v12.a,e:v12.b,g:v12.c,h:v19,i:v31,j:v1.a,k:v1.c,l:v33,m:v16,n:f2918(v0)},b:v30.b};
 }
@@ -107292,12 +107299,12 @@ let v3=v0;
 let v4=v1;
 L2:for(;;){
 let v5=f2914(v3);
-if(f2921(v5,"}"))return {t:0,a:f5(v4,0),b:f50(v5,1)};
+if(f2921(v5,"}"))return {t:0,a:f5(v4,0),b:f52(v5,1)};
 let v10=f2930(v5);
 let v12=v10.b;
 let v15=f2921(v12,"}")?v12:f2916(v12,"statement");
 if(!f2921(f2914(v15),"}")&&(f2921(v5,"||")||f2921(v5,"|"))){
-throw new $Fail({t:701,a:f2918(v5),b:s1769});
+throw new $Fail({t:701,a:f2918(v5),b:s1770});
 }
 v3=v15;
 v4={t:1,a:v10.a,b:v4};
@@ -107307,7 +107314,7 @@ continue L2;
 // Parser.statement
 function f2930(v0){
 if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===6&&v0.a.a.a==="pure"&&typeof v0.b!=="number"&&typeof v0.b.a.a!=="number"&&(v0.b.a.a.t&65535)===9&&v0.b.a.a.a==="fn"){
-throw new $Fail({t:701,a:v0.a.b,b:s1759});
+throw new $Fail({t:701,a:v0.a.b,b:s1760});
 }
 if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===9&&v0.a.a.a==="fn"){
 let v5=f2927(v0.b,f2919());
@@ -107322,7 +107329,7 @@ if(typeof v18!=="number"){
 let v20=v18.a.b;
 let v29;
 if(f2921(v20,":")){
-let v23=f2947(f50(v20,1),1);
+let v23=f2947(f52(v20,1),1);
 v29={t:0,a:{t:1,a:v23.a},b:v23.b};
 }
 else {
@@ -107344,11 +107351,11 @@ throw new $Fail(f2917(v0,"a type"));
 // Parser.expr
 function f2932(v0){
 if(f2935(v0,"fail")){
-let v3=f2932(f50(v0,1));
+let v3=f2932(f52(v0,1));
 return {t:0,a:{t:0,a:{t:16,a:v3.a},b:f2918(v0)},b:v3.b};
 }
 if(f2935(v0,"assert")){
-let v12=f2932(f50(v0,1));
+let v12=f2932(f52(v0,1));
 return {t:0,a:{t:0,a:{t:17,a:v12.a},b:f2918(v0)},b:v12.b};
 }
 let v19=f2940(v0);
@@ -107362,14 +107369,14 @@ let v8=v1;
 L4:for(;;){
 let v7={t:0,a:v5,b:v6};
 if(f2935(v8,"match")){
-let v12=f2934(f2923(f50(v8,1),"{"),0);
+let v12=f2934(f2923(f52(v8,1),"{"),0);
 v5={t:14,a:v7,b:v12.a};
 v6=f2918(v8);
 v8=v12.b;
 continue L4;
 }
 if(f2935(v8,"escape")){
-let v21=f2934(f2923(f50(v8,1),"{"),0);
+let v21=f2934(f2923(f52(v8,1),"{"),0);
 v5={t:15,a:v7,b:v21.a};
 v6=f2918(v8);
 v8=v21.b;
@@ -107384,12 +107391,12 @@ let v3=v0;
 let v4=v1;
 L2:for(;;){
 let v5=f2914(v3);
-if(f2921(v5,"}"))return {t:0,a:f5(v4,0),b:f50(v5,1)};
+if(f2921(v5,"}"))return {t:0,a:f5(v4,0),b:f52(v5,1)};
 let v10=f2936(v5);
 let v12=v10.b;
 let v23;
 if(f2935(v12,"where")||f2935(v12,"if")){
-let v17=f2932(f50(v12,1));
+let v17=f2932(f52(v12,1));
 v23={t:0,a:{t:1,a:v17.a},b:v17.b};
 }
 else {
@@ -107427,7 +107434,7 @@ let v42=f2931(v0);
 let v43=v42.a;
 let v44=v42.b;
 if(f2921(v44,"(")){
-let v47=f2939(f50(v44,1),0);
+let v47=f2939(f52(v44,1),0);
 return {t:0,a:{t:5,a:v43,b:v47.a,c:v47.b,d:v1},b:v47.c};
 }
 return {t:0,a:{t:5,a:v43,b:0,c:0,d:v1},b:v44};
@@ -107439,7 +107446,7 @@ function f2937(v0,v1){
 let v3=v0;
 let v4=v1;
 L2:for(;;){
-if(f2921(v3,")"))return {t:0,a:f5(v4,0),b:f50(v3,1)};
+if(f2921(v3,")"))return {t:0,a:f5(v4,0),b:f52(v3,1)};
 let v9=f2936(v3);
 v3=f2924(v9.b,")");
 v4={t:1,a:v9.a,b:v4};
@@ -107451,16 +107458,16 @@ function f2938(v0,v1){
 let v3=v0;
 let v4=v1;
 L2:for(;;){
-if(f2921(v3,"]"))return {t:0,a:{t:7,a:f5(v4,0),b:0},b:f50(v3,1)};
-let t1770;
+if(f2921(v3,"]"))return {t:0,a:{t:7,a:f5(v4,0),b:0},b:f52(v3,1)};
+let t1771;
 if(f2921(v3,"..")){
-t1770=!(v4===0?1:0)?1:0;
+t1771=!(v4===0?1:0)?1:0;
 }
 else {
-t1770=0;
+t1771=0;
 }
-if(t1770){
-let v14=f50(v3,1);
+if(t1771){
+let v14=f52(v3,1);
 let v37=f2923(f2924(typeof v14!=="number"&&typeof v14.a.a!=="number"&&(v14.a.a.t&65535)===6?v14.b:v14,"]"),"]");
 return {t:0,a:{t:7,a:f5(v4,0),b:{t:1,a:typeof v14!=="number"&&typeof v14.a.a!=="number"&&(v14.a.a.t&65535)===6?{t:1,a:v14.a.a.a,b:v14.a.b}:0}},b:v37};
 }
@@ -107509,7 +107516,7 @@ let v8=v1;
 L4:for(;;){
 let v7={t:0,a:v5,b:v6};
 if(f2921(v8,"|>")){
-let v11=f2942(f50(v8,1),1);
+let v11=f2942(f52(v8,1),1);
 let v12=v11.a;
 let v13=v11.b;
 let v14=v12.a;
@@ -107564,7 +107571,7 @@ let v18=v16.b;
 let v19={t:10,a:v9.a.a.a,b:v8,c:v16.a};
 if(v2===3){
 if(f2944(v18)===3){
-throw new $Fail({t:701,a:f2918(v18),b:s1772});
+throw new $Fail({t:701,a:f2918(v18),b:s1773});
 }
 return {t:0,a:{t:0,a:v19,b:v11},b:v18};
 }
@@ -107634,12 +107641,12 @@ function f2946(v0,v1){
 let v3=v0;
 let v4=v1;
 L2:for(;;){
-if(f2921(v3,"|"))return {t:0,a:f5(v4,0),b:f50(v3,1)};
+if(f2921(v3,"|"))return {t:0,a:f5(v4,0),b:f52(v3,1)};
 let v9=f2936(v3);
 let v11=v9.b;
 let v20;
 if(f2921(v11,":")){
-let v14=f2947(f50(v11,1),0);
+let v14=f2947(f52(v11,1),0);
 v20={t:0,a:{t:1,a:v14.a},b:v14.b};
 }
 else {
@@ -107665,7 +107672,7 @@ return {t:0,a:{t:2,a:v12.a,b:v16.a,c:v19.b,d:v19.a},b:v19.c};
 if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===9&&v0.a.a.a==="Self"){
 let v26=v0.b;
 if(f2921(v26,"[")){
-throw new $Fail({t:701,a:f2918(v26),b:s1774});
+throw new $Fail({t:701,a:f2918(v26),b:s1775});
 }
 return {t:0,a:{t:0,a:{t:0,a:"",b:"Self"},b:0,c:v0.a.b},b:v26};
 }
@@ -107673,7 +107680,7 @@ let v33=f2931(v0);
 let v34=v33.a;
 let v35=v33.b;
 if(f2921(v35,"[")){
-let v38=f2948(f50(v35,1),"]",0);
+let v38=f2948(f52(v35,1),"]",0);
 return {t:0,a:{t:0,a:v34,b:v38.a,c:f2918(v0)},b:v38.b};
 }
 return {t:0,a:{t:0,a:v34,b:0,c:f2918(v0)},b:v35};
@@ -107683,7 +107690,7 @@ function f2948(v0,v1,v2){
 let v4=v0;
 let v5=v2;
 L3:for(;;){
-if(f2921(v4,v1))return {t:0,a:f5(v5,0),b:f50(v4,1)};
+if(f2921(v4,v1))return {t:0,a:f5(v5,0),b:f52(v4,1)};
 let v10=f2949(v4);
 v4=f2924(v10.b,v1);
 v5={t:1,a:v10.a,b:v5};
@@ -107698,9 +107705,9 @@ return f2947(v0,1);
 function f2950(v0,v1){
 let v26;
 if(f2951(v0,"fails")){
-let v3=f50(v0,1);
+let v3=f52(v0,1);
 if(f2921(v3,"{")){
-v26={t:0,a:{t:1,a:0},b:f2923(f2914(f50(v3,1)),"}")};
+v26={t:0,a:{t:1,a:0},b:f2923(f2914(f52(v3,1)),"}")};
 }
 else {
 let v11=v3;
@@ -107710,7 +107717,7 @@ let v13=f2931(v11);
 let v14=v13.a;
 let v15=v13.b;
 if(v1&&f2921(v15,"|")){
-v11=f50(v15,1);
+v11=f52(v15,1);
 v12={t:1,a:v14,b:v12};
 continue L10;
 }
@@ -107734,13 +107741,13 @@ return typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===6?v0.a
 // Parser.uses_clause
 function f2952(v0){
 if(f2951(v0,"uses")){
-let v2=f50(v0,1);
+let v2=f52(v0,1);
 if(f2921(v2,"{")){
-let v6=f50(v2,1);
+let v6=f52(v2,1);
 let v7=0;
 L5:for(;;){
 let v8=f2914(v6);
-if(f2921(v8,"}"))return {t:0,a:f5(v7,0),b:f50(v8,1)};
+if(f2921(v8,"}"))return {t:0,a:f5(v7,0),b:f52(v8,1)};
 let v13=f2931(v8);
 v6=f2924(f2914(v13.b),"}");
 v7={t:1,a:v13.a,b:v7};
@@ -107776,14 +107783,14 @@ v8=v13;
 continue L4;
 }
 }
-throw new $Fail({t:701,a:f2918(v8),b:s1776});
+throw new $Fail({t:701,a:f2918(v8),b:s1777});
 }
 if(typeof v8!=="number"&&typeof v8.a.a!=="number"&&(v8.a.a.t&65535)===10&&v8.a.a.a==="."&&typeof v8.b!=="number"&&typeof v8.b.a.a!=="number"&&(v8.b.a.a.t&65535)===6&&typeof v8.b.b!=="number"&&typeof v8.b.b.a.a!=="number"&&(v8.b.b.a.a.t&65535)===10&&v8.b.b.a.a.a==="("){
 let v27=v8.b.a.b;
 let v29=f2954(v8.b.b.b,0);
 let v31=v29.b;
 if(typeof v31!=="number"){
-throw new $Fail({t:701,a:v27,b:s1776});
+throw new $Fail({t:701,a:v27,b:s1777});
 }
 v5={t:8,a:v7,b:v8.b.a.a.a,c:v29.a};
 v6=v27;
@@ -107826,7 +107833,7 @@ let v36=v4;
 L35:for(;;){
 if(!(v36===0)){
 if(v36.a.a!==""){
-throw new $Fail({t:701,a:f2918(v3),b:s1777});
+throw new $Fail({t:701,a:f2918(v3),b:s1778});
 }
 v36=v36.b;
 continue L35;
@@ -107842,7 +107849,7 @@ continue L2;
 // Parser.primary
 function f2955(v0){
 let v1=f2918(v0);
-let v2=f50(v0,1);
+let v2=f52(v0,1);
 if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===0)return {t:0,a:{t:0,a:{t:0,a:v0.a.a.a,b:0},b:v1},b:v2};
 if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===1)return {t:0,a:{t:0,a:{t:1,a:v0.a.a.a},b:v1},b:v2};
 if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===2)return {t:0,a:{t:0,a:{t:2,a:v0.a.a.a},b:v1},b:v2};
@@ -107858,7 +107865,7 @@ let v52=v0.b.b.b;
 if(typeof v51!=="number"&&(v51.t&65535)===6)return {t:0,a:{t:0,a:{t:4,a:{t:0,a:v50,b:v51.a}},b:v1},b:v52};
 if(typeof v51!=="number"&&(v51.t&65535)===8)return {t:0,a:{t:0,a:{t:4,a:{t:0,a:v50,b:v51.a}},b:v1},b:v52};
 if(typeof v51!=="number"&&(v51.t&65535)===7)return {t:0,a:{t:0,a:{t:5,a:{t:0,a:v50,b:v51.a}},b:v1},b:v52};
-throw new $Fail(f2917(f50(v0,2),"a name"));
+throw new $Fail(f2917(f52(v0,2),"a name"));
 }
 if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===7)return {t:0,a:{t:0,a:{t:5,a:{t:0,a:"",b:v0.a.a.a}},b:v1},b:v2};
 if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===10&&v0.a.a.a==="("){
@@ -107874,13 +107881,13 @@ let v96=f2954(f2923(v92.b,"("),0);
 let v97=v96.a;
 let v98=v96.b;
 if(typeof v98!=="number"){
-throw new $Fail({t:701,a:v1,b:s1778});
+throw new $Fail({t:701,a:v1,b:s1779});
 }
 let v102=v97;
 L101:for(;;){
 if(!(v102===0)){
 if(v102.a.a===""){
-throw new $Fail({t:701,a:v1,b:s1778});
+throw new $Fail({t:701,a:v1,b:s1779});
 }
 v102=v102.b;
 continue L101;
@@ -107919,7 +107926,7 @@ function f2957(v0,v1,v2){
 let v4=v0;
 let v5=v2;
 L3:for(;;){
-if(f2921(v4,v1))return {t:0,a:f5(v5,0),b:f50(v4,1)};
+if(f2921(v4,v1))return {t:0,a:f5(v5,0),b:f52(v4,1)};
 let v10=f2932(v4);
 v4=f2924(v10.b,v1);
 v5={t:1,a:v10.a,b:v5};
@@ -107931,16 +107938,16 @@ function f2958(v0,v1,v2){
 let v4=v0;
 let v5=v2;
 L3:for(;;){
-if(f2921(v4,"]"))return {t:0,a:{t:0,a:{t:22,a:f5(v5,0),b:0},b:v1},b:f50(v4,1)};
-let t1779;
+if(f2921(v4,"]"))return {t:0,a:{t:0,a:{t:22,a:f5(v5,0),b:0},b:v1},b:f52(v4,1)};
+let t1780;
 if(f2921(v4,"..")){
-t1779=!(v5===0?1:0)?1:0;
+t1780=!(v5===0?1:0)?1:0;
 }
 else {
-t1779=0;
+t1780=0;
 }
-if(t1779){
-let v17=f2932(f50(v4,1));
+if(t1780){
+let v17=f2932(f52(v4,1));
 let v21=f2923(f2924(v17.b,"]"),"]");
 return {t:0,a:{t:0,a:{t:22,a:f5(v5,0),b:{t:1,a:v17.a}},b:v1},b:v21};
 }
@@ -107952,13 +107959,13 @@ continue L3;
 }
 // Parser.if_expr
 function f2959(v0){
-let v2=f2932(f50(v0,1));
+let v2=f2932(f52(v0,1));
 let v3=v2.a;
 let v5=f2928(v2.b);
 let v6=v5.a;
 let v7=v5.b;
 if(f2935(v7,"else")){
-let v9=f50(v7,1);
+let v9=f52(v7,1);
 let v13=f2935(v9,"if")?f2959(v9):f2928(v9);
 return {t:0,a:{t:0,a:{t:13,a:v3,b:v6,c:{t:1,a:v13.a}},b:f2918(v0)},b:v13.b};
 }
@@ -107974,7 +107981,7 @@ let v6=v5.a;
 let v7=v5.b;
 let v9=typeof v7!=="number"&&typeof v7.a.a!=="number"&&(v7.a.a.t&65535)===10&&v7.a.a.a==="("&&typeof v7.b!=="number"&&typeof v7.b.a.a!=="number"&&(v7.b.a.a.t&65535)===10&&v7.b.a.a.a===")"?v7.b.b:v7;
 if(f2921(v9,",")){
-v3=f50(v9,1);
+v3=f52(v9,1);
 v4={t:1,a:v6,b:v4};
 continue L2;
 }
@@ -108000,17 +108007,17 @@ v9=0;
 }
 if(v9){
 let v15;
-let t1780=$used;
+let t1781=$used;
 try{
 v15={t:1,a:f2936(v0)};
-}catch(t1781){
-let v12=$error(t1781,t1780);
-S1782:{
+}catch(t1782){
+let v12=$error(t1782,t1781);
+S1783:{
 if((v12.t&65535)===701){
 v15=0;
-break S1782;
+break S1783;
 }
-throw t1781;
+throw t1782;
 }
 }
 return typeof v15!=="number"?f2921(v15.a.b,"=")||f2921(v15.a.b,":")?{t:1,a:{t:0,a:v15.a.a,b:v15.a.b}}:0:0;
@@ -108021,7 +108028,7 @@ return 0;
 function f2962(v0){
 let v9;
 if(f2921(v0,"->")){
-let v3=f2947(f50(v0,1),1);
+let v3=f2947(f52(v0,1),1);
 v9={t:0,a:{t:1,a:v3.a},b:v3.b};
 }
 else {
@@ -108030,9 +108037,9 @@ v9={t:0,a:0,b:v0};
 let v11=v9.b;
 let v32;
 if(f2951(v11,"fails")){
-let v13=f50(v11,1);
+let v13=f52(v11,1);
 if(f2921(v13,"{")){
-v32={t:0,a:0,b:f2923(f2914(f50(v13,1)),"}")};
+v32={t:0,a:0,b:f2923(f2914(f52(v13,1)),"}")};
 }
 else {
 let v20=v13;
@@ -108042,7 +108049,7 @@ let v22=f2931(v20);
 let v23=v22.a;
 let v24=v22.b;
 if(f2921(v24,"|")){
-v20=f50(v24,1);
+v20=f52(v24,1);
 v21={t:1,a:v23,b:v21};
 continue L19;
 }
@@ -108064,9 +108071,9 @@ function f2963(v0,v1){
 let v3=v0;
 let v4=v1;
 L2:for(;;){
-if(f2921(v3,")"))return {t:0,a:f5(v4,0),b:f50(v3,1)};
+if(f2921(v3,")"))return {t:0,a:f5(v4,0),b:f52(v3,1)};
 if(f2935(v3,"self")){
-throw new $Fail({t:701,a:f2918(v3),b:s1783});
+throw new $Fail({t:701,a:f2918(v3),b:s1784});
 }
 let v12=f2925(v3);
 let v16=f2947(f2923(v12.b,":"),1);
@@ -108078,10 +108085,10 @@ continue L2;
 // Parser.type_param_list
 function f2964(v0){
 if(f2921(v0,"[")){
-let v4=f50(v0,1);
+let v4=f52(v0,1);
 let v5=0;
 L3:for(;;){
-if(f2921(v4,"]"))return {t:0,a:f5(v5,0),b:f50(v4,1)};
+if(f2921(v4,"]"))return {t:0,a:f5(v5,0),b:f52(v4,1)};
 let v17;
 if(typeof v4!=="number"&&typeof v4.a.a!=="number"&&(v4.a.a.t&65535)===7){
 v17={t:0,a:v4.a.a.a,b:v4.b};
@@ -108093,7 +108100,7 @@ else {
 throw new $Fail(f2917(v4,"a type parameter"));
 }
 let v19=v17.b;
-let v24=f2921(v19,":")?f2965(f50(v19,1),0):{t:0,a:0,b:v19};
+let v24=f2921(v19,":")?f2965(f52(v19,1),0):{t:0,a:0,b:v19};
 v4=f2924(v24.b,"]");
 v5={t:1,a:{t:0,a:v17.a,b:v24.a},b:v5};
 continue L3;
@@ -108110,7 +108117,7 @@ let v5=f2931(v3);
 let v6=v5.a;
 let v7=v5.b;
 if(f2921(v7,"+")){
-v3=f50(v7,1);
+v3=f52(v7,1);
 v4={t:1,a:v6,b:v4};
 continue L2;
 }
@@ -108123,9 +108130,9 @@ let v3=f2967(v0);
 let v4=v3.a;
 let v5=v3.b;
 if(f2921(v5,"[")){
-throw new $Fail({t:701,a:f2918(v5),b:s1784});
+throw new $Fail({t:701,a:f2918(v5),b:s1785});
 }
-let v13=f2921(v5,":")?f2965(f50(v5,1),0):{t:0,a:0,b:v5};
+let v13=f2921(v5,":")?f2965(f52(v5,1),0):{t:0,a:0,b:v5};
 let v14=v13.a;
 let v18=f2923(v13.b,"{");
 let v19=0;
@@ -108133,29 +108140,29 @@ L17:for(;;){
 let v20=f2914(v18);
 if(f2921(v20,"}")){
 let v22=f5(v19,0);
-let v23=f50(v20,1);
+let v23=f52(v20,1);
 return {t:0,a:{t:3,a:{t:0,a:v4,b:v14,c:v22,d:v1.a,e:v2}},b:v23};
 }
 if(f2935(v20,"pub")){
-throw new $Fail({t:701,a:f2918(v20),b:s1785});
-}
-if(f2951(v20,"derive")){
 throw new $Fail({t:701,a:f2918(v20),b:s1786});
 }
+if(f2951(v20,"derive")){
+throw new $Fail({t:701,a:f2918(v20),b:s1787});
+}
 if(f2935(v20,"fn")){
-let v32=f50(v20,1);
+let v32=f52(v20,1);
 let v33=f2918(v20);
 let v34=f2925(v32);
 let v37=f2964(v34.b);
 let v40=f2923(v37.b,"(");
 let v58;
 if(f2921(v40,")")){
-v58={t:0,a:0,b:0,c:f50(v40,1)};
+v58={t:0,a:0,b:0,c:f52(v40,1)};
 }
 else if(f2935(v40,"self")){
-let v45=f50(v40,1);
+let v45=f52(v40,1);
 if(f2921(v45,":")){
-throw new $Fail({t:701,a:f2918(v45),b:s1787});
+throw new $Fail({t:701,a:f2918(v45),b:s1788});
 }
 let v50=f2963(f2924(v45,")"),0);
 v58={t:0,a:1,b:v50.a,c:v50.b};
@@ -108196,25 +108203,25 @@ throw new $Fail(f2917(v0,"a type name"));
 // Parser.impl_decl
 function f2968(v0,v1){
 if(f2921(v0,"[")){
-throw new $Fail({t:701,a:v1,b:s1788});
+throw new $Fail({t:701,a:v1,b:s1789});
 }
 let v4=f2931(v0);
 let v5=v4.a;
 let v6=v4.b;
 if(f2951(v6,"for")){
-throw new $Fail({t:701,a:v1,b:s1789});
+throw new $Fail({t:701,a:v1,b:s1790});
 }
 let v9=f2964(v6);
 let v10=v9.a;
 let v11=v9.b;
 if(f2935(v11,"where")){
-throw new $Fail({t:701,a:f2918(v11),b:s1790});
+throw new $Fail({t:701,a:f2918(v11),b:s1791});
 }
 let v16=f2931(f2923(v11,":"));
 let v17=v16.a;
 let v18=v16.b;
 if(f2935(v18,"where")){
-throw new $Fail({t:701,a:f2918(v18),b:s1790});
+throw new $Fail({t:701,a:f2918(v18),b:s1791});
 }
 let v24=f2923(v18,"{");
 let v25=0;
@@ -108222,35 +108229,35 @@ L23:for(;;){
 let v26=f2914(v24);
 if(f2921(v26,"}")){
 let v28=f5(v25,0);
-return {t:0,a:{t:4,a:{t:0,a:v5,b:v10,c:v17,d:v28,e:v1}},b:f50(v26,1)};
+return {t:0,a:{t:4,a:{t:0,a:v5,b:v10,c:v17,d:v28,e:v1}},b:f52(v26,1)};
 }
 if(f2935(v26,"pub")){
-throw new $Fail({t:701,a:f2918(v26),b:s1791});
+throw new $Fail({t:701,a:f2918(v26),b:s1792});
 }
 if(f2935(v26,"fn")){
-let v35=f50(v26,1);
+let v35=f52(v26,1);
 let v36=f2918(v26);
 let v37=f2925(v35);
 let v38=v37.a;
 let v39=v37.b;
 if(f2921(v39,"[")){
-throw new $Fail({t:701,a:f2918(v39),b:s1792});
+throw new $Fail({t:701,a:f2918(v39),b:s1793});
 }
 let v82;
 if(f2951(v39,"by")){
-let v45=f2932(f50(v39,1));
+let v45=f2932(f52(v39,1));
 v82={t:0,a:{t:0,a:v38,b:{t:1,a:v45.a},c:v36},b:v45.b};
 }
 else {
 let v51=f2923(v39,"(");
 let v69;
 if(f2921(v51,")")){
-v69={t:0,a:0,b:0,c:f50(v51,1)};
+v69={t:0,a:0,b:0,c:f52(v51,1)};
 }
 else if(f2935(v51,"self")){
-let v56=f50(v51,1);
+let v56=f52(v51,1);
 if(f2921(v56,":")){
-throw new $Fail({t:701,a:f2918(v56),b:s1787});
+throw new $Fail({t:701,a:f2918(v56),b:s1788});
 }
 let v61=f2969(f2924(v56,")"),0);
 v69={t:0,a:1,b:v61.a,c:v61.b};
@@ -108261,7 +108268,7 @@ v69={t:0,a:0,b:v65.a,c:v65.b};
 }
 let v72=v69.c;
 if(f2921(v72,"->")){
-throw new $Fail({t:701,a:f2918(v72),b:s1793});
+throw new $Fail({t:701,a:f2918(v72),b:s1794});
 }
 let v76=f2928(v72);
 v82={t:0,a:{t:0,a:v38,b:{t:0,a:v69.a,b:v69.b,c:v76.a},c:v36},b:v76.b};
@@ -108285,15 +108292,15 @@ function f2969(v0,v1){
 let v3=v0;
 let v4=v1;
 L2:for(;;){
-if(f2921(v3,")"))return {t:0,a:f5(v4,0),b:f50(v3,1)};
+if(f2921(v3,")"))return {t:0,a:f5(v4,0),b:f52(v3,1)};
 if(f2935(v3,"self")){
-throw new $Fail({t:701,a:f2918(v3),b:s1794});
+throw new $Fail({t:701,a:f2918(v3),b:s1795});
 }
 let v12=f2936(v3);
 let v14=v12.b;
 let v23;
 if(f2921(v14,":")){
-let v17=f2947(f50(v14,1),1);
+let v17=f2947(f52(v14,1),1);
 v23={t:0,a:{t:1,a:v17.a},b:v17.b};
 }
 else {
@@ -108310,13 +108317,13 @@ let v3=f2967(v0);
 let v4=v3.a;
 let v6=f2964(v3.b);
 let v8=v6.b;
-let v13=f2921(v8,"(")?f2972(f50(v8,1),0):{t:0,a:0,b:v8};
+let v13=f2921(v8,"(")?f2972(f52(v8,1),0):{t:0,a:0,b:v8};
 let v14=v13.a;
 let v17=v14;
 L16:for(;;){
 if(!(v17===0)){
 if(v17.a.a===""){
-throw new $Fail({t:701,a:f2918(v8),b:s1795});
+throw new $Fail({t:701,a:f2918(v8),b:s1796});
 }
 v17=v17.b;
 continue L16;
@@ -108330,14 +108337,14 @@ return {t:0,a:{t:1,a:{t:0,a:v4,b:v1,c:v6.a,d:v2.d?0:{t:1,a:{t:0,a:v4,b:v14,c:0},
 function f2971(v0){
 let v1=f2914(v0);
 if(f2951(v1,"derive")){
-let v5=f50(v1,1);
+let v5=f52(v1,1);
 let v6=0;
 L4:for(;;){
 let v7=f2967(v5);
 let v8=v7.a;
 let v9=v7.b;
 if(f2921(v9,",")){
-v5=f50(v9,1);
+v5=f52(v9,1);
 v6={t:1,a:v8,b:v6};
 continue L4;
 }
@@ -108362,7 +108369,7 @@ v4={t:1,a:{t:0,a:v10.a.a.a,b:v13.a,c:v9},b:v4};
 continue L2;
 }
 if(typeof v9!=="number"){
-throw new $Fail({t:701,a:f2918(v3),b:s1796});
+throw new $Fail({t:701,a:f2918(v3),b:s1797});
 }
 let v22=f2947(v10,1);
 v3=f2924(v22.b,")");
@@ -108393,15 +108400,15 @@ L9:for(;;){
 let v12=f2914(v10);
 if(f2921(v12,"}")){
 let v14=f5(v11,0);
-let v35=f2971(f50(v12,1));
+let v35=f2971(f52(v12,1));
 return {t:0,a:{t:1,a:{t:0,a:v3,b:0,c:v6,d:v14,e:v35.a,g:v1.a,h:v1.b,i:f2918(v0)}},b:v35.b};
 }
 let v17=f2973(v12,"tag");
 let v20=f2967(v17.b);
 let v22=v20.b;
-let v27=f2921(v22,"(")?f2972(f50(v22,1),0):{t:0,a:0,b:v22};
+let v27=f2921(v22,"(")?f2972(f52(v22,1),0):{t:0,a:0,b:v22};
 let v29=v27.b;
-let v32=f2921(v29,",")?f50(v29,1):v29;
+let v32=f2921(v29,",")?f52(v29,1):v29;
 v10=v32;
 v11={t:1,a:{t:0,a:v20.a,b:v27.a,c:v17.a},b:v11};
 continue L9;
@@ -108413,7 +108420,7 @@ if(typeof v0!=="number"&&typeof v0.a.a!=="number"&&(v0.a.a.t&65535)===8){
 let v3=v0.b;
 let v14;
 if(f2921(v3,":")){
-let v8=f2947(f50(v3,1),1);
+let v8=f2947(f52(v3,1),1);
 v14={t:0,a:{t:1,a:v8.a},b:v8.b};
 }
 else {
@@ -108438,106 +108445,106 @@ L3:for(;;){
 if(v4===0)return f5(v6,0);
 if(typeof v4!=="number"&&v4.a.a===11){
 let v10=f2914(v4.b);
-let t1798;
+let t1799;
 if(typeof v5!=="number"?v5.a:0){
-t1798=1;
+t1799=1;
 }
 else if(typeof v10!=="number"&&typeof v10.a.a!=="number"&&(v10.a.a.t&65535)===10){
 let v14=v10.a.a.a;
 switch(v14){
 case "*":{
-t1798=1;
+t1799=1;
 break;
 }
 case "/":{
-t1798=1;
+t1799=1;
 break;
 }
 case "%":{
-t1798=1;
+t1799=1;
 break;
 }
 case "+":{
-t1798=1;
+t1799=1;
 break;
 }
 case "==":{
-t1798=1;
+t1799=1;
 break;
 }
 case "!=":{
-t1798=1;
+t1799=1;
 break;
 }
 case "<":{
-t1798=1;
+t1799=1;
 break;
 }
 case "<=":{
-t1798=1;
+t1799=1;
 break;
 }
 case ">":{
-t1798=1;
+t1799=1;
 break;
 }
 case ">=":{
-t1798=1;
+t1799=1;
 break;
 }
 case "&&":{
-t1798=1;
+t1799=1;
 break;
 }
 case "|>":{
-t1798=1;
+t1799=1;
 break;
 }
 case ".":{
-t1798=1;
+t1799=1;
 break;
 }
 case "->":{
-t1798=1;
+t1799=1;
 break;
 }
 default:{
-t1798=0;
+t1799=0;
 break;
 }
 }
 }
 else if(typeof v10!=="number"&&typeof v10.a.a!=="number"&&(v10.a.a.t&65535)===9&&v10.a.a.a==="else"){
-t1798=1;
+t1799=1;
 }
 else if(typeof v10!=="number"&&typeof v10.a.a!=="number"&&(v10.a.a.t&65535)===9&&v10.a.a.a==="escape"){
-t1798=1;
+t1799=1;
 }
 else if(typeof v10!=="number"&&typeof v10.a.a!=="number"&&(v10.a.a.t&65535)===9&&v10.a.a.a==="match"&&typeof v10.b!=="number"&&typeof v10.b.a.a!=="number"&&(v10.b.a.a.t&65535)===10&&v10.b.a.a.a==="{"){
-t1798=1;
+t1799=1;
 }
 else if(typeof v10!=="number"&&typeof v10.a.a!=="number"&&(v10.a.a.t&65535)===6&&v10.a.a.a==="fails"&&typeof v10.b!=="number"&&typeof v10.b.a.a!=="number"&&(v10.b.a.a.t&65535)===7){
-t1798=1;
+t1799=1;
 }
 else if(typeof v10!=="number"&&typeof v10.a.a!=="number"&&(v10.a.a.t&65535)===6&&v10.a.a.a==="fails"&&typeof v10.b!=="number"&&typeof v10.b.a.a!=="number"&&(v10.b.a.a.t&65535)===8){
-t1798=1;
+t1799=1;
 }
 else if(typeof v10!=="number"&&typeof v10.a.a!=="number"&&(v10.a.a.t&65535)===6&&v10.a.a.a==="fails"&&typeof v10.b!=="number"&&typeof v10.b.a.a!=="number"&&(v10.b.a.a.t&65535)===10&&v10.b.a.a.a==="{"){
-t1798=1;
+t1799=1;
 }
 else if(typeof v10!=="number"&&typeof v10.a.a!=="number"&&(v10.a.a.t&65535)===6&&v10.a.a.a==="uses"&&typeof v10.b!=="number"&&typeof v10.b.a.a!=="number"&&(v10.b.a.a.t&65535)===10&&v10.b.a.a.a==="{"){
-t1798=1;
+t1799=1;
 }
 else if(typeof v10!=="number"&&typeof v10.a.a!=="number"&&(v10.a.a.t&65535)===6&&v10.a.a.a==="uses"&&typeof v10.b!=="number"&&typeof v10.b.a.a!=="number"&&(v10.b.a.a.t&65535)===7){
-t1798=1;
+t1799=1;
 }
 else if(typeof v10!=="number"&&typeof v10.a.a!=="number"&&(v10.a.a.t&65535)===6&&v10.a.a.a==="uses"&&typeof v10.b!=="number"&&typeof v10.b.a.a!=="number"&&(v10.b.a.a.t&65535)===8){
-t1798=1;
+t1799=1;
 }
 else {
-t1798=0;
+t1799=0;
 }
-if(t1798){
+if(t1799){
 v4=v10;
 continue L3;
 }
@@ -108574,25 +108581,25 @@ continue L3;
 }
 if(typeof v23!=="number"&&(v23.t&65535)===10&&v23.a===")"){
 v4=v22;
-v5=f50(v5,1);
+v5=f52(v5,1);
 v6={t:1,a:v21,b:v6};
 continue L3;
 }
 if(typeof v23!=="number"&&(v23.t&65535)===10&&v23.a==="]"){
 v4=v22;
-v5=f50(v5,1);
+v5=f52(v5,1);
 v6={t:1,a:v21,b:v6};
 continue L3;
 }
 if(typeof v23!=="number"&&(v23.t&65535)===10&&v23.a==="}"){
 v4=v22;
-v5=f50(v5,1);
+v5=f52(v5,1);
 v6={t:1,a:v21,b:v6};
 continue L3;
 }
 if(typeof v23!=="number"&&(v23.t&65535)===5){
 v4=v22;
-v5=f50(v5,1);
+v5=f52(v5,1);
 v6={t:1,a:v21,b:v6};
 continue L3;
 }
@@ -108665,7 +108672,7 @@ else {
 let v69=v53.a;
 let v71=v69.a;
 if(v69.b!==""&&(f2985(v0,v71)-v71|0)<v51){
-throw new $Fail({t:701,a:v71,b:s1799});
+throw new $Fail({t:701,a:v71,b:s1800});
 }
 v53=v53.b;
 continue L52;
@@ -108680,7 +108687,7 @@ throw new $Fail({t:701,a:v2,b:"the string is not closed"});
 let v82=f2986(v0,v45);
 let v83=f2981(v0,v45,v82);
 if(f14(v83,"\\")||f14(v83,"#{")){
-throw new $Fail({t:701,a:v45,b:s1800});
+throw new $Fail({t:701,a:v45,b:s1801});
 }
 v46={t:1,a:{t:0,a:v45,b:v83},b:v46};
 v45=v82+1|0;
@@ -108816,7 +108823,7 @@ continue L1;
 }
 // Lexer.byte
 function f2979(v0,v1){
-return v1>=0&&v1<v0.length?f45(v0,v1):-1;
+return v1>=0&&v1<v0.length?f47(v0,v1):-1;
 }
 // Lexer.string_piece
 function f2980(v0,v1){
@@ -108872,7 +108879,7 @@ break L45;
 let v66=v65.a;
 let v67=v65.b;
 if(v66<0){
-throw new $Fail({t:701,a:v4,b:s1517});
+throw new $Fail({t:701,a:v4,b:s1518});
 }
 if(v67===v44){
 throw new $Fail({t:701,a:v4,b:"malformed number"});
@@ -108898,7 +108905,7 @@ v4=v86;
 continue L2;
 }
 if(v6===-1||v6===10){
-throw new $Fail({t:701,a:v1-1|0,b:s1801});
+throw new $Fail({t:701,a:v1-1|0,b:s1802});
 }
 v4=v4+1|0;
 continue L2;
@@ -108927,7 +108934,7 @@ function f2985(v0,v1){
 let v2=v0.length;
 let v4=v1;
 L3:for(;;){
-if(v4<v2&&f45(v0,v4)===32){
+if(v4<v2&&f47(v0,v4)===32){
 v4=v4+1|0;
 continue L3;
 }
@@ -108939,7 +108946,7 @@ function f2986(v0,v1){
 let v2=v0.length;
 let v4=v1;
 L3:for(;;){
-if(v4>=v2||f45(v0,v4)===10)return v4;
+if(v4>=v2||f47(v0,v4)===10)return v4;
 v4=v4+1|0;
 continue L3;
 }
@@ -108990,7 +108997,7 @@ if(v63>=v61){
 v78=v63;
 }
 else {
-let v65=f45(v0,v63);
+let v65=f47(v0,v63);
 if(v65>=97&&v65<=122||v65>=65&&v65<=90||v65>=48&&v65<=57||v65===95){
 v63=v63+1|0;
 continue L62;
@@ -109121,7 +109128,7 @@ if(v113>=v111){
 v124={t:8,a:v79};
 }
 else {
-let v116=f45(v79,v113);
+let v116=f47(v79,v113);
 if(v116>=97&&v116<=122){
 v124=v79==="Self"?{t:9,a:v79}:{t:7,a:v79};
 }
@@ -109465,14 +109472,14 @@ let v3=v0;
 let v4=v1;
 L2:for(;;){
 if(f2935(v3,"import")){
-let v7=f3005(f50(v3,1),"");
+let v7=f3005(f52(v3,1),"");
 let v8=v7.a;
 let v9=v7.b;
-let v15=f2921(v9,".")?f3004(f2923(f50(v9,1),"{"),0):{t:0,a:0,b:v9};
+let v15=f2921(v9,".")?f3004(f2923(f52(v9,1),"{"),0):{t:0,a:0,b:v9};
 let v19=f66(f23(v8,"."));
-let t1802=f2916(v15.b,"import");
+let t1803=f2916(v15.b,"import");
 v4={t:1,a:{t:0,a:v8,b:v15.a,c:f2918(v3),d:typeof v19!=="number"?v19.a:v8},b:v4};
-v3=t1802;
+v3=t1803;
 continue L2;
 }
 return {t:0,a:f5(v4,0),b:v3};
@@ -109484,7 +109491,7 @@ let v3=v0;
 let v4=v1;
 L2:for(;;){
 let v5=f2914(v3);
-if(f2921(v5,"}"))return {t:0,a:f5(v4,0),b:f50(v5,1)};
+if(f2921(v5,"}"))return {t:0,a:f5(v4,0),b:f52(v5,1)};
 let v20;
 if(typeof v5!=="number"&&typeof v5.a.a!=="number"&&(v5.a.a.t&65535)===6){
 v20={t:0,a:v5.a.a.a,b:v5.b};
@@ -109512,7 +109519,7 @@ let v5=f2967(v3);
 let v7=v5.b;
 let v8=v4+v5.a;
 if(typeof v7!=="number"&&typeof v7.a.a!=="number"&&(v7.a.a.t&65535)===10&&v7.a.a.a==="."&&typeof v7.b!=="number"&&typeof v7.b.a.a!=="number"&&(v7.b.a.a.t&65535)===7){
-v3=f50(v7,1);
+v3=f52(v7,1);
 v4=v8+".";
 continue L2;
 }
@@ -109925,7 +109932,7 @@ function f3017(v0){
 if(v0==="native"||v0==="asm")return f3019();
 let v5=f3018(v0);
 if(typeof v5!=="number")return v5.a;
-throw new $Fail({t:704,a:"error: there is no target "+v0+s1804});
+throw new $Fail({t:704,a:"error: there is no target "+v0+s1805});
 }
 // Target.from_name
 function f3018(v0){
@@ -109962,7 +109969,7 @@ let v7=f3010(v2,"src");
 let v8=f3029(v2);
 let v12=typeof v8!=="number"?0:!$fs_is_dir(v7)?1:0;
 if(v12){
-throw new $Fail({t:723,a:"`"+v0+s1805});
+throw new $Fail({t:723,a:"`"+v0+s1806});
 }
 let v42={t:0,a:v2,b:typeof v8!=="number"?v8.a.i:0};
 let v45=f3021(v2,typeof v8!=="number"?v8.a.g:0,v42,0,{t:0,a:0,b:0,c:{t:1,a:v2,b:0},d:0});
@@ -109981,7 +109988,7 @@ v60=v55;
 else {
 let v58=v54.a.a;
 v54=v54.b;
-v55=f46(v55,v58,v58);
+v55=f48(v55,v58,v58);
 continue L53;
 }
 break L53;
@@ -110016,7 +110023,7 @@ v94=v89;
 else {
 let v92=v88.a.a;
 v88=v88.b;
-v89=f46(v89,v92,v92);
+v89=f48(v89,v92,v92);
 continue L87;
 }
 break L87;
@@ -110070,7 +110077,7 @@ break L22;
 let v31=f3029(v12);
 let v32=c61();
 let v34=typeof v31!=="number"?v31.a:v32;
-let v38=f43(v8.a,v12)?v8:f3025(v12,v10,v34,v2,v15,v8);
+let v38=f45(v8.a,v12)?v8:f3025(v12,v10,v34,v2,v15,v8);
 let v40=f3024(v38.a,v12);
 let v42=typeof v40!=="number"?v40.a:0;
 let v47;
@@ -110099,7 +110106,7 @@ v62=v51;
 else {
 let v57=f3022(v47,v52);
 let v58=f555(v42,v52);
-v62=f46(v51,v57,typeof v58!=="number"?v58.a:v52);
+v62=f48(v51,v57,typeof v58!=="number"?v58.a:v52);
 }
 v50=v50.b;
 v51=v62;
@@ -110116,15 +110123,15 @@ function f3023(v0,v1){
 let v2=v0.d;
 let v4=f5(f23(v1,"/"),0);
 let v21;
-S1806:{
+S1807:{
 if(typeof v4!=="number"&&typeof v4.b!=="number"){
 let v8=f303(v4.a);
-let t1807;
+let t1808;
 if(typeof v8!=="number"&&v8.a===118&&typeof v8.b!=="number"){
 let v13={t:1,a:v8.b.a,b:v8.b.b};
 L12:for(;;){
 if(v13===0){
-t1807=1;
+t1808=1;
 }
 else {
 let v14=v13.a;
@@ -110132,22 +110139,22 @@ if(v14>=48&&v14<=57){
 v13=v13.b;
 continue L12;
 }
-t1807=0;
+t1808=0;
 }
 break L12;
 }
 }
 else {
-t1807=0;
+t1808=0;
 }
-if(t1807){
+if(t1808){
 v21=v4.b.a;
-break S1806;
+break S1807;
 }
 }
 if(typeof v4!=="number"){
 v21=v4.a;
-break S1806;
+break S1807;
 }
 v21=v1;
 }
@@ -110171,7 +110178,7 @@ return typeof v2!=="number"?v2.a:v32;
 // Table.get$Table.Table[String.String,String.String]
 function f3024(v0,v1){
 let v4=v0;
-let v5=f44(v1);
+let v5=f46(v1);
 L3:for(;;){
 if(v4===0)return 0;
 if(v4.a===v1)return {t:1,a:v4.b};
@@ -110231,7 +110238,7 @@ v46=v40;
 else {
 let v43=v39.a.a;
 v39=v39.b;
-v40=f46(v40,v43,f3022(v26,v43));
+v40=f48(v40,v43,f3022(v26,v43));
 continue L38;
 }
 break L38;
@@ -110246,7 +110253,7 @@ v55=v49;
 else {
 let v52=v48.a.a;
 v48=v48.b;
-v49=f46(v49,v52,f3022(v26,v52));
+v49=f48(v49,v52,f3022(v26,v52));
 continue L47;
 }
 break L47;
@@ -110267,13 +110274,13 @@ continue L56;
 break L56;
 }
 let v68=f5(v67,0);
-return {t:0,a:f3026(v15.a,v0,v46),b:f52(v15.b,v26,1),c:v6,d:f40(v15.d,v68)};
+return {t:0,a:f3026(v15.a,v0,v46),b:f54(v15.b,v26,1),c:v6,d:f40(v15.d,v68)};
 }
 throw new $Fail({t:723,a:"dependency `"+v1.a+"` at `"+v0+"` has no `src/` directory"});
 }
 // Table.insert$Table.Table[String.String,String.String]
 function f3026(v0,v1,v2){
-return f3027(v0,f44(v1),v1,v2);
+return f3027(v0,f46(v1),v1,v2);
 }
 // Table.place$String.String$Table.Table[String.String,String.String]
 function q3027(v0,v1,v2,v3,d){
@@ -110353,10 +110360,10 @@ return r3027(v0,v1,v2,v3,$used);
 }
 // Pome.free_root
 function f3028(v0,v1){
-if(f43(v1,v0)){
+if(f45(v1,v0)){
 let v4=2;
 L3:for(;;){
-if(f43(v1,v0+f3(v4))){
+if(f45(v1,v0+f3(v4))){
 v4=v4+1|0;
 continue L3;
 }
@@ -110390,15 +110397,15 @@ return {t:0,a:v7.a,b:v7.b,c:v7.c,d:v7.d,e:v7.e,g:v189,h:v191,i:v7.i};
 let v9=v4.a;
 let v10=v4.b;
 let v12=v9.length;
-let t1808;
+let t1809;
 if(v12>0){
 let v15=f21(v9,v12-1|0);
-t1808=typeof v15!=="number"?v15.a===13?1:0:0;
+t1809=typeof v15!=="number"?v15.a===13?1:0:0;
 }
 else {
-t1808=0;
+t1809=0;
 }
-let v22=t1808?f16(v9,0,v12-1|0):v9;
+let v22=t1809?f16(v9,0,v12-1|0):v9;
 let v24=v22.length;
 let v43;
 let v26=0;
@@ -110473,7 +110480,7 @@ v6=v62;
 continue L3;
 }
 if(v6===""){
-throw new $Fail({t:723,a:"Pome.toml:"+f3(v5)+s1809});
+throw new $Fail({t:723,a:"Pome.toml:"+f3(v5)+s1810});
 }
 let v72=f3035(v48,v5);
 let v73=v72.a;
@@ -110529,7 +110536,7 @@ if(typeof v150!=="number"){
 v186={t:0,a:v7.a,b:v7.b,c:v7.c,d:v7.d,e:v7.e,g:v7.g,h:v7.h,i:{t:1,a:{t:0,a:v73,b:v150.a},b:v7.i}};
 }
 else {
-throw new $Fail({t:723,a:"Pome.toml:"+f3(v5)+s1810});
+throw new $Fail({t:723,a:"Pome.toml:"+f3(v5)+s1811});
 }
 }
 else if(f12(v6,"dependencies.")){
@@ -110556,22 +110563,22 @@ let v3=v0.length;
 let v4=f21(v0,0);
 let v7=v3-1|0;
 let v8=f21(v0,v7);
-let t1815;
 let t1816;
+let t1817;
 if(v3<2){
+t1817=1;
+}
+else {
+t1817=(typeof v4!=="number"?v4.a:0)!==34?1:0;
+}
+if(t1817){
 t1816=1;
 }
 else {
-t1816=(typeof v4!=="number"?v4.a:0)!==34?1:0;
+t1816=(typeof v8!=="number"?v8.a:0)!==34?1:0;
 }
 if(t1816){
-t1815=1;
-}
-else {
-t1815=(typeof v8!=="number"?v8.a:0)!==34?1:0;
-}
-if(t1815){
-throw new $Fail({t:723,a:"Pome.toml:"+f3(v1)+s1811});
+throw new $Fail({t:723,a:"Pome.toml:"+f3(v1)+s1812});
 }
 let v48;
 let v20=1;
@@ -110586,7 +110593,7 @@ let v26=typeof v24!=="number"?v24.a:0;
 if(v26===92){
 let v28=v20+1|0;
 if(v28>=v7){
-throw new $Fail({t:723,a:"Pome.toml:"+f3(v1)+s1812});
+throw new $Fail({t:723,a:"Pome.toml:"+f3(v1)+s1813});
 }
 let v33=f21(v0,v28);
 let v35=typeof v33!=="number"?v33.a:0;
@@ -110613,7 +110620,7 @@ v39=9;
 break;
 }
 default:{
-throw new $Fail({t:723,a:"Pome.toml:"+f3(v1)+s1813});
+throw new $Fail({t:723,a:"Pome.toml:"+f3(v1)+s1814});
 }
 }
 v20=v20+2|0;
@@ -110621,7 +110628,7 @@ v21={t:1,a:v39,b:v21};
 continue L19;
 }
 if(v26===34){
-throw new $Fail({t:723,a:"Pome.toml:"+f3(v1)+s1814});
+throw new $Fail({t:723,a:"Pome.toml:"+f3(v1)+s1815});
 }
 v20=v20+1|0;
 v21={t:1,a:v26,b:v21};
@@ -110645,7 +110652,7 @@ let v7=f3033(v6,"path");
 if(typeof v7!=="number")return {t:0,a:v0,b:v7,c:f3033(v6,"module")};
 let v9=f3033(v6,"version");
 if(typeof v9!=="number")return {t:0,a:v0,b:v7,c:f3033(v6,"module")};
-throw new $Fail({t:723,a:"Pome.toml:"+f3(v2)+s1817});
+throw new $Fail({t:723,a:"Pome.toml:"+f3(v2)+s1818});
 }
 // Pome.field
 function f3033(v0,v1){
@@ -110661,7 +110668,7 @@ continue L3;
 // Pome.parse_inline
 function f3034(v0,v1){
 if(!f12(v0,"{")||!f9(v0,"}")){
-throw new $Fail({t:723,a:"Pome.toml:"+f3(v1)+s1818});
+throw new $Fail({t:723,a:"Pome.toml:"+f3(v1)+s1819});
 }
 let v18=f3039(f3037(f16(v0,1,v0.length-1|0)),44);
 let v19=0;
@@ -110703,15 +110710,15 @@ let v2=v0.length;
 let v12;
 let v4=0;
 L3:for(;;){
-let t1819;
+let t1820;
 if(v4<v2){
 let v6=f21(v0,v4);
-t1819=f3038(typeof v6!=="number"?v6.a:0);
+t1820=f3038(typeof v6!=="number"?v6.a:0);
 }
 else {
-t1819=0;
+t1820=0;
 }
-if(t1819){
+if(t1820){
 v4=v4+1|0;
 continue L3;
 }
@@ -110721,15 +110728,15 @@ break L3;
 let v23;
 let v14=v2;
 L13:for(;;){
-let t1820;
+let t1821;
 if(v14>v12){
 let v17=f21(v0,v14-1|0);
-t1820=f3038(typeof v17!=="number"?v17.a:0);
+t1821=f3038(typeof v17!=="number"?v17.a:0);
 }
 else {
-t1820=0;
+t1821=0;
 }
-if(t1820){
+if(t1821){
 v14=v14-1|0;
 continue L13;
 }
@@ -110805,7 +110812,7 @@ if(typeof v3!=="number")return f30(f3010(v0,v3.a));
 let v8=v1.a;
 let v9=f3033(v2.b,v8);
 if(typeof v9!=="number")return f30(f3010(v2.a,v9.a));
-throw new $Fail({t:723,a:"dependency `"+v8+s1821});
+throw new $Fail({t:723,a:"dependency `"+v8+s1822});
 }
 // Std.Bytes.hex_digit
 function f3041(v0){
@@ -110861,8 +110868,8 @@ let v5=0;
 let v6=1;
 let v7=0;
 L1:for(;;){
-if(v2===s1822.length)return $of_u32_le_rev(v7);
-let v11=s1822.charCodeAt(v2);
+if(v2===s1823.length)return $of_u32_le_rev(v7);
+let v11=s1823.charCodeAt(v2);
 if(v11===10){
 v2=v2+1|0;
 continue L1;
@@ -110890,15 +110897,15 @@ continue L1;
 });
 const c5=$const("GLOBALS",()=>({t:1,a:"NEXT",b:{t:1,a:"END",b:{t:1,a:"FAILED",b:{t:1,a:"WHAT",b:{t:1,a:"TOP",b:{t:1,a:"DUE",b:{t:1,a:"DEPTH",b:{t:1,a:"HEAP",b:{t:1,a:"LIMIT",b:{t:1,a:"USED",b:{t:1,a:"BUDGET",b:{t:1,a:"ARGC",b:{t:1,a:"ARGV",b:{t:1,a:"MARKS",b:{t:1,a:"MARKS_END",b:0}}}}}}}}}}}}}}}));
 const c6=$const("ROUTINES",()=>{
-let t1882={t:1,a:{t:0,a:"same_text",b:s1826,c:s1827},b:{t:1,a:{t:0,a:"concat",b:s1828,c:s1829},b:{t:1,a:{t:0,a:"join",b:s1830,c:s1831},b:{t:1,a:{t:0,a:"slice",b:s1832,c:s1833},b:{t:1,a:{t:0,a:"of_bytes",b:s1834,c:s1835},b:{t:1,a:{t:0,a:"of_words_rev",b:s1834,c:s1836},b:{t:1,a:{t:0,a:"of_chunks",b:s1837,c:s1838},b:{t:1,a:{t:0,a:"array",b:s1834,c:s1839},b:{t:1,a:{t:0,a:"array_fill",b:s1840,c:s1841},b:{t:1,a:{t:0,a:"array_copy",b:"a:i64 -> i64 | p:i32 n:i32",c:s1842},b:{t:1,a:{t:0,a:"write",b:s1843,c:s1844},b:{t:1,a:{t:0,a:"arg_count",b:"-> i32",c:s1845},b:{t:1,a:{t:0,a:"arg_at",b:"i:i32 -> i64",c:s1846},b:{t:1,a:{t:0,a:"program_path",b:"-> i64",c:s1847},b:{t:1,a:{t:0,a:"div_zero",b:"->",c:"  TEXT4 WHAT=\n  2 FAILED="},b:{t:1,a:{t:0,a:"share",b:"v:i64 -> i64 | p:i32",c:s1848},b:{t:1,a:{t:0,a:"const_open",b:"cell:i32 name:i64 -> i32",c:s1849},b:{t:1,a:{t:0,a:"const_failed",b:"cell:i32 prefix:i64 -> | v:i64",c:s1850},b:{t:1,a:{t:0,a:"array_zero",b:"n:i32 -> i64 | p:i32",c:s1851},b:{t:1,a:{t:0,a:"array_slice",b:s1852,c:s1853},b:{t:1,a:{t:0,a:"concat_parts",b:s1828,c:s1854},b:{t:1,a:{t:0,a:"array_append",b:s1855,c:s1856},b:{t:1,a:{t:0,a:"ensure",b:s1857,c:s1858},b:{t:1,a:{t:0,a:"taken",b:"size:i32 ->",c:s1859},b:{t:1,a:{t:0,a:"find",b:s1860,c:s1861},b:{t:1,a:{t:0,a:"carve",b:s1862,c:s1863},b:{t:1,a:{t:0,a:"take",b:s1864,c:s1865},b:{t:1,a:{t:0,a:"collect_with",b:"a:i64 b:i64 c:i64 d:i64 ->",c:s1866},b:{t:1,a:{t:0,a:"new_text",b:s1867,c:s1868},b:{t:1,a:{t:0,a:"copy_bytes",b:s1869,c:s1870},b:{t:1,a:{t:0,a:"text_at",b:"p:i32 -> i64 | n:i32 q:i32",c:s1871},b:{t:1,a:{t:0,a:"mark",b:s1872,c:s1873},b:{t:1,a:{t:0,a:"set_bits",b:"at:i32 bit:i64 n:i32 ->",c:s1874},b:{t:1,a:{t:0,a:"mark_part",b:"p:i32 -> | i:i32",c:s1875},b:{t:1,a:{t:0,a:"next_bit",b:s1876,c:s1877},b:{t:1,a:{t:0,a:"sweep",b:s1878,c:s1879},b:{t:1,a:{t:0,a:"grow_marks",b:"-> | step:i32",c:s1880},b:{t:1,a:{t:0,a:"out_of_memory",b:"->",c:s1881},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v85={t:1,a:{t:0,a:"more",b:"-> i32 | p:i32 q:i32",c:s1823},b:{t:1,a:{t:0,a:"compare",b:s1824,c:s1825},b:t1882}};
-return {t:1,a:{t:0,a:"start",b:"-> | heap:i32",c:s1883},b:{t:1,a:{t:0,a:"collect",b:"-> | t:i32 p:i32 n:i32",c:s1884},b:{t:1,a:{t:0,a:"alloc",b:"size:i32 -> i32 | p:i32 q:i32",c:s1885},b:{t:1,a:{t:0,a:"refill",b:"size:i32 -> i32 | p:i32 n:i32",c:s1886},b:{t:1,a:{t:0,a:"box",b:s1887,c:s1888},b:{t:1,a:{t:0,a:"open",b:"last:i32 -> i32 | p:i32",c:s1889},b:v85}}}}}};
+let t1883={t:1,a:{t:0,a:"same_text",b:s1827,c:s1828},b:{t:1,a:{t:0,a:"concat",b:s1829,c:s1830},b:{t:1,a:{t:0,a:"join",b:s1831,c:s1832},b:{t:1,a:{t:0,a:"slice",b:s1833,c:s1834},b:{t:1,a:{t:0,a:"of_bytes",b:s1835,c:s1836},b:{t:1,a:{t:0,a:"of_words_rev",b:s1835,c:s1837},b:{t:1,a:{t:0,a:"of_chunks",b:s1838,c:s1839},b:{t:1,a:{t:0,a:"array",b:s1835,c:s1840},b:{t:1,a:{t:0,a:"array_fill",b:s1841,c:s1842},b:{t:1,a:{t:0,a:"array_copy",b:"a:i64 -> i64 | p:i32 n:i32",c:s1843},b:{t:1,a:{t:0,a:"write",b:s1844,c:s1845},b:{t:1,a:{t:0,a:"arg_count",b:"-> i32",c:s1846},b:{t:1,a:{t:0,a:"arg_at",b:"i:i32 -> i64",c:s1847},b:{t:1,a:{t:0,a:"program_path",b:"-> i64",c:s1848},b:{t:1,a:{t:0,a:"div_zero",b:"->",c:"  TEXT4 WHAT=\n  2 FAILED="},b:{t:1,a:{t:0,a:"share",b:"v:i64 -> i64 | p:i32",c:s1849},b:{t:1,a:{t:0,a:"const_open",b:"cell:i32 name:i64 -> i32",c:s1850},b:{t:1,a:{t:0,a:"const_failed",b:"cell:i32 prefix:i64 -> | v:i64",c:s1851},b:{t:1,a:{t:0,a:"array_zero",b:"n:i32 -> i64 | p:i32",c:s1852},b:{t:1,a:{t:0,a:"array_slice",b:s1853,c:s1854},b:{t:1,a:{t:0,a:"concat_parts",b:s1829,c:s1855},b:{t:1,a:{t:0,a:"array_append",b:s1856,c:s1857},b:{t:1,a:{t:0,a:"ensure",b:s1858,c:s1859},b:{t:1,a:{t:0,a:"taken",b:"size:i32 ->",c:s1860},b:{t:1,a:{t:0,a:"find",b:s1861,c:s1862},b:{t:1,a:{t:0,a:"carve",b:s1863,c:s1864},b:{t:1,a:{t:0,a:"take",b:s1865,c:s1866},b:{t:1,a:{t:0,a:"collect_with",b:"a:i64 b:i64 c:i64 d:i64 ->",c:s1867},b:{t:1,a:{t:0,a:"new_text",b:s1868,c:s1869},b:{t:1,a:{t:0,a:"copy_bytes",b:s1870,c:s1871},b:{t:1,a:{t:0,a:"text_at",b:"p:i32 -> i64 | n:i32 q:i32",c:s1872},b:{t:1,a:{t:0,a:"mark",b:s1873,c:s1874},b:{t:1,a:{t:0,a:"set_bits",b:"at:i32 bit:i64 n:i32 ->",c:s1875},b:{t:1,a:{t:0,a:"mark_part",b:"p:i32 -> | i:i32",c:s1876},b:{t:1,a:{t:0,a:"next_bit",b:s1877,c:s1878},b:{t:1,a:{t:0,a:"sweep",b:s1879,c:s1880},b:{t:1,a:{t:0,a:"grow_marks",b:"-> | step:i32",c:s1881},b:{t:1,a:{t:0,a:"out_of_memory",b:"->",c:s1882},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v85={t:1,a:{t:0,a:"more",b:"-> i32 | p:i32 q:i32",c:s1824},b:{t:1,a:{t:0,a:"compare",b:s1825,c:s1826},b:t1883}};
+return {t:1,a:{t:0,a:"start",b:"-> | heap:i32",c:s1884},b:{t:1,a:{t:0,a:"collect",b:"-> | t:i32 p:i32 n:i32",c:s1885},b:{t:1,a:{t:0,a:"alloc",b:"size:i32 -> i32 | p:i32 q:i32",c:s1886},b:{t:1,a:{t:0,a:"refill",b:"size:i32 -> i32 | p:i32 n:i32",c:s1887},b:{t:1,a:{t:0,a:"box",b:s1888,c:s1889},b:{t:1,a:{t:0,a:"open",b:"last:i32 -> i32 | p:i32",c:s1890},b:v85}}}}}};
 });
 const c7=$const("WORDS",()=>{
-let t1890={t:1,a:{t:0,a:"<=u",b:{t:1,a:77,b:0}},b:{t:1,a:{t:0,a:">=",b:{t:1,a:78,b:0}},b:{t:1,a:{t:0,a:">=u",b:{t:1,a:79,b:0}},b:{t:1,a:{t:0,a:"not",b:{t:1,a:69,b:0}},b:{t:1,a:{t:0,a:"+L",b:{t:1,a:124,b:0}},b:{t:1,a:{t:0,a:"-L",b:{t:1,a:125,b:0}},b:{t:1,a:{t:0,a:"&L",b:{t:1,a:131,b:0}},b:{t:1,a:{t:0,a:"|L",b:{t:1,a:132,b:0}},b:{t:1,a:{t:0,a:"^L",b:{t:1,a:133,b:0}},b:{t:1,a:{t:0,a:"<<L",b:{t:1,a:134,b:0}},b:{t:1,a:{t:0,a:">>uL",b:{t:1,a:136,b:0}},b:{t:1,a:{t:0,a:"==L",b:{t:1,a:81,b:0}},b:{t:1,a:{t:0,a:"!=L",b:{t:1,a:82,b:0}},b:{t:1,a:{t:0,a:"<L",b:{t:1,a:83,b:0}},b:{t:1,a:{t:0,a:"<uL",b:{t:1,a:84,b:0}},b:{t:1,a:{t:0,a:">L",b:{t:1,a:85,b:0}},b:{t:1,a:{t:0,a:">uL",b:{t:1,a:86,b:0}},b:{t:1,a:{t:0,a:"notL",b:{t:1,a:80,b:0}},b:{t:1,a:{t:0,a:"ctzL",b:{t:1,a:122,b:0}},b:{t:1,a:{t:0,a:"==F",b:{t:1,a:97,b:0}},b:{t:1,a:{t:0,a:"!=F",b:{t:1,a:98,b:0}},b:{t:1,a:{t:0,a:"<F",b:{t:1,a:99,b:0}},b:{t:1,a:{t:0,a:">F",b:{t:1,a:100,b:0}},b:{t:1,a:{t:0,a:"wrap",b:{t:1,a:167,b:0}},b:{t:1,a:{t:0,a:"wide",b:{t:1,a:173,b:0}},b:{t:1,a:{t:0,a:"bits_to_f64",b:{t:1,a:191,b:0}},b:{t:1,a:{t:0,a:"word",b:{t:1,a:173,b:{t:1,a:66,b:{t:1,a:128,b:{t:1,a:128,b:{t:1,a:128,b:{t:1,a:128,b:{t:1,a:16,b:{t:1,a:132,b:0}}}}}}}}},b:{t:1,a:{t:0,a:"return",b:{t:1,a:15,b:0}},b:{t:1,a:{t:0,a:"drop",b:{t:1,a:26,b:0}},b:{t:1,a:{t:0,a:"select",b:{t:1,a:27,b:0}},b:{t:1,a:{t:0,a:"trap",b:{t:1,a:0,b:0}},b:{t:1,a:{t:0,a:"pages",b:{t:1,a:63,b:{t:1,a:0,b:0}}},b:{t:1,a:{t:0,a:"grow",b:{t:1,a:64,b:{t:1,a:0,b:0}}},b:{t:1,a:{t:0,a:"copy",b:{t:1,a:252,b:{t:1,a:10,b:{t:1,a:0,b:{t:1,a:0,b:0}}}}},b:{t:1,a:{t:0,a:"fill",b:{t:1,a:252,b:{t:1,a:11,b:{t:1,a:0,b:0}}}},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-return {t:1,a:{t:0,a:"+",b:{t:1,a:106,b:0}},b:{t:1,a:{t:0,a:"-",b:{t:1,a:107,b:0}},b:{t:1,a:{t:0,a:"*",b:{t:1,a:108,b:0}},b:{t:1,a:{t:0,a:"&",b:{t:1,a:113,b:0}},b:{t:1,a:{t:0,a:"|",b:{t:1,a:114,b:0}},b:{t:1,a:{t:0,a:"^",b:{t:1,a:115,b:0}},b:{t:1,a:{t:0,a:"<<",b:{t:1,a:116,b:0}},b:{t:1,a:{t:0,a:">>u",b:{t:1,a:118,b:0}},b:{t:1,a:{t:0,a:"==",b:{t:1,a:70,b:0}},b:{t:1,a:{t:0,a:"!=",b:{t:1,a:71,b:0}},b:{t:1,a:{t:0,a:"<",b:{t:1,a:72,b:0}},b:{t:1,a:{t:0,a:"<u",b:{t:1,a:73,b:0}},b:{t:1,a:{t:0,a:">",b:{t:1,a:74,b:0}},b:{t:1,a:{t:0,a:">u",b:{t:1,a:75,b:0}},b:{t:1,a:{t:0,a:"<=",b:{t:1,a:76,b:0}},b:t1890}}}}}}}}}}}}}}};
+let t1891={t:1,a:{t:0,a:"<=u",b:{t:1,a:77,b:0}},b:{t:1,a:{t:0,a:">=",b:{t:1,a:78,b:0}},b:{t:1,a:{t:0,a:">=u",b:{t:1,a:79,b:0}},b:{t:1,a:{t:0,a:"not",b:{t:1,a:69,b:0}},b:{t:1,a:{t:0,a:"+L",b:{t:1,a:124,b:0}},b:{t:1,a:{t:0,a:"-L",b:{t:1,a:125,b:0}},b:{t:1,a:{t:0,a:"&L",b:{t:1,a:131,b:0}},b:{t:1,a:{t:0,a:"|L",b:{t:1,a:132,b:0}},b:{t:1,a:{t:0,a:"^L",b:{t:1,a:133,b:0}},b:{t:1,a:{t:0,a:"<<L",b:{t:1,a:134,b:0}},b:{t:1,a:{t:0,a:">>uL",b:{t:1,a:136,b:0}},b:{t:1,a:{t:0,a:"==L",b:{t:1,a:81,b:0}},b:{t:1,a:{t:0,a:"!=L",b:{t:1,a:82,b:0}},b:{t:1,a:{t:0,a:"<L",b:{t:1,a:83,b:0}},b:{t:1,a:{t:0,a:"<uL",b:{t:1,a:84,b:0}},b:{t:1,a:{t:0,a:">L",b:{t:1,a:85,b:0}},b:{t:1,a:{t:0,a:">uL",b:{t:1,a:86,b:0}},b:{t:1,a:{t:0,a:"notL",b:{t:1,a:80,b:0}},b:{t:1,a:{t:0,a:"ctzL",b:{t:1,a:122,b:0}},b:{t:1,a:{t:0,a:"==F",b:{t:1,a:97,b:0}},b:{t:1,a:{t:0,a:"!=F",b:{t:1,a:98,b:0}},b:{t:1,a:{t:0,a:"<F",b:{t:1,a:99,b:0}},b:{t:1,a:{t:0,a:">F",b:{t:1,a:100,b:0}},b:{t:1,a:{t:0,a:"wrap",b:{t:1,a:167,b:0}},b:{t:1,a:{t:0,a:"wide",b:{t:1,a:173,b:0}},b:{t:1,a:{t:0,a:"bits_to_f64",b:{t:1,a:191,b:0}},b:{t:1,a:{t:0,a:"word",b:{t:1,a:173,b:{t:1,a:66,b:{t:1,a:128,b:{t:1,a:128,b:{t:1,a:128,b:{t:1,a:128,b:{t:1,a:16,b:{t:1,a:132,b:0}}}}}}}}},b:{t:1,a:{t:0,a:"return",b:{t:1,a:15,b:0}},b:{t:1,a:{t:0,a:"drop",b:{t:1,a:26,b:0}},b:{t:1,a:{t:0,a:"select",b:{t:1,a:27,b:0}},b:{t:1,a:{t:0,a:"trap",b:{t:1,a:0,b:0}},b:{t:1,a:{t:0,a:"pages",b:{t:1,a:63,b:{t:1,a:0,b:0}}},b:{t:1,a:{t:0,a:"grow",b:{t:1,a:64,b:{t:1,a:0,b:0}}},b:{t:1,a:{t:0,a:"copy",b:{t:1,a:252,b:{t:1,a:10,b:{t:1,a:0,b:{t:1,a:0,b:0}}}}},b:{t:1,a:{t:0,a:"fill",b:{t:1,a:252,b:{t:1,a:11,b:{t:1,a:0,b:0}}}},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+return {t:1,a:{t:0,a:"+",b:{t:1,a:106,b:0}},b:{t:1,a:{t:0,a:"-",b:{t:1,a:107,b:0}},b:{t:1,a:{t:0,a:"*",b:{t:1,a:108,b:0}},b:{t:1,a:{t:0,a:"&",b:{t:1,a:113,b:0}},b:{t:1,a:{t:0,a:"|",b:{t:1,a:114,b:0}},b:{t:1,a:{t:0,a:"^",b:{t:1,a:115,b:0}},b:{t:1,a:{t:0,a:"<<",b:{t:1,a:116,b:0}},b:{t:1,a:{t:0,a:">>u",b:{t:1,a:118,b:0}},b:{t:1,a:{t:0,a:"==",b:{t:1,a:70,b:0}},b:{t:1,a:{t:0,a:"!=",b:{t:1,a:71,b:0}},b:{t:1,a:{t:0,a:"<",b:{t:1,a:72,b:0}},b:{t:1,a:{t:0,a:"<u",b:{t:1,a:73,b:0}},b:{t:1,a:{t:0,a:">",b:{t:1,a:74,b:0}},b:{t:1,a:{t:0,a:">u",b:{t:1,a:75,b:0}},b:{t:1,a:{t:0,a:"<=",b:{t:1,a:76,b:0}},b:t1891}}}}}}}}}}}}}}};
 });
-const c8=$const("TEXTS",()=>({t:1,a:"",b:{t:1,a:"defect: ",b:{t:1,a:"\n",b:{t:1,a:"defect: out of memory\n",b:{t:1,a:"division by zero",b:{t:1,a:"const ",b:{t:1,a:s430,b:0}}}}}}}));
+const c8=$const("TEXTS",()=>({t:1,a:"",b:{t:1,a:"defect: ",b:{t:1,a:"\n",b:{t:1,a:"defect: out of memory\n",b:{t:1,a:"division by zero",b:{t:1,a:"const ",b:{t:1,a:s431,b:0}}}}}}}));
 const c9=$const("POINTER",()=>({t:1,a:66,b:{t:1,a:128,b:{t:1,a:128,b:{t:1,a:128,b:{t:1,a:128,b:{t:1,a:16,b:0}}}}}}));
 const c10=$const("WASM",()=>({t:0,a:0,b:1,c:0}));
 const c11=$const("SIMPLE",()=>{
@@ -110919,7 +110926,7 @@ v211=v205;
 else {
 let v206=v204.a;
 v204=v204.b;
-v205=f430(v205,f44(v206),v206,{t:0,a:v201,b:v202});
+v205=f430(v205,f46(v206),v206,{t:0,a:v201,b:v202});
 continue L203;
 }
 break L203;
@@ -110932,10 +110939,10 @@ continue L195;
 const c12=$const("INDEXED",()=>({t:1,a:65,b:{t:1,a:3,b:{t:1,a:116,b:{t:1,a:106,b:0}}}}));
 const c13=$const("HAS_MARK",()=>({t:1,a:167,b:{t:1,a:45,b:{t:1,a:0,b:{t:1,a:2,b:0}}}}));
 const c14=$const("CODES",()=>{
-let t1891={t:1,a:{t:0,a:"Float./",b:0,c:{t:1,a:163,b:0}},b:{t:1,a:{t:0,a:"Float.==",b:0,c:{t:1,a:97,b:0}},b:{t:1,a:{t:0,a:"Float.!=",b:0,c:{t:1,a:98,b:0}},b:{t:1,a:{t:0,a:"Float.<",b:0,c:{t:1,a:99,b:0}},b:{t:1,a:{t:0,a:"Float.>",b:0,c:{t:1,a:100,b:0}},b:{t:1,a:{t:0,a:"Float.<=",b:0,c:{t:1,a:101,b:0}},b:{t:1,a:{t:0,a:"Float.>=",b:0,c:{t:1,a:102,b:0}},b:{t:1,a:{t:0,a:"neg",b:{t:1,a:65,b:{t:1,a:0,b:0}},c:{t:1,a:107,b:0}},b:{t:1,a:{t:0,a:"not",b:0,c:{t:1,a:69,b:0}},b:{t:1,a:{t:0,a:"Int.bit_not",b:0,c:{t:1,a:65,b:{t:1,a:127,b:{t:1,a:115,b:0}}}},b:{t:1,a:{t:0,a:"UInt.bit_not",b:0,c:{t:1,a:65,b:{t:1,a:127,b:{t:1,a:115,b:0}}}},b:{t:1,a:{t:0,a:"UInt.from_int_bits",b:0,c:0},b:{t:1,a:{t:0,a:"UInt.to_int_bits",b:0,c:0},b:{t:1,a:{t:0,a:"UInt8.to_int",b:0,c:0},b:{t:1,a:{t:0,a:"UInt8.from_int_bits",b:0,c:{t:1,a:65,b:{t:1,a:255,b:{t:1,a:1,b:{t:1,a:113,b:0}}}}},b:{t:1,a:{t:0,a:"UInt8.bit_not",b:0,c:{t:1,a:65,b:{t:1,a:255,b:{t:1,a:1,b:{t:1,a:115,b:0}}}}},b:{t:1,a:{t:0,a:"Int64.neg",b:{t:1,a:66,b:{t:1,a:0,b:0}},c:{t:1,a:125,b:0}},b:{t:1,a:{t:0,a:"Int64.bit_not",b:0,c:{t:1,a:66,b:{t:1,a:127,b:{t:1,a:133,b:0}}}},b:{t:1,a:{t:0,a:"Int64.from_int",b:0,c:{t:1,a:172,b:0}},b:{t:1,a:{t:0,a:"Int64.to_int",b:0,c:{t:1,a:167,b:0}},b:{t:1,a:{t:0,a:"UInt.to_int64",b:0,c:{t:1,a:173,b:0}},b:{t:1,a:{t:0,a:"UInt64.from_uint",b:0,c:{t:1,a:173,b:0}},b:{t:1,a:{t:0,a:"UInt64.from_int64_bits",b:0,c:0},b:{t:1,a:{t:0,a:"UInt64.to_int64_bits",b:0,c:0},b:{t:1,a:{t:0,a:"UInt64.bit_not",b:0,c:{t:1,a:66,b:{t:1,a:127,b:{t:1,a:133,b:0}}}},b:{t:1,a:{t:0,a:"Float.neg",b:0,c:{t:1,a:154,b:0}},b:{t:1,a:{t:0,a:"$ir.float_abs",b:0,c:{t:1,a:153,b:0}},b:{t:1,a:{t:0,a:"$ir.float_sqrt",b:0,c:{t:1,a:159,b:0}},b:{t:1,a:{t:0,a:"Float.from_int",b:0,c:{t:1,a:183,b:0}},b:{t:1,a:{t:0,a:"Float.from_bits",b:0,c:{t:1,a:191,b:0}},b:{t:1,a:{t:0,a:"String.byte_size",b:0,c:{t:1,a:40,b:{t:1,a:2,b:{t:1,a:4,b:0}}}},b:{t:1,a:{t:0,a:"Std.Bytes.size",b:0,c:{t:1,a:40,b:{t:1,a:2,b:{t:1,a:4,b:0}}}},b:{t:1,a:{t:0,a:"Std.Array.size",b:0,c:{t:1,a:40,b:{t:1,a:2,b:{t:1,a:4,b:0}}}},b:{t:1,a:{t:0,a:"Std.Bytes.byte_at",b:0,c:{t:1,a:106,b:{t:1,a:45,b:{t:1,a:0,b:{t:1,a:8,b:0}}}}},b:{t:1,a:{t:0,a:"Std.Bytes.encode_utf8",b:0,c:0},b:{t:1,a:{t:0,a:"Std.Bytes.decode_valid_utf8",b:0,c:0},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v233={t:1,a:{t:0,a:"Float.-",b:0,c:{t:1,a:161,b:0}},b:{t:1,a:{t:0,a:"Float.*",b:0,c:{t:1,a:162,b:0}},b:t1891}};
-let t1892={t:1,a:{t:0,a:"$ir.rem_unchecked",b:0,c:{t:1,a:111,b:0}},b:{t:1,a:{t:0,a:"$ir.udiv_unchecked",b:0,c:{t:1,a:110,b:0}},b:{t:1,a:{t:0,a:"$ir.urem_unchecked",b:0,c:{t:1,a:112,b:0}},b:{t:1,a:{t:0,a:"$ir.shl_in_range",b:0,c:{t:1,a:116,b:0}},b:{t:1,a:{t:0,a:"$ir.shr_arith_in_range",b:0,c:{t:1,a:117,b:0}},b:{t:1,a:{t:0,a:"$ir.shr_logical_in_range",b:0,c:{t:1,a:118,b:0}},b:{t:1,a:{t:0,a:"$ir.ushl_in_range",b:0,c:{t:1,a:116,b:0}},b:{t:1,a:{t:0,a:"$ir.ushr_in_range",b:0,c:{t:1,a:118,b:0}},b:{t:1,a:{t:0,a:"UInt.+",b:0,c:{t:1,a:106,b:0}},b:{t:1,a:{t:0,a:"UInt.-",b:0,c:{t:1,a:107,b:0}},b:{t:1,a:{t:0,a:"UInt.*",b:0,c:{t:1,a:108,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_and",b:0,c:{t:1,a:113,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_or",b:0,c:{t:1,a:114,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_xor",b:0,c:{t:1,a:115,b:0}},b:{t:1,a:{t:0,a:"UInt.<",b:0,c:{t:1,a:73,b:0}},b:{t:1,a:{t:0,a:"UInt.<=",b:0,c:{t:1,a:77,b:0}},b:{t:1,a:{t:0,a:"UInt.>",b:0,c:{t:1,a:75,b:0}},b:{t:1,a:{t:0,a:"UInt.>=",b:0,c:{t:1,a:79,b:0}},b:{t:1,a:{t:0,a:"UInt8.+",b:0,c:{t:1,a:106,b:{t:1,a:65,b:{t:1,a:255,b:{t:1,a:1,b:{t:1,a:113,b:0}}}}}},b:{t:1,a:{t:0,a:"UInt8.-",b:0,c:{t:1,a:107,b:{t:1,a:65,b:{t:1,a:255,b:{t:1,a:1,b:{t:1,a:113,b:0}}}}}},b:{t:1,a:{t:0,a:"UInt8.*",b:0,c:{t:1,a:108,b:{t:1,a:65,b:{t:1,a:255,b:{t:1,a:1,b:{t:1,a:113,b:0}}}}}},b:{t:1,a:{t:0,a:"UInt8.bit_and",b:0,c:{t:1,a:113,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_or",b:0,c:{t:1,a:114,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_xor",b:0,c:{t:1,a:115,b:0}},b:{t:1,a:{t:0,a:"Int64.+",b:0,c:{t:1,a:124,b:0}},b:{t:1,a:{t:0,a:"Int64.-",b:0,c:{t:1,a:125,b:0}},b:{t:1,a:{t:0,a:"Int64.*",b:0,c:{t:1,a:126,b:0}},b:{t:1,a:{t:0,a:"Int64.bit_and",b:0,c:{t:1,a:131,b:0}},b:{t:1,a:{t:0,a:"Int64.bit_or",b:0,c:{t:1,a:132,b:0}},b:{t:1,a:{t:0,a:"Int64.bit_xor",b:0,c:{t:1,a:133,b:0}},b:{t:1,a:{t:0,a:"UInt64.+",b:0,c:{t:1,a:124,b:0}},b:{t:1,a:{t:0,a:"UInt64.-",b:0,c:{t:1,a:125,b:0}},b:{t:1,a:{t:0,a:"UInt64.*",b:0,c:{t:1,a:126,b:0}},b:{t:1,a:{t:0,a:"UInt64.bit_and",b:0,c:{t:1,a:131,b:0}},b:{t:1,a:{t:0,a:"UInt64.bit_or",b:0,c:{t:1,a:132,b:0}},b:{t:1,a:{t:0,a:"UInt64.bit_xor",b:0,c:{t:1,a:133,b:0}},b:{t:1,a:{t:0,a:"Float.+",b:0,c:{t:1,a:160,b:0}},b:v233}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v272={t:1,a:{t:0,a:"Int.bit_xor",b:0,c:{t:1,a:115,b:0}},b:{t:1,a:{t:0,a:"$ir.div_unchecked",b:0,c:{t:1,a:109,b:0}},b:t1892}};
+let t1892={t:1,a:{t:0,a:"Float./",b:0,c:{t:1,a:163,b:0}},b:{t:1,a:{t:0,a:"Float.==",b:0,c:{t:1,a:97,b:0}},b:{t:1,a:{t:0,a:"Float.!=",b:0,c:{t:1,a:98,b:0}},b:{t:1,a:{t:0,a:"Float.<",b:0,c:{t:1,a:99,b:0}},b:{t:1,a:{t:0,a:"Float.>",b:0,c:{t:1,a:100,b:0}},b:{t:1,a:{t:0,a:"Float.<=",b:0,c:{t:1,a:101,b:0}},b:{t:1,a:{t:0,a:"Float.>=",b:0,c:{t:1,a:102,b:0}},b:{t:1,a:{t:0,a:"neg",b:{t:1,a:65,b:{t:1,a:0,b:0}},c:{t:1,a:107,b:0}},b:{t:1,a:{t:0,a:"not",b:0,c:{t:1,a:69,b:0}},b:{t:1,a:{t:0,a:"Int.bit_not",b:0,c:{t:1,a:65,b:{t:1,a:127,b:{t:1,a:115,b:0}}}},b:{t:1,a:{t:0,a:"UInt.bit_not",b:0,c:{t:1,a:65,b:{t:1,a:127,b:{t:1,a:115,b:0}}}},b:{t:1,a:{t:0,a:"UInt.from_int_bits",b:0,c:0},b:{t:1,a:{t:0,a:"UInt.to_int_bits",b:0,c:0},b:{t:1,a:{t:0,a:"UInt8.to_int",b:0,c:0},b:{t:1,a:{t:0,a:"UInt8.from_int_bits",b:0,c:{t:1,a:65,b:{t:1,a:255,b:{t:1,a:1,b:{t:1,a:113,b:0}}}}},b:{t:1,a:{t:0,a:"UInt8.bit_not",b:0,c:{t:1,a:65,b:{t:1,a:255,b:{t:1,a:1,b:{t:1,a:115,b:0}}}}},b:{t:1,a:{t:0,a:"Int64.neg",b:{t:1,a:66,b:{t:1,a:0,b:0}},c:{t:1,a:125,b:0}},b:{t:1,a:{t:0,a:"Int64.bit_not",b:0,c:{t:1,a:66,b:{t:1,a:127,b:{t:1,a:133,b:0}}}},b:{t:1,a:{t:0,a:"Int64.from_int",b:0,c:{t:1,a:172,b:0}},b:{t:1,a:{t:0,a:"Int64.to_int",b:0,c:{t:1,a:167,b:0}},b:{t:1,a:{t:0,a:"UInt.to_int64",b:0,c:{t:1,a:173,b:0}},b:{t:1,a:{t:0,a:"UInt64.from_uint",b:0,c:{t:1,a:173,b:0}},b:{t:1,a:{t:0,a:"UInt64.from_int64_bits",b:0,c:0},b:{t:1,a:{t:0,a:"UInt64.to_int64_bits",b:0,c:0},b:{t:1,a:{t:0,a:"UInt64.bit_not",b:0,c:{t:1,a:66,b:{t:1,a:127,b:{t:1,a:133,b:0}}}},b:{t:1,a:{t:0,a:"Float.neg",b:0,c:{t:1,a:154,b:0}},b:{t:1,a:{t:0,a:"$ir.float_abs",b:0,c:{t:1,a:153,b:0}},b:{t:1,a:{t:0,a:"$ir.float_sqrt",b:0,c:{t:1,a:159,b:0}},b:{t:1,a:{t:0,a:"Float.from_int",b:0,c:{t:1,a:183,b:0}},b:{t:1,a:{t:0,a:"Float.from_bits",b:0,c:{t:1,a:191,b:0}},b:{t:1,a:{t:0,a:"String.byte_size",b:0,c:{t:1,a:40,b:{t:1,a:2,b:{t:1,a:4,b:0}}}},b:{t:1,a:{t:0,a:"Std.Bytes.size",b:0,c:{t:1,a:40,b:{t:1,a:2,b:{t:1,a:4,b:0}}}},b:{t:1,a:{t:0,a:"Std.Array.size",b:0,c:{t:1,a:40,b:{t:1,a:2,b:{t:1,a:4,b:0}}}},b:{t:1,a:{t:0,a:"Std.Bytes.byte_at",b:0,c:{t:1,a:106,b:{t:1,a:45,b:{t:1,a:0,b:{t:1,a:8,b:0}}}}},b:{t:1,a:{t:0,a:"Std.Bytes.encode_utf8",b:0,c:0},b:{t:1,a:{t:0,a:"Std.Bytes.decode_valid_utf8",b:0,c:0},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v233={t:1,a:{t:0,a:"Float.-",b:0,c:{t:1,a:161,b:0}},b:{t:1,a:{t:0,a:"Float.*",b:0,c:{t:1,a:162,b:0}},b:t1892}};
+let t1893={t:1,a:{t:0,a:"$ir.rem_unchecked",b:0,c:{t:1,a:111,b:0}},b:{t:1,a:{t:0,a:"$ir.udiv_unchecked",b:0,c:{t:1,a:110,b:0}},b:{t:1,a:{t:0,a:"$ir.urem_unchecked",b:0,c:{t:1,a:112,b:0}},b:{t:1,a:{t:0,a:"$ir.shl_in_range",b:0,c:{t:1,a:116,b:0}},b:{t:1,a:{t:0,a:"$ir.shr_arith_in_range",b:0,c:{t:1,a:117,b:0}},b:{t:1,a:{t:0,a:"$ir.shr_logical_in_range",b:0,c:{t:1,a:118,b:0}},b:{t:1,a:{t:0,a:"$ir.ushl_in_range",b:0,c:{t:1,a:116,b:0}},b:{t:1,a:{t:0,a:"$ir.ushr_in_range",b:0,c:{t:1,a:118,b:0}},b:{t:1,a:{t:0,a:"UInt.+",b:0,c:{t:1,a:106,b:0}},b:{t:1,a:{t:0,a:"UInt.-",b:0,c:{t:1,a:107,b:0}},b:{t:1,a:{t:0,a:"UInt.*",b:0,c:{t:1,a:108,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_and",b:0,c:{t:1,a:113,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_or",b:0,c:{t:1,a:114,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_xor",b:0,c:{t:1,a:115,b:0}},b:{t:1,a:{t:0,a:"UInt.<",b:0,c:{t:1,a:73,b:0}},b:{t:1,a:{t:0,a:"UInt.<=",b:0,c:{t:1,a:77,b:0}},b:{t:1,a:{t:0,a:"UInt.>",b:0,c:{t:1,a:75,b:0}},b:{t:1,a:{t:0,a:"UInt.>=",b:0,c:{t:1,a:79,b:0}},b:{t:1,a:{t:0,a:"UInt8.+",b:0,c:{t:1,a:106,b:{t:1,a:65,b:{t:1,a:255,b:{t:1,a:1,b:{t:1,a:113,b:0}}}}}},b:{t:1,a:{t:0,a:"UInt8.-",b:0,c:{t:1,a:107,b:{t:1,a:65,b:{t:1,a:255,b:{t:1,a:1,b:{t:1,a:113,b:0}}}}}},b:{t:1,a:{t:0,a:"UInt8.*",b:0,c:{t:1,a:108,b:{t:1,a:65,b:{t:1,a:255,b:{t:1,a:1,b:{t:1,a:113,b:0}}}}}},b:{t:1,a:{t:0,a:"UInt8.bit_and",b:0,c:{t:1,a:113,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_or",b:0,c:{t:1,a:114,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_xor",b:0,c:{t:1,a:115,b:0}},b:{t:1,a:{t:0,a:"Int64.+",b:0,c:{t:1,a:124,b:0}},b:{t:1,a:{t:0,a:"Int64.-",b:0,c:{t:1,a:125,b:0}},b:{t:1,a:{t:0,a:"Int64.*",b:0,c:{t:1,a:126,b:0}},b:{t:1,a:{t:0,a:"Int64.bit_and",b:0,c:{t:1,a:131,b:0}},b:{t:1,a:{t:0,a:"Int64.bit_or",b:0,c:{t:1,a:132,b:0}},b:{t:1,a:{t:0,a:"Int64.bit_xor",b:0,c:{t:1,a:133,b:0}},b:{t:1,a:{t:0,a:"UInt64.+",b:0,c:{t:1,a:124,b:0}},b:{t:1,a:{t:0,a:"UInt64.-",b:0,c:{t:1,a:125,b:0}},b:{t:1,a:{t:0,a:"UInt64.*",b:0,c:{t:1,a:126,b:0}},b:{t:1,a:{t:0,a:"UInt64.bit_and",b:0,c:{t:1,a:131,b:0}},b:{t:1,a:{t:0,a:"UInt64.bit_or",b:0,c:{t:1,a:132,b:0}},b:{t:1,a:{t:0,a:"UInt64.bit_xor",b:0,c:{t:1,a:133,b:0}},b:{t:1,a:{t:0,a:"Float.+",b:0,c:{t:1,a:160,b:0}},b:v233}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v272={t:1,a:{t:0,a:"Int.bit_xor",b:0,c:{t:1,a:115,b:0}},b:{t:1,a:{t:0,a:"$ir.div_unchecked",b:0,c:{t:1,a:109,b:0}},b:t1893}};
 let v279={t:1,a:{t:0,a:"+",b:0,c:{t:1,a:106,b:0}},b:{t:1,a:{t:0,a:"-",b:0,c:{t:1,a:107,b:0}},b:{t:1,a:{t:0,a:"*",b:0,c:{t:1,a:108,b:0}},b:{t:1,a:{t:0,a:"Int.bit_and",b:0,c:{t:1,a:113,b:0}},b:{t:1,a:{t:0,a:"Int.bit_or",b:0,c:{t:1,a:114,b:0}},b:v272}}}}};
 let v280=0;
 L278:for(;;){
@@ -110943,7 +110950,7 @@ if(v279===0)return v280;
 let v281=v279.a;
 let v283=v281.a;
 v279=v279.b;
-v280=f464(v280,f44(v283),v283,{t:0,a:v281.b,b:v281.c});
+v280=f464(v280,f46(v283),v283,{t:0,a:v281.b,b:v281.c});
 continue L278;
 }
 });
@@ -110955,15 +110962,15 @@ let v24={t:1,a:"not",b:{t:1,a:"UInt.<",b:{t:1,a:"UInt.<=",b:{t:1,a:"UInt.>",b:{t
 let v25=0;
 L23:for(;;){
 if(v24===0)return v25;
-v25=f52(v25,v24.a,1);
+v25=f54(v25,v24.a,1);
 v24=v24.b;
 continue L23;
 }
 });
 const c19=$const("OF_VALUES",()=>({t:0,a:0,b:1}));
 const c20=$const("ROUTINES",()=>{
-let t1893={t:1,a:{t:0,a:"UInt64.%",b:"em_urem64",c:2},b:{t:1,a:{t:0,a:"Int.shift_left",b:"em_shl",c:2},b:{t:1,a:{t:0,a:"Int.shift_right",b:"em_shr",c:2},b:{t:1,a:{t:0,a:"Int.shift_right_unsigned",b:"em_ushr",c:2},b:{t:1,a:{t:0,a:"UInt.shift_left",b:"em_shl",c:2},b:{t:1,a:{t:0,a:"UInt.shift_right",b:"em_ushr",c:2},b:{t:1,a:{t:0,a:"UInt8.shift_left",b:"em_shl",c:2},b:{t:1,a:{t:0,a:"UInt8.shift_right",b:"em_ushr",c:2},b:{t:1,a:{t:0,a:"Int64.shift_left",b:"em_shl64",c:2},b:{t:1,a:{t:0,a:"Int64.shift_right",b:"em_shr64",c:2},b:{t:1,a:{t:0,a:"Int64.shift_right_unsigned",b:"em_ushr64",c:2},b:{t:1,a:{t:0,a:"UInt64.shift_left",b:"em_shl64",c:2},b:{t:1,a:{t:0,a:"UInt64.shift_right",b:"em_ushr64",c:2},b:{t:1,a:{t:0,a:"UInt.ord",b:"em_order",c:0},b:{t:1,a:{t:0,a:"Float.to_bits",b:"em_bits",c:0},b:{t:1,a:{t:0,a:"$ir.float_min",b:"em_float_min",c:0},b:{t:1,a:{t:0,a:"$ir.float_max",b:"em_float_max",c:0},b:{t:1,a:{t:0,a:"Std.Array.item_at",b:"em_field",c:1},b:{t:1,a:{t:0,a:"$ir.array_same",b:"em_array_same",c:1},b:{t:1,a:{t:0,a:"$ir.array_scan",b:"em_array_scan",c:1},b:{t:1,a:{t:0,a:"$ir.dense_sum32",b:"em_dense_sum32",c:1},b:{t:1,a:{t:0,a:"$ir.dense_and32",b:"em_dense_and32",c:1},b:{t:1,a:{t:0,a:"$ir.dense_or32",b:"em_dense_or32",c:1},b:{t:1,a:{t:0,a:"$ir.dense_xor32",b:"em_dense_xor32",c:1},b:{t:1,a:{t:0,a:"$ir.dense_copy_words",b:"em_dense_copy_words",c:2},b:{t:1,a:{t:0,a:"$ir.dense_inc32",b:"em_dense_inc32",c:2},b:{t:1,a:{t:0,a:"$ir.dense_not_bool",b:"em_dense_not_bool",c:2},b:{t:1,a:{t:0,a:"$ir.share",b:"em_share",c:2},b:{t:1,a:{t:0,a:"$ir.share_if",b:"em_share_if",c:2},b:{t:1,a:{t:0,a:"Prelude.exit",b:"em_exit",c:2},b:{t:1,a:{t:0,a:"Std.Process.run",b:"em_run",c:2},b:{t:1,a:{t:0,a:"Std.Process.arg_count",b:"em_arg_count",c:0},b:{t:1,a:{t:0,a:"Std.Fs.is_linux",b:"em_is_linux",c:0},b:{t:1,a:{t:0,a:"Std.Fs.exists",b:"em_exists",c:2},b:{t:1,a:{t:0,a:"Std.Fs.is_dir",b:"em_is_dir",c:2},b:{t:1,a:{t:0,a:"Std.Fs.mkdir",b:"em_mkdir",c:2},b:{t:1,a:{t:0,a:"Std.Fs.remove",b:"em_remove",c:2},b:{t:1,a:{t:0,a:"Std.Fs.write_file",b:"em_write_file",c:2},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v86={t:1,a:{t:0,a:"Int64.%",b:"em_rem64",c:2},b:{t:1,a:{t:0,a:"UInt64./",b:"em_udiv64",c:2},b:t1893}};
+let t1894={t:1,a:{t:0,a:"UInt64.%",b:"em_urem64",c:2},b:{t:1,a:{t:0,a:"Int.shift_left",b:"em_shl",c:2},b:{t:1,a:{t:0,a:"Int.shift_right",b:"em_shr",c:2},b:{t:1,a:{t:0,a:"Int.shift_right_unsigned",b:"em_ushr",c:2},b:{t:1,a:{t:0,a:"UInt.shift_left",b:"em_shl",c:2},b:{t:1,a:{t:0,a:"UInt.shift_right",b:"em_ushr",c:2},b:{t:1,a:{t:0,a:"UInt8.shift_left",b:"em_shl",c:2},b:{t:1,a:{t:0,a:"UInt8.shift_right",b:"em_ushr",c:2},b:{t:1,a:{t:0,a:"Int64.shift_left",b:"em_shl64",c:2},b:{t:1,a:{t:0,a:"Int64.shift_right",b:"em_shr64",c:2},b:{t:1,a:{t:0,a:"Int64.shift_right_unsigned",b:"em_ushr64",c:2},b:{t:1,a:{t:0,a:"UInt64.shift_left",b:"em_shl64",c:2},b:{t:1,a:{t:0,a:"UInt64.shift_right",b:"em_ushr64",c:2},b:{t:1,a:{t:0,a:"UInt.ord",b:"em_order",c:0},b:{t:1,a:{t:0,a:"Float.to_bits",b:"em_bits",c:0},b:{t:1,a:{t:0,a:"$ir.float_min",b:"em_float_min",c:0},b:{t:1,a:{t:0,a:"$ir.float_max",b:"em_float_max",c:0},b:{t:1,a:{t:0,a:"Std.Array.item_at",b:"em_field",c:1},b:{t:1,a:{t:0,a:"$ir.array_same",b:"em_array_same",c:1},b:{t:1,a:{t:0,a:"$ir.array_scan",b:"em_array_scan",c:1},b:{t:1,a:{t:0,a:"$ir.dense_sum32",b:"em_dense_sum32",c:1},b:{t:1,a:{t:0,a:"$ir.dense_and32",b:"em_dense_and32",c:1},b:{t:1,a:{t:0,a:"$ir.dense_or32",b:"em_dense_or32",c:1},b:{t:1,a:{t:0,a:"$ir.dense_xor32",b:"em_dense_xor32",c:1},b:{t:1,a:{t:0,a:"$ir.dense_copy_words",b:"em_dense_copy_words",c:2},b:{t:1,a:{t:0,a:"$ir.dense_inc32",b:"em_dense_inc32",c:2},b:{t:1,a:{t:0,a:"$ir.dense_not_bool",b:"em_dense_not_bool",c:2},b:{t:1,a:{t:0,a:"$ir.share",b:"em_share",c:2},b:{t:1,a:{t:0,a:"$ir.share_if",b:"em_share_if",c:2},b:{t:1,a:{t:0,a:"Prelude.exit",b:"em_exit",c:2},b:{t:1,a:{t:0,a:"Std.Process.run",b:"em_run",c:2},b:{t:1,a:{t:0,a:"Std.Process.arg_count",b:"em_arg_count",c:0},b:{t:1,a:{t:0,a:"Std.Fs.is_linux",b:"em_is_linux",c:0},b:{t:1,a:{t:0,a:"Std.Fs.exists",b:"em_exists",c:2},b:{t:1,a:{t:0,a:"Std.Fs.is_dir",b:"em_is_dir",c:2},b:{t:1,a:{t:0,a:"Std.Fs.mkdir",b:"em_mkdir",c:2},b:{t:1,a:{t:0,a:"Std.Fs.remove",b:"em_remove",c:2},b:{t:1,a:{t:0,a:"Std.Fs.write_file",b:"em_write_file",c:2},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v86={t:1,a:{t:0,a:"Int64.%",b:"em_rem64",c:2},b:{t:1,a:{t:0,a:"UInt64./",b:"em_udiv64",c:2},b:t1894}};
 let v145;
 let v137={t:1,a:{t:0,a:"$ir.array_put",b:"em_put"},b:{t:1,a:{t:0,a:"Prelude.write",b:"em_write"},b:{t:1,a:{t:0,a:"Std.Process.write",b:"em_write"},b:0}}};
 let v138=0;
@@ -111022,8 +111029,8 @@ continue L198;
 }
 break L198;
 }
-let t1894={t:1,a:{t:0,a:{t:1,a:"-",b:{t:1,a:"UInt.-",b:{t:1,a:"Int64.-",b:{t:1,a:"UInt64.-",b:{t:1,a:"Float.-",b:0}}}}},b:{t:0,a:"-"}},b:{t:1,a:{t:0,a:{t:1,a:"*",b:{t:1,a:"UInt.*",b:{t:1,a:"Int64.*",b:{t:1,a:"UInt64.*",b:{t:1,a:"Float.*",b:0}}}}},b:{t:1,a:"*"}},b:{t:1,a:{t:0,a:{t:1,a:"Float./",b:{t:1,a:"$ir.udiv_unchecked",b:0}},b:{t:1,a:"/"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.urem_unchecked",b:0},b:{t:1,a:"%"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.div_unchecked",b:0},b:{t:10,a:"/"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.rem_unchecked",b:0},b:{t:10,a:"%"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.shr_arith_in_range",b:0},b:{t:10,a:">>"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.shl_in_range",b:{t:1,a:"$ir.ushl_in_range",b:0}},b:{t:3,a:"<<"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.shr_logical_in_range",b:{t:1,a:"$ir.ushr_in_range",b:0}},b:{t:3,a:">>"}},b:{t:1,a:{t:0,a:{t:1,a:"Int.bit_and",b:{t:1,a:"UInt.bit_and",b:{t:1,a:"UInt8.bit_and",b:0}}},b:{t:2,a:"&"}},b:{t:1,a:{t:0,a:{t:1,a:"Int.bit_or",b:{t:1,a:"UInt.bit_or",b:{t:1,a:"UInt8.bit_or",b:0}}},b:{t:2,a:"|"}},b:{t:1,a:{t:0,a:{t:1,a:"Int.bit_xor",b:{t:1,a:"UInt.bit_xor",b:{t:1,a:"UInt8.bit_xor",b:0}}},b:{t:2,a:"^"}},b:{t:1,a:{t:0,a:{t:1,a:"Int64.bit_and",b:{t:1,a:"UInt64.bit_and",b:0}},b:{t:2,a:"&"}},b:{t:1,a:{t:0,a:{t:1,a:"Int64.bit_or",b:{t:1,a:"UInt64.bit_or",b:0}},b:{t:2,a:"|"}},b:{t:1,a:{t:0,a:{t:1,a:"Int64.bit_xor",b:{t:1,a:"UInt64.bit_xor",b:0}},b:{t:2,a:"^"}},b:{t:1,a:{t:0,a:{t:1,a:"UInt.<",b:{t:1,a:"Float.<",b:0}},b:{t:4,a:"<"}},b:{t:1,a:{t:0,a:{t:1,a:"UInt.<=",b:{t:1,a:"Float.<=",b:0}},b:{t:4,a:"<="}},b:{t:1,a:{t:0,a:{t:1,a:"UInt.>",b:{t:1,a:"Float.>",b:0}},b:{t:4,a:">"}},b:{t:1,a:{t:0,a:{t:1,a:"UInt.>=",b:{t:1,a:"Float.>=",b:0}},b:{t:4,a:">="}},b:{t:1,a:{t:0,a:{t:1,a:"Float.==",b:0},b:{t:4,a:"=="}},b:{t:1,a:{t:0,a:{t:1,a:"Float.!=",b:0},b:{t:4,a:"!="}},b:{t:1,a:{t:0,a:{t:1,a:"neg",b:{t:1,a:"Int64.neg",b:{t:1,a:"Float.neg",b:0}}},b:{t:5,a:"-"}},b:{t:1,a:{t:0,a:{t:1,a:"Int.bit_not",b:{t:1,a:"UInt.bit_not",b:{t:1,a:"Int64.bit_not",b:{t:1,a:"UInt64.bit_not",b:0}}}},b:{t:5,a:"~"}},b:{t:1,a:{t:0,a:{t:1,a:"not",b:0},b:8},b:{t:1,a:{t:0,a:{t:1,a:"UInt.from_int_bits",b:{t:1,a:"UInt.to_int_bits",b:{t:1,a:"UInt8.to_int",b:0}}},b:9},b:{t:1,a:{t:0,a:{t:1,a:"UInt64.from_int64_bits",b:{t:1,a:"UInt64.to_int64_bits",b:0}},b:9},b:{t:1,a:{t:0,a:{t:1,a:"Std.Bytes.encode_utf8",b:{t:1,a:"Std.Bytes.decode_valid_utf8",b:0}},b:9},b:{t:1,a:{t:0,a:{t:1,a:"Int64.from_int",b:0},b:{t:6,a:"uint64_t",b:"int32_t"}},b:{t:1,a:{t:0,a:{t:1,a:"Float.from_int",b:0},b:{t:6,a:"double",b:"int32_t"}},b:{t:1,a:{t:0,a:{t:1,a:"UInt.to_int64",b:{t:1,a:"UInt64.from_uint",b:0}},b:{t:6,a:"uint64_t",b:""}},b:{t:1,a:{t:0,a:{t:1,a:"Int64.to_int",b:0},b:{t:6,a:"uint32_t",b:""}},b:{t:1,a:{t:0,a:{t:1,a:"Float.from_bits",b:0},b:{t:7,a:"em_from_bits"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.float_abs",b:0},b:{t:7,a:"fabs"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.float_sqrt",b:0},b:{t:7,a:"sqrt"}},b:{t:1,a:{t:0,a:{t:1,a:"String.byte_size",b:{t:1,a:"Std.Bytes.size",b:{t:1,a:"Std.Array.size",b:0}}},b:{t:7,a:"em_size"}},b:{t:1,a:{t:0,a:{t:1,a:"Std.Bytes.byte_at",b:0},b:{t:7,a:"em_byte"}},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v209={t:1,a:{t:0,a:{t:1,a:"+",b:{t:1,a:"UInt.+",b:{t:1,a:"Int64.+",b:{t:1,a:"UInt64.+",b:{t:1,a:"Float.+",b:0}}}}},b:{t:0,a:"+"}},b:t1894};
+let t1895={t:1,a:{t:0,a:{t:1,a:"-",b:{t:1,a:"UInt.-",b:{t:1,a:"Int64.-",b:{t:1,a:"UInt64.-",b:{t:1,a:"Float.-",b:0}}}}},b:{t:0,a:"-"}},b:{t:1,a:{t:0,a:{t:1,a:"*",b:{t:1,a:"UInt.*",b:{t:1,a:"Int64.*",b:{t:1,a:"UInt64.*",b:{t:1,a:"Float.*",b:0}}}}},b:{t:1,a:"*"}},b:{t:1,a:{t:0,a:{t:1,a:"Float./",b:{t:1,a:"$ir.udiv_unchecked",b:0}},b:{t:1,a:"/"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.urem_unchecked",b:0},b:{t:1,a:"%"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.div_unchecked",b:0},b:{t:10,a:"/"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.rem_unchecked",b:0},b:{t:10,a:"%"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.shr_arith_in_range",b:0},b:{t:10,a:">>"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.shl_in_range",b:{t:1,a:"$ir.ushl_in_range",b:0}},b:{t:3,a:"<<"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.shr_logical_in_range",b:{t:1,a:"$ir.ushr_in_range",b:0}},b:{t:3,a:">>"}},b:{t:1,a:{t:0,a:{t:1,a:"Int.bit_and",b:{t:1,a:"UInt.bit_and",b:{t:1,a:"UInt8.bit_and",b:0}}},b:{t:2,a:"&"}},b:{t:1,a:{t:0,a:{t:1,a:"Int.bit_or",b:{t:1,a:"UInt.bit_or",b:{t:1,a:"UInt8.bit_or",b:0}}},b:{t:2,a:"|"}},b:{t:1,a:{t:0,a:{t:1,a:"Int.bit_xor",b:{t:1,a:"UInt.bit_xor",b:{t:1,a:"UInt8.bit_xor",b:0}}},b:{t:2,a:"^"}},b:{t:1,a:{t:0,a:{t:1,a:"Int64.bit_and",b:{t:1,a:"UInt64.bit_and",b:0}},b:{t:2,a:"&"}},b:{t:1,a:{t:0,a:{t:1,a:"Int64.bit_or",b:{t:1,a:"UInt64.bit_or",b:0}},b:{t:2,a:"|"}},b:{t:1,a:{t:0,a:{t:1,a:"Int64.bit_xor",b:{t:1,a:"UInt64.bit_xor",b:0}},b:{t:2,a:"^"}},b:{t:1,a:{t:0,a:{t:1,a:"UInt.<",b:{t:1,a:"Float.<",b:0}},b:{t:4,a:"<"}},b:{t:1,a:{t:0,a:{t:1,a:"UInt.<=",b:{t:1,a:"Float.<=",b:0}},b:{t:4,a:"<="}},b:{t:1,a:{t:0,a:{t:1,a:"UInt.>",b:{t:1,a:"Float.>",b:0}},b:{t:4,a:">"}},b:{t:1,a:{t:0,a:{t:1,a:"UInt.>=",b:{t:1,a:"Float.>=",b:0}},b:{t:4,a:">="}},b:{t:1,a:{t:0,a:{t:1,a:"Float.==",b:0},b:{t:4,a:"=="}},b:{t:1,a:{t:0,a:{t:1,a:"Float.!=",b:0},b:{t:4,a:"!="}},b:{t:1,a:{t:0,a:{t:1,a:"neg",b:{t:1,a:"Int64.neg",b:{t:1,a:"Float.neg",b:0}}},b:{t:5,a:"-"}},b:{t:1,a:{t:0,a:{t:1,a:"Int.bit_not",b:{t:1,a:"UInt.bit_not",b:{t:1,a:"Int64.bit_not",b:{t:1,a:"UInt64.bit_not",b:0}}}},b:{t:5,a:"~"}},b:{t:1,a:{t:0,a:{t:1,a:"not",b:0},b:8},b:{t:1,a:{t:0,a:{t:1,a:"UInt.from_int_bits",b:{t:1,a:"UInt.to_int_bits",b:{t:1,a:"UInt8.to_int",b:0}}},b:9},b:{t:1,a:{t:0,a:{t:1,a:"UInt64.from_int64_bits",b:{t:1,a:"UInt64.to_int64_bits",b:0}},b:9},b:{t:1,a:{t:0,a:{t:1,a:"Std.Bytes.encode_utf8",b:{t:1,a:"Std.Bytes.decode_valid_utf8",b:0}},b:9},b:{t:1,a:{t:0,a:{t:1,a:"Int64.from_int",b:0},b:{t:6,a:"uint64_t",b:"int32_t"}},b:{t:1,a:{t:0,a:{t:1,a:"Float.from_int",b:0},b:{t:6,a:"double",b:"int32_t"}},b:{t:1,a:{t:0,a:{t:1,a:"UInt.to_int64",b:{t:1,a:"UInt64.from_uint",b:0}},b:{t:6,a:"uint64_t",b:""}},b:{t:1,a:{t:0,a:{t:1,a:"Int64.to_int",b:0},b:{t:6,a:"uint32_t",b:""}},b:{t:1,a:{t:0,a:{t:1,a:"Float.from_bits",b:0},b:{t:7,a:"em_from_bits"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.float_abs",b:0},b:{t:7,a:"fabs"}},b:{t:1,a:{t:0,a:{t:1,a:"$ir.float_sqrt",b:0},b:{t:7,a:"sqrt"}},b:{t:1,a:{t:0,a:{t:1,a:"String.byte_size",b:{t:1,a:"Std.Bytes.size",b:{t:1,a:"Std.Array.size",b:0}}},b:{t:7,a:"em_size"}},b:{t:1,a:{t:0,a:{t:1,a:"Std.Bytes.byte_at",b:0},b:{t:7,a:"em_byte"}},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v209={t:1,a:{t:0,a:{t:1,a:"+",b:{t:1,a:"UInt.+",b:{t:1,a:"Int64.+",b:{t:1,a:"UInt64.+",b:{t:1,a:"Float.+",b:0}}}}},b:{t:0,a:"+"}},b:t1895};
 let v210=v207;
 L208:for(;;){
 if(v209===0)return v210;
@@ -111069,14 +111076,14 @@ const c27=$const("NOWHERE",()=>({t:0,a:0,b:{t:1,a:-1,b:0}}));
 const c28=$const("NOTHING",()=>({t:0,a:0,b:0}));
 const c29=$const("EVERYTHING",()=>({t:0,a:0,b:131072,c:0}));
 const c30=$const("PLANS",()=>{
-let t1895={t:1,a:{t:0,a:"Float.<",b:{t:6,a:2,b:1}},b:{t:1,a:{t:0,a:"Float.<=",b:{t:6,a:6,b:1}},b:{t:1,a:{t:0,a:"Float.>",b:{t:6,a:7,b:1}},b:{t:1,a:{t:0,a:"Float.>=",b:{t:6,a:3,b:1}},b:{t:1,a:{t:0,a:"Ord.compare",b:9},b:{t:1,a:{t:0,a:"Eq.eq",b:8},b:{t:1,a:{t:0,a:"Prelude.write",b:{t:10,a:"write"}},b:{t:1,a:{t:0,a:"Prelude.exit",b:11},b:{t:1,a:{t:0,a:"Prelude.clear_const",b:{t:5,a:39}},b:{t:1,a:{t:0,a:"String.byte_size",b:{t:5,a:30}},b:{t:1,a:{t:0,a:"String.concat",b:{t:10,a:"concat"}},b:{t:1,a:{t:0,a:"Std.Bytes.size",b:{t:5,a:30}},b:{t:1,a:{t:0,a:"Std.Bytes.byte_at",b:{t:5,a:31}},b:{t:1,a:{t:0,a:"Std.Bytes.concat",b:{t:10,a:"concat"}},b:{t:1,a:{t:0,a:"Std.Bytes.of_bytes",b:{t:10,a:"bytes"}},b:{t:1,a:{t:0,a:"Std.Bytes.of_u32_le_rev",b:{t:10,a:"words_le_rev"}},b:{t:1,a:{t:0,a:"Std.Bytes.of_byte_chunks",b:{t:10,a:"byte_chunks"}},b:{t:1,a:{t:0,a:"Std.Bytes.slice_between",b:{t:10,a:"slice"}},b:{t:1,a:{t:0,a:"Std.Bytes.encode_utf8",b:0},b:{t:1,a:{t:0,a:"Std.Bytes.decode_valid_utf8",b:0},b:{t:1,a:{t:0,a:"Std.Array.from_list",b:{t:10,a:"array"}},b:{t:1,a:{t:0,a:"Std.Array.size",b:{t:5,a:30}},b:{t:1,a:{t:0,a:"Std.Array.item_at",b:{t:5,a:32}},b:{t:1,a:{t:0,a:"Std.Process.arg_count",b:{t:5,a:38}},b:{t:1,a:{t:0,a:"Std.Process.arg_at",b:{t:10,a:"argument"}},b:{t:1,a:{t:0,a:"Std.Process.program_path",b:{t:10,a:"program_path"}},b:{t:1,a:{t:0,a:"Std.Process.own_path",b:{t:10,a:"own_path"}},b:{t:1,a:{t:0,a:"Std.Process.write",b:{t:10,a:"write"}},b:{t:1,a:{t:0,a:"Std.Process.run",b:{t:10,a:"run_program"}},b:{t:1,a:{t:0,a:"Std.Fs.read_chunks",b:{t:10,a:"fs_read_chunks"}},b:{t:1,a:{t:0,a:"Std.Fs.read_dir_chunks",b:{t:10,a:"fs_read_dir_chunks"}},b:{t:1,a:{t:0,a:"Std.Fs.write_file",b:{t:10,a:"fs_write_file"}},b:{t:1,a:{t:0,a:"Std.Fs.exists",b:{t:10,a:"fs_exists"}},b:{t:1,a:{t:0,a:"Std.Fs.is_dir",b:{t:10,a:"fs_is_dir"}},b:{t:1,a:{t:0,a:"Std.Fs.is_linux",b:{t:10,a:"sys_is_linux"}},b:{t:1,a:{t:0,a:"Std.Fs.mkdir",b:{t:10,a:"fs_mkdir"}},b:{t:1,a:{t:0,a:"Std.Fs.remove",b:{t:10,a:"fs_unlink"}},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v341={t:1,a:{t:0,a:"Float.==",b:{t:6,a:4,b:1}},b:{t:1,a:{t:0,a:"Float.!=",b:{t:6,a:5,b:1}},b:t1895}};
-let t1896={t:1,a:{t:0,a:"Int64.%",b:{t:1,a:7,b:2}},b:{t:1,a:{t:0,a:"Int64.neg",b:{t:4,a:16,b:2,c:2}},b:{t:1,a:{t:0,a:"Int64.bit_and",b:{t:1,a:3,b:2}},b:{t:1,a:{t:0,a:"Int64.bit_or",b:{t:1,a:4,b:2}},b:{t:1,a:{t:0,a:"Int64.bit_xor",b:{t:1,a:5,b:2}},b:{t:1,a:{t:0,a:"Int64.bit_not",b:{t:4,a:17,b:2,c:2}},b:{t:1,a:{t:0,a:"Int64.shift_left",b:{t:3,a:10,b:2}},b:{t:1,a:{t:0,a:"Int64.shift_right",b:{t:3,a:11,b:2}},b:{t:1,a:{t:0,a:"Int64.shift_right_unsigned",b:{t:3,a:12,b:2}},b:{t:1,a:{t:0,a:"Int64.from_int",b:{t:4,a:19,b:0,c:2}},b:{t:1,a:{t:0,a:"Int64.to_int",b:{t:4,a:18,b:2,c:0}},b:{t:1,a:{t:0,a:"UInt64.+",b:{t:1,a:0,b:3}},b:{t:1,a:{t:0,a:"UInt64.-",b:{t:1,a:1,b:3}},b:{t:1,a:{t:0,a:"UInt64.*",b:{t:1,a:2,b:3}},b:{t:1,a:{t:0,a:"UInt64./",b:{t:1,a:8,b:3}},b:{t:1,a:{t:0,a:"UInt64.%",b:{t:1,a:9,b:3}},b:{t:1,a:{t:0,a:"UInt64.bit_and",b:{t:1,a:3,b:3}},b:{t:1,a:{t:0,a:"UInt64.bit_or",b:{t:1,a:4,b:3}},b:{t:1,a:{t:0,a:"UInt64.bit_xor",b:{t:1,a:5,b:3}},b:{t:1,a:{t:0,a:"UInt64.bit_not",b:{t:4,a:17,b:3,c:3}},b:{t:1,a:{t:0,a:"UInt64.shift_left",b:{t:3,a:10,b:3}},b:{t:1,a:{t:0,a:"UInt64.shift_right",b:{t:3,a:12,b:3}},b:{t:1,a:{t:0,a:"UInt64.from_uint",b:{t:4,a:20,b:0,c:3}},b:{t:1,a:{t:0,a:"UInt64.from_int64_bits",b:{t:4,a:21,b:2,c:3}},b:{t:1,a:{t:0,a:"UInt64.to_int64_bits",b:{t:4,a:21,b:3,c:2}},b:{t:1,a:{t:0,a:"Float.+",b:{t:1,a:0,b:1}},b:{t:1,a:{t:0,a:"Float.-",b:{t:1,a:1,b:1}},b:{t:1,a:{t:0,a:"Float.*",b:{t:1,a:2,b:1}},b:{t:1,a:{t:0,a:"Float./",b:{t:1,a:6,b:1}},b:{t:1,a:{t:0,a:"Float.neg",b:{t:4,a:16,b:1,c:1}},b:{t:1,a:{t:0,a:"$ir.float_min",b:{t:1,a:25,b:1}},b:{t:1,a:{t:0,a:"$ir.float_max",b:{t:1,a:26,b:1}},b:{t:1,a:{t:0,a:"$ir.float_abs",b:{t:4,a:27,b:1,c:1}},b:{t:1,a:{t:0,a:"$ir.float_sqrt",b:{t:4,a:28,b:1,c:1}},b:{t:1,a:{t:0,a:"Float.from_int",b:{t:4,a:22,b:0,c:1}},b:{t:1,a:{t:0,a:"Float.to_bits",b:{t:4,a:23,b:1,c:3}},b:{t:1,a:{t:0,a:"Float.from_bits",b:{t:4,a:24,b:3,c:1}},b:v341}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v380={t:1,a:{t:0,a:"Int64.*",b:{t:1,a:2,b:2}},b:{t:1,a:{t:0,a:"Int64./",b:{t:1,a:6,b:2}},b:t1896}};
-let t1897={t:1,a:{t:0,a:"$ir.concat_parts",b:{t:10,a:"concat_parts"}},b:{t:1,a:{t:0,a:"$ir.array_fill",b:{t:10,a:"array_fill"}},b:{t:1,a:{t:0,a:"$ir.array_copy",b:{t:10,a:"array_copy"}},b:{t:1,a:{t:0,a:"UInt.+",b:{t:1,a:0,b:0}},b:{t:1,a:{t:0,a:"UInt.-",b:{t:1,a:1,b:0}},b:{t:1,a:{t:0,a:"UInt.*",b:{t:1,a:2,b:0}},b:{t:1,a:{t:0,a:"UInt./",b:{t:1,a:8,b:0}},b:{t:1,a:{t:0,a:"UInt.%",b:{t:1,a:9,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_and",b:{t:1,a:3,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_or",b:{t:1,a:4,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_xor",b:{t:1,a:5,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_not",b:{t:4,a:17,b:0,c:0}},b:{t:1,a:{t:0,a:"UInt.shift_left",b:{t:3,a:10,b:0}},b:{t:1,a:{t:0,a:"UInt.shift_right",b:{t:3,a:12,b:0}},b:{t:1,a:{t:0,a:"UInt.<",b:{t:6,a:2,b:0}},b:{t:1,a:{t:0,a:"UInt.<=",b:{t:6,a:6,b:0}},b:{t:1,a:{t:0,a:"UInt.>",b:{t:6,a:7,b:0}},b:{t:1,a:{t:0,a:"UInt.>=",b:{t:6,a:3,b:0}},b:{t:1,a:{t:0,a:"UInt.ord",b:{t:5,a:29}},b:{t:1,a:{t:0,a:"UInt.from_int_bits",b:0},b:{t:1,a:{t:0,a:"UInt.to_int_bits",b:0},b:{t:1,a:{t:0,a:"UInt.to_int64",b:{t:4,a:20,b:0,c:2}},b:{t:1,a:{t:0,a:"UInt8.+",b:{t:2,a:0}},b:{t:1,a:{t:0,a:"UInt8.-",b:{t:2,a:1}},b:{t:1,a:{t:0,a:"UInt8.*",b:{t:2,a:2}},b:{t:1,a:{t:0,a:"UInt8./",b:{t:1,a:8,b:0}},b:{t:1,a:{t:0,a:"UInt8.%",b:{t:1,a:9,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_and",b:{t:1,a:3,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_or",b:{t:1,a:4,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_xor",b:{t:1,a:5,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_not",b:{t:2,a:17}},b:{t:1,a:{t:0,a:"UInt8.shift_left",b:{t:2,a:10}},b:{t:1,a:{t:0,a:"UInt8.shift_right",b:{t:3,a:12,b:0}},b:{t:1,a:{t:0,a:"UInt8.to_int",b:0},b:{t:1,a:{t:0,a:"UInt8.from_int_bits",b:{t:2,a:18}},b:{t:1,a:{t:0,a:"Int64.+",b:{t:1,a:0,b:2}},b:{t:1,a:{t:0,a:"Int64.-",b:{t:1,a:1,b:2}},b:v380}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v419={t:1,a:{t:0,a:"$ir.dense_inc32",b:{t:10,a:"dense_inc32"}},b:{t:1,a:{t:0,a:"$ir.dense_not_bool",b:{t:10,a:"dense_not_bool"}},b:t1897}};
-let t1898={t:1,a:{t:0,a:"*",b:{t:1,a:2,b:0}},b:{t:1,a:{t:0,a:"/",b:{t:1,a:6,b:0}},b:{t:1,a:{t:0,a:"%",b:{t:1,a:7,b:0}},b:{t:1,a:{t:0,a:"neg",b:{t:4,a:16,b:0,c:0}},b:{t:1,a:{t:0,a:"not",b:7},b:{t:1,a:{t:0,a:"Int.bit_and",b:{t:1,a:3,b:0}},b:{t:1,a:{t:0,a:"Int.bit_or",b:{t:1,a:4,b:0}},b:{t:1,a:{t:0,a:"Int.bit_xor",b:{t:1,a:5,b:0}},b:{t:1,a:{t:0,a:"Int.bit_not",b:{t:4,a:17,b:0,c:0}},b:{t:1,a:{t:0,a:"Int.shift_left",b:{t:3,a:10,b:0}},b:{t:1,a:{t:0,a:"Int.shift_right",b:{t:3,a:11,b:0}},b:{t:1,a:{t:0,a:"Int.shift_right_unsigned",b:{t:3,a:12,b:0}},b:{t:1,a:{t:0,a:"$ir.div_unchecked",b:{t:1,a:6,b:0}},b:{t:1,a:{t:0,a:"$ir.rem_unchecked",b:{t:1,a:7,b:0}},b:{t:1,a:{t:0,a:"$ir.udiv_unchecked",b:{t:1,a:8,b:0}},b:{t:1,a:{t:0,a:"$ir.urem_unchecked",b:{t:1,a:9,b:0}},b:{t:1,a:{t:0,a:"$ir.shl_in_range",b:{t:3,a:13,b:0}},b:{t:1,a:{t:0,a:"$ir.shr_arith_in_range",b:{t:3,a:14,b:0}},b:{t:1,a:{t:0,a:"$ir.shr_logical_in_range",b:{t:3,a:15,b:0}},b:{t:1,a:{t:0,a:"$ir.ushl_in_range",b:{t:3,a:13,b:0}},b:{t:1,a:{t:0,a:"$ir.ushr_in_range",b:{t:3,a:15,b:0}},b:{t:1,a:{t:0,a:"$ir.item_at",b:{t:5,a:32}},b:{t:1,a:{t:0,a:"$ir.array_put",b:{t:5,a:33}},b:{t:1,a:{t:0,a:"$ir.array_set",b:{t:5,a:34}},b:{t:1,a:{t:0,a:"$ir.array_unique",b:{t:5,a:35}},b:{t:1,a:{t:0,a:"$ir.share",b:{t:5,a:36}},b:{t:1,a:{t:0,a:"$ir.share_if",b:{t:5,a:37}},b:{t:1,a:{t:0,a:"$ir.array_zero",b:{t:10,a:"array_zero"}},b:{t:1,a:{t:0,a:"$ir.array_slice",b:{t:10,a:"array_slice"}},b:{t:1,a:{t:0,a:"$ir.array_append",b:{t:10,a:"array_append"}},b:{t:1,a:{t:0,a:"$ir.array_same",b:{t:10,a:"array_same"}},b:{t:1,a:{t:0,a:"$ir.array_scan",b:{t:10,a:"array_scan"}},b:{t:1,a:{t:0,a:"$ir.dense_sum32",b:{t:10,a:"dense_sum32"}},b:{t:1,a:{t:0,a:"$ir.dense_and32",b:{t:10,a:"dense_and32"}},b:{t:1,a:{t:0,a:"$ir.dense_or32",b:{t:10,a:"dense_or32"}},b:{t:1,a:{t:0,a:"$ir.dense_xor32",b:{t:10,a:"dense_xor32"}},b:{t:1,a:{t:0,a:"$ir.dense_copy_words",b:{t:10,a:"dense_copy_words"}},b:v419}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
-let v458={t:1,a:{t:0,a:"+",b:{t:1,a:0,b:0}},b:{t:1,a:{t:0,a:"-",b:{t:1,a:1,b:0}},b:t1898}};
+let t1896={t:1,a:{t:0,a:"Float.<",b:{t:6,a:2,b:1}},b:{t:1,a:{t:0,a:"Float.<=",b:{t:6,a:6,b:1}},b:{t:1,a:{t:0,a:"Float.>",b:{t:6,a:7,b:1}},b:{t:1,a:{t:0,a:"Float.>=",b:{t:6,a:3,b:1}},b:{t:1,a:{t:0,a:"Ord.compare",b:9},b:{t:1,a:{t:0,a:"Eq.eq",b:8},b:{t:1,a:{t:0,a:"Prelude.write",b:{t:10,a:"write"}},b:{t:1,a:{t:0,a:"Prelude.exit",b:11},b:{t:1,a:{t:0,a:"Prelude.clear_const",b:{t:5,a:39}},b:{t:1,a:{t:0,a:"String.byte_size",b:{t:5,a:30}},b:{t:1,a:{t:0,a:"String.concat",b:{t:10,a:"concat"}},b:{t:1,a:{t:0,a:"Std.Bytes.size",b:{t:5,a:30}},b:{t:1,a:{t:0,a:"Std.Bytes.byte_at",b:{t:5,a:31}},b:{t:1,a:{t:0,a:"Std.Bytes.concat",b:{t:10,a:"concat"}},b:{t:1,a:{t:0,a:"Std.Bytes.of_bytes",b:{t:10,a:"bytes"}},b:{t:1,a:{t:0,a:"Std.Bytes.of_u32_le_rev",b:{t:10,a:"words_le_rev"}},b:{t:1,a:{t:0,a:"Std.Bytes.of_byte_chunks",b:{t:10,a:"byte_chunks"}},b:{t:1,a:{t:0,a:"Std.Bytes.slice_between",b:{t:10,a:"slice"}},b:{t:1,a:{t:0,a:"Std.Bytes.encode_utf8",b:0},b:{t:1,a:{t:0,a:"Std.Bytes.decode_valid_utf8",b:0},b:{t:1,a:{t:0,a:"Std.Array.from_list",b:{t:10,a:"array"}},b:{t:1,a:{t:0,a:"Std.Array.size",b:{t:5,a:30}},b:{t:1,a:{t:0,a:"Std.Array.item_at",b:{t:5,a:32}},b:{t:1,a:{t:0,a:"Std.Process.arg_count",b:{t:5,a:38}},b:{t:1,a:{t:0,a:"Std.Process.arg_at",b:{t:10,a:"argument"}},b:{t:1,a:{t:0,a:"Std.Process.program_path",b:{t:10,a:"program_path"}},b:{t:1,a:{t:0,a:"Std.Process.own_path",b:{t:10,a:"own_path"}},b:{t:1,a:{t:0,a:"Std.Process.write",b:{t:10,a:"write"}},b:{t:1,a:{t:0,a:"Std.Process.run",b:{t:10,a:"run_program"}},b:{t:1,a:{t:0,a:"Std.Fs.read_chunks",b:{t:10,a:"fs_read_chunks"}},b:{t:1,a:{t:0,a:"Std.Fs.read_dir_chunks",b:{t:10,a:"fs_read_dir_chunks"}},b:{t:1,a:{t:0,a:"Std.Fs.write_file",b:{t:10,a:"fs_write_file"}},b:{t:1,a:{t:0,a:"Std.Fs.exists",b:{t:10,a:"fs_exists"}},b:{t:1,a:{t:0,a:"Std.Fs.is_dir",b:{t:10,a:"fs_is_dir"}},b:{t:1,a:{t:0,a:"Std.Fs.is_linux",b:{t:10,a:"sys_is_linux"}},b:{t:1,a:{t:0,a:"Std.Fs.mkdir",b:{t:10,a:"fs_mkdir"}},b:{t:1,a:{t:0,a:"Std.Fs.remove",b:{t:10,a:"fs_unlink"}},b:0}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v341={t:1,a:{t:0,a:"Float.==",b:{t:6,a:4,b:1}},b:{t:1,a:{t:0,a:"Float.!=",b:{t:6,a:5,b:1}},b:t1896}};
+let t1897={t:1,a:{t:0,a:"Int64.%",b:{t:1,a:7,b:2}},b:{t:1,a:{t:0,a:"Int64.neg",b:{t:4,a:16,b:2,c:2}},b:{t:1,a:{t:0,a:"Int64.bit_and",b:{t:1,a:3,b:2}},b:{t:1,a:{t:0,a:"Int64.bit_or",b:{t:1,a:4,b:2}},b:{t:1,a:{t:0,a:"Int64.bit_xor",b:{t:1,a:5,b:2}},b:{t:1,a:{t:0,a:"Int64.bit_not",b:{t:4,a:17,b:2,c:2}},b:{t:1,a:{t:0,a:"Int64.shift_left",b:{t:3,a:10,b:2}},b:{t:1,a:{t:0,a:"Int64.shift_right",b:{t:3,a:11,b:2}},b:{t:1,a:{t:0,a:"Int64.shift_right_unsigned",b:{t:3,a:12,b:2}},b:{t:1,a:{t:0,a:"Int64.from_int",b:{t:4,a:19,b:0,c:2}},b:{t:1,a:{t:0,a:"Int64.to_int",b:{t:4,a:18,b:2,c:0}},b:{t:1,a:{t:0,a:"UInt64.+",b:{t:1,a:0,b:3}},b:{t:1,a:{t:0,a:"UInt64.-",b:{t:1,a:1,b:3}},b:{t:1,a:{t:0,a:"UInt64.*",b:{t:1,a:2,b:3}},b:{t:1,a:{t:0,a:"UInt64./",b:{t:1,a:8,b:3}},b:{t:1,a:{t:0,a:"UInt64.%",b:{t:1,a:9,b:3}},b:{t:1,a:{t:0,a:"UInt64.bit_and",b:{t:1,a:3,b:3}},b:{t:1,a:{t:0,a:"UInt64.bit_or",b:{t:1,a:4,b:3}},b:{t:1,a:{t:0,a:"UInt64.bit_xor",b:{t:1,a:5,b:3}},b:{t:1,a:{t:0,a:"UInt64.bit_not",b:{t:4,a:17,b:3,c:3}},b:{t:1,a:{t:0,a:"UInt64.shift_left",b:{t:3,a:10,b:3}},b:{t:1,a:{t:0,a:"UInt64.shift_right",b:{t:3,a:12,b:3}},b:{t:1,a:{t:0,a:"UInt64.from_uint",b:{t:4,a:20,b:0,c:3}},b:{t:1,a:{t:0,a:"UInt64.from_int64_bits",b:{t:4,a:21,b:2,c:3}},b:{t:1,a:{t:0,a:"UInt64.to_int64_bits",b:{t:4,a:21,b:3,c:2}},b:{t:1,a:{t:0,a:"Float.+",b:{t:1,a:0,b:1}},b:{t:1,a:{t:0,a:"Float.-",b:{t:1,a:1,b:1}},b:{t:1,a:{t:0,a:"Float.*",b:{t:1,a:2,b:1}},b:{t:1,a:{t:0,a:"Float./",b:{t:1,a:6,b:1}},b:{t:1,a:{t:0,a:"Float.neg",b:{t:4,a:16,b:1,c:1}},b:{t:1,a:{t:0,a:"$ir.float_min",b:{t:1,a:25,b:1}},b:{t:1,a:{t:0,a:"$ir.float_max",b:{t:1,a:26,b:1}},b:{t:1,a:{t:0,a:"$ir.float_abs",b:{t:4,a:27,b:1,c:1}},b:{t:1,a:{t:0,a:"$ir.float_sqrt",b:{t:4,a:28,b:1,c:1}},b:{t:1,a:{t:0,a:"Float.from_int",b:{t:4,a:22,b:0,c:1}},b:{t:1,a:{t:0,a:"Float.to_bits",b:{t:4,a:23,b:1,c:3}},b:{t:1,a:{t:0,a:"Float.from_bits",b:{t:4,a:24,b:3,c:1}},b:v341}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v380={t:1,a:{t:0,a:"Int64.*",b:{t:1,a:2,b:2}},b:{t:1,a:{t:0,a:"Int64./",b:{t:1,a:6,b:2}},b:t1897}};
+let t1898={t:1,a:{t:0,a:"$ir.concat_parts",b:{t:10,a:"concat_parts"}},b:{t:1,a:{t:0,a:"$ir.array_fill",b:{t:10,a:"array_fill"}},b:{t:1,a:{t:0,a:"$ir.array_copy",b:{t:10,a:"array_copy"}},b:{t:1,a:{t:0,a:"UInt.+",b:{t:1,a:0,b:0}},b:{t:1,a:{t:0,a:"UInt.-",b:{t:1,a:1,b:0}},b:{t:1,a:{t:0,a:"UInt.*",b:{t:1,a:2,b:0}},b:{t:1,a:{t:0,a:"UInt./",b:{t:1,a:8,b:0}},b:{t:1,a:{t:0,a:"UInt.%",b:{t:1,a:9,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_and",b:{t:1,a:3,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_or",b:{t:1,a:4,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_xor",b:{t:1,a:5,b:0}},b:{t:1,a:{t:0,a:"UInt.bit_not",b:{t:4,a:17,b:0,c:0}},b:{t:1,a:{t:0,a:"UInt.shift_left",b:{t:3,a:10,b:0}},b:{t:1,a:{t:0,a:"UInt.shift_right",b:{t:3,a:12,b:0}},b:{t:1,a:{t:0,a:"UInt.<",b:{t:6,a:2,b:0}},b:{t:1,a:{t:0,a:"UInt.<=",b:{t:6,a:6,b:0}},b:{t:1,a:{t:0,a:"UInt.>",b:{t:6,a:7,b:0}},b:{t:1,a:{t:0,a:"UInt.>=",b:{t:6,a:3,b:0}},b:{t:1,a:{t:0,a:"UInt.ord",b:{t:5,a:29}},b:{t:1,a:{t:0,a:"UInt.from_int_bits",b:0},b:{t:1,a:{t:0,a:"UInt.to_int_bits",b:0},b:{t:1,a:{t:0,a:"UInt.to_int64",b:{t:4,a:20,b:0,c:2}},b:{t:1,a:{t:0,a:"UInt8.+",b:{t:2,a:0}},b:{t:1,a:{t:0,a:"UInt8.-",b:{t:2,a:1}},b:{t:1,a:{t:0,a:"UInt8.*",b:{t:2,a:2}},b:{t:1,a:{t:0,a:"UInt8./",b:{t:1,a:8,b:0}},b:{t:1,a:{t:0,a:"UInt8.%",b:{t:1,a:9,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_and",b:{t:1,a:3,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_or",b:{t:1,a:4,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_xor",b:{t:1,a:5,b:0}},b:{t:1,a:{t:0,a:"UInt8.bit_not",b:{t:2,a:17}},b:{t:1,a:{t:0,a:"UInt8.shift_left",b:{t:2,a:10}},b:{t:1,a:{t:0,a:"UInt8.shift_right",b:{t:3,a:12,b:0}},b:{t:1,a:{t:0,a:"UInt8.to_int",b:0},b:{t:1,a:{t:0,a:"UInt8.from_int_bits",b:{t:2,a:18}},b:{t:1,a:{t:0,a:"Int64.+",b:{t:1,a:0,b:2}},b:{t:1,a:{t:0,a:"Int64.-",b:{t:1,a:1,b:2}},b:v380}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v419={t:1,a:{t:0,a:"$ir.dense_inc32",b:{t:10,a:"dense_inc32"}},b:{t:1,a:{t:0,a:"$ir.dense_not_bool",b:{t:10,a:"dense_not_bool"}},b:t1898}};
+let t1899={t:1,a:{t:0,a:"*",b:{t:1,a:2,b:0}},b:{t:1,a:{t:0,a:"/",b:{t:1,a:6,b:0}},b:{t:1,a:{t:0,a:"%",b:{t:1,a:7,b:0}},b:{t:1,a:{t:0,a:"neg",b:{t:4,a:16,b:0,c:0}},b:{t:1,a:{t:0,a:"not",b:7},b:{t:1,a:{t:0,a:"Int.bit_and",b:{t:1,a:3,b:0}},b:{t:1,a:{t:0,a:"Int.bit_or",b:{t:1,a:4,b:0}},b:{t:1,a:{t:0,a:"Int.bit_xor",b:{t:1,a:5,b:0}},b:{t:1,a:{t:0,a:"Int.bit_not",b:{t:4,a:17,b:0,c:0}},b:{t:1,a:{t:0,a:"Int.shift_left",b:{t:3,a:10,b:0}},b:{t:1,a:{t:0,a:"Int.shift_right",b:{t:3,a:11,b:0}},b:{t:1,a:{t:0,a:"Int.shift_right_unsigned",b:{t:3,a:12,b:0}},b:{t:1,a:{t:0,a:"$ir.div_unchecked",b:{t:1,a:6,b:0}},b:{t:1,a:{t:0,a:"$ir.rem_unchecked",b:{t:1,a:7,b:0}},b:{t:1,a:{t:0,a:"$ir.udiv_unchecked",b:{t:1,a:8,b:0}},b:{t:1,a:{t:0,a:"$ir.urem_unchecked",b:{t:1,a:9,b:0}},b:{t:1,a:{t:0,a:"$ir.shl_in_range",b:{t:3,a:13,b:0}},b:{t:1,a:{t:0,a:"$ir.shr_arith_in_range",b:{t:3,a:14,b:0}},b:{t:1,a:{t:0,a:"$ir.shr_logical_in_range",b:{t:3,a:15,b:0}},b:{t:1,a:{t:0,a:"$ir.ushl_in_range",b:{t:3,a:13,b:0}},b:{t:1,a:{t:0,a:"$ir.ushr_in_range",b:{t:3,a:15,b:0}},b:{t:1,a:{t:0,a:"$ir.item_at",b:{t:5,a:32}},b:{t:1,a:{t:0,a:"$ir.array_put",b:{t:5,a:33}},b:{t:1,a:{t:0,a:"$ir.array_set",b:{t:5,a:34}},b:{t:1,a:{t:0,a:"$ir.array_unique",b:{t:5,a:35}},b:{t:1,a:{t:0,a:"$ir.share",b:{t:5,a:36}},b:{t:1,a:{t:0,a:"$ir.share_if",b:{t:5,a:37}},b:{t:1,a:{t:0,a:"$ir.array_zero",b:{t:10,a:"array_zero"}},b:{t:1,a:{t:0,a:"$ir.array_slice",b:{t:10,a:"array_slice"}},b:{t:1,a:{t:0,a:"$ir.array_append",b:{t:10,a:"array_append"}},b:{t:1,a:{t:0,a:"$ir.array_same",b:{t:10,a:"array_same"}},b:{t:1,a:{t:0,a:"$ir.array_scan",b:{t:10,a:"array_scan"}},b:{t:1,a:{t:0,a:"$ir.dense_sum32",b:{t:10,a:"dense_sum32"}},b:{t:1,a:{t:0,a:"$ir.dense_and32",b:{t:10,a:"dense_and32"}},b:{t:1,a:{t:0,a:"$ir.dense_or32",b:{t:10,a:"dense_or32"}},b:{t:1,a:{t:0,a:"$ir.dense_xor32",b:{t:10,a:"dense_xor32"}},b:{t:1,a:{t:0,a:"$ir.dense_copy_words",b:{t:10,a:"dense_copy_words"}},b:v419}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}};
+let v458={t:1,a:{t:0,a:"+",b:{t:1,a:0,b:0}},b:{t:1,a:{t:0,a:"-",b:{t:1,a:1,b:0}},b:t1899}};
 let v460=v458;
 let v461=0;
 L459:for(;;){
@@ -111084,12 +111091,12 @@ if(v460===0)return v461;
 let v462=v460.a;
 let v464=v462.a;
 v460=v460.b;
-v461=f1039(v461,f44(v464),v464,v462.b);
+v461=f1039(v461,f46(v464),v464,v462.b);
 continue L459;
 }
 });
 const c31=$const("ZERO_4096",()=>{
-let v0=f1147(s1899);
+let v0=f1147(s1900);
 let v5=$concat({t:1,a:v0,b:{t:1,a:v0,b:{t:1,a:v0,b:{t:1,a:v0,b:0}}}});
 let v10=$concat({t:1,a:v5,b:{t:1,a:v5,b:{t:1,a:v5,b:{t:1,a:v5,b:0}}}});
 let v15=$concat({t:1,a:v10,b:{t:1,a:v10,b:{t:1,a:v10,b:{t:1,a:v10,b:0}}}});
@@ -111101,10 +111108,10 @@ const c34=$const("ARGUMENTS",()=>({t:1,a:0,b:{t:1,a:1,b:{t:1,a:2,b:{t:1,a:3,b:{t
 const c35=$const("UNUSED",()=>({t:0,a:-100,b:-1,c:-1,d:0,e:-1,g:-1}));
 const c36=$const("OPERATIONS",()=>f1460());
 const c37=$const("COMPARED",()=>({t:0,a:{t:1,a:0,b:{t:1,a:0,b:0}},b:0,c:{t:31,a:"compare"}}));
-const c38=$const("MACOS",()=>({t:1,a:{t:0,a:"sys_map",b:s1900},b:{t:1,a:{t:0,a:"sys_unmap",b:s1901},b:{t:1,a:{t:0,a:"sys_write",b:s1902},b:{t:1,a:{t:0,a:"sys_open_ro",b:s1903},b:{t:1,a:{t:0,a:"sys_open_dir",b:s1904},b:{t:1,a:{t:0,a:"sys_open_create",b:s1905},b:{t:1,a:{t:0,a:"sys_read",b:s1906},b:{t:1,a:{t:0,a:"sys_close",b:s1907},b:{t:1,a:{t:0,a:"sys_unlink",b:s1908},b:{t:1,a:{t:0,a:"sys_mkdir",b:s1909},b:{t:1,a:{t:0,a:"sys_access",b:s1910},b:{t:1,a:{t:0,a:"sys_getdirents",b:s1911},b:{t:1,a:{t:0,a:"sys_is_linux",b:"  movz x0 0 0\n  ret"},b:{t:1,a:{t:0,a:"exit",b:"  movz x16 1 0\n  svc"},b:0}}}}}}}}}}}}}}));
-const c39=$const("LINUX",()=>({t:1,a:{t:0,a:"sys_map",b:s1912},b:{t:1,a:{t:0,a:"sys_unmap",b:"  movz x8 215 0\n  svc0\n  ret"},b:{t:1,a:{t:0,a:"sys_write",b:"  movz x8 64 0\n  svc0\n  ret"},b:{t:1,a:{t:0,a:"sys_open_ro",b:s1913},b:{t:1,a:{t:0,a:"sys_open_dir",b:s1914},b:{t:1,a:{t:0,a:"sys_open_create",b:s1915},b:{t:1,a:{t:0,a:"sys_read",b:"  movz x8 63 0\n  svc0\n  ret"},b:{t:1,a:{t:0,a:"sys_close",b:"  movz x8 57 0\n  svc0\n  ret"},b:{t:1,a:{t:0,a:"sys_unlink",b:s1916},b:{t:1,a:{t:0,a:"sys_mkdir",b:s1917},b:{t:1,a:{t:0,a:"sys_access",b:s1918},b:{t:1,a:{t:0,a:"sys_getdirents",b:"  movz x8 61 0\n  svc0\n  ret"},b:{t:1,a:{t:0,a:"sys_is_linux",b:"  movz x0 1 0\n  ret"},b:{t:1,a:{t:0,a:"exit",b:"  movz x8 94 0\n  svc0"},b:0}}}}}}}}}}}}}}));
+const c38=$const("MACOS",()=>({t:1,a:{t:0,a:"sys_map",b:s1901},b:{t:1,a:{t:0,a:"sys_unmap",b:s1902},b:{t:1,a:{t:0,a:"sys_write",b:s1903},b:{t:1,a:{t:0,a:"sys_open_ro",b:s1904},b:{t:1,a:{t:0,a:"sys_open_dir",b:s1905},b:{t:1,a:{t:0,a:"sys_open_create",b:s1906},b:{t:1,a:{t:0,a:"sys_read",b:s1907},b:{t:1,a:{t:0,a:"sys_close",b:s1908},b:{t:1,a:{t:0,a:"sys_unlink",b:s1909},b:{t:1,a:{t:0,a:"sys_mkdir",b:s1910},b:{t:1,a:{t:0,a:"sys_access",b:s1911},b:{t:1,a:{t:0,a:"sys_getdirents",b:s1912},b:{t:1,a:{t:0,a:"sys_is_linux",b:"  movz x0 0 0\n  ret"},b:{t:1,a:{t:0,a:"exit",b:"  movz x16 1 0\n  svc"},b:0}}}}}}}}}}}}}}));
+const c39=$const("LINUX",()=>({t:1,a:{t:0,a:"sys_map",b:s1913},b:{t:1,a:{t:0,a:"sys_unmap",b:"  movz x8 215 0\n  svc0\n  ret"},b:{t:1,a:{t:0,a:"sys_write",b:"  movz x8 64 0\n  svc0\n  ret"},b:{t:1,a:{t:0,a:"sys_open_ro",b:s1914},b:{t:1,a:{t:0,a:"sys_open_dir",b:s1915},b:{t:1,a:{t:0,a:"sys_open_create",b:s1916},b:{t:1,a:{t:0,a:"sys_read",b:"  movz x8 63 0\n  svc0\n  ret"},b:{t:1,a:{t:0,a:"sys_close",b:"  movz x8 57 0\n  svc0\n  ret"},b:{t:1,a:{t:0,a:"sys_unlink",b:s1917},b:{t:1,a:{t:0,a:"sys_mkdir",b:s1918},b:{t:1,a:{t:0,a:"sys_access",b:s1919},b:{t:1,a:{t:0,a:"sys_getdirents",b:"  movz x8 61 0\n  svc0\n  ret"},b:{t:1,a:{t:0,a:"sys_is_linux",b:"  movz x0 1 0\n  ret"},b:{t:1,a:{t:0,a:"exit",b:"  movz x8 94 0\n  svc0"},b:0}}}}}}}}}}}}}}));
 const c40=$const("INITIAL",()=>({t:0,a:1779033703,b:-1150833019,c:1013904242,d:-1521486534,e:1359893119,g:-1694144372,h:528734635,i:1541459225}));
-const c41=$const("ROUND_CONSTANTS",()=>f1147(s1919));
+const c41=$const("ROUND_CONSTANTS",()=>f1147(s1920));
 const c42=$const("CORE_MODULES",()=>({t:1,a:"Bool",b:{t:1,a:"Eq",b:{t:1,a:"Float",b:{t:1,a:"Int",b:{t:1,a:"Int64",b:{t:1,a:"List",b:{t:1,a:"Option",b:{t:1,a:"Ord",b:{t:1,a:"Prelude",b:{t:1,a:"Result",b:{t:1,a:"Show",b:{t:1,a:"String",b:{t:1,a:"UInt",b:{t:1,a:"UInt64",b:{t:1,a:"UInt8",b:0}}}}}}}}}}}}}}}));
 const c43=$const("KINDS",()=>({t:1,a:5,b:{t:1,a:6,b:0}}));
 const c44=$const("INT",()=>({t:0,a:"Int.Int",b:0}));
