@@ -62,7 +62,7 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
 - Higher-order `fails` flow and polymorphism: function types `fn(T1, T2) -> R [fails E1 | E2 | {}]
   [uses {} | uses { R }]`, first-class failing functions, failing lambdas and local functions, polymorphic error
   propagation through higher-order functions (e.g. `List.map`), rigid hidden error-set soundness,
-  and uniform indirect-call error propagation across all 5 targets.
+  and uniform indirect-call error propagation across all targets.
 - `Record(field: v, ..base)` and `record.field`.
 - `&& || !`.
 - Blocks, bindings with patterns, local functions, `|x| body` and typed `|x: T| body`, `if`,
@@ -154,6 +154,6 @@ general FFI `@external` beyond the test print hook, and `derive` rules inside `t
 - Words that Emela keeps for later (`mod`, ..) can be names, and what is experimental in the library (the
   bits of a Float, in `Float` and `Std.Bytes`) needs no `[experimental]` in `Pome.toml`.
 - A failed `assert` writes `defect: assertion failed`, without the expression and its values.
-- On native targets, recursion depth is limited by a stack of 1 GiB rather than the 8 MiB system
-  stack. On `--target js` and `--target wasm`, tail calls run in constant stack space and deep
+- On native targets and `--target c`, recursion depth is limited by a stack of 1 GiB rather than the
+  8 MiB system stack. On `--target js` and `--target wasm`, tail calls run in constant stack space and deep
   non-tail self-recursion is lowered to an explicit heap stack.

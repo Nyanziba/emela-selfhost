@@ -18,7 +18,8 @@ emelac build app.emel --target c -o app.c     app.c only, for a C compiler somew
 - The command is `CC -std=c11 -O2 -ffp-contract=off -o OUT OUT.c -pthread -lm $EMELA_CC_ARGS`.
 - If there is no C compiler, or it fails, the C file stays, and `emelac` says where it is and ends with
   exit code 1.
-- A `.c` file at the place of the output that `emelac` has not made is not written over.
+- `-o NAME` also writes `NAME.c`. If there is a file with this name that `emelac` has not made, it stays,
+  and that is an error. `-o NAME.c` names the file itself and writes over it, as `-o` does for any output.
 
 The file needs a 64-bit system with POSIX (macOS or Linux) and GCC or Clang. It includes only headers
 of the system. By hand: `cc -std=c11 -O2 -ffp-contract=off -o main main.c -pthread -lm`.
@@ -38,12 +39,18 @@ bytes, of the packing of arguments (`WideCalls`) or of the limit of 4,000 slots.
 | Module | |
 | --- | --- |
 | `CCodegen` | the file: declarations, objects that never change, consts, functions |
+| `CModule` | what is in the file only once: the names of functions and consts, texts, fixed objects, function types |
+| `CFunction` | one function: its variables, where the locals of the program are, the ways out of it |
 | `CBody` | expressions and statements |
 | `CMatch` | patterns |
 | `CPrims` | operators and intrinsic functions |
 | `CCode` | pieces of C: expressions that know how tight they bind, numbers, texts, names |
 | `CFrame` | which words a function shows to the collector |
 | `CRuntime` | the C code that every program has |
+| `COutput` | writes the file and starts the C compiler |
+
+`MachineOutput` has what only the targets with machine code need: `WideCalls`, the limit of the slots, the
+assemblers, and the formats of executable files.
 
 It shares `ValueKinds` (which values can be numbers of the machine), `CollectFacts` (which calls can
 collect) and `TailCalls` (which tail calls go in circles) with other targets. These look at the program
@@ -51,7 +58,7 @@ only.
 
 ### The C11 output of IR v2
 
-`Ir2C11Exit` with `Ir2C11Outline`, and `Ir2GeneralC11`, print single functions of IR v2 and use
+`Ir2C11Exit` with `Ir2C11Outline`, and `Ir2GeneralC11`, print functions of IR v2, not whole programs, and use
 `runtime/emela_*.h`. They are there to try out the lowering of IR v2. They are no target, they are not
 part of the compiler's executable file, and nothing of them is used by `--target c`, nor the other way
 round: the runtime of this target is `CRuntime`, which is in the C file itself. IR v2 keeps its ways out
@@ -105,8 +112,7 @@ have the mark, so nobody ever writes to them.
 ## Functions
 
 A function of the program is `static R f12_name(Word *sp, A a, B b, ..)`. `sp` is only there if there can
-be a collection in the function (see below). The number makes the name unique, the rest of it is for
-people who read the file or a profile.
+be a collection in the function (see below).
 
 - If the function cannot fail and is in no circle of tail calls, `R` is the C type of its result.
 - Else `R` is a struct of its result `v` and a word `e`: 0 if there is a result, the error if there is
@@ -115,6 +121,59 @@ people who read the file or a profile.
 A function value has a C function of the type `RWord (*)(Word *sp, Word self, Word a, ..)`: it gets itself
 first, and all is words. Where a function of the program is used as a value, a small C function in
 between converts the arguments and the result.
+
+### An example
+
+```
+fn total(xs: List[Int], by: Int) -> List[Int] {
+  xs match {
+    []          -> []
+    [x, ..more] -> [x * by + LIMIT, ..total(more, by)]
+  }
+}
+```
+
+```c
+static Word f10_Main_total(Word *sp, Word w0, uint32_t i3) {
+  Word w6, w8, w10;
+  uint32_t i5;
+  if (EM_UNLIKELY(em_due)) {
+    sp[0] = w0;
+    em_collect(sp + 1);
+  }
+  if (w0 == EM_SMALL(0)) {
+    return EM_SMALL(0);
+  }
+  i5 = (uint32_t)em_field(w0, 0);
+  w6 = em_field(w0, 1);
+  w8 = em_consts[1].value;
+  if (EM_UNLIKELY(em_consts[1].state != 2)) {
+    sp[0] = w6;
+    w8 = em_const(sp + 1, 1);
+  }
+  sp[0] = w8;
+  w10 = f10_Main_total(sp + 1, w6, i3);
+  return em_make2(EM_HEAD(1, 2), em_small(i5 * i3 + (uint32_t)w8), w10);
+}
+```
+
+### The names in the file
+
+The first letter tells what it is. The number makes the name unique, and the rest of it is for people who
+read the file or a profile.
+
+| Name | |
+| --- | --- |
+| `f1_name` | a function of the program |
+| `c1_name` | the function of a closure |
+| `v1_name` | `f1_name` as a function value: gets and gives words |
+| `k1_name` | gives the value of a const |
+| `j1_name`, `a1` | make a last call that was left to somebody else: of `f1_name`, or of a function value with one argument |
+| `o1`, `t1` | an object and a text that never change |
+| `p1` | the type of function values with one parameter |
+| `w2`, `i3`, `l3`, `d3` | variables: a word, a number of 32 or 64 bits, a `double`. Words have even numbers |
+| `rw`, `ri`, `rl`, `rd` | the result of the last call, with its error |
+| `L4`, `g5` | a place to jump to, a guard |
 
 ### Errors and defects
 
@@ -149,9 +208,11 @@ is not changed afterwards.
   makes the call into `em_next_call`, and returns `EM_JUMP`. Whoever called the first function of the
   circle in another place than the last one makes the call then, with `EM_TURNS` new turns, and again as
   long as `EM_JUMP` comes back.
-- That caller also puts `em_turns` back to what it was before its call. So a circle inside of a turn of
-  another one does not give new turns to the outer one, and each of them has at most `EM_TURNS` calls on
-  the stack. A guard puts it back as well.
+- After that `em_turns` is 0. So a circle inside of a turn of another one does not give new turns to the
+  outer one, which then leaves its next call to its own caller, and each of them has at most `EM_TURNS`
+  calls on the stack. When a guard catches a defect, it puts back what `em_turns` was when it was opened.
+- Who calls such a function from outside always has to do this: another function, a handler, and also
+  `k1_name`, `v1_name` and `em_main`. The macro for it is `EM_CIRCLE`.
 
 Recursion in another place than the last one uses the stack of C. The program runs on a stack of 1 GiB,
 of which only what is touched takes memory.
@@ -232,8 +293,8 @@ The same as for every other target:
 ## The contract between `CCodegen` and `CRuntime`
 
 The file is: a first line that says who made it, `#define EM_CONSTS n`, `#define EM_ARGS n` (at least 1),
-`CRuntime.text()`, and then what is made for the program. Every name of the runtime begins with `em_`, `EM_`, `Em`, or is `Word`, `RWord`,
-`RSmall`, `RReal` or `RLong`. The names of the program begin with another letter and a digit follows.
+`CRuntime.text()`, and then what is made for the program. Every name of the runtime begins with `em_`,
+`EM_` or `Em`, or is `Word`, `RWord`, `RSmall`, `RReal` or `RLong`.
 
 The program gives:
 
@@ -258,10 +319,14 @@ these that are inline or macros, and never collect
 
 ```c
 EM_HEAD(tag, size)              /* the head of an object, for `static const` too */
+EM_FIXED(tag, size)             /* the same with the mark: of an object that never changes */
 EM_SMALL(n)                     /* the word of a small number, for `static const` too */
+EM_TEXT(name, "..")             /* makes a `static const` text */
 EM_LIKELY(x) EM_UNLIKELY(x)
 EM_JUMP                         /* 1 */
 EM_TURNS                        /* some hundred */
+EM_CIRCLE(r, R, call, sp)       /* `r = call;` from outside of a circle. R is the type of `r` */
+EM_LATER(f)                     /* makes `f` the `em_next_call` */
 Word em_small(uint32_t)         uint32_t: a cast of the word
 Word em_of_real(double)         double em_real(Word)
 Word em_int64(uint64_t)         Word em_uint64(uint64_t)          /* make an object */
@@ -274,8 +339,15 @@ Word em_field(Word, i)          /* of an object, from 0. Also the element of an 
 uint32_t em_byte(Word, uint32_t i)
 int em_marked(Word)             /* of an object */
 Word *em_new(size_t words)      /* memory for the head and the fields, not cleared */
+Word em_make2(Word head, Word, Word)            /* an object with two fields. Also em_make1, 3 and 4 */
+void em_put(Word a, uint32_t i, Word x)         /* writes an element of an array that is not shared */
+Word em_share_if(Word a, Word x)                /* `x`, with the mark if `a` has it */
+Word em_quiet_const(uint32_t i)                 /* of a const that can neither collect nor fail */
+uint32_t em_div(uint32_t, uint32_t) em_rem(..)  /* with a sign. em_udiv, em_urem: without one */
+uint32_t em_shl(uint32_t, uint32_t by)          /* em_shr: with the sign, em_ushr: with zeros */
+uint64_t em_div64(uint64_t, uint64_t) em_shl64(uint64_t, uint32_t by)  /* and so on */
 double em_float_min(double, double) em_float_max(double, double)  /* a NaN is greater than all numbers */
-uint32_t em_order(uint32_t, uint32_t)                             /* 0, 1 or 2, of two UInts */
+uint32_t em_order(uint32_t, uint32_t)           /* 0, 1 or 2, of two UInts. Also em_order_int, _long, _ulong */
 void em_open(struct EmGuard *)  /* sets `before` and `turns` and makes it `em_guard` */
 void em_close(struct EmGuard *) /* makes `before` the `em_guard` again */
 ```
@@ -318,6 +390,7 @@ Word em_read_chunks(Word *sp, Word path) em_read_dir_chunks(Word *sp, Word path)
 ```
 
 and the variables `em_due`, `em_guard` (the innermost `struct EmGuard`), `em_what` (the message of the
-last defect), `em_turns`, `em_words[EM_ARGS]`, `em_longs[EM_ARGS]`, `em_reals[EM_ARGS]` and
-`RWord (*em_next_call)(Word *sp)`, which stands for a function of any of the four kinds of results and is
-converted to the type that it has before it is called.
+last defect, which who catches it reads first, since no collection keeps it), `em_turns`,
+`em_words[EM_ARGS]`, `em_longs[EM_ARGS]`, `em_reals[EM_ARGS]` and `RWord (*em_next_call)(Word *sp)`, which
+stands for a function of any of the four kinds of results and is converted to the type that it has before
+it is called.
