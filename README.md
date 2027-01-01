@@ -30,7 +30,8 @@ curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | s
 Installs the newest release as `~/.local/bin/emelac` and `~/.local/lib/emelac/`, verifying SHA-256
 checksums against the GitHub Release. Run it again to put the newest version in the place of the old one.
 
-The channel `nightly` has the newest build of `develop`, which is there some minutes after every merge:
+The channel `nightly` has the newest build of `develop`, which is there some minutes after every merge. Until
+the next release it is the better choice, because v0.2.0 does not find its library when it is started by its name:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
