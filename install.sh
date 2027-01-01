@@ -115,12 +115,13 @@ fi
 
 BIN="${PREFIX}/bin/emelac"
 LIB="${PREFIX}/lib/emelac"
-# What is not an emelac stays. The library of every version has the file prelude.emel.
+# What is not an emelac stays. The library of every version has the file prelude.emel, and `rmdir` takes only
+# an empty folder.
 if [ -d "$BIN" ]; then
   echo "error: ${BIN} is a folder" >&2
   exit 1
 fi
-if [ -e "$LIB" ] && [ ! -f "${LIB}/prelude.emel" ] && [ -n "$(ls -A "$LIB")" ]; then
+if [ -e "$LIB" ] && [ ! -f "${LIB}/prelude.emel" ] && ! rmdir "$LIB" 2>/dev/null; then
   echo "error: ${LIB} is not the library of an emelac. Move it to another place first" >&2
   exit 1
 fi
