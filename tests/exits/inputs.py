@@ -44,11 +44,22 @@ pub fn main() {{ assert fetch() == 73 }}
     hard = root / 'hard.mjs'
     os.link(sibling, hard)
     reject(project, hard)
-    # An identical existing copy may itself be a name for the original.
+    # An identical copy can itself be a name for the original. Nothing is written to it.
     copies = root / 'emela_project'
     copies.mkdir()
     os.link(host, copies / host.name)
-    reject(project, root / 'main.mjs')
+    before = {p: p.read_bytes() for p in src.iterdir()}
+    sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', '-o', root / 'linked.mjs'],
+           check=True, timeout=30)
+    assert before == {p: p.read_bytes() for p in src.iterdir()}
+    assert os.path.samefile(host, copies / host.name)
+    # Without a place for the output there are no copies either.
+    folder = root / 'taken' / 'folder'
+    folder.mkdir(parents=True)
+    p = sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', '-o', folder],
+               capture_output=True, timeout=30)
+    assert p.returncode == 1 and b'could not write output' in p.stderr, p
+    assert [p.name for p in folder.parent.iterdir()] == ['folder']
     outside = root / 'outside.mjs'
     outside.write_bytes(sibling.read_bytes())
     use('../../outside.mjs')
