@@ -16,6 +16,7 @@ bench/run --list sort   # the benchmarks of an area with their small and full si
 ```sh
 bench/run                                      # everything, on native, js and wasm (this takes hours)
 bench/run --targets native linalg sort:heap    # one area, and one benchmark of another
+bench/run --targets c --compilers official,now # both by way of C, with the same C compiler
 bench/run --size small compute                 # a quick look: small sizes, so hardly any times
 bench/run --json now.jsonl image vision        # also one line of JSON for each result
 bench/run --table a.jsonl b.jsonl              # one report from several such files
