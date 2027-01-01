@@ -1,5 +1,5 @@
 /* Simulate what a system can refuse: a large address space, more memory, a write of all bytes, and to
-   open or to close a file at the first attempt. */
+   open or to close a file at the first attempt. And simulate machines with more memory and with less. */
 #define EM_CONSTS 0
 #define EM_ARGS 1
 #define _GNU_SOURCE 1
@@ -43,6 +43,10 @@ static int refusing(void *p, size_t n, int prot) {
   return mprotect(p, n, prot);
 }
 
+/* How many pages of memory the machine has, or -1 if the system does not tell. */
+static long pages = -1;
+static long tell(int name) { return name == _SC_PHYS_PAGES ? pages : sysconf(name); }
+
 static int is_interrupted;
 static int interrupt(void) {
   if (!is_interrupted) return 0;
@@ -63,6 +67,7 @@ static int closing(int fd) {
 #define write partial
 #define mmap limited
 #define mprotect refusing
+#define sysconf tell
 #define close closing
 #define open(...) (interrupt() ? -1 : open(__VA_ARGS__))
 #define opendir(path) (interrupt() ? NULL : opendir(path))
@@ -70,6 +75,7 @@ static int closing(int fd) {
 #undef write
 #undef mmap
 #undef mprotect
+#undef sysconf
 #undef close
 #undef open
 #undef opendir
@@ -153,6 +159,17 @@ static void start(Word *sp) {
   assert(capacity <= (64u << 20) / 8);
   sp[0] = em_array_zero(sp, capacity - 1025);
   churn(sp + 1, 6000, 3, 3);
+}
+
+/* Twice the memory of the machine, and at least 64 GiB. It is 1 TiB if nobody tells. */
+static void heap_bytes(void) {
+  static const size_t gib[][2] = {{1, 64}, {32, 64}, {33, 66}, {96, 192}, {6144, 12288}};
+  assert(em_heap_bytes() == (size_t)1 << 40);
+  for (size_t i = 0; i < sizeof gib / sizeof *gib; ++i) {
+    pages = (long)((gib[i][0] << 30) / (size_t)sysconf(_SC_PAGESIZE));
+    assert(em_heap_bytes() == gib[i][1] << 30);
+  }
+  pages = -1;
 }
 
 static void system_memory(Word *sp) {
@@ -483,6 +500,7 @@ static void files(Word *sp) {
 
 static int em_main(Word *sp) {
   alarm(60);
+  heap_bytes();
   start(sp);
   system_memory(sp);
   fragments(sp);
