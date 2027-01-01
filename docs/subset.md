@@ -160,4 +160,6 @@ general FFI `@external` beyond the test print hook, and `derive` rules inside `t
 - A generic function cannot be used for types that are nested in each other more than 24 levels deep.
 - On native targets and `--target c`, recursion depth is limited by a stack of 1 GiB rather than the
   8 MiB system stack. On `--target js` and `--target wasm`, tail calls run in constant stack space and deep
-  non-tail self-recursion is lowered to an explicit heap stack.
+  non-tail self-recursion is lowered to an explicit heap stack. This is not done for a function that can
+  fail, or that has an `escape`, a `loop` or a closure that calls it: these end with an overflow of the
+  stack of the engine if they go too deep, and so do functions that call each other.
