@@ -39,9 +39,14 @@ def check(cmd):
 if sys.argv[1] == '--run':
     check(sys.argv[2:])
 else:
-    for target, runner, ext in [('native', [], ''), ('js', ['node'], '.mjs'),
+    for target, runner, ext in [('machine', [], ''), ('native', [], ''), ('js', ['node'], '.mjs'),
                                 ('wasm', ['node', '--no-warnings', 'tests/exits/wasi.mjs'], '.wasm')]:
         out = Path('build') / ('pipe' + ext)
         sp.run([sys.argv[1], 'build', 'tests/exits/pipe.emel', '--lib', 'lib',
                 '--target', target, '-o', out], check=True)
         check([*runner, str(out)])
+        if target in ('machine', 'native'):
+            sp.run([sys.argv[1], 'build', 'tests/exits/child.emel', '--lib', 'lib',
+                    '--target', target, '-o', out], check=True)
+            child = sp.run([out], capture_output=True, timeout=10)
+            assert (child.returncode, child.stdout, child.stderr) == (0, b'y\n', b''), child
