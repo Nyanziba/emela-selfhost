@@ -1,4 +1,4 @@
-# emela-selfhost
+# emelac
 
 An Emela compiler written in Emela. It compiles a subset of the language (`docs/subset.md`), in
 which it is written itself, from `Pome.toml` projects or `.emel` files. It makes 5 standalone targets
@@ -23,7 +23,7 @@ on the sources and target, not on the host OS or architecture. For `c` these are
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Nyanziba/emela-selfhost/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | sh
 ```
 
 Installs `~/.local/bin/emelac` and `~/.local/lib/emelac/`, verifying SHA-256 checksums against the
