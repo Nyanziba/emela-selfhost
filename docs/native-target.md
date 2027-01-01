@@ -260,16 +260,38 @@ than the stack of C has room for.
 
 `em_new` gives memory for a small object and never collects. If there is no room in the current run of
 free words, it takes the next hole, or new memory from the system, and all of that run counts as taken. It
-sets `em_due` when twice as much was taken since the last collection as was alive after it, and 64 MiB more.
-The targets with machine code collect as often.
+sets `em_due` at the latest when twice as much was taken since the last collection as was alive after it, and
+64 MiB more. That is also when the targets with machine code collect. But new memory is slow, because the
+system has to clear it, and it is in no cache. So `em_due` is set sooner if a collection has little to look
+at: after 1 MiB, and 64 words more for each word that is alive, each word on the stack, and each const. The
+collector also goes through a map of the heap up to the last object. For every four words there it is one
+word more.
 
 The heap is one range of addresses. The program first asks for twice the memory of the machine, and at least
 for 64 GiB. It asks for 1 TiB if the system does not tell how much memory there is, and for `N` bytes with
-`-DEM_HEAP_LIMIT=N`. When the system refuses, it asks for the next smaller power of two, and so on. None of
-the two stacks is larger than half of what it gets. On macOS a large range takes time, when the program
-starts and when it ends: 1.5 ms in all for 1 TiB, and 0.1 s for 64 TiB. The system gives the memory itself
-only when the heap gets there. When it refuses that, the heap does with what it has. It asks again when it
-gets near the end of that, after each collection, and if an object has no place without more.
+`-DEM_HEAP_LIMIT=N`. When the system refuses, or an address would need more than 48 bits, it asks for the next
+smaller power of two, and so on. None of the two stacks is larger than half of what it gets. On macOS a large
+range takes time, when the program starts and when it ends: 1.5 ms in all for 1 TiB, and 0.1 s for 64 TiB. The
+system gives the memory itself only when the heap gets there. When it refuses that, the heap does with what it
+has. It asks again when it gets near the end of that, after each collection, and if an object has no place
+without more.
+
+The first use of each page costs a fault. So on Linux the heap asks with `madvise` for huge pages, which mostly
+have 2 MiB, where the others mostly have 4 KiB. They begin 256 KiB after the start of the heap, so that a small
+program does not pay for one. The kernel decides whether it gives them.
+
+An object of more than 32 KiB gets a run that is up to 4 KiB longer, and can begin a bit after its start, so
+that its offset within 4 KiB is another one than that of the object before it. Otherwise all arrays whose size
+is a power of two would have nearly the same one. A loop that reads one of them and writes another is slow
+then: the processor first compares only the lower 12 bits of the addresses, so a load seems to need what was
+just stored, and waits. In a hole that is hardly longer than the object there is less room for that, or none.
+
+All this is only so if nobody limits the memory of the program: the heap has addresses for 64 GiB, and `ulimit -d`
+does not allow less than that. Where there is a limit, the program may need all of it. Then the heap asks for no
+huge pages, there is no room between the objects, and `em_due` waits for the 64 MiB and twice what is alive. An
+object stays where it is, so what an early collection keeps could be in the way of a large one. If the system
+refuses more and did not tell of a limit, this is so from then on. Objects that got room before keep it, and the
+one for which it refused can have some too.
 
 Where there is little room, `em_due` is set sooner: when half of the room is taken that there was after the
 last collection. All of that may be in holes that are too small for the next object. So half of the largest

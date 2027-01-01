@@ -9,6 +9,9 @@
 #define TEXT(s) ((Word)&(const struct { Word head; char text[sizeof(s)]; }){ EM_HEAD(-1, sizeof(s) - 1), s })
 #define SAME(v, s) assert(em_same_text((v), TEXT(s)))
 
+/* The words in 1 MiB. */
+static const size_t mega = (1u << 20) / 8;
+
 static Word pair(Word a, Word b) {
   Word *p = em_new(3);
   p[0] = EM_HEAD(1, 2);
@@ -472,6 +475,85 @@ static void short_holes(Word *sp) {
   assert(!em_top);
 }
 
+/* The next collection is later if there is more to look at: a stack, what is alive, or a heap that ends
+   far away. It is when all of the budget is taken. If somebody limits the memory, it is always as late as it can
+   be. */
+static void budgets(Word *sp) {
+  const int unlimited = em_unlimited;
+  em_unlimited = 1;
+  em_collect(sp);
+  const size_t least = 64 * ((size_t)(sp - em_stack) + EM_CONSTS) + mega, much = 512 * mega;
+  assert(!em_top && em_budget == least && em_next_budget(much, 0) == 2 * much + 64 * mega);
+  em_charge(least - 1);
+  assert(!em_full);
+  em_charge(1);
+  assert(em_full);
+  for (int i = 0; i < 1000; ++i) sp[i] = NIL;
+  em_collect(sp + 1000);
+  assert(em_budget == least + 64 * 1000);
+  sp[0] = em_array_zero(sp, 999);
+  em_collect(sp + 1);
+  assert(em_top == 1000 && em_budget == least + 64 * 1001 + 1000 / 4);
+  sp[0] = em_array_zero(sp, 999999);
+  sp[1] = em_array_zero(sp + 1, 1999);
+  sp[0] = NIL;
+  em_collect(sp + 2);
+  assert(em_top > 1000000 && em_budget == least + 64 * 2002 + em_top / 4);
+  em_unlimited = 0;
+  em_collect(sp + 2);
+  assert(em_budget == 2 * 2000 + 64 * mega);
+  em_unlimited = unlimited;
+  em_collect(sp);
+  assert(!em_top);
+}
+
+/* How far apart two addresses are if only their lower 12 bits count. */
+static Word distance(Word a, Word b) {
+  Word forward = (a - b) % 4096;
+  return forward < 2048 ? forward : 4096 - forward;
+}
+
+/* One after the other large arrays begin at different places of 4 KiB, and their items at a multiple of 64
+   bytes. That takes less than 4 KiB for each, and the next array of the same size fits into the hole that one
+   leaves. */
+static void places(Word *sp, uint32_t size) {
+  const size_t words = size + 1;
+  for (int i = 0; i < 64; ++i) {
+    sp[i] = em_array_zero(sp + i, size);
+    assert(i || em_used == em_top);
+    assert((sp[i] + 8) % 64 == 0 && (!i || sp[i] >= sp[i - 1] + words * 8));
+    for (int j = i < 4 ? 0 : i - 4; j < i; ++j) assert(distance(sp[i], sp[j]) >= 512);
+  }
+  assert(em_top < 64 * (words + 512));
+  for (int i = 1; i < 64; i += 2) sp[i] = NIL;
+  em_collect(sp + 64);
+  const size_t top = em_top;
+  for (int i = 1; i < 63; i += 2) sp[i] = em_array_zero(sp + 64, size);
+  for (int i = 0; i < 63; ++i) assert(em_size(sp[i]) == size);
+  assert(em_top == top);
+}
+
+/* If somebody limits the memory, there is no room between them. */
+static void limits(Word *sp) {
+  static const uint32_t sizes[] = {4096, 4351, 6400, 16384};
+  const int unlimited = em_unlimited;
+  em_collect(sp);
+  assert(!em_top);
+  for (size_t k = 0; k < sizeof sizes / sizeof *sizes; ++k) {
+    em_unlimited = 1;
+    places(sp, sizes[k]);
+    em_collect(sp);
+    em_unlimited = 0;
+    for (int i = 0; i < 4; ++i) {
+      sp[i] = em_array_zero(sp + i, sizes[k]);
+      assert(sp[i] == (Word)(em_heap + (size_t)i * (sizes[k] + 1)));
+    }
+    em_unlimited = unlimited;
+    em_collect(sp);
+    assert(!em_top);
+  }
+}
+
 /* More objects wait at the same time than there is room for in the ring, and most are found more
    than once. */
 static void wide(Word *sp) {
@@ -493,7 +575,7 @@ static void wide(Word *sp) {
       }
     }
     em_collect(sp + 1);
-    assert(em_budget == 2 * (size_t)(1 + n + n * (1 + n) + 3 * n * n) + EM_LEAST_BUDGET);
+    assert(em_budget == 2 * (size_t)(1 + n + n * (1 + n) + 3 * n * n) + 64 * mega);
   }
   em_collect(sp);
   assert(!em_top);
@@ -508,7 +590,8 @@ static void garbage(Word *sp) {
     if (em_top > peak) peak = em_top;
   }
   assert(em_field(sp[0], 0) == EM_SMALL(17));
-  assert(peak * 8 <= 66u * 1024 * 1024 && em_writable * 8 <= 67u * 1024 * 1024);
+  const size_t enough = (em_unlimited ? 2 : 66) * mega;
+  assert(peak <= enough && em_writable <= enough + 2 * mega);
   printf("garbage peak %zu bytes, writable %zu bytes\n", peak * 8, em_writable * 8);
 }
 
@@ -520,7 +603,7 @@ static void deep(Word *sp) {
     sp[0] = pair(em_small(i), sp[0]);
   }
   em_collect(sp + 1);
-  assert(em_budget == 2 * (3 * (size_t)count) + EM_LEAST_BUDGET);
+  assert(em_budget == 2 * (3 * (size_t)count) + 64 * mega);
   for (int i = count; i > 0; --i) {
     assert(em_field(sp[0], 0) == em_small(i - 1));
     sp[0] = em_field(sp[0], 1);
@@ -545,7 +628,7 @@ static void deep(Word *sp) {
   assert(em_compare(sp[0], sp[1]) == 0);
   sp[0] = em_array_fill(sp, pair(EM_SMALL(9), NIL), count);
   em_collect(sp + 1);
-  assert(em_budget == 2 * ((size_t)count + 4) + EM_LEAST_BUDGET);
+  assert(em_budget == 2 * ((size_t)count + 4) + 64 * mega);
   assert(em_field(em_field(sp[0], count - 1), 0) == EM_SMALL(9));
   em_collect(sp);
   assert(!em_top);
@@ -581,13 +664,15 @@ static void bench(Word *sp) {
 }
 
 static int em_main(Word *sp) {
-  assert(em_arg_count());
+  assert(em_arg_count() && em_budget == (em_unlimited ? mega + 64 * EM_CONSTS : 64 * mega));
   const char *mode = em_argv[1];
   if (!strcmp(mode, "unit")) {
     holes(sp);
     split_hole(sp);
     order_of_holes(sp);
     short_holes(sp);
+    budgets(sp);
+    limits(sp);
     wide(sp);
     values(sp);
     texts(sp);
@@ -603,6 +688,8 @@ static int em_main(Word *sp) {
     deep(sp);
   } else if (!strcmp(mode, "bench")) {
     bench(sp);
+  } else if (!strcmp(mode, "limited")) {
+    assert(!em_unlimited);
   } else if (!strcmp(mode, "panic")) {
     em_panic_zero();
   } else if (!strcmp(mode, "exit")) {
