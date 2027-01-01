@@ -263,8 +263,8 @@ The native targets collect as often.
 
 The heap is one range of addresses, 64 TiB if the system allows that and less if not. `-DEM_HEAP_LIMIT=N`
 asks for `N` bytes, and then none of the two stacks is larger than half of that. The system gives the memory
-itself only when the heap gets there. When it refuses, the heap does with what it has. It asks again when it
-takes more of that behind the last object, and when there is no room for an object.
+itself only when the heap gets there. When it refuses, the heap does with what it has. It asks again after
+each collection, and when it gets near the end of what it has.
 
 Where there is little room, `em_due` is set sooner: when half of the room is taken that there was after the
 last collection. All of that may be in holes that are too small for the next object. So the largest part
@@ -275,9 +275,13 @@ for an object even so, the program ends with `defect: out of memory`.
 There is a list for each size of holes below 16 words, and one for each power of two from there on. A small
 hole has room for an object or two. So the others go first, those of the smallest sizes before larger ones,
 and the holes of a list in the order of their addresses. In the first list that can have one for an object
-some are too short for it. If 16 of them are, the object goes behind the last one, as long as there is room.
-After that those that are too short go to the list before, where every size fits into them, so that nobody
-meets them again.
+some are too short for it. Only 16 are tried there, then come the other lists, and then the room behind the
+last object.
+
+If that is not enough, or if it is the largest part and less than half of it would be left, the first of
+these lists becomes a tree before the search. It is ordered by the bits of the sizes and stays until the next
+collection. So the smallest hole that is long enough is found in no more steps than a size has bits, and
+larger ones are there for larger objects.
 
 An object that the collector finds waits in a ring before its fields are looked at. So the memory of
 several objects is fetched at the same time.

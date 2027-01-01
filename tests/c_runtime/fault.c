@@ -188,10 +188,16 @@ static void system_memory(Word *sp) {
     assert(churn(sp + 1, 16 * room, 2, 2) >= room / 3);
     churn(sp + 1, 16 * room, room / 3, 2);
   }
-  /* The heap grows again as soon as the system has more. */
-  left = SIZE_MAX;
-  churn(sp + 1, 16 * mega, 2, 2);
-  assert(em_limit == capacity);
+  /* The heap grows again when the system has more: after a collection, or to get room for an object. */
+  for (int i = 0; i < 2; ++i) {
+    em_collect(sp);
+    assert(em_limit == 4 * mega && !em_top);
+    left = SIZE_MAX;
+    if (i) em_array_zero(sp, 4 * mega); else em_collect(sp);
+    assert(em_limit == capacity);
+    empty(sp, 4u << 20);
+    em_array_zero(sp, 4 * mega - 1);
+  }
   /* What is alive is at the end of all that could be reserved. */
   empty(sp, SIZE_MAX);
   sp[1] = em_array_zero(sp + 1, capacity / 4 * 3 - 1);
@@ -275,6 +281,32 @@ static void fragments(Word *sp) {
   limit(sp, 0);
   assert(churn(sp + 1, 1000000, 23, 23) >= 500000);
   check(sp[0]);
+  /* With enough room behind the last object only 16 are tried. It need not be the largest part. */
+  for (size_t count = 15; count <= 16; ++count) {
+    for (size_t size = 0; size <= 3000; size += 3000) {
+      empty(sp, SIZE_MAX);
+      for (size_t i = 0; i < count; ++i) hole(sp, 16, 2);
+      hole(sp, 23, 2);
+      if (size) hole(sp, size, 2);
+      limit(sp, 1000);
+      waste(23);
+      assert((em_limit - em_top == 1000) == (count < 16));
+    }
+  }
+  /* All are tried before a run would leave less than half of it. */
+  empty(sp, SIZE_MAX);
+  holes(sp, 1000, 16);
+  holes(sp, 1000, 23);
+  limit(sp, 2000);
+  em_array_zero(sp + 1, 299);
+  assert(churn(sp + 1, 23000, 23, 23) == 23000);
+  check(sp[0]);
+  /* It takes no longer if many have the same size. */
+  empty(sp, SIZE_MAX);
+  holes(sp, 100000, 64);
+  limit(sp, 0);
+  assert(churn(sp + 1, 3000000, 64, 64) == 3000000);
+  check(sp[0]);
   /* The largest one is not for an object that fits into another. */
   empty(sp, SIZE_MAX);
   holes(sp, 1000, 16);
@@ -306,20 +338,23 @@ static void fragments(Word *sp) {
     assert(fill(24) >= 1000 && fill(16) >= 1000);
     check(sp[0]);
   }
-  /* While there is room behind the last object, only some of them are tried. When it is hard to find
-     one, there is a collection. */
+  /* What is behind the last object is only for what fits into no hole. */
   empty(sp, SIZE_MAX);
-  for (int i = 0; i < 20; ++i) hole(sp, 512, 2);
-  hole(sp, 900, 2);
-  for (int i = 0; i < 20; ++i) hole(sp, 600, 2);
-  hole(sp, 950, 2);
-  limit(sp, 1100);
-  waste(530);
-  assert(em_limit - em_top == 570);
-  waste(940);
-  assert(!em_full);
-  waste(880);
-  assert(em_full && em_limit - em_top == 570);
+  holes(sp, 1000, 16);
+  holes(sp, 1000, 23);
+  limit(sp, 31);
+  assert(churn(sp + 1, 11500, 23, 23) == 11500 && em_limit - em_top == 31);
+  check(sp[0]);
+  /* Small objects that stay do not use up the holes for larger ones. */
+  empty(sp, SIZE_MAX);
+  holes(sp, 1000, 23);
+  holes(sp, 1000, 16);
+  hole(sp, 31, 2);
+  limit(sp, 0);
+  waste(31);
+  for (int i = 1; i <= 900; ++i) sp[i] = em_array_zero(sp + i, 15);
+  em_collect(sp + 901);
+  assert(churn(sp + 901, 11500, 23, 23) == 11500);
   check(sp[0]);
   /* More than half is left, but not enough for the next object. */
   for (uint32_t size = 100; size <= 1000; size *= 10) {
@@ -340,6 +375,66 @@ static void fragments(Word *sp) {
     if (!room) hole(sp, 150, 2);
     limit(sp, room);
     use(sp, 150);
+  }
+  empty(sp, SIZE_MAX);
+}
+
+/* A number below n. */
+static size_t some(size_t n) {
+  static uint64_t x = 88172645463325252u;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  return (size_t)(x % n);
+}
+
+/* Most sizes are small, or come more than once, or are next to a power of 2. */
+static size_t some_size(void) {
+  size_t power = (size_t)16 << some(8);
+  switch (some(4)) {
+    case 0: return 2 + some(80);
+    case 1: return power - 2 + some(5);
+    case 2: return power + some(power);
+    default: return 300 + 7 * some(20);
+  }
+}
+
+/* Makes holes and uses them, and compares each that is found with all that are there. Lists that are
+   trees have the smallest one. */
+static void sizes(Word *sp) {
+  enum { PLACES = 800 };
+  static struct { Word *p; size_t n; } all[PLACES];
+  empty(sp, SIZE_MAX);
+  sp[0] = em_array_zero(sp, PLACES * 8192);
+  em_sorted = UINT64_MAX << 16;
+  for (int turn = 0; turn < 200000; ++turn) {
+    for (unsigned i = 0; i < 64; ++i) assert(!em_holes[i] == !(em_nonempty >> i & 1));
+    size_t place = some(PLACES), best = PLACES;
+    /* There are more and more of them for a while, and then fewer. No two are next to each other. */
+    if (!all[place].n && some(10) < (turn / 5000 % 2 ? 2 : 8)) {
+      all[place].p = em_heap + 8192 * place + 2;
+      all[place].n = some_size();
+      em_free_run(all[place].p, all[place].n);
+      continue;
+    }
+    size_t need = some_size(), wanted = need + some(3) * some(40), length = wanted;
+    for (size_t i = 0; i < PLACES; ++i) {
+      if (all[i].n < need) continue;
+      int is_small = all[i].n < 16, was_small = best < PLACES && all[best].n < 16;
+      if (best == PLACES || is_small < was_small || (is_small == was_small && all[i].n < all[best].n)) best = i;
+    }
+    Word *p = em_take_hole(need, &length);
+    if (best == PLACES) {
+      assert(!p && length == wanted);
+      continue;
+    }
+    size_t n = all[best].n;
+    place = (size_t)(p - em_heap) / 8192;
+    assert(p == all[place].p && all[place].n == n && length == (n < wanted ? n : wanted));
+    memset(p, 255, length * sizeof(Word));
+    /* What is left of a hole is one too. */
+    all[place].p += length;
+    all[place].n = n - length > 1 ? n - length : 0;
   }
   empty(sp, SIZE_MAX);
 }
@@ -369,6 +464,7 @@ static int em_main(Word *sp) {
   start(sp);
   system_memory(sp);
   fragments(sp);
+  sizes(sp);
   files(sp);
   return 0;
 }
