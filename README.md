@@ -22,11 +22,19 @@ the host OS or architecture.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Nyanziba/emela-selfhost/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | sh
 ```
 
-Installs `~/.local/bin/emelac` and `~/.local/lib/emelac/`, verifying SHA-256 checksums against the
-GitHub Release (`EMELAC_VERSION`, `EMELAC_PREFIX`, and `EMELAC_TARGET` override defaults).
+Installs the newest release as `~/.local/bin/emelac` and `~/.local/lib/emelac/`, verifying SHA-256
+checksums against the GitHub Release. Run it again to put the newest version in the place of the old one.
+
+The channel `nightly` has the newest build of `develop`, which is there some minutes after every merge:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
+```
+
+`EMELAC_VERSION` (the tag of a release), `EMELAC_PREFIX`, and `EMELAC_TARGET` override defaults.
 
 ## Bootstrap From Auditable Text Seed (Zero Native Binaries Required)
 
@@ -152,6 +160,7 @@ counts the tail calls that can go round in a circle, and leaves the stack when t
 bin/bootstrap --seed                     # bootstrap from seed/emelac.mjs across all 5 targets
 bin/bootstrap --selfhost build/stage2    # pure self-hosted bootstrap on macOS and Linux (Docker)
 bin/conformance --linux build/stage2-linux-arm64 build/stage2
+bin/channel-check                        # which version install.sh takes, and how it replaces the old one
 ```
 
 GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) bootstraps from
@@ -159,6 +168,14 @@ GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) 
 and `ubuntu-24.04-arm` (`linux-arm64`), builds all 5 targets on each runner, tests all programs of
 `tests/programs` across Native, JS, and Wasm, and asserts via `diff -u` that all 3 runners
 produce byte-for-byte identical binaries for every target.
+
+## Branches and Releases
+
+Pull requests go to `develop`. After every merge `.github/workflows/release.yml` builds it on the three
+runners, and if their files are the same and the self-tests pass, they become the prerelease `nightly`.
+
+`main` is the newest release, and `install.sh` comes from there. To make a release, merge `develop` into
+`main` and push a tag `v*` of it.
 
 ## Optional WASI TCP linker
 
