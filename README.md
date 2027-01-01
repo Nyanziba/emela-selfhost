@@ -179,6 +179,10 @@ and `ubuntu-24.04-arm` (`linux-arm64`), builds all targets on each runner, tests
 produce byte-for-byte identical files for every target. The compiler made by way of C has to write the
 same bytes as the one in machine code.
 
+## Optional WASI TCP linker
+
+[tools/wasi_tcp](tools/wasi_tcp/README.md) is a separate build step for socket-enabled Emela 0.30.0 commands. The self-hosted compiler builds the linker. The resulting component runs under Wasmtime with WASI sockets and explicit network permission. The ordinary preview1 target and bootstrap seed are unchanged.
+
 ## Direct File I/O & `Pome.toml`
 
 The native runtime implements macOS ARM64, Linux ARM64, and Linux x86_64 file system syscalls
