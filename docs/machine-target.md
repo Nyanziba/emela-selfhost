@@ -73,14 +73,14 @@ shared mark, so the object is never written. The collector passes over it, as it
 to a literal array makes a copy. On arm64 the last object has three spare words after it because the routine
 that copies arrays reads four words at a time. On x86-64 it reads exactly as many words as the array has.
 
-Nothing is read from the file that the compiler knows: with `const SIZES = Sizes(10, [1, 2])`, the code has
-the number 10 for the first field, and for the size of a known array its number of elements.
+A number that the compiler knows is not read from the file: with `const SIZES = Sizes(10, [1, 2])`, the code
+has the number 10 for the first field, and for the size of a known array its number of elements.
 
 The same object is there once, also when several functions have it. Only a const has a place of its own, and
 so has the array of its items, which is there once for all who make one. What is in an object comes right
 after it, as its own copy, except for consts and for what a local stands for if that has more than four
-words or a long text: the object has the address of those. On x86-64 a function has one place too, whether
-the code uses it or an object.
+words, or a text or a name of more than 100 bytes: the object has the address of those. On x86-64 a function
+has one place too, whether the code uses it or an object.
 
 The objects follow the texts and the 64-bit numbers. Each starts at a multiple of 8 bytes. An address in
 one is a `.quad` with the name of a text, a number, a function or another object. An object inside one
