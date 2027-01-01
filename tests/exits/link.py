@@ -83,4 +83,14 @@ pub fn main() { assert fetch() == 73 }
     p = compile_js('../main.emel', out, cwd=nested)
     assert p.returncode == 0, p
     sp.run(['node', out], cwd=relocated, check=True, timeout=10)
+    # An absolute input does not require listing the working directory's ancestors.
+    mode = project.stat().st_mode
+    try:
+        project.chmod(0o311)
+        if not os.access(project, os.R_OK):
+            p = compile_js('main.emel', out, cwd=source.parent)
+            assert p.returncode == 1 and b'absolute path' in p.stderr, p
+            assert compile_js(source.resolve(), out, cwd=source.parent).returncode == 0
+    finally:
+        project.chmod(mode)
 print('ok host linking')
