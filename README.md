@@ -67,7 +67,7 @@ Options:
 - `-o FILE` / `--out-dir DIR`: output path (default for projects:
   `<project>/target/emela/<target>/<main|main.mjs|main.wasm>`; for single files:
   `main`, `main.mjs`, or `main.wasm`). With `--target c` the C file is `FILE.c`, and `-o NAME.c` makes
-  only that.
+  only that. A name that ends in `.emel`, or that is `Pome.toml`, is refused, so that no source is lost.
 - `EMELA_CC` and `EMELA_CC_ARGS` in the environment choose the C compiler for `--target c` and give it
   more options, as for the official compiler. Without them it is the first of `cc`, `clang` and `gcc`.
 - `--lib DIR`: explicit standard library directory (otherwise auto-discovered from `<project>/lib`,

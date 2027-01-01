@@ -16,10 +16,12 @@ emelac build app.emel --target c -o app.c     app.c only, for a C compiler somew
   without options. If it is empty or not set, the first of `cc`, `clang` and `gcc` in `PATH` is used.
 - `EMELA_CC_ARGS` has more options, separated by white space. They come last.
 - The command is `CC -std=c11 -O2 -ffp-contract=off -o OUT OUT.c -pthread -lm $EMELA_CC_ARGS`.
-- If there is no C compiler, or it fails, the C file stays, and `emelac` says where it is and ends with
-  exit code 1.
+- If there is no C compiler, or it makes no program, the C file stays, and `emelac` says where it is and
+  ends with exit code 1. What was there under the name of the program stays until there is a new one.
 - `-o NAME` also writes `NAME.c`. If there is a file with this name that `emelac` has not made, it stays,
-  and that is an error. `-o NAME.c` names the file itself and writes over it, as `-o` does for any output.
+  and that is an error. Those that it has made begin with a line that says so, and an empty file counts as
+  one of them. `-o NAME.c` names the file itself and writes over it, as `-o` does for any output.
+- Two builds at the same time need two names, because each of them writes its C file.
 
 The file needs a 64-bit system with POSIX (macOS or Linux) and GCC or Clang. It includes only headers
 of the system. By hand: `cc -std=c11 -O2 -ffp-contract=off -o main main.c -pthread -lm`.
