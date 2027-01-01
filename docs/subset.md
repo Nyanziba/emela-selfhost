@@ -219,6 +219,8 @@ general C linking, `@entry` adapters, and `derive` rules inside `trait` bodies. 
 - Words that Emela keeps for later (`mod`, ..) can be names, and what is experimental in the library (the
   bits of a Float, in `Float` and `Std.Bytes`) needs no `[experimental]` in `Pome.toml`.
 - A failed `assert` writes `defect: assertion failed`, without the expression and its values.
+- A text with the character U+0000 is written to the output as it is, on every target. Native code of
+  Emela ends with `defect: a string passed to C contains U+0000` there.
 - A generic function cannot be used for types that are nested in each other more than 24 levels deep.
 - In machine code and with `--target native`, recursion depth is limited by a stack of 1 GiB rather than the
   8 MiB system stack. On `--target js` and `--target wasm`, tail calls run in constant stack space and deep

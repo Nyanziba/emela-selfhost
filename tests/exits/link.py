@@ -1,12 +1,13 @@
 """Diagnose invalid host declarations and run a relocated project."""
 from pathlib import Path
+import os
 import subprocess as sp
 import sys
 import tempfile
 
-def compile_js(src, out):
-    return sp.run([sys.argv[1], 'build', src, '--lib', 'lib', '--target', 'js',
-                   '-o', out], capture_output=True, timeout=30)
+def compile_js(src, out, cwd=None):
+    return sp.run([Path(sys.argv[1]).resolve(), 'build', src, '--lib', Path('lib').resolve(),
+                   '--target', 'js', '-o', out], cwd=cwd, capture_output=True, timeout=30)
 
 with tempfile.TemporaryDirectory(dir='build/exits') as tmp:
     root = Path(tmp)
@@ -61,4 +62,25 @@ import * as m from "./main.mjs";
 assert.deepEqual(Object.keys(m),["example"]);
 assert.equal(m.example(),73);
 '''], cwd=relocated, check=True)
+    outside = root / 'outside #%.mjs'
+    outside.write_text("export {answer} from './side.mjs';\n")
+    (root / 'side.mjs').write_text("export const answer = () => 73;\n")
+    project = root / 'old'
+    source = project / 'src' / 'main.emel'
+    source.write_text('''@external(js, "../../outside #%.mjs", "answer")
+pure fn fetch() -> Int
+pub fn main() { assert fetch() == 73 }
+''')
+    for input_path in (project, source):
+        for name in (os.path.relpath(input_path), input_path.resolve()):
+            out = root.resolve() / 'outside' / 'main.mjs'
+            p = compile_js(name, out)
+            assert p.returncode == 0, p
+            sp.run(['node', out], cwd=relocated, check=True, timeout=10)
+            assert not (out.parent / 'emela_project').exists()
+    nested = source.parent / 'nested'
+    nested.mkdir()
+    p = compile_js('../main.emel', out, cwd=nested)
+    assert p.returncode == 0, p
+    sp.run(['node', out], cwd=relocated, check=True, timeout=10)
 print('ok host linking')
