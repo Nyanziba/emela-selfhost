@@ -310,6 +310,7 @@ static void process(Word *sp) {
   SAME(em_arg_at(sp, -1), "");
   em_write(UINT32_MAX, TEXT("ignored"));
   em_write(1, TEXT(""));
+  signal(SIGCHLD, SIG_IGN);
   assert(em_run(TEXT("/bin/sh\0-c\0exit 37\0")) == 37);
   assert(em_run(TEXT("/bin/sh\0-c\0read line && test \"$line\" = input && printf child && printf err >&2\0")) == 0);
   assert(em_run(TEXT("/bin/sh\0-c\0kill -TERM $$\0")) == 128 + SIGTERM);
@@ -365,6 +366,12 @@ static void files(Word *sp) {
     }
   }
   assert(found == 1);
+  /* A path with a zero byte is none, also not that of the file whose path ends there. */
+  Word cut = TEXT("folder/a b\0c"), cut_dir = TEXT("folder\0");
+  assert(!em_exists(cut) && !em_remove(cut) && !em_write_file(cut, TEXT("x"), 0600));
+  assert(em_read_chunks(sp, cut) == NIL && em_field(em_read_chunks(sp, file), 0) != NIL);
+  assert(!em_exists(cut_dir) && !em_is_dir(cut_dir) && em_read_dir_chunks(sp, cut_dir) == NIL);
+  assert(!em_mkdir(TEXT("folder/x\0")) && !em_exists(TEXT("folder/x")));
   assert(!chmod("folder", 0));
   if (geteuid()) {
     assert(!em_exists(file) && !em_is_dir(dir));
