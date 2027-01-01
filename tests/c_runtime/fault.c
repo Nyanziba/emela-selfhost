@@ -30,7 +30,10 @@ static ssize_t partial(int fd, const void *data, size_t n) {
   return 2;
 }
 
+/* The most bytes that were asked for. The system has no more than 64 MiB in one piece. */
+static size_t most;
 static void *limited(void *p, size_t n, int prot, int flags, int fd, off_t off) {
+  if (n > most) most = n;
   if (n > (64u << 20)) { errno = ENOMEM; return MAP_FAILED; }
   return mmap(p, n, prot, flags, fd, off);
 }
@@ -43,8 +46,9 @@ static int refusing(void *p, size_t n, int prot) {
   return mprotect(p, n, prot);
 }
 
-/* How many pages of memory the machine has, or -1 if the system does not tell. */
-static long pages = -1;
+/* How many pages of memory the machine has, or -1 if the system does not tell. At first it has 13 more than
+   48 GiB, or than a multiple of that if the pages are larger than 4 KiB. */
+static long pages = (3L << 22) + 13;
 static long tell(int name) { return name == _SC_PHYS_PAGES ? pages : sysconf(name); }
 
 static int is_interrupted;
@@ -161,15 +165,20 @@ static void start(Word *sp) {
   churn(sp + 1, 6000, 3, 3);
 }
 
-/* Twice the memory of the machine, and at least 64 GiB. It is 1 TiB if nobody tells. */
+/* The heap asks for twice the memory of the machine, and at least for 64 GiB. It is 1 TiB if nobody tells. */
 static void heap_bytes(void) {
-  static const size_t gib[][2] = {{1, 64}, {32, 64}, {33, 66}, {96, 192}, {6144, 12288}};
-  assert(em_heap_bytes() == (size_t)1 << 40);
+#ifndef EM_HEAP_LIMIT
+  static const size_t gib[][2] = {{0, 1024}, {1, 64}, {32, 64}, {33, 66}, {96, 192}, {6144, 12288}};
+  const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  /* All of that was refused, and then it got the largest power of two that the system has. */
+  assert(most == 2 * page * (size_t)pages && em_capacity == (64u << 20) / 8);
   for (size_t i = 0; i < sizeof gib / sizeof *gib; ++i) {
-    pages = (long)((gib[i][0] << 30) / (size_t)sysconf(_SC_PAGESIZE));
+    pages = (long)((gib[i][0] << 30) / page);
     assert(em_heap_bytes() == gib[i][1] << 30);
   }
   pages = -1;
+  assert(em_heap_bytes() == (size_t)1 << 40);
+#endif
 }
 
 static void system_memory(Word *sp) {
