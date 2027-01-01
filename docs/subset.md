@@ -153,9 +153,9 @@ error: Main:3:13: `Dep.now` cannot be used: Dep:6:23: there is no module `Std.Cl
 `@external(js, "Math.abs")` resolves a global path and preserves the method receiver.
 `@external(js, "./host.mjs", "read")` loads a named export. Relative paths start in the
 declaring file's directory. Single-file builds copy the referenced files. Project builds
-copy sibling assets under `emela_project/` so imports between them survive relocation.
-The compiler manages copies under `emela_project/`, `emela_core/`, `emela_pomes/` and
-`emela_tests/` in the output directory. It leaves identical copies untouched and updates
+copy sibling assets so imports between them survive relocation.
+For an output `DIR/NAME`, the compiler manages copies in `DIR/NAME.modules/` under
+`emela_project/`, `emela_core/`, `emela_pomes/` and `emela_tests/`. It leaves identical copies untouched and updates
 changed regular files. It refuses to write through links or replace directories or input
 files. Keep hand-written files out of these copy directories.
 Dependency directories currently use the resolved module root as their name. Files outside

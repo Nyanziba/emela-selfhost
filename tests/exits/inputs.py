@@ -45,8 +45,8 @@ pub fn main() {{ assert fetch() == 73 }}
     os.link(sibling, hard)
     reject(project, hard)
     # An identical copy can itself be a name for the original. Nothing is written to it.
-    copies = root / 'emela_project'
-    copies.mkdir()
+    copies = root / 'linked.mjs.modules' / 'emela_project'
+    copies.mkdir(parents=True)
     os.link(host, copies / host.name)
     before = {p: p.read_bytes() for p in src.iterdir()}
     sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', '-o', root / 'linked.mjs'],

@@ -41,7 +41,7 @@ pub fn example() -> Int { lookup() }
     p = compile_js(project, target / 'main.mjs')
     assert p.returncode == 0, p
     assert compile_js(project, target / 'main.mjs').returncode == 0
-    dest = target / 'emela_project' / 'sibling.mjs'
+    dest = target / 'main.mjs.modules' / 'emela_project' / 'sibling.mjs'
     os.utime(dest, (1000000000, 1000000000))
     assert compile_js(project, target / 'main.mjs').returncode == 0
     assert dest.stat().st_mtime == 1000000000
@@ -88,7 +88,7 @@ pub fn main() { assert fetch() == 73 }
             p = compile_js(name, out)
             assert p.returncode == 0, p
             sp.run(['node', out], cwd=relocated, check=True, timeout=10)
-            assert not (out.parent / 'emela_project').exists()
+            assert not (out.parent / 'main.mjs.modules').exists()
     nested = source.parent / 'nested'
     nested.mkdir()
     p = compile_js('../main.emel', out, cwd=nested)
@@ -104,4 +104,18 @@ pub fn main() { assert fetch() == 73 }
             assert compile_js(source.resolve(), out, cwd=source.parent).returncode == 0
     finally:
         project.chmod(mode)
+    # A second executable must leave the first one's relative imports alone.
+    for n in [73, 74, 75]:
+        directory = root / str(n)
+        directory.mkdir()
+        source = directory / 'main.emel'
+        source.write_text(f'''@external(js, "./host.mjs", "answer")
+pure fn fetch() -> Int
+pub fn main() {{ assert fetch() == {n} }}
+''')
+        (directory / 'host.mjs').write_text(f'export const answer = () => {n};')
+        name = 'b.mjs' if n == 74 else 'a #%.mjs'
+        assert compile_js(source, root / name).returncode == 0
+        for program in (['a #%.mjs'] if n == 73 else ['a #%.mjs', 'b.mjs']):
+            sp.run(['node', root / program], check=True, timeout=5)
 print('ok host linking')
