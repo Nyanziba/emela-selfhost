@@ -246,8 +246,23 @@ static void caught(Word *sp, int i, const char *message) {
     assert(0);
   }
   assert(em_guard == g.before && em_turns == g.turns);
-  em_collect(sp);
   assert(em_size(em_what) == strlen(message) && !memcmp(em_bytes(em_what), message, strlen(message)));
+  em_collect(sp);
+}
+
+/* Nobody uses the message any more once the defect has been handled. */
+static void a_message_is_not_kept(Word *sp) {
+  em_collect(sp);
+  size_t budget = em_budget;
+  struct EmGuard g;
+  em_open(&g);
+  if (_setjmp(g.at) == 0) {
+    Word *p = em_take(sp, 1u << 19, NULL, 0);
+    p[0] = EM_HEAD(-1, ((1u << 19) - 1) * 8);
+    em_panic((Word)p);
+  }
+  em_collect(sp);
+  assert(em_budget == budget);
 }
 
 static void defects(Word *sp) {
@@ -275,6 +290,7 @@ static void defects(Word *sp) {
     caught(sp, -1, "division by zero");
     caught(sp, -2, "negative shift amount: -2147483648");
     caught(sp, -3, "negative shift amount: -1");
+    a_message_is_not_kept(sp);
     em_panic(fresh(sp, "outside"));
   }
   assert(!em_guard && em_turns == EM_TURNS);
