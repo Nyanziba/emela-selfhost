@@ -73,6 +73,16 @@ try {
     if (target !== "wasm") {
       run(compiler, ["build", "tests/host/io.emel", "--lib", lib, "--target", target, "--out-dir", dir]);
       await input(dir, target);
+      run(compiler, ["build", "tests/host/system.emel", "--lib", lib, "--target", target, "--out-dir", dir]);
+      writeFileSync(join(dir, "invalid"), Buffer.from([255]));
+      const [host, ...params] = program(dir, target);
+      const result = spawnSync(host, [...params, dir], {
+        env: { ...process.env, EMELAC_HOST: "猫😺" },
+        input: "first 😺\r\n\nlast\n終", encoding: "utf8", timeout: 15_000,
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      assert.equal(result.stdout, "ok\n");
     }
     run(driver, [source, lib, dir, target]);
     const [exe, ...args] = program(dir, target);

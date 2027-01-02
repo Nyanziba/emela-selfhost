@@ -1,6 +1,7 @@
 # The compiler and its in-process interface for Emela tools.
 
 import Attempt
+import Capabilities.{Missing}
 import CCodegen
 import COutput
 import Check.{ConstCompileError, ConstItem, FnItem}
@@ -185,7 +186,7 @@ fn compile(is_test: Bool, args: List[String]) -> Outcome fails Failure {
     if Option.is_some(cli.opt_remarks) {
       fail Failure("error: --opt-remarks does not work with --hex")
     }
-    built = build_bytes(target, pair_sources(cli.positional, []), cli, False, None)
+    built = build_bytes(target, pair_sources(cli.positional, []), cli, False, None, "Main.main")
     Print(Bytes.to_hex(built.file))
   } else {
     run_direct(cli)
@@ -363,18 +364,26 @@ pub type Output(
 
 ## Resolves the project, reads its files and finds the modules of the library.
 pub fn load(input: String, tests: Bool, library: Option[String]) -> Project fails Failure {
+  load_resolved(input, tests, library, [])
+}
+
+## Load package paths that the caller has verified, without writing a temporary
+## manifest or changing the original project's dependency graph.
+pub fn load_resolved(
+  input: String, tests: Bool, library: Option[String], resolved: List[(String, String)],
+) -> Project fails Failure {
   is_pome_file = input == "Pome.toml" || String.ends_with(input, "/Pome.toml")
   (project_dir, manifest, user_files) = if is_pome_file {
     if !Fs.exists(input) {
       fail Failure("error: manifest `#{input}` does not exist")
     }
     dir = Pome.parent_dir(input)
-    (m, files) = Pome.load_project(dir, tests) escape {
+    (m, files) = Pome.load_resolved(dir, tests, resolved) escape {
       PomeError(message:) -> fail Failure("error: #{message}")
     }
     (Some(dir), m, files)
   } else if Fs.is_dir(input) {
-    (m, files) = Pome.load_project(input, tests) escape {
+    (m, files) = Pome.load_resolved(input, tests, resolved) escape {
       PomeError(message:) -> fail Failure("error: #{message}")
     }
     (Some(input), m, files)
@@ -409,31 +418,75 @@ fn sources(project: Project) -> List[Source] fails Failure {
 ## Checks a project including imports, inference, effects and error types. No entry point is
 ## required and no file is written. Returns the syntax of the project's own modules in file order.
 pub fn check(project: Project, target: Option[String]) -> List[(Document, Module)] fails Failure {
+  analyze(project, target).modules
+}
+
+## Inferred parts of a top-level signature for editor hints and signature lints.
+pub type Signature(returns: String, effects: List[String], errors: List[String])
+
+pub type Analysis(
+  modules: List[(Document, Module)],
+  signatures: Table[String, Signature],
+)
+
+pub fn signature(analysis: Analysis, name: String) -> Option[Signature] {
+  Table.get(analysis.signatures, name)
+}
+
+pub fn analyze(project: Project, target: Option[String]) -> Analysis fails Failure {
   goal = resolve_goal(target, project.manifest)
-  (units, _, _) = check_program(goal.target, sources(project))
+  (units, globals, _) = check_program(goal.target, sources(project))
   by_name = List.fold(units, from: Table.empty(), f: |t, u| Table.insert(t, u.source.name, u.module))
-  List.filter_map(project.documents, |doc| {
+  modules = List.filter_map(project.documents, |doc| {
     if doc.file.is_dependency {
       None
     } else {
       Table.get(by_name, doc.file.name) |> Option.map(|m| (doc, m))
     }
   })
+  signatures = List.fold(modules, from: Table.empty(), f: |t, (_, m)| {
+    List.fold(m.decls, from: t, f: |t, d| {
+      d match {
+        FunctionDecl(f) -> {
+          name = "#{m.name}.#{f.name}"
+          Table.get(globals.functions, name) match {
+            None -> t
+            Some(info) -> {
+              sig = Signature(Infer.show(info.returns), info.effects, info.fails)
+              Table.insert(t, name, sig)
+            }
+          }
+        }
+        _ -> t
+      }
+    })
+  })
+  Analysis(modules, signatures)
 }
 
 ## Checks, builds and writes a program. Returns its path. On the native target the C compiler
 ## runs here, just as for a direct build.
 pub fn emit(project: Project, options: Output) -> String fails Failure {
-  write_build(project, options, None)
+  write_build(project, options, None, "Main.main")
+}
+
+## Emit the selected entry without renaming its module or shadowing an imported Main.
+pub fn emit_entry(project: Project, options: Output, module: String) -> String fails Failure {
+  if !List.any(project.documents, |d| !d.file.is_dependency && d.file.name == module) {
+    fail Failure("error: no project module `#{module}`")
+  }
+  write_build(project, options, None, "#{module}.main")
 }
 
 ## Writes the test runner of [cmd.test.events]. The caller reads the result stream, including
 ## the final done event, and decides the exit status of the test command.
 pub fn emit_tests(project: Project, options: Output, filter: String) -> String fails Failure {
-  write_build(project, Output(is_test: True, ..options), Some(filter))
+  write_build(project, Output(is_test: True, ..options), Some(filter), "Main.main")
 }
 
-fn write_build(project: Project, options: Output, events: Option[String]) -> String fails Failure {
+fn write_build(
+  project: Project, options: Output, events: Option[String], entry: String,
+) -> String fails Failure {
   cli = Cli(options.is_test, False, options.target, options.output, options.out_dir, None,
     [], options.opt_profile, options.opt_remarks)
   goal = resolve_goal(cli.target, project.manifest)
@@ -450,7 +503,7 @@ fn write_build(project: Project, options: Output, events: Option[String]) -> Str
   }
   ending = text_ending(goal, out_path)
   check_name(out_path, ending)
-  built = build_bytes(goal.target, modules, cli, ending == Some(".s"), events)
+  built = build_bytes(goal.target, modules, cli, ending == Some(".s"), events, entry)
 
   out_parent = Pome.parent_dir(out_path)
   if !Fs.mkdir_all(out_parent) {
@@ -632,24 +685,25 @@ fn build_bytes(
   cli: Cli,
   wants_assembly: Bool,
   events: Option[String],
+  entry: String,
 ) -> Built fails Failure {
   policy = policy_of(cli.opt_profile, target)
   is_test = cli.is_test
   (units, globals, checked) = check_program(target, modules)
   checked = Attempt.complete(globals, checked)
-  entry_name = if is_test { "$test_runner.main" } else { "Main.main" }
+  entry_name = if is_test { "$test_runner.main" } else { entry }
   raw_program = if is_test { with_tests(globals, checked, units, events) } else { checked }
   mono_program = Mono.specialize(globals, raw_program) escape {
     MonoError(message:) -> fail Failure("error: #{message}")
   }
-  source = ShowLower.lower(globals, mono_program, !is_test) escape {
+  source = ShowLower.lower(globals, mono_program, if is_test { None } else { Some(entry_name) }) escape {
     ShowError(message:) -> fail Failure("error: #{message}")
   }
   result = IrPipeline.run_with_globals(source, globals, policy, target, entry_name, Option.is_some(cli.opt_remarks)) escape {
     VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
   }
   remarks = result.remarks
-  returns_code = !is_test && main_returns_code(globals)
+  returns_code = !is_test && main_returns_code(globals, entry_name)
   program = result.program
   program = target match {
     Js      -> program
@@ -841,6 +895,25 @@ fn check_modules(target: Target, units: List[Unit]) -> (Globals, Program)
     io_graph1b,
     fail_graph1b,
   )
+  inferred = Capabilities.solve(io_graph2.needs) escape {
+    Missing(module:, at:, capability:) -> {
+      message = "no `with` around handles #{capability}"
+      List.find(units, |u| u.source.name == module) match {
+        Some(u) -> fail refused(u.source, at, message)
+        None    -> fail Failure("error: #{message}")
+      }
+    }
+  }
+  functions = List.fold(Table.keys(inferred), from: globals.functions, f: |fs, name| {
+    Table.get(fs, name) match {
+      None -> fs
+      Some(info) -> {
+        effects = List.sort(Table.get(inferred, name) |> Option.or([]))
+        Table.insert(fs, name, FnInfo(effects:, ..info))
+      }
+    }
+  })
+  globals = Globals(functions:, ..globals)
   check_poly_recursion(units, checked0)
   check_consts_pure(units, io_graph2)
   (globals, check_and_resolve_fails(units, fail_graph2, checked0))
@@ -1457,12 +1530,15 @@ fn check_decls(
   }
 }
 
-fn main_returns_code(g: Globals) -> Bool fails Failure {
-  Table.get(g.functions, "Main.main") match {
-    None -> fail Failure("error: there is no function `main` in the module Main")
+fn main_returns_code(g: Globals, entry: String) -> Bool fails Failure {
+  Table.get(g.functions, entry) match {
+    None -> fail Failure("error: there is no function `main` in the module #{List.head(String.split(entry, ".")) |> Option.or("Main")}")
     Some(f) -> {
       if !List.is_empty(f.params) {
         fail Failure("error: `main` takes no parameters")
+      }
+      if !List.is_empty(f.effects) {
+        fail Failure("error: the entry function `#{entry}` requires an unhandled effect")
       }
       # Another value than an `ExitCode` is discarded.
       f.returns == Con("Std.Process.ExitCode", [])
@@ -1774,10 +1850,14 @@ fn a_function_can_use_the_output_of_its_caller() {
   assert told("fn main() { f = say\n with SystemStdout { f(\"a\") } }")
     == "error: Main:9:17: #{no_output}"
   assert told("const N: () = say(\"a\")\n\nfn main() { 1 }") == "error: Main:9:15: #{no_output}"
-  # Without `uses`, a function does not get the output from its caller.
+  # Without `uses`, the process effect is inferred and checked at the reference.
   greet = "fn greet() -> () {\n out <- Stdout\n out.print(\"a\")\n}"
-  assert told("#{greet}\n\nfn main() { with SystemStdout { greet() } }")
-    == "error: Main:10:2: #{no_output}"
+  assert told("#{greet}\n\nfn main() { with SystemStdout { greet() } }") == "ok"
+  assert told("#{greet}\n\nfn main() { greet() }") == "error: Main:14:13: #{no_output}"
+  assert told("#{greet}\n\nfn next() { greet() }\nfn main() { next() }")
+    == "error: Main:15:13: #{no_output}"
+  assert told("#{greet}\n\nfn next() { greet() }\nfn main() { with SystemStdout { next() } }")
+    == "ok"
   assert told("fn main() -> () uses { Stdout } { () }")
     == "error: Main:9:4: non-empty `uses` clauses are outside the supported subset"
 }

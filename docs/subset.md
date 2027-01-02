@@ -13,8 +13,9 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
   call gives (`Option.or_fail`).
 - `uses` with what a function takes from its caller: `Args`, `Stdout`, `Stderr`, `Console`, or a type
   parameter `R` (`fn(A) -> B uses { R }`). `uses {}` is a function without effects. The caller has to
-  be in a `with` that gives them, or to have them in its own `uses`. `main`, tests and trait methods
-  cannot have a `uses` with a name in it.
+  be in a `with` that gives them, or have them in its own `uses`. When a function omits `uses`,
+  the compiler infers its process effects from resolved references, including recursive groups.
+  `main`, tests and trait methods must handle the effects they use.
 - `trait` declarations (`[pub] trait Name [: Super1 + Super2] { ... }`) with `self` methods,
   associated functions, optional default bodies, supertraits (with cycle detection and transitive
   satisfaction), and `fails` / `uses` clauses.
@@ -162,8 +163,6 @@ general FFI `@external` beyond the test print hook, and `derive` rules inside `t
 
 ## Differences
 
-- `uses` is not inferred: a function that takes the output, or calls one that does, has to say so. A
-  local function without `uses` takes it from the `with` around it.
 - A closure that has the output of a `with` can be called after the end of that `with`.
 - Words that Emela keeps for later (`mod`, ..) can be names, and what is experimental in the library (the
   bits of a Float, in `Float` and `Std.Bytes`) needs no `[experimental]` in `Pome.toml`.
