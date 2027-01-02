@@ -91,6 +91,9 @@ try {
     if (target !== "wasm") {
       run(compiler, ["build", "tests/host/io.emel", "--lib", lib, "--target", target, "--out-dir", dir]);
       await input(dir, target);
+      run(compiler, ["build", "tests/host/command.emel", "--lib", lib, "--target", target, "--out-dir", dir]);
+      const [command, ...options] = program(dir, target);
+      run(command, options);
       run(compiler, ["build", "tests/host/system.emel", "--lib", lib, "--target", target, "--out-dir", dir]);
       writeFileSync(join(dir, "invalid"), Buffer.from([255]));
       const [host, ...params] = program(dir, target);
@@ -104,7 +107,7 @@ try {
     }
     for (const file of ["tests/programs/user_effects.emel", "tests/programs/rejoin.emel",
       "tests/programs/state.emel", "tests/programs/file_effects.emel",
-      "tests/host/clock.emel", "tests/host/release.emel"]) {
+      "tests/host/clock.emel", "tests/host/random.emel", "tests/host/release.emel"]) {
       run(compiler, ["build", file, "--lib", lib, "--target", target, "--out-dir", dir]);
       const [programPath, ...options] = program(dir, target);
       const startedAt = Date.now();

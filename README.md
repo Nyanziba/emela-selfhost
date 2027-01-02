@@ -262,6 +262,28 @@ change, a library without a main function, streaming input while the pipe is sti
 and the generated test protocol on the machine, JS, C and Wasm targets. It needs Node.js,
 a C compiler and Wasmtime.
 
+### Host modules
+
+`Driver.javascript(project, module)` returns the JS source and optional HTTP launcher as
+strings. For a fully in-memory project provide standard library files as dependency
+documents and leave `library` empty. A JS module can expose typed functions with
+`@export(js, "name")` or properties with `@export(js, "default", "name")`. A function used
+as the first parameter of a custom adapter is supplied by `@entry`. Importing the output
+leaves `main` idle. The single-argument form of `@entry(Http.serve)` produces a Fetch
+handler. Building it to a directory also produces `serve.mjs` for Node.js. WASI HTTP
+components and the per-request background capability are not supported by this adapter.
+
+`Std.Command` transports binary input and output via private files on POSIX hosts. It
+distinguishes signals from an explicit exit status and observes the configured combined
+output bound. It waits synchronously and does not yet provide process-group cancellation.
+`Std.Http.SystemHttp` uses curl (with `header_json`) on those hosts. The value-level HTTP
+modules and test handlers are also available on Wasm. `Std.Random.SystemRandom` uses
+the host random source on each backend.
+
+Run `node tests/host/exports.mjs build/stage2` for the JS boundary and
+`node tests/host/http.mjs build/stage2` for a loopback client test on the three
+process-enabled targets.
+
 ## Source
 
 `Main` is the command-line entry point. `Driver` owns the compilation pipeline.
