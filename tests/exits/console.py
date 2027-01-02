@@ -1,5 +1,7 @@
 """Delay both pipe readers until Node has tried to write more than a pipe can hold."""
 from pathlib import Path
+import os
+import pty
 import subprocess as sp
 import sys
 import tempfile
@@ -93,14 +95,24 @@ pub fn main() {
 ''')
     for mode, status, action in [
         ('end', 101, 'process.stdout.end(); setInterval(() => {}, 100);'),
+        ('terminal', 101, 'process.stdout.end(); setInterval(() => {}, 100);'),
         ('promise', 3, 'Promise.resolve().then(() => process.exit(3));'),
         ('tick', 3, 'process.nextTick(() => process.exit(3));'),
         ('timer', 101, 'setTimeout(() => process.exit(3), 1);'),
+        ('code', 7, 'process.on("exit", () => { process.exitCode = 7; }); setTimeout(() => process.exit(3), 1);'),
+        ('exit', 8, 'process.on("exit", () => process.exit(8)); Promise.resolve().then(() => process.exit(3));'),
     ]:
-        log = 'console.log("x".repeat(320000));' if mode in ('end', 'timer') else ''
+        log = 'console.log("x".repeat(320000));' if mode in ('end', 'timer', 'code') else ''
         (root / 'timer.mjs').write_text('export function start() {' + log + action + '}')
         sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out],
                check=True, timeout=30)
+        if mode == 'terminal':
+            ours, theirs = pty.openpty()
+            p = sp.run(['node', out], stdin=theirs, stdout=theirs, stderr=theirs, timeout=3)
+            assert (p.returncode, os.read(ours, 1000)) == (status, b'defect: stop\r\n'), mode
+            os.close(ours)
+            os.close(theirs)
+            continue
         with sp.Popen(['node', out], stdout=sp.PIPE, stderr=sp.PIPE) as p:
             try:
                 if mode == 'end':
