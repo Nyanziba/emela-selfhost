@@ -381,9 +381,9 @@ function $run_program(s) {
     return r.status ?? 127;
   } catch { return 127; }
 }const s2="error: check takes only an input, --lib and --target";
-const s5="error: this emelac does not find its installation, so it cannot update itself. To install the newest one: curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | sh";
+const s5="error: this emelac does not find its installation, so it cannot update itself. To install the newest one: curl -fsSL https://raw.githubusercontent.com/emela-lang/emelac/main/install.sh | sh";
 const s6="if ! installer=$(curl -fsSL \"$1\") || [ -z \"$installer\" ]; then\n  echo \"error: could not download $1\" >&2\n  exit 1\nfi\nexport EMELAC_PREFIX=\"$2\" EMELAC_CHANNEL=\"${EMELAC_CHANNEL:-$3}\" EMELAC_TARGET=\"${EMELAC_TARGET:-$4}\"\nexec sh -c \"$installer\"";
-const s7="https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh";
+const s7="https://raw.githubusercontent.com/emela-lang/emelac/main/install.sh";
 const s9="usage: check [INPUT] [--target NAME] [--lib DIR]\n       (build | test) [INPUT] [--target NAME] [-o FILE | --out-dir DIR] [--lib DIR] [--opt-profile NAME] [--opt-remarks FILE]\n       update | --version";
 const s12="error: --target requires a target name";
 const s13="error: -o would write over a source: `";

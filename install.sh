@@ -2,10 +2,10 @@
 # 1-line installer for emelac. Run it again to put the newest version in the place of the old one.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/emela-lang/emelac/main/install.sh | sh
 #
 # With the newest build of the branch `develop`, which every merge makes, instead of the newest release:
-#   curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
+#   curl -fsSL https://raw.githubusercontent.com/emela-lang/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
 #
 # Environment overrides:
 #   EMELAC_CHANNEL  stable (default) or nightly
@@ -17,7 +17,7 @@
 
 set -eu
 
-REPO="Nyanziba/emelac"
+REPO="emela-lang/emelac"
 VERSION="${EMELAC_VERSION:-}"
 PREFIX="${EMELAC_PREFIX:-$HOME/.local}"
 

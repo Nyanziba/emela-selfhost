@@ -24,7 +24,7 @@ file, and `machine` stands for one of the first three.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/emela-lang/emelac/main/install.sh | sh
 ```
 
 Installs the newest release as `~/.local/bin/emelac` and `~/.local/lib/emelac/`, verifying SHA-256
@@ -33,7 +33,7 @@ checksums against the GitHub Release. Run it again to put the newest version in 
 The channel `nightly` has the newest build of `develop`, which is there some minutes after every merge:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
+curl -fsSL https://raw.githubusercontent.com/emela-lang/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
 ```
 
 `EMELAC_VERSION` (the tag of a release, whatever the channel is), `EMELAC_PREFIX`, and `EMELAC_TARGET`
@@ -237,7 +237,7 @@ maps relative file paths to Emela module names.
 
 ## Embedding the compiler
 
-Emela tools can import `Emelac.Driver` directly. Give `github.com/Nyanziba/emelac` a
+Emela tools can import `Emelac.Driver` directly. Give `github.com/emela-lang/emelac` a
 `[replace]` path in the tool's manifest and use the matching `lib/` when building it.
 [The test consumer](tests/host/driver) is a complete project. Its entry point is separate
 from the compiler's command-line entry point.
