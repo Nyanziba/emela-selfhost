@@ -193,7 +193,14 @@ program of it.
 
 ## Bootstrap & Verification
 
+`bin/bootstrap` defaults to the checked-in JavaScript seed. Use `--host-only` to
+build all outputs locally and omit the additional Docker comparison. The older
+`--macos-only` spelling still works. An explicit Stage-0 path selects the legacy
+reference build. To compare a conformance run against a reference compiler,
+pass its executable as the second argument to `bin/conformance`.
+
 ```sh
+bin/bootstrap --host-only                # no Rust toolchain or Docker required
 bin/bootstrap --seed                     # bootstrap from seed/emelac.mjs across all targets
 bin/bootstrap --selfhost build/stage2    # pure self-hosted bootstrap on macOS and Linux (Docker)
 bin/conformance --linux build/stage2-linux-arm64 build/stage2
@@ -358,6 +365,9 @@ output bound. It waits synchronously and does not yet provide process-group canc
 modules and test handlers are also available on Wasm. `Std.Random.SystemRandom` uses
 the host random source on each backend.
 
+Run `node tests/host/check.mjs build/stage2` to check host interoperability and run
+typed effect, task, queue, generator and error propagation programs on all four backends.
+The suite also checks invalid uses of handlers, applied labels and pure callbacks.
 Run `node tests/host/exports.mjs build/stage2` for the JS boundary and
 `node tests/host/http.mjs build/stage2` for a loopback client test on the three
 process-enabled targets.

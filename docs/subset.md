@@ -16,12 +16,15 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
   be in a `with` that gives them, or have them in its own `uses`. When a function omits `uses`,
   the compiler infers its process effects from resolved references, including recursive groups.
   `main`, tests and trait methods must handle the effects they use.
-- Non-generic user effects, their aliases and labels, static handlers, `dyn handler` with
+- User effects with type parameters, their aliases and labels, static handlers, `dyn handler` with
   `provide`, and layers. The compiler checks operation results and typed failures in the
   handlers. It infers requirements of top-level functions through calls, including recursive
   groups. An item without a name provides its effect to the body. A named item only binds the
   capability. Later providers override earlier ones. Initializers run in dependency order.
   The compiler closes handlers in reverse order after a result, a typed error or a defect.
+  An applied effect such as `Box[Int]` can be used alongside `Box[String]`. A label can fix
+  the arguments of an effect, and a callback can receive the dictionaries in its declared
+  `uses` clause at the call site. A callback with `uses {}` cannot capture a scoped handler.
 - Postfix `!` on `Option` and `Result`, `?` to catch `Option.Missing` and `?T?` to catch just
   the error T. A plain `?` needs a concrete `Option.Missing` in the operand's error set.
 - `trait` declarations (`[pub] trait Name [: Super1 + Super2] { ... }`) with `self` methods,
@@ -105,20 +108,27 @@ to cover every value.
 `String`, `UInt`, `UInt64`, `UInt8`, `Std.Array`, `Std.Bytes`, `Std.Cause`, `Std.Console`,
 `Std.Duration`, `Std.Dynamic`, `Std.Dynamic.Number`, `Std.Dynamic.Presence`, `Std.Exit`, `Std.Fs`,
 `Std.Instant`, `Std.Json`, `Std.Map`, `Std.Path`, `Std.Process`, `Std.Set`, `Std.Shape`, `Std.Clock`,
-`Std.Env`, `Std.FileSystem`, `Std.State`, `Std.Seq` and `Std.Task`, in `lib/`. `Std.Seq`
-supports producers, transformations, short-circuit consumers and folds. Non-suspending
-`Std.Task` work runs to completion at start. Multiple joins return the same value.
-A module of `Std` is in a program only if something imports it.
+`Std.Env`, `Std.FileSystem`, `Std.State`, `Std.Generator`, `Std.Seq`, `Std.Queue`,
+`Std.Semaphore` and `Std.Task`, in `lib/`. `Std.Seq` uses the generator protocol for
+transformations, short-circuit consumers and folds. A `for` loop opens a producer and
+closes it on normal exit, `break` or failure. The compiler loads the protocol even
+when a lambda provides the producer without an import. Tasks share a cooperative
+scheduler. A task uses the group's surrounding handlers, and a background group drains
+before those handlers close. Multiple joins return the same value.
 
 `Std.State` supports named cells, `get`, `set` and `update`, and unnamed state through
-`st <- State[T]`. An alias resolves when its operation is called, while a named item keeps its
+`st <- State[T]` and `State.run`. An alias resolves when its operation is called, while a named item keeps its
 own cell. `Std.FileSystem` supplies `SystemFileSystem` with `Process`, and `TestFileSystem` uses
 only `State[TestFiles]`. `Std.Clock` provides `SystemClock` (synchronous wait) and `TestClock`
 using `State[Instant]`. The test handlers do not use host storage or the wall clock. WASI
 modules use the preview 1 `clock_time_get` and `poll_oneoff` imports.
 
-Library coverage varies by module. In particular, `Cause.raise` and test handlers such as
-`TestConsole` and `TestStdout` are not provided. `Duration`, `Dynamic` with `Number` and `Presence`, `Instant`, `Json`, `Path`, `Set`
+`Exit.attempt` catches errors and defects. `Cause.raise` propagates the original payload.
+A child failure during cleanup adds a note to that occurrence of the error. Raising the
+same value elsewhere does not reuse another task's notes. The test handlers include
+`TestConsole`, `TestStdin`, `TestStdout` and `TestStderr`.
+
+Library coverage varies by module. `Duration`, `Dynamic` with `Number` and `Presence`, `Instant`, `Json`, `Path`, `Set`
 and `Shape` are the official files (Apache License 2.0, `lib/APACHE-LICENSE.txt`). The compiler makes
 the body of `Exit.attempt` (`src/attempt.emel`).
 
@@ -185,7 +195,7 @@ error: Main:3:13: `Dep.fetch` cannot be used: Dep:6:23: there is no module `Std.
 
 ## Left out
 
-In the program itself: generic effect declarations, arbitrary nested effect sets,
+In the program itself: generic user-defined operations, arbitrary nested effect sets,
 full C and WASM FFI, and `derive` rules inside `trait` bodies. Also
 Float patterns, and `Record(field: v, ..base)` that changes a type parameter.
 

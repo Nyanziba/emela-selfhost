@@ -2,6 +2,7 @@
 # ordinary inference. The process layer includes each available system handler.
 import CallbackEffects
 import Capabilities.{Direct, Missing, Need, Reference}
+import GroupEffects
 import Iteration
 import Lexer.{CompileError}
 import Providers.{
@@ -9,9 +10,11 @@ import Providers.{
   actual,
   factory,
   is_interface,
+  parameterized,
   local,
   provided_key,
   qualify,
+  rebase,
   slot,
   variable,
 }
@@ -78,13 +81,22 @@ fn prepare_block(w: World, m: Module, xs: List[Statement], outer: List[Binding])
   fails CompileError {
   (rev, _) = List.fold(xs, from: ([], outer), f: |(rev, locals), s| {
     s match {
+      # A reference to a function with a typed effect does not read the
+      # state at binding time. Supply the current dictionary at each call.
+      Bind(Binder(name, _), None, Expr(Variable(n), _)) where Table.contains(
+        w.applied_functions,
+        qualify(m, n),
+      )
+        && (n.module != "" || !List.any(locals, |l| l.name == n.name)) -> {
+        (rev, [Binding(name, Some(Variable(n))), ..locals])
+      }
       Alias(name:, effect_name:, ..) where is_interface(w, m, effect_name) -> {
         item = Binding(name, Some(CapabilityOf(effect_name, [])))
         (rev, [item, ..locals])
       }
       Bind(Binder(name, at), None, Expr(CapabilityOf(n, args), _)) -> {
-        if !parameterized(qualify(m, n)) || List.length(args) != 1 {
-          fail CompileError(at, "a parameterized alias requires State[T] or Queue[T]")
+        if !is_interface(w, m, n) && (!parameterized(qualify(m, n)) || List.length(args) != 1) {
+          fail CompileError(at, "expected a parameterized effect")
         }
         (rev, [Binding(name, Some(CapabilityOf(n, args))), ..locals])
       }
@@ -98,7 +110,10 @@ fn prepare_block(w: World, m: Module, xs: List[Statement], outer: List[Binding])
             body = Option.map(f.body, |b| prepare(w, m, b, inner))
             # A local function captures the enclosing dictionaries directly.
             # Only effects still lowered by the host belong to its signature.
-            ordinary = List.filter(f.uses, |n| !is_interface(w, m, n))
+            ordinary = List.filter(
+              f.uses,
+              |n| !is_interface(w, m, n) && !parameterized(qualify(m, n)),
+            )
             Syntax.LocalFn(Function(uses: ordinary, body:, ..f))
           }
           Alias(..)      -> other
@@ -110,10 +125,23 @@ fn prepare_block(w: World, m: Module, xs: List[Statement], outer: List[Binding])
   List.reverse(rev)
 }
 
+fn member_of_effect(w: World, m: Module, owner: String, name: String) -> Bool {
+  Table.get(w.interfaces, qualify(m, Name("", owner))) match {
+    Some(i) -> List.any(i.operations, |op| op.name == name)
+    None    -> False
+  }
+}
+
 ## Resolve lexical shadowing before constructing the graph. The synthetic
 ## qualifier disappears when hidden arguments are inserted.
 fn prepare(w: World, m: Module, e: Expr, locals: List[Binding]) -> Expr fails CompileError {
   e.node match {
+    Call(Expr(Syntax.Constructor(Name(owner, field)), at), args) where owner != ""
+      && member_of_effect(w, m, owner, field) -> {
+      receiver = Expr(CapabilityOf(Name("", owner), []), at)
+      values = List.map(args, |a| Arg(a.label, prepare(w, m, a.value, locals)))
+      Expr(Method(receiver, field, values), e.at)
+    }
     Variable(Name("", n)) -> List.find(locals, |l| l.name == n) match {
       Some(Binding(_, Some(node))) -> Expr(node, e.at)
       Some(_)                      -> Expr(Variable(Name("$local", n)), e.at)
@@ -132,6 +160,7 @@ fn prepare(w: World, m: Module, e: Expr, locals: List[Binding]) -> Expr fails Co
             "Std.Env.SystemEnv",
             "Std.FileSystem.SystemFileSystem",
             "Std.Command.SystemCommand",
+            "Std.Tcp.SystemTcp",
             "Std.Process.SystemArgs",
             "Std.Process.SystemStdin",
             "Std.Process.SystemStdout",
@@ -152,7 +181,13 @@ fn prepare(w: World, m: Module, e: Expr, locals: List[Binding]) -> Expr fails Co
       (before, ps) = Providers.flatten(w, m, expanded)
       providers = List.map(ps, |p| {
         args = List.map(p.arguments, |a| Arg(a.label, prepare(w, m, a.value, locals)))
-        Provider(arguments: args, ..p)
+        owner = p.name.module
+        target = if owner != "" && member_of_effect(w, m, owner, p.name.name) {
+          Name(slot(qualify(m, Name("", owner))), p.name.name)
+        } else {
+          p.name
+        }
+        Provider(name: target, arguments: args, ..p)
       })
       inner = bind(List.map(ps, |p| p.alias), locals)
       body = Expr(WithItems(providers, prepare(w, m, b, inner)), e.at)
@@ -170,6 +205,41 @@ fn prepare(w: World, m: Module, e: Expr, locals: List[Binding]) -> Expr fails Co
   }
 }
 
+# The surface Generator capability carries its error type in slot four.
+# Internally that slot stores the producer, including the same error row.
+fn capability_type(m: Module, ty: Syntax.TypeExpr) -> Syntax.TypeExpr fails CompileError {
+  ty match {
+    Named(
+      n,
+      [y, i, a, Named(error_type, errors, _), Named(Name("$row", _), [], _)],
+      at,
+    ) where m.name != "Std.Generator" && qualify(m, n) == "Std.Generator.Generator" -> {
+      out = Named(local(m, "Std.Generator.Yield"), [y, i], at)
+      tags = if error_type.module == "$row" {
+        List.map(
+          errors,
+          |t| t match {
+            Named(tag, [], _) -> tag
+            _ -> fail CompileError(at, "expected an error name in the Generator error set")
+          },
+        )
+      } else {
+        if !List.is_empty(errors) { fail CompileError(at, "expected a Generator error name") }
+        [error_type]
+      }
+      producer = Syntax.Arrow([out, i], a, Some(Syntax.Uses([], at, [])), Some(tags))
+      Named(n, [y, i, a, producer], at)
+    }
+    Named(n, [y, i, a, Named(error_type, [], _)], at) where m.name != "Std.Generator"
+      && qualify(m, n) == "Std.Generator.Generator" -> {
+      out = Named(local(m, "Std.Generator.Yield"), [y, i], at)
+      producer = Syntax.Arrow([out, i], a, None, Some([error_type]))
+      Named(n, [y, i, a, producer], at)
+    }
+    _ -> ty
+  }
+}
+
 fn prepare_module(w: World, m: Module) -> Module fails Problem {
   {
     first = Iteration.prepare(Providers.prepare(w, m))
@@ -177,7 +247,8 @@ fn prepare_module(w: World, m: Module) -> Module fails Problem {
       d match {
         FunctionDecl(f) -> {
           body = Option.map(f.body, |e| prepare(w, m, e, bind(Transform.parameters(f), [])))
-          FunctionDecl(Function(body:, ..f))
+          params = List.map(f.params, |p| Param(ty: capability_type(m, p.ty), ..p))
+          FunctionDecl(Function(params:, body:, ..f))
         }
         ConstantDecl(constant) -> {
           value = prepare(w, m, constant.value, [])
@@ -193,11 +264,24 @@ fn prepare_module(w: World, m: Module) -> Module fails Problem {
 }
 
 fn declared(w: World, m: Module, f: Function) -> List[String] {
-  List.filter_map(f.uses, |n| if is_interface(w, m, n) { Some(qualify(m, n)) } else { None })
+  List.filter_map(f.uses, |n| {
+    key = qualify(m, n)
+    if is_interface(w, m, n) || parameterized(key) { Some(key) } else { None }
+  })
 }
 
-fn parameterized(key: String) -> Bool {
-  key == "Std.State.State" || key == "Std.Queue.Queue"
+fn scoped(key: String) -> Bool {
+  contains(
+    [
+      "Std.State.State",
+      "Std.Task.Tasks",
+      "Std.Task.Background",
+      "Std.Generator.Generator",
+      "Std.Queue.Queue",
+      "Std.Semaphore.Semaphore",
+    ],
+    key,
+  )
 }
 
 fn borrowed(p: Provider, key: String) -> Bool {
@@ -207,7 +291,9 @@ fn borrowed(p: Provider, key: String) -> Bool {
 fn supplies(c: Context, p: Provider) -> Option[String] {
   if p.alias != "" {
     None
-  } else if parameterized(qualify(c.module, p.name)) {
+  } else if Option.is_some(p.label) {
+    provided_key(c.world, c.module, p)
+  } else if scoped(qualify(c.module, p.name)) {
     Some(qualify(c.module, p.name))
   } else {
     provided_key(c.world, c.module, p)
@@ -250,14 +336,31 @@ fn scan(c: Context, caller: String, e: Expr, handled: List[String]) -> List[Need
       })
       inner = List.append(keys, handled)
       opens = List.flat_map(ps, |p| {
-        params = List.flat_map(p.arguments, |a| scan(c, caller, a.value, handled))
-        more = if borrowed(p, qualify(m, p.name)) {
+        # A delayed body runs inside the provider scope. Immediate
+        # arguments are evaluated before opening its handlers.
+        params = List.flat_map(
+          p.arguments,
+          |a| a.value.node match {
+            Lambda(..) -> scan(c, caller, a.value, inner)
+            _          -> scan(c, caller, a.value, handled)
+          },
+        )
+        more = if String.starts_with(p.name.module, "$effect:") {
+          owner = member_effect(p)
+          if contains(inner, owner) { [] } else { [Need(caller, m.name, p.at, Direct(owner), [])] }
+        } else if Option.is_some(p.label)
+          && List.is_empty(p.arguments)
+          && (is_interface(c.world, m, p.name) || parameterized(qualify(m, p.name))) {
+          scan(c, caller, Expr(CapabilityOf(p.name, p.types), p.at), inner)
+        } else if borrowed(p, qualify(m, p.name)) {
           scan(c, caller, Expr(CapabilityOf(p.name, p.types), p.at), handled)
         } else if Table.contains(c.world.handlers, qualify(m, p.name)) {
           # A handler which reads the effect it provides sees the
           # surrounding capability while its initializer runs.
           other = List.filter(keys, |k| supplies(c, p) != Some(k))
           [Need(caller, m.name, p.at, Reference(open_name(m, p)), List.append(other, handled))]
+        } else if scoped(qualify(m, p.name)) {
+          []
         } else {
           require(p.name, p.at)
         }
@@ -291,8 +394,29 @@ fn required(c: Context, name: String) -> List[String] {
   Table.get(c.required, name) |> Option.or([])
 }
 
+fn applications(m: Module, f: Function, key: String) -> List[List[Syntax.TypeExpr]] {
+  List.filter_map(f.effect_arguments, |(n, ty)| if qualify(m, n) == key { Some(ty) } else { None })
+}
+
+# Function parameters need distinct labels for State[Int] and State[String].
+# At a use site their expected types select from the same lexical name.
+fn parameter_name(key: String, index: Int) -> String {
+  if index == 0 { slot(key) } else { "#{slot(key)}@#{index}" }
+}
+
 fn hidden(c: Context, key: String, at: Int) -> List[Arg] {
-  List.map(required(c, key), |name| Arg(slot(name), variable(slot(name), at)))
+  List.flat_map(required(c, key), |name| {
+    instances = (
+      Table.get(c.functions, key),
+      Table.get(c.world.modules, Scope.module_of(key)),
+    ) match {
+      (Some(f), Some(home)) -> List.length(applications(home, f, name))
+      _                     -> 0
+    }
+    List.map(List.range(0, Int.max(1, instances)), |i| {
+      Arg(parameter_name(name, i), variable(slot(name), at))
+    })
+  })
 }
 
 ## A function captured as a value closes over precisely its own requirements.
@@ -312,7 +436,10 @@ fn close_over(c: Context, e: Expr, n: Name) -> Expr {
 
 ## Choose the earliest remaining factory whose prerequisites are ready.
 fn ordered(c: Context, ps: List[Provider], at: Int) -> List[Provider] fails CompileError {
-  loop go(rest: ps, rev: []) {
+  # The background group can keep any item of this with alive. Drain it
+  # before releasing the providers on which submitted work depends.
+  (late, ordinary) = List.partition(ps, |p| qualify(c.module, p.name) == "Std.Task.Background")
+  loop go(rest: List.append(ordinary, late), rev: []) {
     rest match {
       [] -> List.reverse(rev)
       _ -> {
@@ -320,10 +447,18 @@ fn ordered(c: Context, ps: List[Provider], at: Int) -> List[Provider] fails Comp
           supplies(c, p)
         })
         next = List.find(List.enumerate(rest), |(_, p)| {
-          !List.any(
-            required(c, open_name(c.module, p)),
-            |n| contains(pending, n) && supplies(c, p) != Some(n),
-          )
+          prerequisites = if String.starts_with(p.name.module, "$effect:") {
+            [member_effect(p)]
+          } else if Option.is_some(p.label)
+            && List.is_empty(p.arguments)
+            && (
+              is_interface(c.world, c.module, p.name) || parameterized(qualify(c.module, p.name))
+            ) {
+            [qualify(c.module, p.name)]
+          } else {
+            required(c, open_name(c.module, p))
+          }
+          !List.any(prerequisites, |n| contains(pending, n) && supplies(c, p) != Some(n))
         })
         next match {
           None -> fail CompileError(at, "cyclic handler initializers")
@@ -337,25 +472,37 @@ fn ordered(c: Context, ps: List[Provider], at: Int) -> List[Provider] fails Comp
   }
 }
 
+fn member_effect(p: Provider) -> String {
+  String.split(p.name.module, "$effect:") |> List.last() |> Option.or("")
+}
+
 fn member(p: Provider) -> Bool {
   n = p.name.module
-  n != "" && String.starts_with(n, "$") == False && String.to_ascii_lowercase(n) == n
+  (
+    String.starts_with(n, "$effect:")
+      || (n != "" && !String.starts_with(n, "$") && String.to_ascii_lowercase(n) == n)
+  )
 }
 
 # An unused stateless system handler has no code to run on entry or
 # release. Retain the Io edge without turning all its host operations
-# into dependencies of every program that opens Process.
+# into dependencies of every program that opens Process. SystemTcp's
+# private registry starts empty and releasing it without any use has no
+# observable effect. It must not pull JS-only operations into native code.
 fn empty_system(c: Context, key: String, p: Provider, body: Expr) -> Bool {
   if !Scope.is_std(Scope.module_of(key)) || !List.is_empty(p.arguments) || member(p) {
     False
   } else {
     (Table.get(c.world.handlers, key), provided_key(c.world, c.module, p)) match {
-      (Some(h), Some(what)) where (String.starts_with(h.name, "System")
-        && Option.is_none(h.init)
-        && Option.is_none(h.release)
-        && List.is_empty(h.params)
-        && List.is_empty(h.fields)
-        && !h.dynamic) -> {
+      (Some(h), Some(what)) where (
+        key == "Std.Tcp.SystemTcp"
+          || (String.starts_with(h.name, "System")
+            && Option.is_none(h.init)
+            && Option.is_none(h.release)
+            && List.is_empty(h.params)
+            && List.is_empty(h.fields)
+            && !h.dynamic)
+      ) -> {
         name = if p.alias == "" { slot(what) } else { p.alias }
         !List.any(
           Syntax.walk(body, True),
@@ -374,23 +521,39 @@ fn bind_capability(c: Context, p: Provider, body: Expr) -> Expr fails CompileErr
   m = c.module
   at = p.at
   key = qualify(m, p.name)
-  if !List.is_empty(p.types) && key != "Std.Queue.Queue" && key != "Std.State.State" {
-    fail CompileError(at, "explicit type arguments are not supported on this handler")
+  explicit = Providers.application(c.world, m, p)
+  if !List.is_empty(p.types)
+    && !parameterized(key)
+    && key != "Std.Generator.Generator"
+    && !is_interface(c.world, m, p.name)
+    && Option.is_none(explicit) {
+    fail CompileError(at, "wrong number of type arguments for this handler")
   }
-  builtin = [
-    "Std.State.State",
-    "Std.Task.Tasks",
-    "Std.Task.Background",
-    "Std.Queue.Queue",
-    "Std.Semaphore.Semaphore",
-    "Std.Generator.Generator",
-  ]
-  if borrowed(p, key) {
+  target = p.label |> Option.map(|n| qualify(m, n))
+  label_ty = target match {
+    None -> None
+    Some(label) -> {
+      args = Providers.label_arguments(c.world, m, label)
+      if Option.is_none(args) && label != key && !Table.contains(c.world.interfaces, label) {
+        fail CompileError(at, "unknown effect label #{label}")
+      }
+      Some(Named(local(m, actual(c.world, label)), args |> Option.or([]), at))
+    }
+  }
+  if Option.is_some(target)
+    && List.is_empty(p.arguments)
+    && (is_interface(c.world, m, p.name) || parameterized(key)) {
+    value = variable(slot(key), at)
+    source = Bind(Binder("$source", at), Some(Named(p.name, p.types, at)), value)
+    binding = slot(target |> Option.or(key))
+    alias = Bind(Binder(binding, at), label_ty, variable("$source", at))
+    Expr(Block([source, alias, Do(body)]), at)
+  } else if borrowed(p, key) {
     value = variable(slot(key), at)
     ty = Named(p.name, p.types, at)
     Expr(Block([Bind(Binder(p.alias, at), Some(ty), value), Do(body)]), at)
-  } else if contains(builtin, key) {
-    name = if p.alias == "" { slot(key) } else { p.alias }
+  } else if scoped(key) {
+    name = if p.alias == "" { slot(target |> Option.or(key)) } else { p.alias }
     factory = key match {
       "Std.State.State"         -> "Std.State.open"
       "Std.Generator.Generator" -> "Std.Generator.open"
@@ -399,17 +562,30 @@ fn bind_capability(c: Context, p: Provider, body: Expr) -> Expr fails CompileErr
       "Std.Task.Background"     -> "Std.Background.open"
       _                         -> "Std.Task.open"
     }
-    target = Expr(Variable(local(m, factory)), at)
-    value = Expr(Call(target, p.arguments), at)
-    inside = if (
-      key == "Std.Task.Tasks" || key == "Std.Task.Background" || key == "Std.Generator.Generator"
-    ) {
+    describe = (key == "Std.Queue.Queue" || key == "Std.Generator.Generator") && p.alias != ""
+    callee = if describe { "#{Scope.module_of(factory)}.named" } else { factory }
+    target = Expr(Variable(local(m, callee)), at)
+    args = if describe {
+      List.append(p.arguments, [Arg("label", Expr(Syntax.TextLit(p.alias), at))])
+    } else {
+      p.arguments
+    }
+    value = Expr(Call(target, args), at)
+    inside = if key != "Std.State.State" {
       finish = Expr(Method(variable(name, at), "finish", []), at)
-      Expr(Finally(body, finish, p.name.name), at)
+      if key == "Std.Task.Tasks" {
+        Expr(Finally(GroupEffects.capture(name, body, at), finish, "$tasks"), at)
+      } else {
+        Expr(Finally(body, finish, p.name.name), at)
+      }
     } else {
       body
     }
-    annotation = if List.is_empty(p.types) { None } else { Some(Named(p.name, p.types, at)) }
+    annotation = if List.is_empty(p.types) {
+      label_ty
+    } else {
+      Some(capability_type(m, Named(p.name, p.types, at)))
+    }
     Expr(Block([Bind(Syntax.Scoped(name, at, p.name.name), annotation, value), Do(inside)]), at)
   } else if member(p)
     && Table.contains(c.world.modules, "Std.Semaphore")
@@ -419,7 +595,7 @@ fn bind_capability(c: Context, p: Provider, body: Expr) -> Expr fails CompileErr
     value = Expr(Method(variable(p.name.module, at), open, p.arguments), at)
     finish = Expr(Method(variable(name, at), "release_permits", []), at)
     inside = Expr(Finally(body, finish, p.name.name), at)
-    Expr(Block([Bind(Syntax.Scoped(name, at, p.name.name), None, value), Do(inside)]), at)
+    Expr(Block([Bind(Syntax.Scoped(name, at, p.name.name), label_ty, value), Do(inside)]), at)
   } else if is_interface(c.world, m, p.name) {
     if p.alias == "" || !List.is_empty(p.arguments) {
       fail CompileError(at, "expected a named effect capability")
@@ -427,7 +603,8 @@ fn bind_capability(c: Context, p: Provider, body: Expr) -> Expr fails CompileErr
     # This is an alias of an outer capability. Its owner controls the
     # lifetime. A dynamic handler may capture the alias in its release.
     v = variable(slot(key), at)
-    Expr(Block([Bind(Binder(p.alias, at), None, v), Do(body)]), at)
+    ty = if List.is_empty(p.types) { None } else { Some(Named(p.name, p.types, at)) }
+    Expr(Block([Bind(Binder(p.alias, at), ty, v), Do(body)]), at)
   } else if empty_system(c, key, p, body) {
     Expr(With([], body), at)
   } else if member(p) || Table.contains(c.world.handlers, key) {
@@ -457,6 +634,7 @@ fn bind_capability(c: Context, p: Provider, body: Expr) -> Expr fails CompileErr
           "Std.Process.SystemStdout",
           "Std.Process.SystemStderr",
           "Std.Command.SystemCommand",
+          "Std.Tcp.SystemTcp",
           "Std.Http.SystemHttp",
           "Std.Clock.SystemClock",
           "Std.FileSystem.SystemFileSystem",
@@ -465,11 +643,19 @@ fn bind_capability(c: Context, p: Provider, body: Expr) -> Expr fails CompileErr
         key,
       )
       call = Expr(Call(target, args), at)
+      call = explicit match {
+        Some(types) where !List.is_empty(p.types) -> {
+          ty = Named(local(m, actual(c.world, original)), types, at)
+          assign = Bind(Binder("$provided", at), Some(ty), call)
+          Expr(Block([assign, Do(variable("$provided", at))]), at)
+        }
+        _ -> call
+      }
       (binding, if host { Expr(With([], call), at) } else { call })
     }
     finish = Expr(Method(variable(name, at), "$release", []), at)
     inside = Expr(Finally(body, finish, p.name.name), at)
-    Expr(Block([Bind(Syntax.Scoped(name, at, p.name.name), None, value), Do(inside)]), at)
+    Expr(Block([Bind(Syntax.Scoped(name, at, p.name.name), label_ty, value), Do(inside)]), at)
   } else if p.alias != "" && List.is_empty(p.arguments) {
     Expr(Block([Alias(p.alias, p.name, at), Do(body)]), at)
   } else {
@@ -482,6 +668,7 @@ fn provide_items(c: Context, ps: List[Provider], b: Expr, at: Int) -> Expr fails
     p.alias == ""
       && Option.is_none(p.label)
       && List.is_empty(p.arguments)
+      && !scoped(qualify(c.module, p.name))
       && !Table.contains(c.world.handlers, qualify(c.module, p.name))
       && !is_interface(c.world, c.module, p.name)
       && !member(p)
@@ -543,9 +730,10 @@ fn inspect_parameter(c: Context, e: Expr, target: Expr, arg: Arg, ref: Name) -> 
 fn lower(c: Context, e: Expr) -> Expr fails CompileError {
   e.node match {
     WithItems(items, b)         -> provide_items(c, items, b, e.at)
-    CapabilityOf(n, [ty]) where parameterized(qualify(c.module, n)) -> {
+    CapabilityOf(n, args) where !List.is_empty(args)
+      && (parameterized(qualify(c.module, n)) || is_interface(c.world, c.module, n)) -> {
       value = variable(slot(qualify(c.module, n)), e.at)
-      annotation = Named(n, [ty], e.at)
+      annotation = Named(local(c.module, actual(c.world, qualify(c.module, n))), args, e.at)
       bind = Bind(Binder("$state", e.at), Some(annotation), value)
       Expr(Block([bind, Do(variable("$state", e.at))]), e.at)
     }
@@ -568,19 +756,6 @@ fn lower(c: Context, e: Expr) -> Expr fails CompileError {
   }
 }
 
-fn rebase(src: Module, dst: Module, ty: Syntax.TypeExpr) -> Syntax.TypeExpr {
-  ty match {
-    Named(n, args, at) -> {
-      own = List.any(src.decls, |d| contains(Syntax.given(d).names, n.name))
-      q = qualify(src, n)
-      dest = if own || Scope.module_of(q) != src.name { local(dst, q) } else { n }
-      Named(dest, List.map(args, |a| rebase(src, dst, a)), at)
-    }
-    Syntax.TupleOf(ts) -> Syntax.TupleOf(List.map(ts, |a| rebase(src, dst, a)))
-    other              -> other
-  }
-}
-
 fn capability_argument(c: Context, f: Function, wanted: String) -> Syntax.TypeExpr
   fails CompileError {
   key = "#{c.module.name}.#{f.name}"
@@ -594,8 +769,20 @@ fn capability_argument(c: Context, f: Function, wanted: String) -> Syntax.TypeEx
   )
   all = List.flat_map(sources, |origin| {
     (Table.get(c.functions, origin.caller), Table.get(c.world.modules, origin.module)) match {
-      (Some(Function(body: Some(body), ..)), Some(m)) -> {
-        List.filter_map(Syntax.walk(body, True), |x| {
+      (Some(owner), Some(m)) -> {
+        declared = List.flatten(applications(m, owner, wanted))
+        written = List.map(
+          declared,
+          |ty| ty match {
+            Named(Name("", v), [], _) where origin.caller != key
+              && List.any(owner.type_params, |t| t.name == v) -> {
+              Named(Name("", "$inferred:#{wanted}"), [], f.at)
+            }
+            _ -> rebase(m, c.module, ty)
+          },
+        )
+        nodes = owner.body |> Option.map(|b| Syntax.walk(b, True)) |> Option.or([])
+        inferred = List.filter_map(nodes, |x| {
           x.node match {
             CapabilityOf(n, [ty]) where x.at == origin.at && qualify(m, n) == wanted -> {
               Some(rebase(m, c.module, ty))
@@ -610,6 +797,7 @@ fn capability_argument(c: Context, f: Function, wanted: String) -> Syntax.TypeEx
             _ -> None
           }
         })
+        List.append(written, inferred)
       }
       _ -> []
     }
@@ -622,18 +810,46 @@ fn lower_function(c: Context, f: Function) -> Function fails CompileError {
   m = c.module
   keys = required(c, "#{m.name}.#{f.name}")
   explicit = declared(c.world, m, f)
-  extra = List.map(keys, |key| {
+  List.each(f.effect_arguments, |(n, _)| {
+    if !parameterized(qualify(m, n)) && !is_interface(c.world, m, n) {
+      fail CompileError(f.at, "unsupported type argument for effect `#{Scope.written(n)}`")
+    }
+  })
+  extra = List.flat_map(keys, |key| {
     if (f.name == "main" && m.name == "Main") || f.is_test {
       fail CompileError(f.at, "no `with` around handles #{key}")
     }
     if f.is_pure || (f.has_uses && !contains(explicit, key)) {
       fail CompileError(f.at, "the uses clause is missing #{key}")
     }
-    args = if parameterized(key) { [capability_argument(c, f, key)] } else { [] }
-    ty = Named(local(m, actual(c.world, key)), args, f.at)
-    Param(slot(key), ty, -1)
+    named = local(m, actual(c.world, key))
+    written = applications(m, f, key)
+    if !List.is_empty(written) {
+      List.map(List.enumerate(written), |(i, types)| {
+        Param(parameter_name(key, i), Named(named, types, f.at), -1)
+      })
+    } else {
+      single = Table.get(c.world.interfaces, key)
+        |> Option.map(|i| List.length(i.type_params) == 1)
+        |> Option.or(False)
+      args = if parameterized(key) || single {
+        [capability_argument(c, f, key)]
+      } else {
+        Providers.label_arguments(c.world, m, key) |> Option.or([])
+      }
+      [Param(slot(key), Named(named, args, f.at), -1)]
+    }
   })
-  ordinary = List.filter(f.uses, |n| !is_interface(c.world, m, n))
+  inferred = List.filter_map(
+    extra,
+    |p| p.ty match {
+      Named(_, [Named(Name("", name), [], _)], _) where String.starts_with(name, "$inferred:") -> {
+        Some(Syntax.TypeParam(name, []))
+      }
+      _ -> None
+    },
+  )
+  ordinary = List.filter(f.uses, |n| !is_interface(c.world, m, n) && !parameterized(qualify(m, n)))
   # Platform bindings in the distribution are responsible for handling
   # the host effects. They take no user-supplied capability argument.
   ordinary = List.map(ordinary, |n| {
@@ -644,7 +860,13 @@ fn lower_function(c: Context, f: Function) -> Function fails CompileError {
     }
   })
   body = Option.map(f.body, |b| lower(c, b))
-  Function(params: List.append(f.params, extra), uses: ordinary, body:, ..f)
+  Function(
+    type_params: List.append(f.type_params, inferred),
+    params: List.append(f.params, extra),
+    uses: ordinary,
+    body:,
+    ..f,
+  )
 }
 
 fn lower_module(c: Context) -> Module fails Problem {

@@ -55,14 +55,19 @@ pub type World(
   interfaces: Table[String, Interface],
   handlers: Table[String, Handler],
   layers: Table[String, Layer],
+  applied_functions: Table[String, Bool],
 )
 
 pub fn world(modules: List[Module]) -> World {
-  initial = World(Table.empty(), Table.empty(), Table.empty(), Table.empty())
+  initial = World(Table.empty(), Table.empty(), Table.empty(), Table.empty(), Table.empty())
   List.fold(modules, from: initial, f: |w, m| {
     w = World(modules: Table.insert(w.modules, m.name, m), ..w)
     List.fold(m.decls, from: w, f: |t, d| {
       d match {
+        FunctionDecl(f) where !List.is_empty(f.effect_arguments) -> World(
+          applied_functions: Table.insert(t.applied_functions, "#{m.name}.#{f.name}", True),
+          ..t,
+        )
         EffectDecl(i) -> World(
           interfaces: Table.insert(t.interfaces, "#{m.name}.#{i.name}", i),
           ..t,
@@ -100,15 +105,68 @@ pub fn local(m: Module, key: String) -> Name {
   }
 }
 
+pub fn rebase(src: Module, dst: Module, ty: Syntax.TypeExpr) -> Syntax.TypeExpr {
+  ty match {
+    Named(n, args, at) -> {
+      own = List.any(src.decls, |d| List.any(Syntax.given(d).names, |name| name == n.name))
+      q = qualify(src, n)
+      dest = if own || Scope.module_of(q) != src.name { local(dst, q) } else { n }
+      Named(dest, List.map(args, |a| rebase(src, dst, a)), at)
+    }
+    Syntax.TupleOf(ts) -> Syntax.TupleOf(List.map(ts, |a| rebase(src, dst, a)))
+    other              -> other
+  }
+}
+
+pub fn label_arguments(w: World, m: Module, key: String) -> Option[List[TypeExpr]] {
+  (Table.get(w.interfaces, key), Table.get(w.modules, Scope.module_of(key))) match {
+    (Some(Interface(alias: Some((_, args)), ..)), Some(home)) -> {
+      Some(List.map(args, |a| rebase(home, m, a)))
+    }
+    _ -> None
+  }
+}
+
+# Apply explicit handler arguments to the implemented effect. The source
+# types in the handler declaration live in its own module, the supplied
+# arguments in the module opening the handler.
+pub fn application(w: World, m: Module, p: Provider) -> Option[List[TypeExpr]] {
+  key = qualify(m, p.name)
+  (Table.get(w.handlers, key), Table.get(w.modules, Scope.module_of(key))) match {
+    (Some(h), Some(home)) where List.length(h.type_params) == List.length(p.types) -> {
+      pairs = List.zip(h.type_params, p.types)
+      fn replace(ty: TypeExpr) -> TypeExpr {
+        ty match {
+          Named(Name("", n), [], _) -> {
+            List.find(pairs, |(param, _)| param.name == n)
+              |> Option.map(|(_, value)| value)
+              |> Option.or(rebase(home, m, ty))
+          }
+          Named(n, args, at) -> rebase(home, m, Named(n, List.map(args, replace), at))
+          TupleOf(ts)        -> TupleOf(List.map(ts, replace))
+          _                  -> rebase(home, m, ty)
+        }
+      }
+      Some(List.map(h.effect_args, replace))
+    }
+    _ -> None
+  }
+}
+
 pub fn actual(world: World, key: String) -> String {
   (Table.get(world.interfaces, key), Table.get(world.modules, Scope.module_of(key))) match {
-    (Some(Interface(alias: Some(name), ..)), Some(m)) -> qualify(m, name)
-    _                                                 -> key
+    (Some(Interface(alias: Some((name, _)), ..)), Some(m)) -> qualify(m, name)
+    _                                                      -> key
   }
 }
 
 pub fn is_interface(world: World, m: Module, name: Name) -> Bool {
-  Table.contains(world.interfaces, qualify(m, name))
+  key = qualify(m, name)
+  Table.contains(world.interfaces, key) || key == "Std.Task.Tasks"
+}
+
+pub fn parameterized(key: String) -> Bool {
+  key == "Std.State.State" || key == "Std.Queue.Queue"
 }
 
 pub fn slot(key: String) -> String { "$effect:#{key}" }
@@ -121,13 +179,13 @@ pub fn simple(names: List[Name], at: Int) -> List[Provider] {
 
 pub fn provided_key(world: World, m: Module, p: Provider) -> Option[String] {
   key = qualify(m, p.name)
-  Table.get(world.handlers, key) match {
-    Some(h) -> p.label match {
-      Some(name) -> Some(qualify(m, name))
-      None -> Table.get(world.modules, Scope.module_of(key))
+  p.label match {
+    Some(name) -> Some(qualify(m, name))
+    None -> Table.get(world.handlers, key) match {
+      Some(h) -> Table.get(world.modules, Scope.module_of(key))
         |> Option.map(|home| qualify(home, h.effect_name))
+      None -> None
     }
-    None -> None
   }
 }
 
@@ -201,7 +259,12 @@ pub fn flatten(world: World, m: Module, items: List[Provider]) -> (List[Statemen
     key = provided_key(world, m, p)
     if p.alias == ""
       && Option.is_some(key)
-      && List.any(acc, |other| other.alias == "" && provided_key(world, m, other) == key) {
+      && List.any(
+        acc,
+        |other| other.alias == ""
+          && provided_key(world, m, other) == key
+          && same_application(world, m, p, other),
+      ) {
       acc
     } else {
       [p, ..acc]
@@ -210,13 +273,43 @@ pub fn flatten(world: World, m: Module, items: List[Provider]) -> (List[Statemen
   (before, winners)
 }
 
+# Ignore source positions. Preserve applications whose types are still
+# inferred from initializer arguments until the checker sees those values.
+fn same_types(m: Module, xs: List[TypeExpr], ys: List[TypeExpr]) -> Bool {
+  List.length(xs) == List.length(ys)
+    && List.all(List.zip(xs, ys), |pair| {
+      pair match {
+        (Named(a, left, _), Named(b, right, _)) -> {
+          qualify(m, a) == qualify(m, b) && same_types(m, left, right)
+        }
+        (TupleOf(left), TupleOf(right)) -> same_types(m, left, right)
+        _                               -> False
+      }
+    })
+}
+
+fn same_application(w: World, m: Module, p: Provider, other: Provider) -> Bool {
+  if Option.is_some(p.label) {
+    True
+  } else {
+    (application(w, m, p), application(w, m, other)) match {
+      (Some(xs), Some(ys)) -> same_types(m, xs, ys)
+      _                    -> False
+    }
+  }
+}
+
 fn operation(method: TraitMethod) -> FieldSpec fails CompileError {
   if !List.is_empty(method.type_params) {
     fail CompileError(method.at, "generic operations require a polymorphic handler")
   }
   ret = method.returns |> Option.or(TupleOf([]))
   args = List.map(method.params, |p| p.ty)
-  use_set = if List.is_empty(method.uses) { None } else { Some(Uses(method.uses, method.at)) }
+  use_set = if List.is_empty(method.uses) {
+    None
+  } else {
+    Some(Uses(method.uses, method.at, method.effect_arguments))
+  }
   FieldSpec(method.name, Arrow(args, ret, use_set, Some(method.fails)), None)
 }
 
@@ -227,7 +320,8 @@ fn record(name: String, fields: List[FieldSpec], public: Bool, at: Int) -> Decl 
 fn dictionary(i: Interface) -> Decl fails CompileError {
   fields = List.map(i.operations, operation)
   release = FieldSpec("$release", Arrow([], TupleOf([]), None, None), None)
-  record(i.name, List.append(fields, [release]), i.is_pub, i.at)
+  shape = Variant(i.name, List.append(fields, [release]), None)
+  DataDecl(Data(i.name, RecordKind, i.type_params, [shape], [], i.is_pub, False, i.at))
 }
 
 fn operation_value(method: ImplMethod) -> Expr fails CompileError {
@@ -302,7 +396,13 @@ fn create(w: World, m: Module, h: Handler) -> Expr fails CompileError {
       Some(body) -> [
         Bind(
           Binder("self", h.at),
-          Some(Named(Name("", h.name), [], h.at)),
+          Some(
+            Named(
+              Name("", h.name),
+              List.map(h.type_params, |t| Named(Name("", t.name), [], h.at)),
+              h.at,
+            ),
+          ),
           replace_self(body, h.name),
         ),
       ]
@@ -319,14 +419,16 @@ fn create(w: World, m: Module, h: Handler) -> Expr fails CompileError {
 
 fn make(w: World, m: Module, h: Handler) -> List[Decl] fails CompileError {
   fields = List.map(h.fields, |p| FieldSpec(p.name, p.ty, None))
-  data = record(h.name, fields, h.is_pub, h.at)
+  shape = Variant(h.name, fields, None)
+  data = DataDecl(Data(h.name, RecordKind, h.type_params, [shape], [], h.is_pub, False, h.at))
   params = if Option.is_none(h.init) { h.fields } else { h.params }
-  ret = Named(local(m, actual(w, qualify(m, h.effect_name))), [], h.at)
+  ret = Named(local(m, actual(w, qualify(m, h.effect_name))), h.effect_args, h.at)
   func = Function(
     factory(h.name),
-    [],
+    h.type_params,
     params,
     Some(ret),
+    [],
     [],
     [],
     [],

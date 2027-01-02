@@ -82,6 +82,86 @@ try {
   writeFileSync(example, throughAlias);
   const alias = run(compiler, ["check", example, "--lib", lib], 1);
   assert.match(alias.stderr, /capability `Increment` leaves the `with`/);
+  // These applications must fail during checking, even when no caller
+  // reaches the bad declaration. Confirm the reason for the rejection.
+  for (const [source, reason] of [
+    [`effect Box[T] { fn get() -> T }
+handler Bad: Box[Int] { fn get() { "no" } }
+fn main() {}\n`, /expected Int, found String/],
+    [`import Std.State.{State}
+fn main() {
+  with State(1) {
+    st <- State[String]
+    st.set("no")
+  }
+}\n`, /expected String/],
+    [`import Std.State.{State}
+fn read() -> Int uses { State[Int] } {
+  st <- State[Int]
+  st.get()
+}
+fn main() { _ = read() }\n`, /no .*with.* around handles/],
+    [`fn confuse(f: fn() -> Int uses { Int[String] }) -> Int { 0 }
+fn main() {}\n`, /unsupported type argument/],
+    [`fn ignore() -> Int uses { Int[String] } { 0 }
+fn main() {}\n`, /unsupported type argument/],
+    [`import Std.State.{State}
+fn leak() { with st = State(1) { || st.get() } }
+fn main() { _ = leak() }\n`, /leaves the .*with/],
+    [`import Std.State.{State}
+fn read() -> Int uses { State[Int, String] } {
+  st <- State[Int]
+  st.get()
+}
+fn main() {}\n`, /takes 1 type argument/],
+    [`import Std.State.{State}
+fn main() {
+  with st = State(1) {
+    st.update(|x| st.get() + x)
+  }
+}\n`, /callback with/],
+    [`effect Box[T] { fn get() -> T }
+fn main() {
+  x <- Box[Int]
+  assert x.get() == 0
+}\n`, /no .*with.* around handles/],
+    [`effect Box[T] { fn get() -> T }
+handler Seven: Box[Int] { fn get() { 7 } }
+fn main() {
+  with Seven {
+    x <- Box[String]
+    assert x.get() == "x"
+  }
+}\n`, /expected Box/],
+    [`import Std.State.{State}
+fn main() {
+  with cell = State(1) {
+    add = |n| cell.get() + n
+    cell.update(add)
+  }
+}\n`, /callback with/],
+    [`import Std.State.{State}
+fn read() -> Int uses { State[Int] } {
+  cell <- State[Int]
+  cell.update(|n| cell.get() + n)
+  cell.get()
+}
+fn main() {}\n`, /callback with/],
+  ]) {
+    writeFileSync(example, source);
+    const rejected = run(compiler, ["check", example, "--lib", lib], 1);
+    assert.match(rejected.stderr, reason);
+  }
+  const labels = readFileSync("tests/host/labels.emel", "utf8").split("fn main()")[0];
+  for (const invalid of [
+    'Hits by StrBox',
+    'Hits by Held[String](value: "six")',
+    'Count by State("four")',
+    'Held[Int](value: "six")',
+  ]) {
+    writeFileSync(example, labels + "fn main() { with " + invalid + " { () } }\n");
+    assert.match(run(compiler, ["check", example, "--lib", lib], 1).stderr, /expected (Box|State)\[Int\]/);
+  }
   const driver = join(out, "driver");
   run(compiler, ["build", "tests/host/driver", "--lib", lib, "-o", driver]);
   // Exercise the distribution's component and the standalone preview1 path.
@@ -102,7 +182,7 @@ try {
     run(compiler, ["build", "tests/host/markup.emelx", "--lib", lib, "--target", target, "--out-dir", dir]);
     const [markup, ...markupArgs] = program(dir, target);
     run(markup, markupArgs);
-    for (const name of ["tasks", "typed_queue", "generator"]) {
+    for (const name of ["tasks", "typed_queue", "typed_state", "applied", "labels", "generator", "implicit_loop", "causes"]) {
       run(compiler, ["build", "tests/host/" + name + ".emel", "--lib", lib, "--target", target, "--out-dir", dir]);
       run(markup, markupArgs);
     }
