@@ -98,6 +98,10 @@ pub fn main() {
     sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out], check=True, timeout=30)
     p = sp.run(['node', out], capture_output=True, timeout=3)
     assert (p.returncode, p.stderr) == (101, b'defect: stop\nmicro\n'), p
+    # As signal-exit does it: it puts a function in the place of `emit`, and later the old one.
+    HOOK = 'const emit = process.emit; process.emit = function (...a) { return emit.apply(this, a); };'
+    def replaced(stream):
+        return f'Object.defineProperty(process, "stdout", {{ value: {stream} }}); setInterval(() => {{}}, 100);'
     for mode, status, action in [
         ('end', 101, 'process.stdout.end(); setInterval(() => {}, 100);'),
         ('mute', 101, 'process.stdout.write = () => true; setInterval(() => {}, 100);'),
@@ -118,9 +122,16 @@ pub fn main() {
         ('own', 7, 'const exit = process.exit; process.exit = () => exit(7);'),
         ('first', 7, 'queueMicrotask(() => process.prependListener("exit", () => { process.exitCode = 7; }));'),
         ('refuse', 101, 'process.on("newListener", () => { throw Error("late"); });'),
+        ('restored', 3, HOOK + 'queueMicrotask(() => { process.emit = emit; process.exit(3); });'),
+        ('restored-late', 101, HOOK + 'setTimeout(() => { process.emit = emit; process.exit(3); }, 1);'),
+        ('object', 101, replaced('{ writable: true, writableLength: 1, write(s, f) { process.nextTick(f); } }')),
+        ('unread', 101, replaced('new PassThrough()') + 'process.stdout.write("x".repeat(80000));'),
+        ('getter', 101, 'Object.defineProperty(process, "stdout", { get() { throw Error("late"); } });'),
     ]:
-        log = 'console.log("x".repeat(320000));' if mode in ('end', 'mute', 'timer', 'code', 'argument', 'later', 'unasked', 'saved') else ''
-        (root / 'timer.mjs').write_text('export function start() {' + log + action + '}')
+        log = 'console.log("x".repeat(320000));' if mode in (
+            'end', 'mute', 'timer', 'code', 'argument', 'later', 'unasked', 'saved', 'restored', 'restored-late') else ''
+        (root / 'timer.mjs').write_text(
+            'import { PassThrough } from "node:stream"; export function start() {' + log + action + '}')
         sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out],
                check=True, timeout=30)
         if mode == 'terminal':
@@ -142,4 +153,19 @@ pub fn main() {
                 assert (p.returncode, p.stderr.read()) == (status, b'defect: stop\n'), mode
             finally:
                 p.kill()
+    # In a worker Node.js itself ends stderr when the host ends the worker, and the launcher comes after the host.
+    (root / 'worker.mjs').write_text('''import { Worker } from "node:worker_threads";
+new Worker(process.argv[2]).on("exit", code => { process.exitCode = code; });
+''')
+    for status, action in [(101, ''), (101, 'queueMicrotask(() => process.exit(3));'),
+                           (101, 'process.nextTick(() => process.exit(3));'),
+                           (7, 'process.on("exit", () => { process.exitCode = 7; });')]:
+        (root / 'timer.mjs').write_text('''export function start() {
+  for (let i = 0; i < 5; i++) process.stdout.write("x".repeat(64000));
+  process.stdout.cork();
+  process.stdout.write("end");
+  ''' + action + '}')
+        sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out], check=True, timeout=30)
+        p = sp.run(['node', root / 'worker.mjs', out.resolve()], capture_output=True, timeout=10)
+        assert (p.returncode, p.stdout, p.stderr) == (status, b'x' * 320000 + b'end', b'defect: stop\n'), (action, p)
 print('ok console pipes')

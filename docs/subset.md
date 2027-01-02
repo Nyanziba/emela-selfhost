@@ -182,7 +182,8 @@ streams, prints the diagnostic after all queued writes, and exits with 101. This
 output that the official 0.30.0 launcher can truncate on a slow pipe. As there, microtasks and
 `nextTick` callbacks that the host had queued before the defect run first, and a
 `process.exit(code)` in one of them, or an `exit` listener, chooses another code. If the host ends
-the program while output is still queued, the diagnostic comes at that moment.
+the program while output is still queued, the diagnostic comes at that moment. The launcher waits
+only for the streams of Node.js, not for others that the host has put in their place.
 
 The boundary accepts the numeric primitives, Bool, String, Bytes, unit, host objects,
 functions, and arrays of boundary values other than functions. Convert Option and records
