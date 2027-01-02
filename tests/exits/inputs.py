@@ -262,4 +262,39 @@ pub fn ok() -> Int { 1 }
     for target in ['js', 'linux-arm64', 'native']:
         reject(user, host, target=target)
     sp.run([sys.argv[1], 'build', user, '--lib', 'lib', '--target', 'js', '-o', root / 'user.mjs'], check=True, timeout=5)
+    # Copy destination paths right at PATH_MAX (1021-1023 bytes) must still refuse symlinks and hardlinks.
+    compiler = Path(sys.argv[1]).resolve()
+    lib = Path('lib').resolve()
+    origin = Path.cwd()
+    for size in (1021, 1022, 1023):
+        for kind in ('symlink', 'hardlink', 'regular'):
+            with tempfile.TemporaryDirectory() as long_copy:
+                os.chdir(long_copy)
+                try:
+                    prefix = 'x.modules/emela_project/'
+                    rel = ('d' * 239 + '/') * 4
+                    rel += 'h' * (size - len(prefix + rel) - 4) + '.mjs'
+                    dest = Path(prefix + rel)
+                    copied_src = Path('p') / rel
+                    copied_src.parent.mkdir(parents=True)
+                    dest.parent.mkdir(parents=True)
+                    copied_src.write_bytes(host.read_bytes())
+                    Path('p/main.emel').write_text(
+                        '@external(js, "./' + rel + '", "answer")\npure fn fetch() -> Int\npub fn main() { assert fetch() == 73 }\n')
+                    hand = Path('hand.mjs')
+                    hand.write_bytes(b'// handwritten\n')
+                    if kind == 'symlink':
+                        dest.symlink_to(hand.resolve())
+                    elif kind == 'hardlink':
+                        os.link(hand, dest)
+                    else:
+                        dest.write_bytes(b'// old copy\n')
+                    p = sp.run([compiler, 'build', 'p/main.emel', '--lib', lib, '--target', 'js', '-o', 'x'],
+                               capture_output=True, timeout=10)
+                    if kind == 'regular':
+                        assert p.returncode == 0 and dest.read_bytes() == host.read_bytes(), (size, kind, p)
+                    else:
+                        assert p.returncode == 1 and hand.read_bytes() == b'// handwritten\n', (size, kind, p)
+                finally:
+                    os.chdir(origin)
 print('ok JS input protection')

@@ -177,15 +177,13 @@ process-wide exception handling alone.
 
 When an executable uses the JS boundary, returning from `main` lets Node finish pending
 work. A live interval keeps it running. Uncaught exceptions and unhandled rejections after
-`main` returns leave its status unchanged. On a defect the launcher does as the official 0.30.0 one:
-it prints the diagnostic at once, and ends with 101 when stderr has sent what the host had written
-there. Microtasks and `nextTick` callbacks that the host had queued before run first, and a
-`process.exit(code)` in one of them, or an `exit` listener, chooses another code. What the host had
-written to stdout, and a slow reader has not taken yet, is lost with the official launcher. This one
-waits for it, and by then it is too late for the host to choose the code with `process.exit`. Neither
-`stdout` nor `stderr` is waited for when the host holds output back with `cork`, or when the host has
-put another stream in the place of one of Node.js (so a corked or replaced `stderr` still ends
-promptly with 101 without flushing held-back bytes, unlike the official launcher which can hang on it).
+`main` returns leave its status unchanged. On a defect the launcher matches the official
+0.30.0 launcher and `[cmd.build]`: it sets `process.exitCode = 101`, writes the diagnostic
+to stderr at once, and exits with 101 when `process.stderr.write("", ...)` completes (or at
+once if that call throws). Microtasks and `nextTick` callbacks that the host had queued
+before the defect run first, and a `process.exit(code)` in one of them, or an `exit`
+listener, chooses another code, while remaining timers and asynchronous host `stdout`
+buffers are not waited for (Emela's own `Std.Console` writes synchronously).
 
 The boundary accepts the numeric primitives, Bool, String, Bytes, unit, host objects,
 functions, and arrays of boundary values other than functions. Convert Option and records
