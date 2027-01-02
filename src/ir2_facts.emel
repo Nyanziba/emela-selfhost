@@ -601,23 +601,29 @@ pub fn materialize(p: PendingBufferRange, r: Layout, proof: Option[Ir2Effects.Gu
 # Preconditions: static proof only. A fact is usable by a transform only when its
 #   ProofStatus is Proved, its provenance matches the canonical issued provenance,
 #   its site version equals the current site version, and all transitive dependency
-#   facts are present, current and Proved. Every `dep_versions` site must resolve to
-#   an earlier, current, Proved fact at that site (site-only dependencies on Unknown,
+#   facts are present, current and Proved. Facts have unique ids and unique
+#   `(site, kind)` pairs; multiple distinct fact kinds may share one site and share
+#   that site's single `SiteVersion`. Every `dep_versions` site must resolve to an
+#   earlier, current, Proved fact at that site (site-only dependencies on Unknown,
 #   Refuted, phantom or forward sites are rejected). Facts are in topological order
 #   over fact-id and site-dependency edges, so self, mutual and longer site cycles are
-#   rejected. Payload ranges are validated: site-like ids (handler/operation ids,
-#   allocation/borrow ids and Dominates targets) are positive, Dominates never targets
-#   the fact's own site, layout numbers (ArrayInline stride/bytes, NicheTag) and
-#   VersionAt are non-negative, and versions/generations fit in 0..2147483647.
-#   Runtime profiles and dynamic decisions are never facts.
+#   rejected even when a site carries several fact kinds. Payload ranges are
+#   validated: site-like ids (handler/operation ids, allocation/borrow ids and
+#   Dominates targets) are positive, Dominates never targets the fact's own site,
+#   layout numbers (ArrayInline stride/bytes, NicheTag) and VersionAt are
+#   non-negative, and versions/generations fit in 0..2147483647. Runtime profiles
+#   and dynamic decisions are never facts.
 # Postconditions: FactTable creation derives the reverse-dependency index, counters
 #   and a length-prefixed canonical fingerprint binding facts, tombstones, site
 #   versions and generation; invalidation removes a changed site plus all transitive
 #   dependents, strictly advances the site version (no saturation or reuse), and
 #   records tombstones; projection remaps sites, strictly advances changed versions,
-#   updates provenance, rebuilds the fingerprint and re-indexes reverse dependencies.
-#   Version policy: invalidation requires current < next <= 2147483647; projection
-#   and transfer reject any advance at or beyond the maximum instead of saturating.
+#   remaps `FactGuard(Dominates(point))` point payloads through site mappings,
+#   invalidates/tombstones a guard whose point mapping changed unless the fact is
+#   explicitly reproved, updates provenance, rebuilds the fingerprint and re-indexes
+#   reverse dependencies. Version policy: invalidation requires
+#   current < next <= 2147483647; projection and transfer reject any advance at or
+#   beyond the maximum instead of saturating.
 # Preserves:
 #   - evaluation order: facts are proof evidence only; accepting or rejecting a fact
 #     never reorders, drops or adds IR evaluation, arguments or effects.
@@ -1022,27 +1028,59 @@ fn opt_seen_status(xs: List[(Int, ProofStatus)], id: Int) -> Option[ProofStatus]
   })
 }
 
-fn opt_seen_site_status(xs: List[(Int, ProofStatus)], site: Int) -> Option[ProofStatus] {
-  List.fold(xs, from: None, f: |acc, pair| {
-    (key, status) = pair
-    if key == site { Some(status) } else { acc }
+fn opt_site_kind_seen(xs: List[(Int, OptFactKind)], site: Int, kind: OptFactKind) -> Bool {
+  List.any(xs, |pair| {
+    (s, k) = pair
+    s == site && k == kind
   })
 }
 
+# Reachability over already seen site-dependency edges (source site -> site it
+# depends on). Adding a new dependency `site -> dep` is a cycle exactly when
+# `dep` already reaches `site`.
+fn opt_site_dep_reaches(edges: List[(Int, Int)], from: Int, target: Int) -> Bool {
+  loop go(frontier: [from], seen: []) {
+    frontier match {
+      [] -> False
+      [x, ..rest] -> if x == target {
+        True
+      } else if contains(seen, x) {
+        go(rest, seen)
+      } else {
+        nexts = List.filter_map(edges, |pair| {
+          (src, dst) = pair
+          if src == x { Some(dst) } else { None }
+        })
+        go(List.append(rest, nexts), [x, ..seen])
+      }
+    }
+  }
+}
+
 # Facts are stored in topological order over both fact-id and site-dependency
-# edges. Only earlier fact ids/sites may be cited; ids and sites are unique;
-# provenance is canonical; payload ranges are valid; and every dependency
-# (fact-id and site-version) must resolve to a Proved fact. In particular, a
-# site-only dependency on an Unknown, Refuted or phantom site, a forward site
-# reference, or a mutual/self site cycle is rejected. Current site versions are
-# additionally checked by `opt_versions_current`.
+# edges. Only earlier fact ids/sites may be cited; fact ids and `(site, kind)` pairs
+# are unique (distinct kinds may share one site and one site version) and the
+# fact-id and site dependency graphs stay acyclic. Provenance is canonical;
+# payload ranges are valid; and every dependency (fact-id and site-version) must
+# resolve to an earlier Proved fact. In particular, a site-only dependency on an
+# Unknown, Refuted or phantom site, a forward site reference, or a mutual/self site
+# cycle is rejected even across multiple facts at one site. Current site versions
+# are additionally checked by `opt_versions_current`.
 fn opt_order_ok(facts: List[OptFact]) -> Bool {
-  loop go(rest: facts, seen_ids: [], seen_sites: [], seen_status: [], seen_site_status: []) {
+  loop go(
+    rest: facts,
+    seen_ids: [],
+    seen_kinds: [],
+    seen_proved_sites: [],
+    seen_status: [],
+    site_deps: []
+  ) {
     rest match {
       [] -> True
       [f, ..tail] -> {
         valid_number = f.id > 0 && f.site > 0 && f.version >= 0 && f.version <= 2147483647
-        fresh = !contains(seen_ids, f.id) && !contains(seen_sites, f.site)
+        fresh_id = !contains(seen_ids, f.id)
+        fresh_kind = !opt_site_kind_seen(seen_kinds, f.site, f.kind)
         canonical = f.provenance == opt_provenance(f.site, f.version, f.kind, f.status)
         payload = opt_payload_ok(f)
         deps = opt_unique_ints(f.depends_on_facts) && List.all(f.depends_on_facts, |id| id > 0)
@@ -1050,13 +1088,28 @@ fn opt_order_ok(facts: List[OptFact]) -> Bool {
         seen = List.all(f.depends_on_facts, |id| contains(seen_ids, id))
         proved_ids = f.status != Proved || List.all(f.depends_on_facts, |id| opt_seen_status(seen_status, id) == Some(Proved))
         # Every dep_versions site must resolve to an earlier Proved fact at that
-        # site. This rejects Unknown/Refuted/phantom site-only deps, forward site
-        # refs and any mutual/self site-dependency cycle.
-        site_deps = List.all(f.dep_versions, |d| {
-          contains(seen_sites, d.site) && opt_seen_site_status(seen_site_status, d.site) == Some(Proved)
+        # site and must not close a site-dependency cycle through earlier facts.
+        # This rejects Unknown/Refuted/phantom site-only deps, forward site refs
+        # and mutual/self site cycles even when sites carry multiple fact kinds.
+        site_deps_ok = List.all(f.dep_versions, |d| {
+          contains(seen_proved_sites, d.site)
+            && !opt_site_dep_reaches(site_deps, d.site, f.site)
         })
-        if valid_number && fresh && canonical && payload && deps && dep_sites && seen && proved_ids && site_deps {
-          go(tail, [f.id, ..seen_ids], [f.site, ..seen_sites], [(f.id, f.status), ..seen_status], [(f.site, f.status), ..seen_site_status])
+        if valid_number && fresh_id && fresh_kind && canonical && payload && deps && dep_sites && seen && proved_ids && site_deps_ok {
+          proved_sites = if f.status == Proved && !contains(seen_proved_sites, f.site) {
+            [f.site, ..seen_proved_sites]
+          } else {
+            seen_proved_sites
+          }
+          new_edges = List.map(f.dep_versions, |d| (f.site, d.site))
+          go(
+            tail,
+            [f.id, ..seen_ids],
+            [(f.site, f.kind), ..seen_kinds],
+            proved_sites,
+            [(f.id, f.status), ..seen_status],
+            List.append(new_edges, site_deps)
+          )
         } else {
           False
         }
@@ -1174,7 +1227,7 @@ pub fn opt_invalidate_version(t: OptTable, site: Int, next: Int, reason: String)
   if site <= 0 || reason == "" || !opt_audit(t) || current >= 2147483647 || next <= current || next > 2147483647 {
     None
   } else {
-    direct = List.filter(t.facts, |f| f.site == site || List.any(f.dep_versions, |d| d.site == site))
+    direct = List.filter(t.facts, |f| opt_fact_uses_site(f, site))
     removed = opt_closure(t.facts, List.map(direct, |f| f.id))
     lost = List.filter(t.facts, |f| contains(removed, f.id))
     keep = List.filter(t.facts, |f| !contains(removed, f.id))
@@ -1190,6 +1243,48 @@ pub fn opt_lookup(ms: List[OptMapping], site: Int) -> Option[OptMapping] {
     [m] -> Some(m)
     _ -> None
   }
+}
+
+fn opt_guard_point_sites(facts: List[OptFact]) -> List[Int] {
+  List.filter_map(facts, |f| {
+    f.kind match {
+      FactGuard(Dominates(point)) -> Some(point)
+      _ -> None
+    }
+  })
+}
+
+fn opt_map_src_ok(t: OptTable, src: Int) -> Bool {
+  List.any(t.site_ver, |v| v.site == src) || List.any(opt_guard_point_sites(t.facts), |p| p == src)
+}
+
+fn opt_remap_kind(kind: OptFactKind, ms: List[OptMapping]) -> OptFactKind {
+  kind match {
+    FactGuard(Dominates(point)) -> opt_lookup(ms, point) match {
+      Some(m) -> FactGuard(Dominates(m.dst))
+      None -> kind
+    }
+    _ -> kind
+  }
+}
+
+fn opt_guard_point_changed(kind: OptFactKind, ms: List[OptMapping]) -> Bool {
+  kind match {
+    FactGuard(Dominates(point)) -> opt_lookup(ms, point) match {
+      Some(m) -> m.changed
+      None -> False
+    }
+    _ -> False
+  }
+}
+
+fn opt_fact_uses_site(f: OptFact, site: Int) -> Bool {
+  (f.site == site
+    || List.any(f.dep_versions, |d| d.site == site)
+    || (f.kind match {
+      FactGuard(Dominates(point)) -> point == site
+      _ -> False
+    }))
 }
 
 # Strictly advance one version for a changed mapping. Returns None instead of
@@ -1234,14 +1329,16 @@ pub fn opt_closure(facts: List[OptFact], seed: List[Int]) -> List[Int] {
 }
 
 # Lower-level projection transfer. Checks table audit, mapping validity (positive
-# and unique src/dst, each src a known site), reproved-id validity, and maximum
-# version bounds for changed mappings. Remaps fact sites and dependency sites,
-# strictly advances versions for changed mappings, drops unreproved dirty facts and
-# transitive dependents, keeps tombstones, rebuilds provenance and re-indexes
-# reverse deps, then audits the result. Returns None on any violation.
+# and unique src/dst, each src a known site or Dominates guard-point site),
+# reproved-id validity, and maximum version bounds for changed mappings. Remaps
+# fact sites, dependency sites and `FactGuard(Dominates(point))` payloads,
+# strictly advances versions for changed mappings, drops unreproved dirty facts
+# and transitive dependents (including guards whose point mapping changed unless
+# reproved), keeps tombstones, rebuilds provenance and re-indexes reverse deps,
+# then audits the result. Returns None on any violation.
 pub fn opt_transfer(t: OptTable, ms: List[OptMapping], reproved: List[Int]) -> Option[OptTable] {
   valid_mappings = opt_mappings_ok(ms)
-    && List.all(ms, |m| List.any(t.site_ver, |v| v.site == m.src))
+    && List.all(ms, |m| opt_map_src_ok(t, m.src))
   valid_reproved = opt_unique_ints(reproved)
     && List.all(reproved, |id| List.any(t.facts, |f| f.id == id))
   within_max = List.all(ms, |m| {
@@ -1259,7 +1356,8 @@ pub fn opt_transfer(t: OptTable, ms: List[OptMapping], reproved: List[Int]) -> O
         Some(m) -> m.changed
         None -> False
       })
-      own || dep
+      guard = opt_guard_point_changed(f.kind, ms)
+      own || dep || guard
     })
     dirty = opt_closure(t.facts, List.map(targets, |f| f.id))
     dead_ids = opt_closure(t.facts, List.filter(dirty, |id| !contains(reproved, id)))
@@ -1275,8 +1373,9 @@ pub fn opt_transfer(t: OptTable, ms: List[OptMapping], reproved: List[Int]) -> O
         Some(m) -> SiteVersion(m.dst, if m.changed { d.number + 1 } else { d.number })
         None -> d
       })
-      provenance = opt_provenance(dst, version, f.kind, f.status)
-      OptFact(f.id, dst, f.kind, f.depends_on_facts, deps, version, f.status, provenance)
+      kind = opt_remap_kind(f.kind, ms)
+      provenance = opt_provenance(dst, version, kind, f.status)
+      OptFact(f.id, dst, kind, f.depends_on_facts, deps, version, f.status, provenance)
     })
     dead = List.append(List.map(lost, |f| OptTombstone(f.id, f.site, f.provenance, "projected")), t.dead)
     versions = List.map(t.site_ver, |v| opt_lookup(ms, v.site) match {
@@ -1294,9 +1393,9 @@ fn opt_mappings_ok(ms: List[OptMapping]) -> Bool {
     && opt_unique_ints(List.map(ms, |m| m.dst))
 }
 
-fn opt_covers_sites(ms: List[OptMapping], site_ver: List[SiteVersion]) -> Bool {
-  List.all(site_ver, |v| List.length(List.filter(ms, |m| m.src == v.site)) == 1)
-    && List.all(ms, |m| List.any(site_ver, |v| v.site == m.src))
+fn opt_covers_sites(ms: List[OptMapping], t: OptTable) -> Bool {
+  List.all(t.site_ver, |v| List.length(List.filter(ms, |m| m.src == v.site)) == 1)
+    && List.all(ms, |m| opt_map_src_ok(t, m.src))
 }
 
 # Project an optimization fact table through site mappings. Rejects invalid tables,
@@ -1306,7 +1405,7 @@ fn opt_covers_sites(ms: List[OptMapping], site_ver: List[SiteVersion]) -> Bool {
 # recomputed over that new generation.
 pub fn opt_project(t: OptTable, ms: List[OptMapping], reproved: List[Int]) -> Option[OptTable] {
   if (
-    !opt_audit(t) || !opt_mappings_ok(ms) || !opt_covers_sites(ms, t.site_ver)
+    !opt_audit(t) || !opt_mappings_ok(ms) || !opt_covers_sites(ms, t)
       || !opt_unique_ints(reproved)
       || !List.all(reproved, |id| List.any(t.facts, |f| f.id == id))
       || t.generation >= 2147483647
@@ -1395,6 +1494,14 @@ fn opt_table_audit_tamper() {
   t = opt_create([a, b, c])
   assert opt_audit(t)
   assert opt_accept(t, 3, FactGuard(Dominates(2)))
+  # Multiple distinct fact kinds at one site are allowed and share one SiteVersion.
+  multi_extra = opt_fact(4, 3, FactEffect(NonSuspend), [], [], 0, Proved)
+  multi = opt_create([a, b, c, multi_extra])
+  assert opt_audit(multi)
+  assert opt_version(multi, 3) == 0
+  assert opt_accept(multi, 3, FactGuard(Dominates(2)))
+  assert opt_accept(multi, 3, FactEffect(NonSuspend))
+  assert !opt_accept(multi, 3, FactEffect(Total))
   # Deleting / adding / replacing a fact without re-indexing breaks the table.
   assert !opt_audit(OptTable(facts: [b, c], ..t))
   assert !opt_audit(OptTable(facts: [a, b], ..t))
@@ -1402,11 +1509,12 @@ fn opt_table_audit_tamper() {
   assert !opt_audit(OptTable(facts: [a, b, c, extra], ..t))
   assert !opt_audit(OptTable(facts: [OptFact(kind: FactEffect(Total), ..a), b, c], ..t))
   assert !opt_audit(OptTable(facts: [a, b, opt_fact(3, 3, FactGuard(Dominates(5)), [2], [SiteVersion(2, 1)], 0, Proved)], ..t))
-  # Duplicate ids / sites and duplicate dependencies are rejected.
+  # Duplicate ids and duplicate (site, kind) pairs are rejected, including a
+  # same-site duplicate with a fresh id and canonical provenance.
   dup_id = opt_fact(3, 4, FactGuard(Dominates(2)), [2], [SiteVersion(2, 1)], 0, Proved)
   assert !opt_audit(opt_create([a, b, c, dup_id]))
-  dup_site = opt_fact(4, 3, FactGuard(Dominates(2)), [2], [SiteVersion(2, 1)], 0, Proved)
-  assert !opt_audit(opt_create([a, b, c, dup_site]))
+  dup_site_kind = opt_fact(5, 3, FactGuard(Dominates(2)), [2], [SiteVersion(2, 1)], 0, Proved)
+  assert !opt_audit(opt_create([a, b, c, dup_site_kind]))
   dup_dep = opt_fact(3, 3, FactGuard(Dominates(2)), [2, 2], [SiteVersion(2, 1)], 0, Proved)
   assert !opt_audit(opt_create([a, b, dup_dep]))
   dup_ver = opt_fact(3, 3, FactGuard(Dominates(2)), [2], [SiteVersion(2, 1), SiteVersion(2, 1)], 0, Proved)
@@ -1491,6 +1599,18 @@ fn opt_invalidation_dependencies() {
   assert opt_audit(again) && opt_version(again, 5) == 1 && again.dead == [OptTombstone(5, 5, e.provenance, "changed")]
   empty_bumped = opt_want(opt_invalidate(opt_empty(), 1, "changed"))
   assert opt_audit(empty_bumped) && empty_bumped.dead == [] && opt_version(empty_bumped, 1) == 1
+  # A Dominates(point) guard is invalidated when its point site changes even
+  # without a redundant dep_versions entry.
+  gp_a = opt_fact(1, 1, FactHandler(KnownHandler(4)), [], [], 0, Proved)
+  gp_g = opt_fact(2, 5, FactGuard(Dominates(1)), [], [], 0, Proved)
+  gp_t = opt_create([gp_a, gp_g])
+  assert opt_audit(gp_t)
+  gp_next = opt_want(opt_invalidate(gp_t, 1, "point-changed"))
+  assert opt_audit(gp_next) && !opt_has_fact(gp_next, 5)
+  assert gp_next.dead == [
+    OptTombstone(1, 1, gp_a.provenance, "point-changed"),
+    OptTombstone(2, 5, gp_g.provenance, "point-changed")
+  ]
   amax = opt_fact(1, 1, FactHandler(KnownHandler(4)), [], [], 2147483647, Proved)
   maxed = opt_create([amax])
   assert opt_audit(maxed)
@@ -1598,6 +1718,16 @@ fn opt_site_dependency_audit() {
   assert !opt_audit(opt_create([self_site]))
   self_fact = opt_fact(1, 1, FactEffect(Pure), [1], [], 0, Proved)
   assert !opt_audit(opt_create([self_fact]))
+  # A mutual site-dependency cycle formed across multiple facts at one site is
+  # still rejected; independent facts at the same site remain valid.
+  cyc1 = opt_fact(1, 1, FactEffect(Pure), [], [], 0, Proved)
+  cyc2 = opt_fact(2, 2, FactEffect(Total), [], [SiteVersion(1, 0)], 0, Proved)
+  cyc3 = opt_fact(3, 1, FactEffect(NonSuspend), [], [SiteVersion(2, 0)], 0, Proved)
+  assert !opt_audit(opt_create([cyc1, cyc2, cyc3]))
+  ok1 = opt_fact(1, 1, FactEffect(Pure), [], [], 0, Proved)
+  ok2 = opt_fact(2, 2, FactEffect(Total), [], [SiteVersion(1, 0)], 0, Proved)
+  ok3 = opt_fact(3, 1, FactEffect(NonSuspend), [], [], 0, Proved)
+  assert opt_audit(opt_create([ok1, ok2, ok3]))
 }
 
 @test
@@ -1688,4 +1818,71 @@ fn opt_transfer_validation() {
   assert opt_audit(moved)
   assert List.map(moved.facts, |f| (f.id, f.site, f.version)) == [(1, 3, 0), (2, 2, 0)]
   assert List.map(moved.facts, |f| f.dep_versions) == [[], [SiteVersion(3, 0)]]
+}
+
+
+@test
+fn opt_dominates_guard_projection_remap_and_invalidate() {
+  # Guard fact at site 2 points at site 1; site 2 itself is canonically unchanged
+  # by the mapping while site 1 is remapped/changed.
+  a = opt_fact(1, 1, FactHandler(KnownHandler(4)), [], [], 0, Proved)
+  g = opt_fact(2, 2, FactGuard(Dominates(1)), [], [], 0, Proved)
+  t = opt_create([a, g])
+  assert opt_audit(t)
+  ms = [OptMapping(1, 11, True), OptMapping(2, 12, False)]
+
+  # Point 1 changed and the guard was not reproved: it is tombstoned even though
+  # the guard's own site mapping is unchanged.
+  dropped = opt_project(t, ms, [1]) match {
+    Some(x) -> x
+    None -> panic("guard drop projection failed")
+  }
+  assert opt_audit(dropped)
+  assert List.map(dropped.facts, |f| (f.id, f.site)) == [(1, 11)]
+  assert dropped.dead == [OptTombstone(2, 2, g.provenance, "projected")]
+  assert !opt_has_fact(dropped, 12)
+
+  # Reproved guard survives and its Dominates point is remapped 1 -> 11.
+  kept = opt_project(t, ms, [1, 2]) match {
+    Some(x) -> x
+    None -> panic("guard remap projection failed")
+  }
+  assert opt_audit(kept)
+  assert List.map(kept.facts, |f| (f.id, f.site, f.version)) == [(1, 11, 1), (2, 12, 0)]
+  assert List.map(kept.facts, |f| f.kind) == [FactHandler(KnownHandler(4)), FactGuard(Dominates(11))]
+  assert opt_accept(kept, 12, FactGuard(Dominates(11)))
+  assert !opt_accept(kept, 12, FactGuard(Dominates(1)))
+  assert kept.facts == [
+    opt_fact(1, 11, FactHandler(KnownHandler(4)), [], [], 1, Proved),
+    opt_fact(2, 12, FactGuard(Dominates(11)), [], [], 0, Proved)
+  ]
+
+  # Remapping an unchanged point (changed = False) preserves the fact and updates
+  # its payload without requiring reproof.
+  ms_same = [OptMapping(1, 11, False), OptMapping(2, 12, False)]
+  moved_same = opt_project(t, ms_same, []) match {
+    Some(x) -> x
+    None -> panic("unchanged guard remap failed")
+  }
+  assert opt_audit(moved_same)
+  assert List.map(moved_same.facts, |f| (f.id, f.site, f.version, f.kind)) == [
+    (1, 11, 0, FactHandler(KnownHandler(4))),
+    (2, 12, 0, FactGuard(Dominates(11)))
+  ]
+
+  # Direct transfer also remaps and invalidates guard payloads.
+  direct_kept = opt_want(opt_transfer(t, [OptMapping(1, 11, True)], [2]))
+  assert opt_audit(direct_kept)
+  assert List.map(direct_kept.facts, |f| (f.id, f.site, f.kind)) == [
+    (2, 2, FactGuard(Dominates(11)))
+  ]
+  assert List.map(direct_kept.dead, |d| (d.id, d.site)) == [(1, 1)]
+  # A reproved guard may reference a mapped point site outside site_ver.
+  only_guard = opt_create([g])
+  p = opt_project(only_guard, [OptMapping(1, 11, True), OptMapping(2, 12, False)], [2]) match {
+    Some(x) -> x
+    None -> panic("guard-only point mapping failed")
+  }
+  assert opt_audit(p)
+  assert List.map(p.facts, |f| (f.id, f.site, f.kind)) == [(2, 12, FactGuard(Dominates(11)))]
 }
