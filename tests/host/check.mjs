@@ -73,8 +73,25 @@ try {
   assert.match(missing.stderr, /^error\[E5001\]: .*no declaration.*`c`/);
   const leak = run(compiler, ["check", "tests/rejected/escaping_capability.emel", "--lib", lib], 1);
   assert.match(leak.stderr, /capability `c` leaves the `with`/);
+  // A capability alias may be held in a nested release, but must not
+  // extend the lifetime of its owner beyond the enclosing handler.
+  const throughAlias = readFileSync("tests/rejected/escaping_capability.emel", "utf8")
+    .replace("with c = Increment", "with Increment, c = Counter");
+  writeFileSync(example, throughAlias);
+  const alias = run(compiler, ["check", example, "--lib", lib], 1);
+  assert.match(alias.stderr, /capability `Increment` leaves the `with`/);
   const driver = join(out, "driver");
   run(compiler, ["build", "tests/host/driver", "--lib", lib, "-o", driver]);
+  // Exercise the distribution's component and the standalone preview1 path.
+  const component = join(out, "component");
+  mkdirSync(component);
+  run(driver, [resolve("tests/host/component.emel"), lib, component, "component"]);
+  const wasm = join(component, "main.wasm");
+  assert.deepEqual([...readFileSync(wasm).subarray(0, 8)], [0, 97, 115, 109, 13, 0, 1, 0]);
+  const cli = run("wasmtime", ["run", "-S", "p3=y", "--env", "EMELAC_WASI=🌊", wasm, "a b", ""], 23);
+  assert.equal(cli.stdout, "ok\n");
+  assert.equal(cli.stderr, "diagnostic\n");
+  console.log("WASI command component, arguments, environment, streams and exit status passed");
   const source = resolve("tests/host/events.emel");
   const original = readFileSync(source, "utf8");
   for (const target of ["asm", "js", "native", "wasm"]) {

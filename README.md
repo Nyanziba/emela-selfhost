@@ -265,7 +265,7 @@ from the compiler's command-line entry point.
 Run `node tests/host/check.mjs build/stage2` after the bootstrap. It checks an in-memory
 change, a library without a main function, streaming input while the pipe is still open,
 and the generated test protocol on the machine, JS, C and Wasm targets. It needs Node.js,
-a C compiler and Wasmtime.
+a C compiler and Wasmtime 49+.
 
 ### Tasks and generators
 
@@ -291,6 +291,26 @@ can bind `State(StdinLines(...)), TestStdin`, `State(StdoutText(...)), TestStdou
 and `State(StderrText(...)), TestStderr` together. Each typed alias sees the
 nearest matching slot. Reading a line and reading the remaining text share
 one cursor. See [typed_state.emel](tests/programs/typed_state.emel).
+A broken stdout interrupts the program and exits with status 141 after
+releases run. Further writes to a broken stderr are discarded. An interrupted
+write passes through `Exit.attempt`.
+
+### WASI components
+
+For a distribution build, `Driver.emit_report` emits a WASI 0.3 component
+directly in Emela. Run a command with `wasmtime run -S p3=y main.wasm`.
+The ordinary `emelac build --target wasm` path still emits a preview1 core
+module. The component encoder, canonical ABI shims and the core share one
+memory. The component imports only the optional clock, timer, argument,
+environment and random functions used by the program.
+
+A single-argument `@entry(Http.serve)` can be run with
+`wasmtime serve -S p3=y,cli=y --addr 127.0.0.1:8080 main.wasm`.
+The adapter consumes the input stream, checks text and query encoding,
+normalizes fields, runs the handler and returns the response resource
+before streaming the body. The component resets the managed heap, const
+cache and standard streams for each request. The host owns the listener.
+The service currently accepts handlers with no outstanding capabilities.
 
 ### Host modules
 
@@ -300,8 +320,8 @@ documents and leave `library` empty. A JS module can expose typed functions with
 `@export(js, "name")` or properties with `@export(js, "default", "name")`. A function used
 as the first parameter of a custom adapter is supplied by `@entry`. Importing the output
 leaves `main` idle. The single-argument form of `@entry(Http.serve)` produces a Fetch
-handler. Building it to a directory also produces `serve.mjs` for Node.js. WASI HTTP
-components and the per-request background capability are not supported by this adapter.
+handler. Building it to a directory also produces `serve.mjs` for Node.js. The distribution's Wasm adapter is described above. Support for a per-request background
+capability is pending.
 
 File-backed JS builds resolve `@external(js, "./path.mjs", "name")` from its declaring
 module. The output includes neighbouring resources under `emela_project/`, `emela_tests/`

@@ -1,0 +1,238 @@
+# [target.wasm.output] The core ABI passes one byte sequence per direction.
+# Every count is little-endian u32. Strings have a byte count first and
+# the body occupies the rest. The caller has already consumed the stream.
+import Std.Bytes.{Bytes}
+import Std.Cause
+import Std.Exit.{Success, Failure}
+import Std.Http.Request.{Request, Method, Get, Head, Post, Put, Delete, Options, Patch}
+import Std.Http.Response.{Response}
+import Std.Process
+
+fn count(raw: Bytes, at: Int) -> Int {
+  Bytes.get_or(raw, at, 0)
+    + 256 * Bytes.get_or(raw, at + 1, 0)
+    + 65536 * Bytes.get_or(raw, at + 2, 0)
+    + 16777216 * Bytes.get_or(raw, at + 3, 0)
+}
+
+fn field(raw: Bytes, at: Int) -> (String, Int) {
+  stop = at + 4 + count(raw, at)
+  (Bytes.text_between(raw, at + 4, stop), stop)
+}
+
+fn headers(
+  raw: Bytes,
+  at: Int,
+  left: Int,
+  acc: List[(String, String)],
+) -> (List[(String, String)], Int) {
+  if left == 0 {
+    (normal_headers(List.reverse(acc)), at)
+  } else {
+    (key, i) = field(raw, at)
+    end = i + 4 + count(raw, i)
+    value = Bytes.slice(raw, i + 4, end)
+      |> Bytes.to_list
+      |> List.map(|b| String.from_code_point(b).or(""))
+      |> String.join("")
+    headers(raw, end, left - 1, [(key, value), ..acc])
+  }
+}
+
+fn method(n: Int, other: String) -> Option[Method] {
+  n match {
+    0 -> Some(Get)
+    1 -> Some(Head)
+    2 -> Some(Post)
+    3 -> Some(Put)
+    4 -> Some(Delete)
+    6 -> Some(Options)
+    8 -> Some(Patch)
+    9 -> other match {
+      "GET"     -> Some(Get)
+      "HEAD"    -> Some(Head)
+      "POST"    -> Some(Post)
+      "PUT"     -> Some(Put)
+      "DELETE"  -> Some(Delete)
+      "OPTIONS" -> Some(Options)
+      "PATCH"   -> Some(Patch)
+      _         -> None
+    }
+    _ -> None
+  }
+}
+
+fn prefixed(s: String) -> List[Bytes] {
+  data = Bytes.encode_utf8(s)
+  [Bytes.of_u32_le([Bytes.size(data)]), data]
+}
+
+fn encode(res: Response, head: Bool) -> Bytes {
+  meta = Bytes.of_u32_le([res.status, List.length(res.headers)])
+  entries = List.flat_map(res.headers, |(k, v)| List.append(prefixed(k), prefixed(v)))
+  payload = if head { Bytes.empty() } else { Bytes.encode_utf8(res.body) }
+  Bytes.concat([meta, ..List.append(entries, [payload])])
+}
+
+const ALLOW: String = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+
+pub fn serve(raw: Bytes, app: fn(Request) -> Response) -> Bytes {
+  (verb, start) = field(raw, 8)
+  (other, pos) = field(raw, start)
+  (authority, next) = field(raw, pos)
+  (path, offset) = field(raw, next)
+  scheme = count(raw, 4) match {
+    1 -> "https"
+    2 -> other
+    _ -> "http"
+  }
+  (pairs, at) = headers(raw, offset + 4, count(raw, offset), [])
+  # Only a leading UTF-8 BOM is omitted, as on a Fetch host.
+  bom = Bytes.get_or(raw, at, 0) == 239
+    && Bytes.get_or(raw, at + 1, 0) == 187
+    && Bytes.get_or(raw, at + 2, 0) == 191
+  start_body = if bom { at + 3 } else { at }
+  choice = method(count(raw, 0), verb)
+  res = choice match {
+    None -> status_only(405).add_header("allow", ALLOW)
+    Some(m) -> Bytes.decode_utf8(Bytes.slice(raw, start_body, Bytes.size(raw))) match {
+      None -> status_only(400)
+      Some(body) -> {
+        req = Request(m, "#{scheme}://#{authority}#{path}", pairs, body)
+        if !well_formed(req) {
+          status_only(400)
+        } else {
+          Exit.attempt(|| app(req)) match {
+            Success(r) -> invalid_reason(r) match {
+              None         -> with_content_type(r)
+              Some(reason) -> failed("invalid response: #{reason}")
+            }
+            Failure(cause) -> failed(Cause.to_string(cause))
+          }
+        }
+      }
+    }
+  }
+  encode(res, choice == Some(Head))
+}
+
+fn failed(line: String) -> Response {
+  Process.stderr_print_line(line)
+  status_only(500)
+}
+
+# Response checks and header normalization are adapted from the Emela
+# standard library (crates/emela-core/lib/std/http.emel, Apache-2.0).
+## A response of the entry itself: the name of the status as the body.
+fn status_only(status: Int) -> Response {
+  name = status match {
+    400 -> "Bad Request"
+    405 -> "Method Not Allowed"
+    _   -> "Internal Server Error"
+  }
+  Response.new(status, name).add_header("content-type", TEXT)
+}
+
+const TEXT: String = "text/plain;charset=UTF-8"
+
+## `res` with `content-type: text/plain;charset=UTF-8` added when it has a body and no
+## content-type.
+fn with_content_type(res: Response) -> Response {
+  if res.body == "" || res.header("content-type") != None {
+    res
+  } else {
+    res.add_header("content-type", TEXT)
+  }
+}
+
+## Why the host cannot send `res`, in the order `[lib.http-service]` checks it, or `None`.
+fn invalid_reason(res: Response) -> Option[String] {
+  if res.status < 200 || res.status > 599 {
+    Some("status #{res.status}")
+  } else if (res.status == 204 || res.status == 205 || res.status == 304) && res.body != "" {
+    Some("status #{res.status} cannot have a body")
+  } else {
+    res.headers.find(|(name, _)| !is_token(name)) match {
+      Some((name, _)) -> Some("header name `#{name}`")
+      None -> res.headers.find(|(_, value)| !is_field_value(value)) match {
+        Some((name, _)) -> Some("header value of `#{name}`")
+        None            -> None
+      }
+    }
+  }
+}
+
+## A header name: ASCII letters, digits and ``!#$%&'*+-.^_`|~``, at least one.
+fn is_token(name: String) -> Bool {
+  name != ""
+    && name.code_points().all(|c| {
+      (
+        (c >= 0x30 && c <= 0x39)
+          || (c >= 0x41 && c <= 0x5A)
+          || (c >= 0x61 && c <= 0x7A)
+          || "!#$%&'*+-.^_`|~".code_points().any(|t| t == c)
+      )
+    })
+}
+
+## A header value: a tab and the printable ASCII characters.
+fn is_field_value(value: String) -> Bool {
+  value.code_points().all(|c| c == 0x09 || (c >= 0x20 && c <= 0x7E))
+}
+
+## Whether the path and the query of `request` percent-decode. `decode_query` fails exactly when
+## a `%` is malformed or the decoded bytes are not UTF-8; splitting at `&`, `=` and `/` (all
+## ASCII) cannot break a valid sequence or make an invalid one valid, so it checks the path too.
+## The query is the text after the first `?` of `url`: neither the scheme nor the authority can
+## hold a `?`.
+fn well_formed(request: Request) -> Bool {
+  query = request.url.split("?").drop(1).join("?")
+  decodes(request.path()) && decodes(query)
+}
+
+fn decodes(s: String) -> Bool {
+  {
+    Request.decode_query(s)
+    True
+  } escape {
+    ParseError(input: _) -> False
+  }
+}
+
+## `pairs` in the form of the headers of a client's `Response`: lower-case names sorted by name,
+## and the values of the same name joined with `, `, except that each `set-cookie` stays its own
+## pair. The sort is stable, so values keep the order received. The headers of the connection
+## are left out (`CONNECTION_HEADERS`). The JS host reads them in this form already; the WASM host
+## hands them over as received.
+fn normal_headers(pairs: List[(String, String)]) -> List[(String, String)] {
+  pairs
+    |> List.map(|(name, value)| (name.to_ascii_lowercase(), value))
+    |> List.filter(|(name, _)| !CONNECTION_HEADERS.any(|c| c == name))
+    |> List.sort_by(|(a, _), (b, _)| {
+      if a < b { Less } else if a > b { Greater } else { Equal }
+    })
+    |> List.fold(from: [], f: |acc, (name, value)| {
+      acc match {
+        [(last, joined), ..rest] where last == name && name != "set-cookie" -> [
+          (name, "#{joined}, #{value}"),
+          ..rest,
+        ]
+        _ -> [(name, value), ..acc]
+      }
+    })
+    |> List.reverse
+}
+
+## The headers that belong to the connection, which hosts of `wasi:http` do not hand over
+## (`[lib.http-service]`).
+const CONNECTION_HEADERS: List[String] = [
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
+  "transfer-encoding",
+  "upgrade",
+  "host",
+  "http2-settings",
+]

@@ -1,0 +1,198 @@
+# [target.wasm.output] Adapt a wasi:http request to Std.Http.Service.
+# The area starting at 8192 is separate from both the runtime's scratch
+# space and the CLI's waitables. A call owns it until its streams close.
+import Std.Bytes.{Bytes}
+import WasiComponent
+import WasiHttpTypes
+import WasmHost.{Features}
+import WasmLink.{core_function}
+import WasmShim.{Function, Import}
+
+# The canonical ABI returns pairs of a pointer and a length. The arena
+# is a bump allocator. Consecutive byte-aligned allocations immediately
+# follow the 8-byte Bytes header, so there is no extra copy of the body.
+const PUT = """
+  field i32@4 size=
+  0 0 1 size 4 + alloc() ptr:=
+  size i32!0
+  size if ptr 4 + field i32@0 size copy end
+"""
+
+const HEAD = """
+  r 8192 read_method()
+  r 8208 read_scheme()
+  r 8224 read_authority()
+  r 8240 read_path()
+  r read_headers() h:= 8256 fields()
+  h drop_fields()
+  0 0 8 16 alloc() raw:=
+  -1 i32!0
+  raw 8192 u8@0 i32!8
+  raw 8208 u8@0 if:i32 8208 u8@4 else 0 end i32!12
+  raw i32@8 9 == if:i32 8196 else 8272 end put()
+  raw i32@12 2 == if:i32 8216 else 8272 end put()
+  8224 u8@0 if:i32 8228 else 8272 end put()
+  8240 u8@0 if:i32 8244 else 8272 end put()
+  8256 i32@0 field=
+  8256 i32@4 n=
+  0 0 1 4 alloc() n i32!0
+  loop:next
+    n if
+      field put()
+      field 8 + put()
+      field 16 + field=
+      n 1 - n=
+      br:next
+    end
+  end
+  raw
+"""
+
+# The upper half of each new pair is the writable end. A pending
+# operation (-1) completes through waitable-set.wait. Its event contains
+# a byte count above four status bits, including on the final transfer.
+const READ = """
+  completion() pair:=
+  32L >>uL wrap writer=
+  r pair wrap 8288 consume()
+  8288 i32@0 stream=
+  0 0 1 0x10000 alloc() ptr=
+  0x10000 left=
+  block:done
+    loop:read
+      left not if
+        0 0 1 0x10000 alloc() ptr != if trap end
+        0x10000 left=
+      end
+      stream ptr left take() status:= -1 == if stream wait() status= end
+      status 4 >>u n:=
+      left >u if trap end
+      ptr n + ptr=
+      left n - left=
+      status 15 & br_if:done
+      br:read
+    end
+  end
+  stream drop_input()
+  8288 i32@4 drop_trailers()
+  8304 0L i64!0
+  writer 8304 received() -1 == if writer wait() drop end
+  writer drop_completion()
+  raw ptr raw - 8 - i32!4
+"""
+
+const WRITE = """
+  loop:next
+    n if
+      n 0x0FFFFFFF n 0x0FFFFFFF <u select count=
+      writer ptr count send() status:= -1 == if writer wait() status= end
+      status 4 >>u sent:=
+      count >u if trap end
+      ptr sent + ptr=
+      n sent - n=
+      status 15 & not br_if:next
+    end
+  end
+  writer drop_output()
+  8304 0L i64!0
+  8304 0L i64!8
+  trailers 8304 end_response() -1 == if trailers wait() drop end
+  trailers drop_writer()
+"""
+
+# The core has finished. Copy its response into the arena before another
+# canonical call can allocate. task.return passes the readable side to
+# the host before writing, as a large body can require back pressure.
+const RESPOND = """
+  raw not if
+    1 38 0 0L 0 0 0 0 answer()
+    return
+  end
+  raw i32@4 len=
+  0 0 8 len alloc() buf:=
+  raw 8 + len copy
+  new_fields() h=
+  buf i32@4 n=
+  buf 8 + ptr=
+  loop:next
+    n if
+      ptr i32@0 k=
+      ptr k + 4 + value:=
+      i32@0 size=
+      h ptr 4 + k value 4 + size 8320 append()
+      value size + 4 + ptr=
+      n 1 - n=
+      br:next
+    end
+  end
+  outgoing() stream=
+  trailing() trailer=
+  h 1 stream wrap trailer wrap 8336 new_response()
+  8336 i32@0 res:=
+  buf i32@0 set_status() drop
+  0 res 0 0L 0 0 0 0 answer()
+  stream 32L >>uL wrap trailer 32L >>uL wrap ptr buf len + ptr - write()
+  8336 i32@4 drop_done()
+"""
+
+const HANDLE = """
+  reset()
+  8192 0 192 fill
+  r head() raw=
+  r raw read()
+  4608 raw word i64!0
+  4616 0L i64!0
+  main()
+  4616 i32@0 respond()
+  close()
+  0
+"""
+
+fn functions() -> List[Function] {
+  [
+    Function("put", "field:i32 -> | size:i32 ptr:i32", PUT),
+    Function("head", "r:i32 -> i32 | h:i32 raw:i32 field:i32 n:i32", HEAD),
+    Function(
+      "read",
+      "r:i32 raw:i32 -> | pair:i64 writer:i32 stream:i32 ptr:i32 left:i32 status:i32 n:i32",
+      READ,
+    ),
+    Function(
+      "write",
+      "writer:i32 trailers:i32 ptr:i32 n:i32 -> | count:i32 status:i32 sent:i32",
+      WRITE,
+    ),
+    Function(
+      "respond",
+      "raw:i32 -> | len:i32 buf:i32 h:i32 n:i32 ptr:i32 k:i32 value:i32 size:i32 stream:i64 trailer:i64 res:i32",
+      RESPOND,
+    ),
+    Function("handle", "r:i32 -> i32 | raw:i32", HANDLE),
+    Function("callback", "a:i32 b:i32 c:i32 -> i32", "0"),
+  ]
+}
+
+pub fn service(core: Bytes, base: Int, needs: Features) -> Bytes {
+  l = WasmLink.start()
+  arena = WasmShim.arena(l, base)
+  system = WasiComponent.host(l, arena, needs)
+  program = WasiComponent.application(l, core, arena, system)
+  h = WasiHttpTypes.declare(l)
+  imports = List.append(
+    WasiHttpTypes.imports(l, h, arena),
+    [
+      Import("main", "->", core_function(l, program, "_start")),
+      Import("reset", "->", core_function(l, arena, "reset")),
+      Import(
+        "alloc",
+        "ptr:i32 length:i32 align:i32 size:i32 -> i32",
+        core_function(l, arena, "realloc"),
+      ),
+      Import("wait", "h:i32 -> i32", core_function(l, system, "wait")),
+      Import("close", "->", core_function(l, system, "close")),
+    ],
+  )
+  runner = WasmShim.instantiate(l, 0, arena, imports, [], functions(), ["handle", "callback"])
+  WasiHttpTypes.publish(l, h, runner)
+  WasmLink.bytes(l)
+}
