@@ -75,6 +75,7 @@ static int closing(int fd) {
 #define close closing
 #define open(...) (interrupt() ? -1 : open(__VA_ARGS__))
 #define opendir(path) (interrupt() ? NULL : opendir(path))
+#define stat(path, out) (interrupt() ? -1 : stat(path, out))
 #include "runtime.c"
 #undef write
 #undef mmap
@@ -83,6 +84,7 @@ static int closing(int fd) {
 #undef close
 #undef open
 #undef opendir
+#undef stat
 
 /* Makes an object that nobody keeps. */
 static void waste(size_t words) { em_new(words)[0] = EM_HEAD(-1, (words - 1) * 8); }
@@ -498,6 +500,8 @@ static void files(Word *sp) {
   assert(em_read_chunks(sp, file) != EM_SMALL(0) && !is_interrupted);
   is_interrupted = 1;
   assert(em_is_dir((Word)&here) && !is_interrupted);
+  is_interrupted = 1;
+  assert(em_read_dir_chunks(sp, (Word)&here) != EM_SMALL(0) && !is_interrupted);
   late_error = EIO;
   assert(!em_write_file(file, (Word)&data, 0600) && !late_error);
   late_error = EINTR;

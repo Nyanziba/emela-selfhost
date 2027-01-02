@@ -378,7 +378,7 @@ static void files(Word *sp) {
   assert(!em_mkdir(TEXT("folder/x\0")) && !em_exists(TEXT("folder/x")));
   assert(!chmod("folder", 0));
   if (geteuid()) {
-    assert(!em_exists(file) && !em_is_dir(dir));
+    assert(!em_exists(file) && em_is_dir(dir) && !em_is_dir(file));
     assert(em_read_chunks(sp, file) == NIL && em_read_dir_chunks(sp, dir) == NIL);
     assert(!em_write_file(file, TEXT("x"), 0600) && !em_remove(file));
   }
