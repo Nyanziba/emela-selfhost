@@ -177,8 +177,10 @@ process-wide exception handling alone.
 When an executable uses the JS boundary, returning from `main` lets Node finish pending
 work. A live interval keeps it running. Uncaught exceptions and unhandled rejections after
 `main` returns leave its status unchanged. On a defect the launcher uncorks both output
-streams and waits for queued writes before printing the diagnostic and exiting with 101.
-This preserves output that the official 0.30.0 launcher can truncate on a slow pipe.
+streams, prints the diagnostic after all queued writes, and exits with 101. This preserves
+output that the official 0.30.0 launcher can truncate on a slow pipe. As there, microtasks and
+`nextTick` callbacks that the host had queued before the defect run first, and a
+`process.exit(code)` in one of them, or an `exit` listener, chooses another code.
 
 The boundary accepts the numeric primitives, Bool, String, Bytes, unit, host objects,
 functions, and arrays of boundary values other than functions. Convert Option and records

@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import pty
+import select
 import subprocess as sp
 import sys
 import tempfile
@@ -93,6 +94,10 @@ pub fn main() {
   panic("stop")
 }
 ''')
+    (root / 'timer.mjs').write_text('export const start = () => queueMicrotask(() => console.error("micro"));')
+    sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out], check=True, timeout=30)
+    p = sp.run(['node', out], capture_output=True, timeout=3)
+    assert (p.returncode, p.stderr) == (101, b'defect: stop\nmicro\n'), p
     for mode, status, action in [
         ('end', 101, 'process.stdout.end(); setInterval(() => {}, 100);'),
         ('terminal', 101, 'process.stdout.end(); setInterval(() => {}, 100);'),
@@ -100,18 +105,27 @@ pub fn main() {
         ('tick', 3, 'process.nextTick(() => process.exit(3));'),
         ('timer', 101, 'setTimeout(() => process.exit(3), 1);'),
         ('code', 7, 'process.on("exit", () => { process.exitCode = 7; }); setTimeout(() => process.exit(3), 1);'),
+        ('argument', 101, 'process.on("exit", c => { process.exitCode = c; }); setTimeout(() => process.exit(3), 1);'),
+        ('later', 101, 'setTimeout(() => { process.removeAllListeners("exit"); process.exit(3); }, 1);'),
         ('exit', 8, 'process.on("exit", () => process.exit(8)); Promise.resolve().then(() => process.exit(3));'),
+        ('remove', 3, 'queueMicrotask(() => { process.removeAllListeners("exit"); process.exit(3); });'),
+        ('add', 8, 'process.nextTick(() => { process.prependListener("exit", () => process.exit(8)); process.exit(3); });'),
+        ('throw', 101, 'process.on("exit", () => { throw Error("late"); }); queueMicrotask(() => process.exit(3));'),
+        ('unasked', 3, 'const exit = process.exit; queueMicrotask(() => exit(3));'),
     ]:
-        log = 'console.log("x".repeat(320000));' if mode in ('end', 'timer', 'code') else ''
+        log = 'console.log("x".repeat(320000));' if mode in ('end', 'timer', 'code', 'argument', 'later') else ''
         (root / 'timer.mjs').write_text('export function start() {' + log + action + '}')
         sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out],
                check=True, timeout=30)
         if mode == 'terminal':
             ours, theirs = pty.openpty()
-            p = sp.run(['node', out], stdin=theirs, stdout=theirs, stderr=theirs, timeout=3)
-            assert (p.returncode, os.read(ours, 1000)) == (status, b'defect: stop\r\n'), mode
-            os.close(ours)
-            os.close(theirs)
+            try:
+                p = sp.run(['node', out], stdin=theirs, stdout=theirs, stderr=theirs, timeout=3)
+                assert p.returncode == status and select.select([ours], [], [], 1)[0], p
+                assert os.read(ours, 1000) == b'defect: stop\r\n'
+            finally:
+                os.close(ours)
+                os.close(theirs)
             continue
         with sp.Popen(['node', out], stdout=sp.PIPE, stderr=sp.PIPE) as p:
             try:
