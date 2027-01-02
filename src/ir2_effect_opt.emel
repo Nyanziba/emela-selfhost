@@ -1,0 +1,2902 @@
+# U33: effect-aware CSE / LICM / DCE / hoisting passes over Ir2Cfg IR.
+#
+# This module connects the existing Ir2Effects / Ir2HandlerOpt judgement APIs
+# (`cse_gvn`, `cse_gvn_row`, `licm`, `licm_row`, `dce`, `dce_row`, `removable`,
+# `hoist_ok`, `hoist_with`, `Motion`, `HandlerMotion`, `valid_row`) to real
+# transformations of `Ir2Cfg.BlockRow` lists and audited `Ir2Flatten.OptGraph`
+# fact/version publication through the U20 bridge.
+#
+# The IR vocabulary has operations as terminators.  A proven pure operation is
+# eliminated/reused by replacing its `EffectCall` terminator with an `Invoke`
+# carrying the same result types, normal/unwind edges and completion value.
+# Hoisting moves the pure `EffectCall` to a strictly dominating block and leaves
+# an `Invoke` forwarding its original result at the source block.  Every pass is
+# deterministic, budgeted, row-aware, fact-gated and rolls back to the exact
+# original IR/facts on any missing, stale, unknown, refuted, tampered or failed
+# verification condition.
+
+import Ir2Cfg
+import Ir2Effects
+import Ir2Effects.{ContinuationShape, EffectRow, EffectSummary, GuardToken, HandlerMotion, Motion, Move, Site}
+import Ir2Facts
+import Ir2Flatten
+import Ir2HandlerOpt
+import Ir2Opt
+import Ir2RcFrame
+import Ir2Types
+
+const U33_MAX = 2147483647
+
+pub enum Rule {
+  RuleCse
+  RuleDce
+  RuleHoist
+  RuleGuard
+}
+  derive Eq
+
+# Configuration for one effect-aware rewrite.  `source`/`target` select the
+# operation blocks (indices into `PassInput.blocks`).  Explicit per-block rows,
+# versions, Motion and HandlerMotion let proofs be supplied independently of the
+# function-level `PassInput.effects`; omitted values fall back to
+# `PassInput.effects` and the graph's current site version.  Motion and
+# HandlerMotion defaults are conservative (all invariance flags false) so a
+# caller must explicitly supply proved interval invariance; no default
+# self-certifies handler/state/storage/capture/finalizer invariance.
+pub type EffectOptConfig(
+  rule: Rule,
+  source: Option[Int],
+  target: Option[Int],
+  source_version: Option[Int],
+  target_version: Option[Int],
+  source_row: Option[EffectRow],
+  target_row: Option[EffectRow],
+  motion: Motion,
+  handler_motion: HandlerMotion,
+  region: Int,
+  guard: Option[GuardToken],
+  guard_target: Int,
+  guard_pred: Ir2Effects.Pred,
+  guard_site: Option[Site],
+  move: Move,
+  guard_point: Int,
+  guard_version: Int,
+  version_site: Int
+)
+
+fn base_motion() -> Motion {
+  Motion(False, False, False, False, False, False, Ir2Effects.quiet(), False, False, False)
+}
+
+fn conservative_handler_motion() -> HandlerMotion {
+  HandlerMotion(False, False, False, False, False)
+}
+
+fn base_config(rule: Rule) -> EffectOptConfig {
+  EffectOptConfig(
+    rule: rule,
+    source: None,
+    target: None,
+    source_version: None,
+    target_version: None,
+    source_row: None,
+    target_row: None,
+    motion: base_motion(),
+    handler_motion: conservative_handler_motion(),
+    region: 0,
+    guard: None,
+    guard_target: 0,
+    guard_pred: Ir2Effects.Nonzero,
+    guard_site: None,
+    move: Ir2Effects.Keep,
+    guard_point: 0,
+    guard_version: 0,
+    version_site: 0
+  )
+}
+
+pub fn cse_config() -> EffectOptConfig { base_config(Rule.RuleCse) }
+pub fn dce_config() -> EffectOptConfig { base_config(Rule.RuleDce) }
+pub fn hoist_config() -> EffectOptConfig { base_config(Rule.RuleHoist) }
+pub fn guard_config() -> EffectOptConfig { base_config(Rule.RuleGuard) }
+
+# ---- Shared CFG / value helpers ----
+
+fn opt_term_reason(d: Ir2Facts.OptDecision) -> Ir2Opt.Reason {
+  d match {
+    Ir2Facts.Apply -> Ir2Opt.NoDeopt
+    Ir2Facts.MissingFact -> Ir2Opt.MissingFact
+    Ir2Facts.ProofUnknown -> Ir2Opt.ProofUnknown
+    Ir2Facts.ProofRefuted -> Ir2Opt.ProofRefuted
+    Ir2Facts.PreconditionFailed -> Ir2Opt.PreconditionFailed
+    Ir2Facts.InvalidTable -> Ir2Opt.InvalidTable
+  }
+}
+
+fn u33_unchanged(input: Ir2Opt.PassInput, reason: Ir2Opt.Reason) -> Ir2Opt.PassOutput {
+  Ir2Opt.PassOutput(
+    status: Ir2Opt.Unchanged,
+    reason: reason,
+    blocks: input.blocks,
+    graph: input.graph,
+    effects: input.effects,
+    cost: 0,
+    publication: Ir2Opt.empty_publication()
+  )
+}
+
+fn u33_maximum_state(g: Ir2Flatten.OptGraph) -> Bool {
+  (g.graph.generation >= U33_MAX
+    || g.facts.generation >= U33_MAX
+    || List.any(g.graph.table.dep_ver, |v| v.number >= U33_MAX)
+    || List.any(g.facts.site_ver, |v| v.number >= U33_MAX)
+    || List.any(g.facts.facts, |f| f.version >= U33_MAX))
+}
+
+fn u33_completion_values(c: Ir2Cfg.Completion) -> List[Ir2Cfg.Value] {
+  c match {
+    Ir2Cfg.Normal(vs) -> vs
+    _ -> []
+  }
+}
+
+fn u33_term_values(term: Ir2Cfg.Terminator) -> List[Ir2Cfg.Value] {
+  term match {
+    Ir2Cfg.Invoke(_, _, u, c) -> List.append(u.unwind_args, u33_completion_values(c))
+    Ir2Cfg.Return -> []
+    Ir2Cfg.Dispatch(_, _, _, u) -> u.unwind_args
+    Ir2Cfg.Cleanup(_, _, u) -> u.unwind_args
+    Ir2Cfg.Propagate -> []
+    Ir2Cfg.EffectCall(_, _, _, args, _, _, u, c) -> {
+      List.append(args, List.append(u.unwind_args, u33_completion_values(c)))
+    }
+    Ir2Cfg.Use(_, _, _, _, _, u, c) -> {
+      List.append(u.unwind_args, u33_completion_values(c))
+    }
+    Ir2Cfg.With(_, _, _, u) -> u.unwind_args
+    Ir2Cfg.Suspend(_, _, _, args, _, _, u, c) -> {
+      List.append(args, List.append(u.unwind_args, u33_completion_values(c)))
+    }
+    Ir2Cfg.Resume(_, args, _, _, u, c) -> {
+      List.append(args, List.append(u.unwind_args, u33_completion_values(c)))
+    }
+    Ir2Cfg.DropContinuation(_, u) -> u.unwind_args
+    Ir2Cfg.HandlerCleanup(_, _, u) -> u.unwind_args
+    Ir2Cfg.FailControl(_, u) -> u.unwind_args
+    Ir2Cfg.DefectControl(_, u) -> u.unwind_args
+  }
+}
+
+fn u33_count_value(v: Ir2Cfg.Value, target: Ir2Cfg.Value) -> Int {
+  if v == target {
+    1
+  } else {
+    v match {
+      Ir2Cfg.EffectResult(_, _, _, args, _) -> {
+        List.fold(args, from: 0, f: |acc, a| acc + u33_count_value(a, target))
+      }
+      _ -> 0
+    }
+  }
+}
+
+fn u33_count_in_values(xs: List[Ir2Cfg.Value], target: Ir2Cfg.Value) -> Int {
+  List.fold(xs, from: 0, f: |acc, v| acc + u33_count_value(v, target))
+}
+
+fn u33_count_in_blocks(bs: List[Ir2Cfg.BlockRow], target: Ir2Cfg.Value) -> Int {
+  loop go(rest: bs, acc: 0) {
+    rest match {
+      [] -> acc
+      [b, ..tail] -> go(tail, acc + u33_count_in_values(u33_term_values(b.term), target))
+    }
+  }
+}
+
+fn u33_sub_value(v: Ir2Cfg.Value, old: Ir2Cfg.Value, next: Ir2Cfg.Value) -> Ir2Cfg.Value {
+  if v == old {
+    next
+  } else {
+    v match {
+      Ir2Cfg.EffectResult(e, o, ev, args, rt) -> {
+        Ir2Cfg.EffectResult(e, o, ev, List.map(args, |a| u33_sub_value(a, old, next)), rt)
+      }
+      _ -> v
+    }
+  }
+}
+
+fn u33_sub_values(xs: List[Ir2Cfg.Value], old: Ir2Cfg.Value, next: Ir2Cfg.Value) -> List[Ir2Cfg.Value] {
+  List.map(xs, |v| u33_sub_value(v, old, next))
+}
+
+fn u33_sub_completion(c: Ir2Cfg.Completion, old: Ir2Cfg.Value, next: Ir2Cfg.Value) -> Ir2Cfg.Completion {
+  c match {
+    Ir2Cfg.Normal(vs) -> Ir2Cfg.Normal(u33_sub_values(vs, old, next))
+    _ -> c
+  }
+}
+
+fn u33_sub_unwind(u: Ir2Cfg.UnwindEdge, old: Ir2Cfg.Value, next: Ir2Cfg.Value) -> Ir2Cfg.UnwindEdge {
+  Ir2Cfg.UnwindEdge(u.dest, u33_sub_values(u.unwind_args, old, next))
+}
+
+fn u33_sub_term(term: Ir2Cfg.Terminator, old: Ir2Cfg.Value, next: Ir2Cfg.Value) -> Ir2Cfg.Terminator {
+  term match {
+    Ir2Cfg.Invoke(ts, n, u, c) -> {
+      Ir2Cfg.Invoke(ts, n, u33_sub_unwind(u, old, next), u33_sub_completion(c, old, next))
+    }
+    Ir2Cfg.Return -> term
+    Ir2Cfg.Dispatch(o, d, n, u) -> {
+      Ir2Cfg.Dispatch(o, d, n, u33_sub_unwind(u, old, next))
+    }
+    Ir2Cfg.Cleanup(name, r, u) -> {
+      Ir2Cfg.Cleanup(name, r, u33_sub_unwind(u, old, next))
+    }
+    Ir2Cfg.Propagate -> term
+    Ir2Cfg.EffectCall(e, o, ev, args, rs, n, u, c) -> {
+      Ir2Cfg.EffectCall(e, o, ev, u33_sub_values(args, old, next), rs, n,
+        u33_sub_unwind(u, old, next), u33_sub_completion(c, old, next))
+    }
+    Ir2Cfg.Use(e, o, ev, rs, n, u, c) -> {
+      Ir2Cfg.Use(e, o, ev, rs, n, u33_sub_unwind(u, old, next), u33_sub_completion(c, old, next))
+    }
+    Ir2Cfg.With(h, body, cleanup, u) -> {
+      Ir2Cfg.With(h, body, cleanup, u33_sub_unwind(u, old, next))
+    }
+    Ir2Cfg.Suspend(e, o, ev, args, rs, n, u, c) -> {
+      Ir2Cfg.Suspend(e, o, ev, u33_sub_values(args, old, next), rs, n,
+        u33_sub_unwind(u, old, next), u33_sub_completion(c, old, next))
+    }
+    Ir2Cfg.Resume(cid, args, rs, n, u, c) -> {
+      Ir2Cfg.Resume(cid, u33_sub_values(args, old, next), rs, n,
+        u33_sub_unwind(u, old, next), u33_sub_completion(c, old, next))
+    }
+    Ir2Cfg.DropContinuation(cid, u) -> {
+      Ir2Cfg.DropContinuation(cid, u33_sub_unwind(u, old, next))
+    }
+    Ir2Cfg.HandlerCleanup(h, r, u) -> {
+      Ir2Cfg.HandlerCleanup(h, r, u33_sub_unwind(u, old, next))
+    }
+    Ir2Cfg.FailControl(r, u) -> {
+      Ir2Cfg.FailControl(r, u33_sub_unwind(u, old, next))
+    }
+    Ir2Cfg.DefectControl(r, u) -> {
+      Ir2Cfg.DefectControl(r, u33_sub_unwind(u, old, next))
+    }
+  }
+}
+
+fn u33_sub_blocks(bs: List[Ir2Cfg.BlockRow], old: Ir2Cfg.Value, next: Ir2Cfg.Value) -> List[Ir2Cfg.BlockRow] {
+  List.map(bs, |b| Ir2Cfg.BlockRow(b.params, u33_sub_term(b.term, old, next)))
+}
+
+# ---- Call operation view ----
+
+pub type CallView(
+  index: Int,
+  effect_id: Ir2Types.EffectId,
+  operation_id: Ir2Types.OperationId,
+  evidence: Option[Ir2Types.HandlerEvidence],
+  args: List[Ir2Cfg.Value],
+  result_types: List[Ir2Cfg.Ty],
+  normal: Option[Int],
+  unwind: Ir2Cfg.UnwindEdge,
+  completion: Ir2Cfg.Completion,
+  result: Ir2Cfg.Value,
+  result_rt: Ir2Types.Ty
+)
+
+fn u33_call_view(bs: List[Ir2Cfg.BlockRow], index: Int) -> Option[CallView] {
+  List.get(bs, index) match {
+    None -> None
+    Some(b) -> b.term match {
+      Ir2Cfg.EffectCall(e, o, ev, args, rs, n, u, c) -> c match {
+        Ir2Cfg.Normal([v]) -> v match {
+          Ir2Cfg.EffectResult(e2, o2, ev2, args2, rt) where e2 == e && o2 == o && ev2 == ev && args2 == args -> {
+            Some(CallView(index, e, o, ev, args, rs, n, u, c, v, rt))
+          }
+          _ -> None
+        }
+        _ -> None
+      }
+      _ -> None
+    }
+  }
+}
+
+fn u33_all_calls(bs: List[Ir2Cfg.BlockRow]) -> List[CallView] {
+  n = List.length(bs)
+  loop go(i: 0, acc: []) {
+    if i >= n {
+      List.reverse(acc)
+    } else {
+      u33_call_view(bs, i) match {
+        Some(v) -> go(i + 1, [v, ..acc])
+        None -> go(i + 1, acc)
+      }
+    }
+  }
+}
+
+fn u33_count_effect_calls(bs: List[Ir2Cfg.BlockRow]) -> Int {
+  loop go(rest: bs, acc: 0) {
+    rest match {
+      [] -> acc
+      [b, ..tail] -> b.term match {
+        Ir2Cfg.EffectCall(_, _, _, _, _, _, _, _) -> go(tail, acc + 1)
+        _ -> go(tail, acc)
+      }
+    }
+  }
+}
+
+fn u33_opt_dest(n: Option[Int], dest: Int) -> List[Int] {
+  n match {
+    Some(x) -> [x, dest]
+    None -> [dest]
+  }
+}
+
+fn u33_term_dests(term: Ir2Cfg.Terminator) -> List[Int] {
+  term match {
+    Ir2Cfg.Invoke(_, n, u, _) -> u33_opt_dest(n, u.dest)
+    Ir2Cfg.Return -> []
+    Ir2Cfg.Dispatch(_, _, n, u) -> [n, u.dest]
+    Ir2Cfg.Cleanup(_, _, u) -> [u.dest]
+    Ir2Cfg.Propagate -> []
+    Ir2Cfg.EffectCall(_, _, _, _, _, n, u, _) -> u33_opt_dest(n, u.dest)
+    Ir2Cfg.Use(_, _, _, _, n, u, _) -> u33_opt_dest(n, u.dest)
+    Ir2Cfg.With(_, body, cleanup, u) -> [body, cleanup, u.dest]
+    Ir2Cfg.Suspend(_, _, _, _, _, n, u, _) -> u33_opt_dest(n, u.dest)
+    Ir2Cfg.Resume(_, _, _, n, u, _) -> u33_opt_dest(n, u.dest)
+    Ir2Cfg.DropContinuation(_, u) -> [u.dest]
+    Ir2Cfg.HandlerCleanup(_, _, u) -> [u.dest]
+    Ir2Cfg.FailControl(_, u) -> [u.dest]
+    Ir2Cfg.DefectControl(_, u) -> [u.dest]
+  }
+}
+
+fn u33_remap_unwind(u: Ir2Cfg.UnwindEdge, f: fn(Int) -> Int fails {} uses {}) -> Ir2Cfg.UnwindEdge {
+  Ir2Cfg.UnwindEdge(f(u.dest), u.unwind_args)
+}
+
+fn u33_remap_opt(n: Option[Int], f: fn(Int) -> Int fails {} uses {}) -> Option[Int] {
+  n match {
+    None -> None
+    Some(i) -> Some(f(i))
+  }
+}
+
+fn u33_remap_term(term: Ir2Cfg.Terminator, f: fn(Int) -> Int fails {} uses {}) -> Ir2Cfg.Terminator {
+  term match {
+    Ir2Cfg.Invoke(ts, n, u, c) -> Ir2Cfg.Invoke(ts, u33_remap_opt(n, f), u33_remap_unwind(u, f), c)
+    Ir2Cfg.Return -> term
+    Ir2Cfg.Dispatch(o, d, n, u) -> Ir2Cfg.Dispatch(o, d, f(n), u33_remap_unwind(u, f))
+    Ir2Cfg.Cleanup(name, r, u) -> Ir2Cfg.Cleanup(name, r, u33_remap_unwind(u, f))
+    Ir2Cfg.Propagate -> term
+    Ir2Cfg.EffectCall(e, o, ev, args, rs, n, u, c) -> {
+      Ir2Cfg.EffectCall(e, o, ev, args, rs, u33_remap_opt(n, f), u33_remap_unwind(u, f), c)
+    }
+    Ir2Cfg.Use(e, o, ev, rs, n, u, c) -> {
+      Ir2Cfg.Use(e, o, ev, rs, u33_remap_opt(n, f), u33_remap_unwind(u, f), c)
+    }
+    Ir2Cfg.With(h, body, cleanup, u) -> {
+      Ir2Cfg.With(h, f(body), f(cleanup), u33_remap_unwind(u, f))
+    }
+    Ir2Cfg.Suspend(e, o, ev, args, rs, n, u, c) -> {
+      Ir2Cfg.Suspend(e, o, ev, args, rs, u33_remap_opt(n, f), u33_remap_unwind(u, f), c)
+    }
+    Ir2Cfg.Resume(cid, args, rs, n, u, c) -> {
+      Ir2Cfg.Resume(cid, args, rs, u33_remap_opt(n, f), u33_remap_unwind(u, f), c)
+    }
+    Ir2Cfg.DropContinuation(cid, u) -> Ir2Cfg.DropContinuation(cid, u33_remap_unwind(u, f))
+    Ir2Cfg.HandlerCleanup(h, r, u) -> Ir2Cfg.HandlerCleanup(h, r, u33_remap_unwind(u, f))
+    Ir2Cfg.FailControl(r, u) -> Ir2Cfg.FailControl(r, u33_remap_unwind(u, f))
+    Ir2Cfg.DefectControl(r, u) -> Ir2Cfg.DefectControl(r, u33_remap_unwind(u, f))
+  }
+}
+
+# Dominator sets over all CFG edges, including Invoke/Dispatch backedges.
+# Reachability and predecessor sets use every terminator destination, so a
+# backedge cannot be dropped when deciding dominance.  Unreachable nodes get
+# no strict dominators (their set is just themselves) and therefore never
+# justify a rewrite.  Iteration is a deterministic monotone fixpoint over the
+# finite set of reachable block indices.
+fn u33_block_dests(bs: List[Ir2Cfg.BlockRow], i: Int) -> List[Int] {
+  n = List.length(bs)
+  List.get(bs, i) match {
+    None -> []
+    Some(b) -> List.fold(u33_term_dests(b.term), from: [], f: |acc, d| {
+      if d >= 0 && d < n && !List.any(acc, |x| x == d) {
+        List.append(acc, [d])
+      } else {
+        acc
+      }
+    })
+  }
+}
+
+fn u33_reachable_from(bs: List[Ir2Cfg.BlockRow], start: Int) -> List[Int] {
+  n = List.length(bs)
+  if start < 0 || start >= n {
+    []
+  } else {
+    loop grow(seen: [start]) {
+      nxt = List.fold(seen, from: seen, f: |acc, i| {
+        List.fold(u33_block_dests(bs, i), from: acc, f: |a, d| {
+          if List.any(a, |x| x == d) { a } else { List.append(a, [d]) }
+        })
+      })
+      if List.length(nxt) == List.length(seen) { seen } else { grow(nxt) }
+    }
+  }
+}
+
+fn u33_reverse_reachable(bs: List[Ir2Cfg.BlockRow], target: Int) -> List[Int] {
+  n = List.length(bs)
+  if target < 0 || target >= n {
+    []
+  } else {
+    loop grow(seen: [target]) {
+      nxt = loop scan(i: 0, acc: seen) {
+        if i >= n {
+          acc
+        } else if List.any(seen, |x| x == i) {
+          scan(i + 1, acc)
+        } else if List.any(u33_block_dests(bs, i), |d| List.any(seen, |x| x == d)) {
+          scan(i + 1, List.append(acc, [i]))
+        } else {
+          scan(i + 1, acc)
+        }
+      }
+      if List.length(nxt) == List.length(seen) { seen } else { grow(nxt) }
+    }
+  }
+}
+
+# Blocks lying on at least one path from `from` to `to` (endpoints included).
+fn u33_path_nodes(bs: List[Ir2Cfg.BlockRow], from: Int, to: Int) -> List[Int] {
+  fwd = u33_reachable_from(bs, from)
+  back = u33_reverse_reachable(bs, to)
+  List.filter(fwd, |i| List.any(back, |j| j == i))
+}
+
+fn u33_dom_at(dom: List[List[Int]], i: Int) -> List[Int] {
+  List.get(dom, i) match {
+    Some(x) -> x
+    None -> []
+  }
+}
+
+fn u33_dom_sets(bs: List[Ir2Cfg.BlockRow]) -> List[(Int, List[Int])] {
+  n = List.length(bs)
+  reach = u33_reachable_from(bs, 0)
+  init = loop go(i: 0, acc: []) {
+    if i >= n {
+      List.reverse(acc)
+    } else {
+      s = if i == 0 {
+        [0]
+      } else if List.any(reach, |r| r == i) {
+        reach
+      } else {
+        [i]
+      }
+      go(i + 1, [s, ..acc])
+    }
+  }
+  final = loop fix(dom: init) {
+    next = loop build(i: 0, acc: []) {
+      if i >= n {
+        List.reverse(acc)
+      } else {
+        s = if i == 0 {
+          [0]
+        } else if !List.any(reach, |r| r == i) {
+          [i]
+        } else {
+          preds = List.filter(reach, |p| List.any(u33_block_dests(bs, p), |d| d == i))
+          if List.is_empty(preds) {
+            [i]
+          } else {
+            List.filter(reach, |d| {
+              d == i || List.all(preds, |p| List.any(u33_dom_at(dom, p), |x| x == d))
+            })
+          }
+        }
+        build(i + 1, [s, ..acc])
+      }
+    }
+    if next == dom { dom } else { fix(next) }
+  }
+  loop collect(i: 0, acc: []) {
+    if i >= n {
+      List.reverse(acc)
+    } else {
+      collect(i + 1, [(i, u33_dom_at(final, i)), ..acc])
+    }
+  }
+}
+
+fn u33_dominators(bs: List[Ir2Cfg.BlockRow], index: Int) -> List[Int] {
+  loop go(xs: u33_dom_sets(bs), found: []) {
+    xs match {
+      [] -> found
+      [(i, ds), ..tail] -> if i == index {
+        List.filter(ds, |d| d != index)
+      } else {
+        go(tail, found)
+      }
+    }
+  }
+}
+
+fn u33_strictly_dominates(bs: List[Ir2Cfg.BlockRow], dominator: Int, node: Int) -> Bool {
+  dominator != node && List.any(u33_dominators(bs, node), |d| d == dominator)
+}
+
+# Intervening interval safety.  No per-block effect row is supplied for
+# arbitrary interior blocks, so any handler-scope entry (With), suspension
+# (Suspend), effect/use/resume call (which may write state), continuation drop
+# or cleanup/failure/dispatch terminator is conservatively treated as a barrier
+# and deopts; only control-only Invoke/Return/Propagate blocks can be crossed.
+# Callers must still supply proved Motion/HandlerMotion invariance explicitly.
+fn u33_interval_barrier(term: Ir2Cfg.Terminator) -> Bool {
+  term match {
+    Ir2Cfg.Invoke(_, _, _, _) -> False
+    Ir2Cfg.Return -> False
+    Ir2Cfg.Propagate -> False
+    _ -> True
+  }
+}
+
+fn u33_interval_safe(bs: List[Ir2Cfg.BlockRow], from: Int, to: Int,
+  skip_from: Bool, skip_to: Bool) -> Bool {
+  nodes = u33_path_nodes(bs, from, to)
+  List.all(nodes, |i| {
+    if (skip_from && i == from) || (skip_to && i == to) {
+      True
+    } else {
+      List.get(bs, i) match {
+        Some(b) -> !u33_interval_barrier(b.term)
+        None -> False
+      }
+    }
+  })
+}
+
+# ---- Row / handler judgements ----
+
+fn u33_row_of_config(input: Ir2Opt.PassInput, r: Option[EffectRow]) -> EffectRow {
+  r match {
+    Some(x) -> x
+    None -> input.effects
+  }
+}
+
+fn u33_version_of(input: Ir2Opt.PassInput, v: Option[Int]) -> Int {
+  v match {
+    Some(x) -> x
+    None -> Ir2Facts.opt_version(input.graph.facts, input.site)
+  }
+}
+
+fn u33_known_handler(op: CallView, row: EffectRow) -> Option[Int] {
+  op.evidence match {
+    Some(Ir2Types.Unknown) -> None
+    Some(Ir2Types.Known(h, _, _)) -> row.handler_id match {
+      None -> Some(h.id)
+      Some(rh) -> if rh == h.id { Some(h.id) } else { None }
+    }
+    None -> row.handler_id
+  }
+}
+
+fn u33_capability(op: CallView, row: EffectRow) -> Option[Int] {
+  op.evidence match {
+    Some(Ir2Types.Known(_, c, _)) -> row.capability_id match {
+      None -> Some(c.id)
+      Some(rc) -> if rc == c.id { Some(c.id) } else { None }
+    }
+    _ -> row.capability_id
+  }
+}
+
+fn u33_value_tag(v: Ir2Cfg.Value) -> Int {
+  v match {
+    Ir2Cfg.TypedNumber(_, n) -> n
+    Ir2Cfg.TypedBit(_, b) -> if b { 1 } else { 0 }
+    Ir2Cfg.Number(n) -> n
+    Ir2Cfg.Bit(b) -> if b { 1 } else { 0 }
+    Ir2Cfg.Token(t) -> t
+    Ir2Cfg.Caught(Ir2Cfg.FailureRecord(Ir2Cfg.TypedError(tag, _, _), _)) -> tag
+    Ir2Cfg.Caught(Ir2Cfg.FailureRecord(Ir2Cfg.Fault(_, msg), _)) -> String.length(msg)
+    Ir2Cfg.Handler(h) -> h.handler_id.id
+    Ir2Cfg.OperationReference(e, _, _) -> e.id
+    Ir2Cfg.EffectResult(e, _, _, _, _) -> e.id
+    Ir2Cfg.Continuation(c, _, _) -> c.id
+    Ir2Cfg.Capability(c, _) -> c.id
+    Ir2Cfg.Runtime(_, tag) -> tag
+  }
+}
+
+# Lossy structural fingerprint for HandlerOpt arguments: different Values can
+# share a tag (for example Number(1) and Token(1), or two EffectResults with
+# different arguments).  It is intentionally not a Value identity; full
+# structural `Value` equality in `u33_same_call_key` (a.args == b.args) remains
+# the backstop before two calls can be proved equal for CSE.
+fn u33_arg_tags(args: List[Ir2Cfg.Value]) -> List[Int] {
+  List.map(args, |v| u33_value_tag(v))
+}
+
+fn u33_handler_op(op: CallView, row: EffectRow, handler_id: Int) -> Ir2HandlerOpt.HandlerOp {
+  Ir2HandlerOpt.HandlerOp(
+    effect_id: op.effect_id.id,
+    handler_id: handler_id,
+    args: u33_arg_tags(op.args),
+    state: row.storage_ids,
+    body: Ir2Effects.summary_of(row),
+    continuation: Ir2Effects.quiet(),
+    resume: row.continuation,
+    state_escapes: False,
+    immutable_state: True,
+    finalizer: row.finalizer
+  )
+}
+
+fn u33_handler_meta(op: CallView, row: EffectRow) -> Ir2HandlerOpt.HandlerMeta {
+  Ir2HandlerOpt.HandlerMeta(
+    capability_id: u33_capability(op, row),
+    storage_ids: row.storage_ids,
+    drop_observable: row.drop_observable
+  )
+}
+
+fn u33_row_value_free(r: EffectRow) -> Bool {
+  (Ir2Effects.row_known(r)
+    && !Ir2Effects.observable_finalizer(r)
+    && r.effects == 0
+    && r.suspension == 0
+    && r.exits == Ir2Effects.NORMAL
+    && !r.fresh
+    && !r.o1
+    && !r.allocates
+    && !r.interrupt_point
+    && List.is_empty(r.reads)
+    && List.is_empty(r.writes))
+}
+
+fn u33_row_value_free_slot(r: EffectRow) -> Bool {
+  u33_row_value_free(r) && List.is_empty(r.storage_ids)
+}
+
+fn u33_rows_equal_for_cse(a: EffectRow, b: EffectRow) -> Bool {
+  (a.effects == b.effects
+    && a.suspension == b.suspension
+    && a.exits == b.exits
+    && a.speculatable == b.speculatable
+    && a.reads == b.reads
+    && a.writes == b.writes
+    && a.fresh == b.fresh
+    && a.o1 == b.o1
+    && a.allocates == b.allocates
+    && a.interrupt_point == b.interrupt_point
+    && a.handler_id == b.handler_id
+    && a.capability_id == b.capability_id
+    && a.storage_ids == b.storage_ids
+    && a.continuation == b.continuation
+    && a.finalizer == b.finalizer
+    && a.drop_observable == b.drop_observable
+    && a.unknown == b.unknown)
+}
+
+fn u33_same_call_key(a: CallView, b: CallView) -> Bool {
+  (a.effect_id == b.effect_id
+    && a.operation_id == b.operation_id
+    && a.evidence == b.evidence
+    && a.args == b.args
+    && a.result_types == b.result_types
+    && a.result_rt == b.result_rt)
+}
+
+fn u33_cse_proved(bs: List[Ir2Cfg.BlockRow], a: CallView, ra: EffectRow,
+  b: CallView, rb: EffectRow, version_a: Int, version_b: Int, region: Int, hm: HandlerMotion) -> Bool {
+  if version_a < 0 || version_a > U33_MAX || version_b < 0 || version_b > U33_MAX {
+    False
+  } else if a.index == b.index || version_a != version_b || !u33_same_call_key(a, b) {
+    False
+  } else if (!Ir2Effects.row_known(ra) || !Ir2Effects.row_known(rb)
+    || Ir2Effects.observable_finalizer(ra) || Ir2Effects.observable_finalizer(rb)) {
+    False
+  } else if ra.interrupt_point || rb.interrupt_point {
+    False
+  } else if !u33_rows_equal_for_cse(ra, rb) {
+    False
+  } else if !u33_interval_safe(bs, a.index, b.index, True, True) {
+    False
+  } else {
+    ha = u33_known_handler(a, ra)
+    hb = u33_known_handler(b, rb)
+    ca = u33_capability(a, ra)
+    cb = u33_capability(b, rb)
+    site = Site(b.index, u33_dominators(bs, b.index), region, Some(version_b))
+    dominated = Ir2Effects.strict_dom(a.index, site)
+    rows_ok = (Ir2Effects.cse_gvn_row(ra, a.index, site)
+      && Ir2Effects.cse_gvn_row(rb, a.index, site)
+      && Ir2Effects.handler_motion_safe(ra, hm)
+      && Ir2Effects.handler_motion_safe(rb, hm))
+    (ha, hb, ca, cb) match {
+      (Some(x), Some(y), Some(_), Some(_)) where x == y && ca == cb -> {
+        oa = u33_handler_op(a, ra, x)
+        ob = u33_handler_op(b, rb, y)
+        ma = u33_handler_meta(a, ra)
+        mb = u33_handler_meta(b, rb)
+        (dominated && rows_ok
+          && Ir2HandlerOpt.cse_with(oa, ma, ob, mb, version_a, version_b, a.index, site, hm))
+      }
+      _ -> False
+    }
+  }
+}
+
+fn u33_removable_call(op: CallView, row: EffectRow) -> Bool {
+  if (!u33_row_value_free_slot(row) || !Ir2Effects.dce_row(row)
+    || !Ir2Effects.pure_no_interrupt_row(row) || row.speculatable == False) {
+    False
+  } else {
+    u33_known_handler(op, row) match {
+      None -> False
+      Some(h) -> {
+        hop = u33_handler_op(op, row, h)
+        meta = u33_handler_meta(op, row)
+        Ir2HandlerOpt.removable_with(hop, meta, False)
+      }
+    }
+  }
+}
+
+fn u33_hoist_target_ok(bs: List[Ir2Cfg.BlockRow], target: Int) -> Bool {
+  List.get(bs, target) match {
+    Some(b) -> b.term match {
+      Ir2Cfg.Invoke(_, Some(_), _, Ir2Cfg.Normal(_)) -> True
+      Ir2Cfg.EffectCall(_, _, _, _, _, Some(_), _, Ir2Cfg.Normal(_)) -> True
+      Ir2Cfg.Use(_, _, _, _, Some(_), _, Ir2Cfg.Normal(_)) -> True
+      Ir2Cfg.Suspend(_, _, _, _, _, Some(_), _, Ir2Cfg.Normal(_)) -> True
+      Ir2Cfg.Resume(_, _, _, Some(_), _, Ir2Cfg.Normal(_)) -> True
+      _ -> False
+    }
+    None -> False
+  }
+}
+
+fn u33_hoist_proved(bs: List[Ir2Cfg.BlockRow], target: Int, source: Int,
+  op: CallView, row: EffectRow, motion: Motion, hm: HandlerMotion) -> Bool {
+  if target == source || !u33_strictly_dominates(bs, target, source) {
+    False
+  } else if !u33_hoist_target_ok(bs, target) {
+    False
+  } else if !u33_interval_safe(bs, target, source, False, True) {
+    False
+  } else if u33_args_depend_on(op, u33_block_results(bs, target, source)) {
+    False
+  } else if !u33_row_value_free_slot(row) || row.speculatable == False {
+    False
+  } else if !motion.guards_valid || !Ir2Effects.licm_row(row, motion, hm) {
+    False
+  } else {
+    u33_known_handler(op, row) match {
+      None -> False
+      Some(h) -> {
+        hop = u33_handler_op(op, row, h)
+        meta = u33_handler_meta(op, row)
+        Ir2Effects.dce_row(row) && Ir2HandlerOpt.hoist_with(hop, meta, motion, hm)
+      }
+    }
+  }
+}
+
+# A guard token is checked through `valid_row` (with Keep, which validates
+# target/pred/region/version/strict dominance and handler motion).  The token
+# must have been issued at exactly `config.guard_point` for every move.  Select
+# and Vectorize are additionally accepted only when Proved guard dominance and
+# version facts at the site back the token; otherwise they deopt.
+fn u33_guard_proved(input: Ir2Opt.PassInput, config: EffectOptConfig, op: CallView,
+  row: EffectRow, hm: HandlerMotion) -> Bool {
+  config.guard match {
+    None -> False
+    Some(proof) -> config.guard_site match {
+      None -> False
+      Some(site) -> {
+        issued_ok = (config.guard_point > 0 && config.guard_point <= U33_MAX
+          && Ir2Effects.issued_at(proof) == config.guard_point)
+        ok_move = if config.move == Ir2Effects.Select || config.move == Ir2Effects.Vectorize {
+          if !issued_ok {
+            False
+          } else if (config.guard_version < 0 || config.guard_version > U33_MAX
+            || site.version != Some(config.guard_version)) {
+            False
+          } else {
+            d1 = Ir2Flatten.opt_decide(
+              input.graph,
+              input.site,
+              Ir2Facts.FactGuard(Ir2Facts.Dominates(config.guard_point)),
+              True
+            )
+            d2 = if config.version_site <= 0 || config.version_site > U33_MAX {
+              Ir2Facts.PreconditionFailed
+            } else {
+              Ir2Flatten.opt_decide(
+                input.graph,
+                config.version_site,
+                Ir2Facts.FactGuard(Ir2Facts.VersionAt(config.guard_version)),
+                True
+              )
+            }
+            d1 == Ir2Facts.Apply && d2 == Ir2Facts.Apply
+          }
+        } else {
+          issued_ok
+        }
+        (ok_move
+          && Ir2Effects.handler_motion_safe(row, hm)
+          && Ir2Effects.row_known(row)
+          && !Ir2Effects.observable_finalizer(row)
+          && Ir2Effects.valid_row(Some(proof), config.guard_target, config.guard_pred,
+            site, Ir2Effects.Keep, row, hm))
+      }
+    }
+  }
+}
+
+fn u33_unused_result(bs: List[Ir2Cfg.BlockRow], op: CallView, result: Ir2Cfg.Value) -> Bool {
+  if u33_count_in_blocks(bs, result) != 1 {
+    False
+  } else {
+    op.normal match {
+      Some(n) -> List.get(bs, n) match {
+        Some(dst) -> (u33_overwrites_incoming(dst.term)
+          && !u33_args_depend_on(op, [result]))
+        None -> False
+      }
+      None -> False
+    }
+  }
+}
+
+fn u33_overwrites_incoming(term: Ir2Cfg.Terminator) -> Bool {
+  term match {
+    Ir2Cfg.Invoke(_, _, _, _) -> True
+    Ir2Cfg.EffectCall(_, _, _, _, _, _, _, _) -> True
+    Ir2Cfg.Use(_, _, _, _, _, _, _) -> True
+    Ir2Cfg.Suspend(_, _, _, _, _, _, _, _) -> True
+    Ir2Cfg.Resume(_, _, _, _, _, _) -> True
+    Ir2Cfg.FailControl(_, _) -> True
+    Ir2Cfg.DefectControl(_, _) -> True
+    _ -> False
+  }
+}
+
+fn u33_value_depends_on_values(v: Ir2Cfg.Value, produced: List[Ir2Cfg.Value]) -> Bool {
+  if List.any(produced, |p| p == v) {
+    True
+  } else {
+    v match {
+      Ir2Cfg.EffectResult(_, _, _, args, _) -> {
+        List.any(args, |a| u33_value_depends_on_values(a, produced))
+      }
+      _ -> False
+    }
+  }
+}
+
+fn u33_args_depend_on(op: CallView, produced: List[Ir2Cfg.Value]) -> Bool {
+  List.any(op.args, |a| u33_value_depends_on_values(a, produced))
+}
+
+# Collect result values produced on any path from `lo` to `hi` (including lo
+# and any loop/backedge blocks, excluding hi).  Using the path-node set instead
+# of the linear index interval rejects hoists whose arguments depend on values
+# produced through a backedge.
+fn u33_block_results(bs: List[Ir2Cfg.BlockRow], lo: Int, hi: Int) -> List[Ir2Cfg.Value] {
+  nodes = u33_path_nodes(bs, lo, hi)
+  loop go(rest: nodes, acc: []) {
+    rest match {
+      [] -> acc
+      [i, ..tail] -> if i == hi {
+        go(tail, acc)
+      } else {
+        List.get(bs, i) match {
+          Some(b) -> go(tail, List.append(acc, u33_term_result_values(b.term)))
+          None -> go(tail, acc)
+        }
+      }
+    }
+  }
+}
+
+fn u33_term_result_values(term: Ir2Cfg.Terminator) -> List[Ir2Cfg.Value] {
+  term match {
+    Ir2Cfg.EffectCall(_, _, _, _, _, _, _, c) -> u33_completion_values(c)
+    Ir2Cfg.Use(_, _, _, _, _, _, c) -> u33_completion_values(c)
+    Ir2Cfg.Suspend(_, _, _, _, _, _, _, c) -> u33_completion_values(c)
+    Ir2Cfg.Resume(_, _, _, _, _, c) -> u33_completion_values(c)
+    Ir2Cfg.Invoke(_, _, _, c) -> u33_completion_values(c)
+    _ -> []
+  }
+}
+
+# ---- Rewrites ----
+
+fn u33_call_to_invoke(op: CallView, next_completion: Ir2Cfg.Completion) -> Ir2Cfg.Terminator {
+  Ir2Cfg.Invoke(op.result_types, op.normal, op.unwind, next_completion)
+}
+
+fn u33_cse_blocks(bs: List[Ir2Cfg.BlockRow], a: CallView, b: CallView) -> List[Ir2Cfg.BlockRow] {
+  # Reuse A's result value everywhere B's equal/aliased result appeared, then
+  # replace B's call terminator with an Invoke carrying the reused completion.
+  substituted = u33_sub_blocks(bs, b.result, a.result)
+  next_completion = u33_sub_completion(b.completion, b.result, a.result)
+  next_term = u33_call_to_invoke(b, next_completion)
+  loop go(rest: substituted, i: 0, acc: []) {
+    rest match {
+      [] -> List.reverse(acc)
+      [x, ..tail] -> if i == b.index {
+        go(tail, i + 1, [Ir2Cfg.BlockRow(x.params, next_term), ..acc])
+      } else {
+        go(tail, i + 1, [x, ..acc])
+      }
+    }
+  }
+}
+
+fn u33_dce_blocks(bs: List[Ir2Cfg.BlockRow], op: CallView) -> List[Ir2Cfg.BlockRow] {
+  loop go(rest: bs, i: 0, acc: []) {
+    rest match {
+      [] -> List.reverse(acc)
+      [x, ..tail] -> if i == op.index {
+        go(tail, i + 1, [Ir2Cfg.BlockRow(x.params, u33_call_to_invoke(op, op.completion)), ..acc])
+      } else {
+        go(tail, i + 1, [x, ..acc])
+      }
+    }
+  }
+}
+
+# Move a proved pure operation at `source` to the strictly dominating `target`
+# block.  The target block's original terminator is preserved verbatim in a new
+# forwarding block inserted at target+1; the source block keeps control flow and
+# result with an Invoke.  All block destinations are reindexed deterministically.
+fn u33_hoist_blocks(bs: List[Ir2Cfg.BlockRow], target: Int, source: Int, op: CallView) -> List[Ir2Cfg.BlockRow] {
+  target_row = List.get(bs, target) match {
+    Some(b) -> b
+    None -> Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)
+  }
+  mapped = |old: Int| if old >= target + 1 { old + 1 } else { old }
+  # New target block runs the hoisted operation and enters the forwarding block.
+  hoisted = Ir2Cfg.EffectCall(op.effect_id, op.operation_id, op.evidence, op.args,
+    op.result_types, Some(target + 1), u33_remap_unwind(op.unwind, mapped), op.completion)
+  # Forwarding block preserves the original target terminator with shifted edges.
+  forward_term = u33_remap_term(target_row.term, mapped)
+  forward = Ir2Cfg.BlockRow(op.result_types, forward_term)
+  loop go(rest: bs, old: 0, acc: []) {
+    rest match {
+      [] -> List.reverse(acc)
+      [b, ..tail] -> {
+        next_term = if old == target {
+          hoisted
+        } else if old == source {
+          Ir2Cfg.Invoke(op.result_types, u33_remap_opt(op.normal, mapped),
+            u33_remap_unwind(op.unwind, mapped), op.completion)
+        } else {
+          u33_remap_term(b.term, mapped)
+        }
+        new_row = Ir2Cfg.BlockRow(b.params, next_term)
+        if old == target {
+          go(tail, old + 1, [forward, new_row, ..acc])
+        } else {
+          go(tail, old + 1, [new_row, ..acc])
+        }
+      }
+    }
+  }
+}
+
+# ---- Pass gate / adapter ----
+
+fn u33_rule_name(rule: Rule) -> String {
+  rule match {
+    RuleCse -> "effect-cse"
+    RuleDce -> "effect-dce"
+    RuleHoist -> "effect-hoist"
+    RuleGuard -> "effect-guard"
+  }
+}
+
+fn u33_rule_id(rule: Rule) -> String {
+  rule match {
+    RuleCse -> "U33.CSE.1"
+    RuleDce -> "U33.DCE.1"
+    RuleHoist -> "U33.HOIST.1"
+    RuleGuard -> "U33.GUARD.1"
+  }
+}
+
+fn u33_gate(config: EffectOptConfig) -> List[Ir2Facts.OptFactKind] {
+  config.rule match {
+    RuleCse -> [Ir2Facts.FactEffect(Ir2Facts.Pure)]
+    RuleDce -> [Ir2Facts.FactEffect(Ir2Facts.Total)]
+    RuleHoist -> [Ir2Facts.FactEffect(Ir2Facts.Pure)]
+    RuleGuard -> [Ir2Facts.FactGuard(Ir2Facts.Dominates(config.guard_point))]
+  }
+}
+
+fn u33_gate_kind(config: EffectOptConfig) -> Ir2Facts.OptFactKind {
+  config.rule match {
+    RuleCse -> Ir2Facts.FactEffect(Ir2Facts.Pure)
+    RuleDce -> Ir2Facts.FactEffect(Ir2Facts.Total)
+    RuleHoist -> Ir2Facts.FactEffect(Ir2Facts.Pure)
+    RuleGuard -> Ir2Facts.FactGuard(Ir2Facts.Dominates(config.guard_point))
+  }
+}
+
+# Rule ID: U33.CSE.1
+# IR pattern: two `EffectCall` blocks whose Normal completion is a single
+#   `EffectResult` with equal effect id, operation id, handler evidence,
+#   argument values, result types and result type, full-CFG strict dominance
+#   (including all predecessors/backedges) of the first call over the second,
+#   equal source/target versions in 0..2147483647, and Proved
+#   `FactEffect(Pure)` at the changed site.
+# Preconditions: budget > 0; valid site/blocks/graph; direct `opt_decide` for
+#   `FactEffect(Pure)` is Apply (Proved/current/audited; MissingFact, Unknown
+#   and Refuted deopt); both rows are known, non-finalizing, non-dropping,
+#   non-interrupt-point and equal in every effect/handler/read/write/storage/
+#   version field; explicit reads==reads and writes==writes equality (not only
+#   storage_ids); versions are within 0..2147483647 (invalid config deopts
+#   InvalidInput, invalid proof versions deopt PreconditionFailed); no
+#   intervening With/Suspend/effect-call/drop/cleanup/failure/dispatch barrier
+#   on any path from source to target; both pass `cse_gvn_row` with strict CFG
+#   dominance and `cse_with`; explicit HandlerMotion conditions hold; both
+#   continuations are TailOnce or Once; no unknown handler/capability identity.
+# Postconditions: the second call terminator becomes an `Invoke` reusing the
+#   first result value (substituted through its completion and downstream
+#   blocks); the remaining call count drops by one; candidate blocks verify;
+#   the OptGraph is republished through `site_publication` / `project_opt`
+#   with bumped generation/site version and audited facts.
+# Preserves:
+#   - evaluation order: the dominating pure call executes in its original
+#     position; only the duplicate pure call is removed; args/edges unchanged.
+#   - defects: cse rows are total/non-defecting; completions and unwind edges
+#     are preserved; rejected proofs leave defects untouched.
+#   - effects: only the duplicate non-observable pure call is replaced with an
+#     Invoke reusing the first value; no other effect/call/release changes.
+#   - releases: With/Cleanup/HandlerCleanup/DropContinuation blocks are never
+#     altered; rejected candidates keep all release edges/counts.
+#   - suspension: suspension rows and continuation shapes are equal and known;
+#     non-zero suspension/unknown continuation deopts without moving points.
+#   - failures: non-normal completions and failure paths are unchanged;
+#     rejected/missing/refuted proofs return original IR/facts.
+# Deopt conditions: budget <= 0, invalid input/site/blocks/table, non-Apply
+#   proof, version mismatch, key/handler/args/row mismatch, storage/read/write
+#   mismatch, out-of-range/negative version, finalizer/drop/interrupt_point,
+#   unknown continuation/row, non-dominance (full CFG incl backedges),
+#   intervening interval barrier, non-pure/allocating/fresh/o1/suspending/
+#   write/defect row, failed cse judgements, stale/maximum version or
+#   generation, mapping rejection or failed post-verification; return original
+#   IR/facts unchanged.
+# Budget: one accepted CSE rewrite costs 1 from Config.budget; unchanged and
+#   deopt cost 0; budget 0 returns Unchanged/BudgetExhausted.
+# Measures: PassOutput status/reason/cost/publication, rewritten blocks, and
+#   the U20 Result expose decisions, counters, budget and updated fact/site
+#   versions.
+fn u33_cse_run(input: Ir2Opt.PassInput, config: EffectOptConfig) -> Ir2Opt.PassOutput {
+  target = config.target match {
+    Some(t) -> t
+    None -> {
+      # Deterministic scan: earliest second call with a matching dominating first call.
+      calls = u33_all_calls(input.blocks)
+      loop go(rest: calls, found: -1) {
+        rest match {
+          [] -> found
+          [b, ..tail] -> if found >= 0 {
+            found
+          } else {
+            hits = List.filter(calls, |a| {
+              (a.index != b.index && a.index < b.index
+                && u33_same_call_key(a, b)
+                && u33_strictly_dominates(input.blocks, a.index, b.index))
+            })
+            hits match {
+              [a, .._] -> go(tail, b.index)
+              [] -> go(tail, found)
+            }
+          }
+        }
+      }
+    }
+  }
+  if target < 0 || target >= List.length(input.blocks) {
+    u33_unchanged(input, Ir2Opt.PreconditionFailed)
+  } else {
+    actual_b = u33_call_view(input.blocks, target)
+    actual_b match {
+      None -> u33_unchanged(input, Ir2Opt.PreconditionFailed)
+      Some(cb) -> {
+        source = config.source match {
+          Some(s) -> s
+          None -> {
+            matches = List.filter(u33_all_calls(input.blocks), |a| {
+              (a.index != cb.index && a.index < cb.index
+                && u33_same_call_key(a, cb)
+                && u33_strictly_dominates(input.blocks, a.index, cb.index))
+            })
+            matches match {
+              [a, .._] -> a.index
+              [] -> -1
+            }
+          }
+        }
+        if source < 0 || source >= List.length(input.blocks) || source == target {
+          u33_unchanged(input, Ir2Opt.PreconditionFailed)
+        } else {
+          u33_call_view(input.blocks, source) match {
+            None -> u33_unchanged(input, Ir2Opt.PreconditionFailed)
+            Some(ca) -> {
+              ra = u33_row_of_config(input, config.source_row)
+              rb = u33_row_of_config(input, config.target_row)
+              va = u33_version_of(input, config.source_version)
+              vb = u33_version_of(input, config.target_version)
+              if !u33_cse_proved(input.blocks, ca, ra, cb, rb, va, vb, config.region, config.handler_motion) {
+                u33_unchanged(input, Ir2Opt.PreconditionFailed)
+              } else if u33_maximum_state(input.graph) {
+                u33_unchanged(input, Ir2Opt.StaleVersion)
+              } else {
+                next_blocks = u33_cse_blocks(input.blocks, ca, cb)
+                if !Ir2Cfg.verify(next_blocks) {
+                  u33_unchanged(input, Ir2Opt.PostVerificationFailed)
+                } else {
+                  plan = Ir2Opt.site_publication(input.graph, input.site)
+                  Ir2Opt.project_opt(input.graph, plan) match {
+                    None -> u33_unchanged(input, Ir2Opt.MappingRejected)
+                    Some(candidate) -> Ir2Opt.PassOutput(
+                      status: Ir2Opt.Changed,
+                      reason: Ir2Opt.NoDeopt,
+                      blocks: next_blocks,
+                      graph: candidate,
+                      effects: input.effects,
+                      cost: 1,
+                      publication: plan
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+# Rule ID: U33.DCE.1
+# IR pattern: an unused `EffectCall` block whose Normal completion result is a
+#   single `EffectResult`, whose normal destination overwrites incoming state,
+#   and whose row is proven pure/total/non-suspending/non-finalizing.
+# Preconditions: budget > 0; valid site/blocks/graph; direct `opt_decide` for
+#   `FactEffect(Total)` is Apply; the result value occurs exactly once in the
+#   block list (its defining completion), its normal destination is a terminator
+#   that ignores incoming state, args do not depend on the result; row is known
+#   with TailOnce/Once continuation, no unknown/finalizer/drop, effects==0,
+#   suspension==0, exits NORMAL, pure_no_interrupt, non-allocating/fresh/o1 and
+#   `removable_with` succeeds; handler identity is known.
+# Postconditions: the EffectCall terminator is replaced by an equivalent
+#   `Invoke` with the same result types, normal/unwind edges and completion;
+#   blocks verify; OptGraph is republished with bumped generation/site version
+#   and audited facts.
+# Preserves:
+#   - evaluation order: only a proven-unused pure total operation is removed;
+#     all remaining block order, arguments and edges stay unchanged.
+#   - defects: defect/fail/diverge/interrupt rows are rejected; kept completions
+#     and unwind edges preserve all defects and their order.
+#   - effects: only the unobserved pure total call is removed; no finalizer,
+#     drop, write, host, suspend or other effect is removed or reordered.
+#   - releases: release/cleanup/drop blocks and edges are untouched.
+#   - suspension: non-zero suspension or Unknown continuation deopts; no
+#     suspension point is added/removed.
+#   - failures: non-normal/failing rows deopt and original failure paths remain.
+# Deopt conditions: budget <= 0, invalid input/site/table, non-Apply proof,
+#   used result, dangerous/unknown row, finalizer/drop/unknown continuation,
+#   non-removable handler op, stale/maximum state, mapping reject or failed
+#   post-verification; return original blocks/facts unchanged.
+# Budget: one accepted DCE removal costs 1; zero/negative budget deopts with 0.
+# Measures: PassOutput status/reason/cost, rebuilt blocks and updated OptGraph
+#   versions/facts; Ir2Opt.Result exposes decision/counters/budget/verification.
+fn u33_dce_run(input: Ir2Opt.PassInput, config: EffectOptConfig) -> Ir2Opt.PassOutput {
+  row = u33_row_of_config(input, config.target_row)
+  target = config.target match {
+    Some(t) -> t
+    None -> {
+      calls = u33_all_calls(input.blocks)
+      loop go(rest: calls, found: -1) {
+        rest match {
+          [] -> found
+          [op, ..tail] -> if found >= 0 {
+            found
+          } else if u33_removable_call(op, row) && u33_unused_result(input.blocks, op, op.result) {
+            go(tail, op.index)
+          } else {
+            go(tail, found)
+          }
+        }
+      }
+    }
+  }
+  if target < 0 || target >= List.length(input.blocks) {
+    u33_unchanged(input, Ir2Opt.PreconditionFailed)
+  } else {
+    u33_call_view(input.blocks, target) match {
+      None -> u33_unchanged(input, Ir2Opt.PreconditionFailed)
+      Some(op) -> {
+        if !u33_removable_call(op, row) || !u33_unused_result(input.blocks, op, op.result) {
+          u33_unchanged(input, Ir2Opt.PreconditionFailed)
+        } else if u33_maximum_state(input.graph) {
+          u33_unchanged(input, Ir2Opt.StaleVersion)
+        } else {
+          next_blocks = u33_dce_blocks(input.blocks, op)
+          if !Ir2Cfg.verify(next_blocks) {
+            u33_unchanged(input, Ir2Opt.PostVerificationFailed)
+          } else {
+            plan = Ir2Opt.site_publication(input.graph, input.site)
+            Ir2Opt.project_opt(input.graph, plan) match {
+              None -> u33_unchanged(input, Ir2Opt.MappingRejected)
+              Some(candidate) -> Ir2Opt.PassOutput(
+                status: Ir2Opt.Changed,
+                reason: Ir2Opt.NoDeopt,
+                blocks: next_blocks,
+                graph: candidate,
+                effects: input.effects,
+                cost: 1,
+                publication: plan
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+# Rule ID: U33.HOIST.1
+# IR pattern: a pure total `EffectCall` at `source` and a strictly dominating
+#   `target` block with a single normal successor and Normal completion;
+#   Proved `FactEffect(Pure)` and equal/current proof rows.
+# Preconditions: budget > 0; valid blocks/graph/site; direct `FactEffect(Pure)`
+#   gate Apply; row known, value-free, non-finalizing/non-dropping, no reads,
+#   writes, fresh/o1/allocate/interrupt/defect/fail/suspend/host bits; full-CFG
+#   strict dominance target->source including all predecessors/backedges;
+#   target has a single-normal-completion terminator; no intervening
+#   With/Suspend/effect-call/drop/cleanup/failure/dispatch barrier on any path
+#   from target to source; hoisted args do not depend on results produced on
+#   any target-to-source path (including backedge blocks); explicit proved
+#   Motion (`guards_valid`, licm_row) and HandlerMotion state/storage/capture/
+#   finalizer invariance conditions (production defaults are conservative all
+#   false; no default self-certifies invariance); `hoist_with`; no wrapping
+#   guard required.
+# Postconditions: the source call becomes an Invoke; the target block runs the
+#   hoisted EffectCall and a new forwarding block at target+1 preserves the
+#   original target terminator; block destinations are reindexed deterministically;
+#   blocks verify; OptGraph republished via U20 with bumped versions/facts.
+# Preserves:
+#   - evaluation order: only a proven pure total value-free operation moves
+#     before an otherwise unchanged sequence; pure op has no observable order.
+#   - defects: rows with defect/fail/diverge/host/write/suspend barriers deopt;
+#     completions/unwind edges of all blocks are preserved.
+#   - effects: boilerplate effect row has effects==0 and empty reads/writes;
+#     only the pure operation is moved, not duplicated or reordered with effects.
+#   - releases: all with/cleanup/release/drop blocks and edges are preserved
+#     and reindexed consistently.
+#   - suspension: non-zero suspension/unknown continuation/interrupt deopts; no
+#     suspension point changes.
+#   - failures: failure rows and non-normal completions deopt or remain exact.
+# Deopt conditions: budget <= 0, invalid input/table/site, non-Apply proof,
+#   non-dominance (full CFG incl backedges), interval barrier, row/handler/
+#   motion/guard condition false, dependency on intervening/backedge values,
+#   target not single-normal (PreconditionFailed), stale/max state, mapping
+#   rejection (MappingRejected), actual post-verification failure only
+#   (PostVerificationFailed); return original IR/facts unchanged.
+# Budget: one accepted hoist costs 1; budget 0/negative returns Unchanged 0.
+# Measures: PassOutput status/reason/cost/publication and result counters,
+#   versions and blocks; updated fact/site versions are observable.
+fn u33_hoist_run(input: Ir2Opt.PassInput, config: EffectOptConfig) -> Ir2Opt.PassOutput {
+  row = u33_row_of_config(input, config.source_row)
+  target = config.target match {
+    Some(t) -> t
+    None -> 0
+  }
+  source = config.source match {
+    Some(s) -> s
+    None -> {
+      calls = u33_all_calls(input.blocks)
+      loop go(rest: calls, found: -1) {
+        rest match {
+          [] -> found
+          [op, ..tail] -> if found >= 0 {
+            found
+          } else if u33_hoist_proved(input.blocks, target, op.index, op, row, config.motion, config.handler_motion) {
+            go(tail, op.index)
+          } else {
+            go(tail, found)
+          }
+        }
+      }
+    }
+  }
+  if (source < 0 || source >= List.length(input.blocks)
+    || target < 0 || target >= List.length(input.blocks) || source == target) {
+    u33_unchanged(input, Ir2Opt.PreconditionFailed)
+  } else {
+    u33_call_view(input.blocks, source) match {
+      None -> u33_unchanged(input, Ir2Opt.PreconditionFailed)
+      Some(op) -> if !u33_hoist_proved(input.blocks, target, source, op, row, config.motion, config.handler_motion) {
+        u33_unchanged(input, Ir2Opt.PreconditionFailed)
+      } else if Option.is_some(config.guard) && !u33_guard_proved(input, config, op, row, config.handler_motion) {
+        u33_unchanged(input, Ir2Opt.PreconditionFailed)
+      } else {
+        u33_hoist_apply(input, config, target, source, op, row)
+      }
+    }
+  }
+}
+
+fn u33_hoist_apply(input: Ir2Opt.PassInput, config: EffectOptConfig, target: Int, source: Int,
+  op: CallView, row: EffectRow) -> Ir2Opt.PassOutput {
+  # All structural preconditions are checked before rewrite; PostVerificationFailed
+  # is reserved for an actual failure of Ir2Cfg.verify on the rewritten blocks.
+  target_ok = u33_hoist_target_ok(input.blocks, target)
+  intervening = u33_block_results(input.blocks, target, source)
+  if (!target_ok || !u33_interval_safe(input.blocks, target, source, False, True)
+    || u33_args_depend_on(op, intervening)) {
+    u33_unchanged(input, Ir2Opt.PreconditionFailed)
+  } else if u33_maximum_state(input.graph) {
+    u33_unchanged(input, Ir2Opt.StaleVersion)
+  } else {
+    next_blocks = u33_hoist_blocks(input.blocks, target, source, op)
+    if !Ir2Cfg.verify(next_blocks) {
+      u33_unchanged(input, Ir2Opt.PostVerificationFailed)
+    } else {
+      plan = Ir2Opt.site_publication(input.graph, input.site)
+      Ir2Opt.project_opt(input.graph, plan) match {
+        None -> u33_unchanged(input, Ir2Opt.MappingRejected)
+        Some(candidate) -> Ir2Opt.PassOutput(
+          status: Ir2Opt.Changed,
+          reason: Ir2Opt.NoDeopt,
+          blocks: next_blocks,
+          graph: candidate,
+          effects: input.effects,
+          cost: 1,
+          publication: plan
+        )
+      }
+    }
+  }
+}
+
+# Rule ID: U33.GUARD.1
+# IR pattern: a rename/motion request (Select/Vectorize or guarded Hoist/Keep)
+#   supported by a guard token and Proved `FactGuard(Dominates(point))` at the
+#   changed site plus Proved `FactGuard(VersionAt(version))` at version_site.
+# Preconditions: budget > 0; valid blocks/graph/site; direct Dominates gate
+#   Apply; guard token present, issued at exactly guard_point for every move,
+#   matching target/pred/region/version and strict dominance (`valid_row` with
+#   Keep); Select and Vectorize additionally require Proved Dominates and
+#   VersionAt facts at the configured sites and matching site version; row
+#   known/non-finalizing with explicit HandlerMotion/Motion conditions; hoist
+#   target strictly dominates source (full CFG incl backedges); pure total
+#   value-free row, no interval barriers and no intervening/backedge value
+#   dependencies.
+# Postconditions: on an accepted guarded Hoist/Select/Vectorize move, the same
+#   verified hoist/motion blocks and U20-published OptGraph as U33.HOIST.1 are
+#   produced; Select and Vectorize never pass without both guard facts; Move
+#   Keep is a validated no-op returning Unchanged/NoChange without hoisting;
+#   failed facts/tokens/mismatches return original IR/facts.
+# Preserves:
+#   - evaluation order: guarded motion only moves a proven pure value-free op;
+#     args/edges remain ordered otherwise.
+#   - defects: rows with defect/failure/suspension barriers deopt; guard checks
+#     preserve completions and never speculate defects.
+#   - effects: only a pure non-observable operation moves; no effect/release is
+#     reordered, duplicated or removed.
+#   - releases: cleanup/with/finalizer/drop edges are untouched.
+#   - suspension: non-zero suspension/Unknown continuation deopts.
+#   - failures: missing/Unknown/Refuted guard facts or tokens deopt unchanged.
+# Deopt conditions: budget <= 0, invalid input/site/table, non-Apply/unknown/
+#   refuted guard facts, missing token, bare/non-established token, wrong
+#   target/pred/region/version/dominance, guard-token issued point mismatch,
+#   missing version fact, Unknown row, finalizer/drop, handler motion false,
+#   non-dominant target, interval barrier, dependency, stale/max state, mapping
+#   reject or failed verification; original returned (Keep returns NoChange).
+# Budget: one accepted guarded rewrite costs 1; budget 0 returns Unchanged 0.
+# Measures: PassOutput status/reason/cost/publication and U20 Result counters,
+#   decisions, budget and refreshed site/fact versions.
+fn u33_guard_run(input: Ir2Opt.PassInput, config: EffectOptConfig) -> Ir2Opt.PassOutput {
+  row = u33_row_of_config(input, config.source_row)
+  target = config.target match {
+    Some(t) -> t
+    None -> 0
+  }
+  source = config.source match {
+    Some(s) -> s
+    None -> {
+      calls = u33_all_calls(input.blocks)
+      loop go(rest: calls, found: -1) {
+        rest match {
+          [] -> found
+          [op, ..tail] -> if found >= 0 {
+            found
+          } else if u33_hoist_proved(input.blocks, target, op.index, op, row, config.motion, config.handler_motion) {
+            go(tail, op.index)
+          } else {
+            go(tail, found)
+          }
+        }
+      }
+    }
+  }
+  if !(config.move == Ir2Effects.Select || config.move == Ir2Effects.Vectorize
+    || config.move == Ir2Effects.Hoist || config.move == Ir2Effects.Keep) {
+    u33_unchanged(input, Ir2Opt.InvalidInput)
+  } else if config.move == Ir2Effects.Keep {
+    # Keep is a validated no-op request: it never hoists or changes IR/facts.
+    u33_unchanged(input, Ir2Opt.NoChange)
+  } else if (source < 0 || source >= List.length(input.blocks)
+    || target < 0 || target >= List.length(input.blocks) || source == target) {
+    u33_unchanged(input, Ir2Opt.PreconditionFailed)
+  } else {
+    u33_call_view(input.blocks, source) match {
+      None -> u33_unchanged(input, Ir2Opt.PreconditionFailed)
+      Some(op) -> if !u33_guard_proved(input, config, op, row, config.handler_motion) {
+        u33_unchanged(input, Ir2Opt.PreconditionFailed)
+      } else if !u33_hoist_proved(input.blocks, target, source, op, row, config.motion, config.handler_motion) {
+        u33_unchanged(input, Ir2Opt.PreconditionFailed)
+      } else {
+        u33_hoist_apply(input, config, target, source, op, row)
+      }
+    }
+  }
+}
+
+fn u33_dispatch(input: Ir2Opt.PassInput, config: EffectOptConfig) -> Ir2Opt.PassOutput {
+  config.rule match {
+    RuleCse -> u33_cse_run(input, config)
+    RuleDce -> u33_dce_run(input, config)
+    RuleHoist -> u33_hoist_run(input, config)
+    RuleGuard -> u33_guard_run(input, config)
+  }
+}
+
+fn u33_version_option_ok(v: Option[Int]) -> Bool {
+  v match {
+    None -> True
+    Some(x) -> x >= 0 && x <= U33_MAX
+  }
+}
+
+fn u33_config_valid(input: Ir2Opt.PassInput, config: EffectOptConfig) -> Bool {
+  versions_ok = u33_version_option_ok(config.source_version)
+    && u33_version_option_ok(config.target_version)
+  if config.rule == Rule.RuleGuard {
+    (versions_ok
+      && config.guard_point > 0 && config.guard_point <= U33_MAX
+      && config.guard_point != input.site
+      && config.guard_version >= 0 && config.guard_version <= U33_MAX
+      && config.version_site > 0 && config.version_site <= U33_MAX
+      && config.version_site != input.site)
+  } else {
+    versions_ok && config.region >= 0 && config.region <= U33_MAX
+  }
+}
+
+pub fn run_pass(input: Ir2Opt.PassInput, config: EffectOptConfig) -> Ir2Opt.PassOutput fails {} uses {} {
+  if input.config.budget <= 0 {
+    u33_unchanged(input, Ir2Opt.BudgetExhausted)
+  } else if (input.site <= 0 || input.site > U33_MAX
+    || !u33_config_valid(input, config)
+    || !Ir2Cfg.verify(input.blocks)) {
+    u33_unchanged(input, Ir2Opt.InvalidInput)
+  } else if !Ir2Flatten.opt_audit(input.graph) {
+    u33_unchanged(input, Ir2Opt.InvalidTable)
+  } else {
+    gate = Ir2Flatten.opt_decide(input.graph, input.site, u33_gate_kind(config), True)
+    if gate != Ir2Facts.Apply {
+      u33_unchanged(input, opt_term_reason(gate))
+    } else if (!Ir2Effects.row_known(input.effects)
+      || Ir2Effects.observable_finalizer(input.effects)) {
+      u33_unchanged(input, Ir2Opt.PreconditionFailed)
+    } else if config.rule == Rule.RuleGuard {
+      ver = Ir2Flatten.opt_decide(
+        input.graph,
+        config.version_site,
+        Ir2Facts.FactGuard(Ir2Facts.VersionAt(config.guard_version)),
+        True
+      )
+      if ver != Ir2Facts.Apply {
+        u33_unchanged(input, opt_term_reason(ver))
+      } else {
+        u33_dispatch(input, config)
+      }
+    } else {
+      u33_dispatch(input, config)
+    }
+  }
+}
+
+pub fn pass_for(config: EffectOptConfig) -> Ir2Opt.Pass {
+  run = |input: Ir2Opt.PassInput| run_pass(input, config)
+  Ir2Opt.Pass(
+    name: u33_rule_name(config.rule),
+    rule_id: u33_rule_id(config.rule),
+    run: run,
+    gate: u33_gate(config)
+  )
+}
+
+pub fn cse_pass(config: EffectOptConfig) -> Ir2Opt.Pass {
+  pass_for(EffectOptConfig(rule: Rule.RuleCse, ..config))
+}
+
+pub fn dce_pass(config: EffectOptConfig) -> Ir2Opt.Pass {
+  pass_for(EffectOptConfig(rule: Rule.RuleDce, ..config))
+}
+
+pub fn hoist_pass(config: EffectOptConfig) -> Ir2Opt.Pass {
+  pass_for(EffectOptConfig(rule: Rule.RuleHoist, ..config))
+}
+
+pub fn guard_pass(config: EffectOptConfig) -> Ir2Opt.Pass {
+  pass_for(EffectOptConfig(rule: Rule.RuleGuard, ..config))
+}
+
+# ---- Tests ----
+
+fn u33_e() -> Ir2Types.EffectId { Ir2Types.EffectId(2) }
+fn u33_o() -> Ir2Types.OperationId { Ir2Types.OperationId(7) }
+fn u33_rt() -> Ir2Types.Ty { Ir2Types.Con("Int.Int", []) }
+fn u33_ts() -> List[Ir2Cfg.Ty] { [Ir2Cfg.OperationTy(u33_e(), u33_o(), u33_rt())] }
+fn u33_res() -> Ir2Cfg.Value {
+  Ir2Cfg.EffectResult(u33_e(), u33_o(), None, [Ir2Cfg.Number(1)], u33_rt())
+}
+fn u33_res9() -> Ir2Cfg.Value {
+  Ir2Cfg.EffectResult(u33_e(), u33_o(), None, [Ir2Cfg.Number(9)], u33_rt())
+}
+
+# Test-only explicit proof configs.  Production defaults are conservative;
+# successful rewrites in tests must opt in to proved Motion/HandlerMotion.
+fn u33_safe_motion() -> Motion {
+  Motion(True, True, True, True, True, False, Ir2Effects.quiet(), True, True, True)
+}
+
+fn u33_safe_hm() -> HandlerMotion {
+  Ir2Effects.invariant_handler_motion()
+}
+
+fn u33_safe_rule_config(rule: Rule) -> EffectOptConfig {
+  EffectOptConfig(motion: u33_safe_motion(), handler_motion: u33_safe_hm(), ..base_config(rule))
+}
+
+fn u33_safe_cse_config() -> EffectOptConfig { u33_safe_rule_config(Rule.RuleCse) }
+fn u33_safe_hoist_config() -> EffectOptConfig { u33_safe_rule_config(Rule.RuleHoist) }
+fn u33_safe_guard_config() -> EffectOptConfig { u33_safe_rule_config(Rule.RuleGuard) }
+
+fn u33_row_once() -> EffectRow {
+  EffectRow(
+    handler_id: Some(2),
+    capability_id: Some(3),
+    continuation: ContinuationShape.Once,
+    ..Ir2Effects.quiet_row()
+  )
+}
+
+fn u33_row_hoist() -> EffectRow {
+  EffectRow(
+    handler_id: Some(2),
+    capability_id: Some(3),
+    continuation: ContinuationShape.Once,
+    ..Ir2Effects.quiet_row()
+  )
+}
+
+fn u33_cse_fixture() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res = u33_res()
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(1), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Invoke([], Some(3), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u33_dce_fixture() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res = u33_res()
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(1), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Invoke([], Some(2), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u33_hoist_blocks_fixture() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res = u33_res9()
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(1), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts, Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Invoke([], Some(3), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u33_handler_value() -> Ir2Types.HandlerValue {
+  Ir2Types.HandlerValue(Ir2Types.HandlerId(2), u33_e(), [],
+    [Ir2Types.OperationRef(u33_e(), u33_o())])
+}
+
+# Verified CFG with a loop backedge (block4 normal->2) and an alternate entry
+# through Dispatch cleanup (5 normal->1).  Block1 does not dominate block2
+# because block4 can bypass block1; a linear j<i dominance scan wrongly thinks
+# it does.  Used for both bypass CSE rejection and loop-header hoist rejection.
+fn u33_bypass_loop_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res = u33_res()
+  hv = u33_handler_value()
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 4, 5, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(2), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(3), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke(ts, Some(2), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Dispatch(Ir2Cfg.Loop(1), 0, 1, Ir2Cfg.UnwindEdge(6, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(7, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+# Verified loop where target block1 is reached only through cleanup Dispatch
+# (5 normal->1) while the loop body block4 backedge (4 normal->2) enters
+# header/source block2 without passing target block1.
+fn u33_loop_header_hoist_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res9 = u33_res9()
+  hv = u33_handler_value()
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 4, 5, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(2), Ir2Cfg.UnwindEdge(6, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts, Some(3), Ir2Cfg.UnwindEdge(6, []), Ir2Cfg.Normal([res9]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(2), Ir2Cfg.UnwindEdge(6, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Dispatch(Ir2Cfg.Loop(1), 0, 1, Ir2Cfg.UnwindEdge(6, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(7, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+# Verified loop where target0 genuinely dominates source1, but source1's
+# dependency is produced by the backedge block2 (index > source1) through
+# Invoke completion Normal([dep_val]).  A linear [target, source) scan misses
+# block2; the path-node scan catches it.
+fn u33_backedge_dep_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  e5 = Ir2Types.EffectId(5)
+  o6 = Ir2Types.OperationId(6)
+  rt = u33_rt()
+  ts_dep = [Ir2Cfg.OperationTy(e5, o6, rt)]
+  seed_val = Ir2Cfg.EffectResult(e5, o6, None, [Ir2Cfg.Number(99)], rt)
+  dep_val = Ir2Cfg.EffectResult(e5, o6, None, [Ir2Cfg.Number(1)], rt)
+  res = Ir2Cfg.EffectResult(e, o, None, [dep_val], rt)
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke(ts_dep, Some(1), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([seed_val]))),
+    Ir2Cfg.BlockRow(ts_dep, Ir2Cfg.EffectCall(e, o, None, [dep_val], ts, Some(2), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Invoke(ts_dep, Some(1), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([dep_val]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u33_cse_with_barrier_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res = u33_res()
+  hv = u33_handler_value()
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(1), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.With(hv, 2, 4, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(3), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u33_cse_suspend_barrier_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res = u33_res()
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(1), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Suspend(e, o, None, [Ir2Cfg.Number(1)], ts, Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(3), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u33_cse_write_barrier_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res = u33_res()
+  e5 = Ir2Types.EffectId(5)
+  o6 = Ir2Types.OperationId(6)
+  rt = u33_rt()
+  ts_dep = [Ir2Cfg.OperationTy(e5, o6, rt)]
+  res2 = Ir2Cfg.EffectResult(e5, o6, None, [], rt)
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(1), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.EffectCall(e5, o6, None, [], ts_dep, Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res2]))),
+    Ir2Cfg.BlockRow(ts_dep, Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(3), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u33_hoist_with_barrier_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res9 = u33_res9()
+  hv = u33_handler_value()
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(1), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 2, 4, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts, Some(3), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res9]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u33_hoist_suspend_barrier_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res9 = u33_res9()
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(1), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Suspend(e, o, None, [Ir2Cfg.Number(9)], ts, Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res9]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts, Some(3), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res9]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u33_hoist_write_barrier_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res9 = u33_res9()
+  e5 = Ir2Types.EffectId(5)
+  o6 = Ir2Types.OperationId(6)
+  rt = u33_rt()
+  ts_dep = [Ir2Cfg.OperationTy(e5, o6, rt)]
+  res2 = Ir2Cfg.EffectResult(e5, o6, None, [], rt)
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(1), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e5, o6, None, [], ts_dep, Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res2]))),
+    Ir2Cfg.BlockRow(ts_dep, Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts, Some(3), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res9]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u33_flatten_graph(sites: List[Int]) -> Ir2Flatten.Graph {
+  loop build(rest: sites, k: 0, edges: [], facts: [], versions: []) {
+    rest match {
+      [] -> {
+        es = List.reverse(edges)
+        fs = List.reverse(facts)
+        vs = List.reverse(versions)
+        Ir2Flatten.Graph(None, 1, es,
+          Ir2Flatten.indexed(es, fs, [], vs),
+          Some(Ir2Flatten.rebuild(1, Ir2Flatten.cfg(es, None))))
+      }
+      [site, ..tail] -> {
+        keys = Ir2Flatten.Keys(
+          Ir2Flatten.BindId(k + 1),
+          Ir2Flatten.RegionId(9),
+          Ir2Flatten.BlockId(10 + k + 1),
+          Ir2Flatten.LoweredOpId(site)
+        )
+        pad = if List.length(sites) >= 2 { Ir2Flatten.BlockId(12) } else { Ir2Flatten.BlockId(200 + k) }
+        edge = Ir2Flatten.Edge(k + 1, keys, k == 0, Ir2RcFrame.Normal, pad, [k + 1], 99,
+          "release", 1, k + 1, True)
+        v = Ir2Flatten.Version(keys, 4)
+        fact = Ir2Flatten.Fact(100 + k, keys, [v], [], True)
+        build(tail, k + 1, [edge, ..edges], [fact, ..facts], [v, ..versions])
+      }
+    }
+  }
+}
+
+fn u33_opt_graph(sites: List[Int], facts: List[Ir2Facts.OptFact]) -> Ir2Flatten.OptGraph {
+  Ir2Flatten.OptGraph(u33_flatten_graph(sites), Ir2Facts.opt_create(facts))
+}
+
+fn u33_effect_fact(site: Int, kind: Ir2Facts.OptFactKind, status: Ir2Facts.ProofStatus,
+  version: Int) -> Ir2Facts.OptFact {
+  Ir2Facts.opt_fact(1, site, kind, [], [], version, status)
+}
+
+fn u33_effect_graph(site: Int, kind: Ir2Facts.OptFactKind, status: Ir2Facts.ProofStatus,
+  version: Int) -> Ir2Flatten.OptGraph {
+  u33_opt_graph([site], [u33_effect_fact(site, kind, status, version)])
+}
+
+fn u33_input(blocks: List[Ir2Cfg.BlockRow], graph: Ir2Flatten.OptGraph,
+  effects: EffectRow, site: Int, budget: Int) -> Ir2Opt.PassInput {
+  Ir2Opt.PassInput("U33.f", blocks, graph, effects, site, Ir2Opt.Config(budget))
+}
+
+fn u33_unchanged_exact(r: Ir2Opt.Result, input: Ir2Opt.PassInput) -> Bool {
+  (r.status == Ir2Opt.Unchanged
+    && Ir2Opt.same_blocks(r.blocks, input.blocks)
+    && r.graph == input.graph
+    && r.effects == input.effects
+    && r.counters.applied == 0
+    && r.counters.rewrites == 0)
+}
+
+fn u33_term_at(bs: List[Ir2Cfg.BlockRow], i: Int) -> Option[Ir2Cfg.Terminator] {
+  List.get(bs, i) match {
+    Some(b) -> Some(b.term)
+    None -> None
+  }
+}
+
+fn u33_is_invoke(bs: List[Ir2Cfg.BlockRow], i: Int) -> Bool {
+  u33_term_at(bs, i) match {
+    Some(Ir2Cfg.Invoke(_, _, _, _)) -> True
+    _ -> False
+  }
+}
+
+fn u33_is_effect_call(bs: List[Ir2Cfg.BlockRow], i: Int) -> Bool {
+  u33_term_at(bs, i) match {
+    Some(Ir2Cfg.EffectCall(_, _, _, _, _, _, _, _)) -> True
+    _ -> False
+  }
+}
+
+@test
+fn u33_cse_normal_reuses_result_and_publishes_facts() {
+  row = u33_row_once()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  input = u33_input(u33_cse_fixture(), g, row, 21, 4)
+  assert Ir2Cfg.verify(input.blocks) && Ir2Flatten.opt_audit(input.graph)
+  assert u33_count_effect_calls(input.blocks) == 2
+  cfg = EffectOptConfig(source: Some(0), target: Some(1), source_row: Some(row),
+    target_row: Some(row), source_version: Some(4), target_version: Some(4), ..u33_safe_cse_config())
+  r = Ir2Opt.run(input, [pass_for(cfg)])
+  assert r.status == Ir2Opt.Changed && r.reason == Ir2Opt.NoDeopt
+  assert Ir2Opt.verified(r)
+  assert Ir2Cfg.verify(r.blocks) && Ir2Flatten.opt_audit(r.graph)
+  assert u33_count_effect_calls(r.blocks) == 1
+  assert u33_is_effect_call(r.blocks, 0)
+  assert u33_is_invoke(r.blocks, 1)
+  assert Ir2Cfg.run(r.blocks) == Ir2Cfg.run(input.blocks)
+  assert r.graph.graph.generation == 2
+  assert r.graph.facts.generation == 1
+  assert Ir2Facts.opt_version(r.graph.facts, 21) == 1
+  assert List.map(r.graph.facts.facts, |f| (f.site, f.version, f.status)) == [(21, 1, Ir2Facts.Proved)]
+  assert Ir2Flatten.opt_accept(r.graph, 21, Ir2Facts.FactEffect(Ir2Facts.Pure))
+  assert r.counters.applied == 1 && r.counters.rewrites == 1
+  assert r.budget == Ir2Opt.Budget(4, 1, 3)
+  assert r.decisions == [Ir2Opt.Decision("effect-cse", Ir2Opt.Applied, Ir2Opt.Changed, Ir2Opt.NoDeopt, 1)]
+  assert r.rolled_back == 0
+}
+
+@test
+fn u33_cse_auto_scan_and_tail_once_are_deterministic() {
+  row = EffectRow(handler_id: Some(2), capability_id: Some(3),
+    continuation: ContinuationShape.TailOnce, ..Ir2Effects.quiet_row())
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  input = u33_input(u33_cse_fixture(), g, row, 21, 4)
+  cfg = EffectOptConfig(source_row: Some(row), target_row: Some(row), ..u33_safe_cse_config())
+  p = pass_for(cfg)
+  r1 = Ir2Opt.run(input, [p])
+  r2 = Ir2Opt.run(input, [p])
+  assert r1.status == Ir2Opt.Changed && Ir2Opt.verified(r1)
+  assert Ir2Opt.same_result(r1, r2)
+  assert u33_is_invoke(r1.blocks, 1)
+}
+
+@test
+fn u33_cse_rejects_version_and_identity_mismatches() {
+  row = u33_row_once()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  input = u33_input(u33_cse_fixture(), g, row, 21, 4)
+  base = EffectOptConfig(source: Some(0), target: Some(1), source_row: Some(row),
+    target_row: Some(row), ..u33_safe_cse_config())
+
+  # Version mismatch.
+  cfg_v = EffectOptConfig(source_version: Some(5), target_version: Some(6), ..base)
+  rv = Ir2Opt.run(input, [pass_for(cfg_v)])
+  assert u33_unchanged_exact(rv, input) && rv.reason == Ir2Opt.PreconditionFailed
+
+  # Storage_ids equal but reads/writes swapped: explicit equality catches U12 gap.
+  rw1 = EffectRow(handler_id: Some(2), capability_id: Some(3),
+    continuation: ContinuationShape.Once, reads: [1], writes: [5], storage_ids: [1, 5],
+    ..Ir2Effects.quiet_row())
+  rw2 = EffectRow(handler_id: Some(2), capability_id: Some(3),
+    continuation: ContinuationShape.Once, reads: [5], writes: [1], storage_ids: [1, 5],
+    ..Ir2Effects.quiet_row())
+  assert rw1.storage_ids == rw2.storage_ids
+  cfg_rw = EffectOptConfig(source_row: Some(rw1), target_row: Some(rw2), ..base)
+  rrw = Ir2Opt.run(input, [pass_for(cfg_rw)])
+  assert u33_unchanged_exact(rrw, input) && rrw.reason == Ir2Opt.PreconditionFailed
+
+  # Storage/state mismatch with same reads/writes.
+  rs1 = EffectRow(handler_id: Some(2), capability_id: Some(3),
+    continuation: ContinuationShape.Once, storage_ids: [7], ..Ir2Effects.quiet_row())
+  rs2 = EffectRow(handler_id: Some(2), capability_id: Some(3),
+    continuation: ContinuationShape.Once, storage_ids: [8], ..Ir2Effects.quiet_row())
+  cfg_s = EffectOptConfig(source_row: Some(rs1), target_row: Some(rs2), ..base)
+  rrs = Ir2Opt.run(input, [pass_for(cfg_s)])
+  assert u33_unchanged_exact(rrs, input) && rrs.reason == Ir2Opt.PreconditionFailed
+
+  # Handler evidence mismatch in the IR.
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res = u33_res()
+  ev1 = Some(Ir2Types.Known(Ir2Types.HandlerId(1), Ir2Types.CapabilityId(3), Ir2Types.StorageId(4)))
+  ev2 = Some(Ir2Types.Known(Ir2Types.HandlerId(2), Ir2Types.CapabilityId(3), Ir2Types.StorageId(4)))
+  r1 = Ir2Cfg.EffectResult(e, o, ev1, [Ir2Cfg.Number(1)], u33_rt())
+  r2 = Ir2Cfg.EffectResult(e, o, ev2, [Ir2Cfg.Number(1)], u33_rt())
+  blocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, ev1, [Ir2Cfg.Number(1)], ts, Some(1), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([r1]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.EffectCall(e, o, ev2, [Ir2Cfg.Number(1)], ts, Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([r2]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Invoke([], Some(3), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(blocks)
+  hin = u33_input(blocks, g, row, 21, 4)
+  rh = Ir2Opt.run(hin, [pass_for(base)])
+  assert u33_unchanged_exact(rh, hin) && rh.reason == Ir2Opt.PreconditionFailed
+
+  # Non-dominance (source after target).
+  cfg_d = EffectOptConfig(source: Some(1), target: Some(0), ..base)
+  rd = Ir2Opt.run(input, [pass_for(cfg_d)])
+  assert u33_unchanged_exact(rd, input) && rd.reason == Ir2Opt.PreconditionFailed
+
+  # HandlerMotion false and unknown handler identity.
+  cfg_hm = EffectOptConfig(handler_motion: HandlerMotion(state_invariant: False, ..Ir2Effects.invariant_handler_motion()), ..base)
+  rhm = Ir2Opt.run(input, [pass_for(cfg_hm)])
+  assert u33_unchanged_exact(rhm, input) && rhm.reason == Ir2Opt.PreconditionFailed
+  noh = EffectRow(continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row())
+  cfg_noh = EffectOptConfig(source_row: Some(noh), target_row: Some(noh), ..base)
+  rnh = Ir2Opt.run(input, [pass_for(cfg_noh)])
+  assert u33_unchanged_exact(rnh, input) && rnh.reason == Ir2Opt.PreconditionFailed
+}
+
+@test
+fn u33_cse_rejects_write_defect_suspend_and_observability_barriers() {
+  row = u33_row_once()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  input = u33_input(u33_cse_fixture(), g, row, 21, 4)
+  base = EffectOptConfig(source: Some(0), target: Some(1), source_row: Some(row),
+    target_row: Some(row), ..u33_safe_cse_config())
+  bad = [
+    EffectRow(effects: Ir2Effects.WRITES_MUT, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(effects: Ir2Effects.READS_MUT, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(effects: Ir2Effects.MAY_DEFECT, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(effects: Ir2Effects.MAY_FAIL, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(effects: Ir2Effects.HOST_IO, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(suspension: Ir2Effects.SUSPENDS_OUTWARD, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(interrupt_point: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(fresh: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(o1: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(allocates: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(continuation: ContinuationShape.Unknown,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(continuation: ContinuationShape.Unused,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(continuation: ContinuationShape.Multi,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(finalizer: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(drop_observable: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(unknown: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+  ]
+  assert List.all(bad, |r| {
+    cfg = EffectOptConfig(source_row: Some(r), target_row: Some(r), ..base)
+    out = Ir2Opt.run(input, [pass_for(cfg)])
+    u33_unchanged_exact(out, input) && out.reason == Ir2Opt.PreconditionFailed
+  })
+}
+
+@test
+fn u33_dce_normal_and_refusals() {
+  row = u33_row_once()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Total), Ir2Facts.Proved, 0)
+  input = u33_input(u33_dce_fixture(), g, row, 21, 4)
+  assert Ir2Cfg.verify(input.blocks)
+  cfg = EffectOptConfig(target: Some(0), target_row: Some(row), ..dce_config())
+  r = Ir2Opt.run(input, [pass_for(cfg)])
+  assert r.status == Ir2Opt.Changed && r.reason == Ir2Opt.NoDeopt && Ir2Opt.verified(r)
+  assert Ir2Cfg.verify(r.blocks) && Ir2Flatten.opt_audit(r.graph)
+  assert u33_count_effect_calls(r.blocks) == 0 && u33_is_invoke(r.blocks, 0)
+  assert Ir2Cfg.run(r.blocks) == Ir2Cfg.run(input.blocks)
+  assert Ir2Facts.opt_version(r.graph.facts, 21) == 1
+  assert r.budget == Ir2Opt.Budget(4, 1, 3)
+
+  # Auto target scan also removes the unused call.
+  cfg_auto = EffectOptConfig(target_row: Some(row), ..dce_config())
+  ra = Ir2Opt.run(input, [pass_for(cfg_auto)])
+  assert ra.status == Ir2Opt.Changed && u33_is_invoke(ra.blocks, 0)
+
+  # TailOnce accepted too.
+  tail = EffectRow(handler_id: Some(2), capability_id: Some(3),
+    continuation: ContinuationShape.TailOnce, ..Ir2Effects.quiet_row())
+  cfg_t = EffectOptConfig(target: Some(0), target_row: Some(tail), ..dce_config())
+  rt = Ir2Opt.run(input, [pass_for(cfg_t)])
+  assert rt.status == Ir2Opt.Changed && Ir2Opt.verified(rt)
+
+  # Used result: normal destination is Return (implicitly returns result).
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  res = u33_res()
+  used_blocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(1), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(used_blocks)
+  uin = u33_input(used_blocks, g, row, 21, 4)
+  ru = Ir2Opt.run(uin, [pass_for(cfg)])
+  assert u33_unchanged_exact(ru, uin) && ru.reason == Ir2Opt.PreconditionFailed
+
+  # Result embedded downstream as an argument: count > 1.  The normal
+  # destination overwrites incoming state and the call's own args do not
+  # depend on its result, so only the occurrence-count != 1 guard rejects it.
+  op8 = Ir2Types.OperationId(8)
+  ts8 = [Ir2Cfg.OperationTy(e, op8, u33_rt())]
+  res8 = Ir2Cfg.EffectResult(e, op8, None, [res], u33_rt())
+  used_blocks2 = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(1)], ts, Some(1), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.EffectCall(e, op8, None, [res], ts8, Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res8]))),
+    Ir2Cfg.BlockRow(ts8, Ir2Cfg.Invoke([], Some(3), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(used_blocks2)
+  ub_op = u33_call_view(used_blocks2, 0) match {
+    Some(x) -> x
+    None -> panic("missing")
+  }
+  assert u33_unused_result(used_blocks2, ub_op, res) == False
+  uin2 = u33_input(used_blocks2, g, row, 21, 4)
+  ru2 = Ir2Opt.run(uin2, [pass_for(cfg)])
+  assert u33_unchanged_exact(ru2, uin2) && ru2.reason == Ir2Opt.PreconditionFailed
+  assert ru2.counters.applied == 0
+
+  # Defect, finalizer, drop, suspend, write, Unknown, Unused/Multi refusal.
+  bad = [
+    EffectRow(effects: Ir2Effects.MAY_DEFECT, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(effects: Ir2Effects.WRITES_MUT, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(suspension: Ir2Effects.SUSPENDS_OUTWARD, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(finalizer: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(drop_observable: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(interrupt_point: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(unknown: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(continuation: ContinuationShape.Unknown,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(continuation: ContinuationShape.Unused,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(continuation: ContinuationShape.Multi,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+    EffectRow(allocates: True, continuation: ContinuationShape.Once,
+      handler_id: Some(2), capability_id: Some(3), ..Ir2Effects.quiet_row()),
+  ]
+  assert List.all(bad, |rb| {
+    c = EffectOptConfig(target: Some(0), target_row: Some(rb), ..dce_config())
+    out = Ir2Opt.run(input, [pass_for(c)])
+    u33_unchanged_exact(out, input) && out.reason == Ir2Opt.PreconditionFailed
+  })
+}
+
+@test
+fn u33_hoist_safe_motion_and_refusals() {
+  row = u33_row_hoist()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  blocks = u33_hoist_blocks_fixture()
+  input = u33_input(blocks, g, row, 21, 4)
+  assert Ir2Cfg.verify(blocks)
+  cfg = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    target_row: Some(row), ..u33_safe_hoist_config())
+  r = Ir2Opt.run(input, [pass_for(cfg)])
+  assert r.status == Ir2Opt.Changed && r.reason == Ir2Opt.NoDeopt && Ir2Opt.verified(r)
+  assert Ir2Cfg.verify(r.blocks) && Ir2Flatten.opt_audit(r.graph)
+  assert List.length(r.blocks) == List.length(blocks) + 1
+  assert u33_is_effect_call(r.blocks, 0)
+  assert u33_is_effect_call(r.blocks, 2) == False
+  assert u33_is_invoke(r.blocks, 2)
+  assert Ir2Cfg.run(r.blocks) == Ir2Cfg.run(input.blocks)
+  assert Ir2Facts.opt_version(r.graph.facts, 21) == 1
+  assert r.budget == Ir2Opt.Budget(4, 1, 3)
+  # Determinism.
+  r2 = Ir2Opt.run(input, [pass_for(cfg)])
+  assert Ir2Opt.same_result(r, r2)
+
+  base = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row), ..u33_safe_hoist_config())
+  bad_rows = [
+    EffectRow(effects: Ir2Effects.WRITES_MUT, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(effects: Ir2Effects.READS_MUT, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(effects: Ir2Effects.MAY_DEFECT, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(effects: Ir2Effects.MAY_FAIL, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(effects: Ir2Effects.MAY_DIVERGE, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(effects: Ir2Effects.HOST_IO, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(suspension: Ir2Effects.SUSPENDS_OUTWARD, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(interrupt_point: True, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(finalizer: True, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(drop_observable: True, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(continuation: ContinuationShape.Unknown, handler_id: Some(2), capability_id: Some(3),
+      ..Ir2Effects.quiet_row()),
+    EffectRow(unknown: True, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(fresh: True, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(allocates: True, handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(reads: [1], handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    EffectRow(writes: [1], handler_id: Some(2), capability_id: Some(3),
+      continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+  ]
+  assert List.all(bad_rows, |rb| {
+    c = EffectOptConfig(source_row: Some(rb), ..base)
+    out = Ir2Opt.run(input, [pass_for(c)])
+    u33_unchanged_exact(out, input) && out.reason == Ir2Opt.PreconditionFailed
+  })
+
+  # Handler/state/capture invariance, motion conditions and strict dominance.
+  hm_bad = [
+    HandlerMotion(handler_invariant: False, ..Ir2Effects.invariant_handler_motion()),
+    HandlerMotion(state_invariant: False, ..Ir2Effects.invariant_handler_motion()),
+    HandlerMotion(storage_invariant: False, ..Ir2Effects.invariant_handler_motion()),
+    HandlerMotion(capture_invariant: False, ..Ir2Effects.invariant_handler_motion()),
+    HandlerMotion(finalizer_free: False, ..Ir2Effects.invariant_handler_motion()),
+  ]
+  assert List.all(hm_bad, |hm| {
+    c = EffectOptConfig(handler_motion: hm, ..base)
+    out = Ir2Opt.run(input, [pass_for(c)])
+    u33_unchanged_exact(out, input) && out.reason == Ir2Opt.PreconditionFailed
+  })
+  motion_bad = [
+    Motion(invariant: False, ..u33_safe_motion()),
+    Motion(independent: False, ..u33_safe_motion()),
+    Motion(freshness: False, ..u33_safe_motion()),
+    Motion(o1: False, ..u33_safe_motion()),
+    Motion(multiplicity: False, ..u33_safe_motion()),
+    Motion(guards_valid: False, ..u33_safe_motion()),
+  ]
+  assert List.all(motion_bad, |m| {
+    c = EffectOptConfig(motion: m, ..base)
+    out = Ir2Opt.run(input, [pass_for(c)])
+    u33_unchanged_exact(out, input) && out.reason == Ir2Opt.PreconditionFailed
+  })
+  # Reverse dominance is rejected; forward target dominance holds.
+  assert u33_strictly_dominates(blocks, 0, 1)
+  assert !u33_strictly_dominates(blocks, 1, 0)
+  c_nodom = EffectOptConfig(source: Some(1), target: Some(2), ..base)
+  rn = Ir2Opt.run(input, [pass_for(c_nodom)])
+  assert u33_unchanged_exact(rn, input) && rn.reason == Ir2Opt.PreconditionFailed
+
+  # Dependency on an intervening value produced between target and source:
+  # block1 is an Invoke (not an interval barrier), so the dependency
+  # precondition itself must return PreconditionFailed.
+  e = u33_e()
+  o = u33_o()
+  ts = u33_ts()
+  dep_val = Ir2Cfg.EffectResult(Ir2Types.EffectId(5), Ir2Types.OperationId(6), None, [], u33_rt())
+  ts_dep = [Ir2Cfg.OperationTy(Ir2Types.EffectId(5), Ir2Types.OperationId(6), u33_rt())]
+  dep_fixture2 = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(1), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke(ts_dep, Some(2), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([dep_val]))),
+    Ir2Cfg.BlockRow(ts_dep, Ir2Cfg.EffectCall(e, o, None, [dep_val], ts, Some(3), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([Ir2Cfg.EffectResult(e, o, None, [dep_val], u33_rt())]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Invoke([], Some(4), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(6, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(dep_fixture2)
+  op2 = u33_call_view(dep_fixture2, 2) match {
+    Some(x) -> x
+    None -> panic("missing dep op")
+  }
+  assert u33_args_depend_on(op2, u33_block_results(dep_fixture2, 0, 2))
+  dep_in = u33_input(dep_fixture2, g, row, 21, 4)
+  c_dep = EffectOptConfig(source: Some(2), target: Some(0), source_row: Some(row), ..u33_safe_hoist_config())
+  r_dep = Ir2Opt.run(dep_in, [pass_for(c_dep)])
+  assert u33_unchanged_exact(r_dep, dep_in) && r_dep.reason == Ir2Opt.PreconditionFailed
+  assert r_dep.counters.rolled_back == 0 && r_dep.counters.applied == 0
+
+  # Non-single-normal target (With) is a precondition failure, not a
+  # post-verification failure.
+  hv = u33_handler_value()
+  res9 = u33_res9()
+  nonnormal_blocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 3, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts, Some(2), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([res9]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(nonnormal_blocks)
+  assert !u33_hoist_target_ok(nonnormal_blocks, 0)
+  assert u33_strictly_dominates(nonnormal_blocks, 0, 1)
+  nn_in = u33_input(nonnormal_blocks, g, row, 21, 4)
+  c_nn = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row), ..u33_safe_hoist_config())
+  r_nn = Ir2Opt.run(nn_in, [pass_for(c_nn)])
+  assert u33_unchanged_exact(r_nn, nn_in) && r_nn.reason == Ir2Opt.PreconditionFailed
+  assert r_nn.counters.rolled_back == 0
+}
+@test
+fn u33_guard_select_vectorize_require_proof() {
+  row = u33_row_hoist()
+  site = Site(3, [0, 1], 4, Some(7))
+  proof = Ir2Effects.issue(Ir2Effects.GuardNormal, True, 1, 2, Ir2Effects.Nonzero, site)
+  assert Option.is_some(proof)
+  f_dom = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactGuard(Ir2Facts.Dominates(1)), [], [], 0, Ir2Facts.Proved)
+  f_ver = Ir2Facts.opt_fact(2, 22, Ir2Facts.FactGuard(Ir2Facts.VersionAt(7)), [], [], 0, Ir2Facts.Proved)
+  g = u33_opt_graph([21, 22], [f_dom, f_ver])
+  assert Ir2Flatten.opt_audit(g)
+  blocks = u33_hoist_blocks_fixture()
+  input = u33_input(blocks, g, row, 21, 4)
+  cfg_s = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    guard: proof, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site),
+    move: Ir2Effects.Select, guard_point: 1, guard_version: 7, version_site: 22, ..u33_safe_guard_config())
+  rs = Ir2Opt.run(input, [pass_for(cfg_s)])
+  assert rs.status == Ir2Opt.Changed && rs.reason == Ir2Opt.NoDeopt && Ir2Opt.verified(rs)
+  assert Ir2Cfg.verify(rs.blocks) && Ir2Flatten.opt_audit(rs.graph)
+  assert u33_is_effect_call(rs.blocks, 0) && u33_is_invoke(rs.blocks, 2)
+  assert Ir2Cfg.run(rs.blocks) == Ir2Cfg.run(input.blocks)
+  assert Ir2Facts.opt_version(rs.graph.facts, 21) == 1
+  assert Ir2Facts.opt_version(rs.graph.facts, 22) == 0
+  assert Ir2Flatten.opt_accept(rs.graph, 22, Ir2Facts.FactGuard(Ir2Facts.VersionAt(7)))
+
+  cfg_v = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    guard: proof, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site),
+    move: Ir2Effects.Vectorize, guard_point: 1, guard_version: 7, version_site: 22, ..u33_safe_guard_config())
+  rv = Ir2Opt.run(input, [pass_for(cfg_v)])
+  assert rv.status == Ir2Opt.Changed && Ir2Opt.verified(rv)
+
+  # Missing guard token.
+  cfg_none = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    guard: None, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site),
+    move: Ir2Effects.Select, guard_point: 1, guard_version: 7, version_site: 22, ..u33_safe_guard_config())
+  rn = Ir2Opt.run(input, [pass_for(cfg_none)])
+  assert u33_unchanged_exact(rn, input) && rn.reason == Ir2Opt.PreconditionFailed
+
+  # Wrong predicate/target/region/version token.
+  bad_proofs = [
+    Ir2Effects.issue(Ir2Effects.GuardNormal, True, 1, 2, Ir2Effects.Nonzero, Site(3, [0, 1], 4, Some(8))),
+    Ir2Effects.issue(Ir2Effects.GuardNormal, True, 1, 2, Ir2Effects.Nonzero, Site(3, [0, 1], 5, Some(7))),
+    Ir2Effects.issue(Ir2Effects.GuardNormal, True, 1, 3, Ir2Effects.Nonzero, site),
+    Ir2Effects.issue(Ir2Effects.GuardNormal, True, 1, 2, Ir2Effects.InRange(9), site),
+  ]
+  assert List.all(bad_proofs, |bp| {
+    c = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+      guard: bp, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site),
+      move: Ir2Effects.Select, guard_point: 1, guard_version: 7, version_site: 22, ..u33_safe_guard_config())
+    out = Ir2Opt.run(input, [pass_for(c)])
+    # Region/version/target/pred token mismatch is rejected as a failed precondition.
+    u33_unchanged_exact(out, input) && out.reason == Ir2Opt.PreconditionFailed
+  })
+
+  # Non-dominating guard point.
+  site_bad = Site(3, [0], 4, Some(7))
+  proof_bad_dom = Ir2Effects.issue(Ir2Effects.GuardNormal, True, 2, 2, Ir2Effects.Nonzero, site_bad)
+  f_dom2 = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactGuard(Ir2Facts.Dominates(2)), [], [], 0, Ir2Facts.Proved)
+  g2 = u33_opt_graph([21, 22], [f_dom2, f_ver])
+  in2 = u33_input(blocks, g2, row, 21, 4)
+  c_bad = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    guard: proof_bad_dom, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site_bad),
+    move: Ir2Effects.Select, guard_point: 2, guard_version: 7, version_site: 22, ..u33_safe_guard_config())
+  rbd = Ir2Opt.run(in2, [pass_for(c_bad)])
+  assert u33_unchanged_exact(rbd, in2) && rbd.reason == Ir2Opt.PreconditionFailed
+
+  # Version fact missing / Unknown / Refuted / wrong version.
+  g_nover = u33_opt_graph([21], [f_dom])
+  in_nover = u33_input(blocks, g_nover, row, 21, 4)
+  r_nover = Ir2Opt.run(in_nover, [pass_for(cfg_s)])
+  assert u33_unchanged_exact(r_nover, in_nover) && r_nover.reason == Ir2Opt.MissingFact
+  f_ver_unk = Ir2Facts.opt_fact(2, 22, Ir2Facts.FactGuard(Ir2Facts.VersionAt(7)), [], [], 0, Ir2Facts.Unknown)
+  g_unk = u33_opt_graph([21, 22], [f_dom, f_ver_unk])
+  in_unk = u33_input(blocks, g_unk, row, 21, 4)
+  r_unk = Ir2Opt.run(in_unk, [pass_for(cfg_s)])
+  assert u33_unchanged_exact(r_unk, in_unk) && r_unk.reason == Ir2Opt.ProofUnknown
+  f_ver_ref = Ir2Facts.opt_fact(2, 22, Ir2Facts.FactGuard(Ir2Facts.VersionAt(7)), [], [], 0, Ir2Facts.Refuted)
+  g_ref = u33_opt_graph([21, 22], [f_dom, f_ver_ref])
+  in_ref = u33_input(blocks, g_ref, row, 21, 4)
+  r_ref = Ir2Opt.run(in_ref, [pass_for(cfg_s)])
+  assert u33_unchanged_exact(r_ref, in_ref) && r_ref.reason == Ir2Opt.ProofRefuted
+  # Dominates guard fact Unknown / Refuted / missing deopts in both driver and direct run_pass.
+  f_dom_unk = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactGuard(Ir2Facts.Dominates(1)), [], [], 0, Ir2Facts.Unknown)
+  g_dom_unk = u33_opt_graph([21, 22], [f_dom_unk, f_ver])
+  in_dom_unk = u33_input(blocks, g_dom_unk, row, 21, 4)
+  r_dom_unk = Ir2Opt.run(in_dom_unk, [pass_for(cfg_s)])
+  assert u33_unchanged_exact(r_dom_unk, in_dom_unk) && r_dom_unk.reason == Ir2Opt.ProofUnknown
+  assert run_pass(in_dom_unk, cfg_s).reason == Ir2Opt.ProofUnknown
+  f_dom_ref = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactGuard(Ir2Facts.Dominates(1)), [], [], 0, Ir2Facts.Refuted)
+  g_dom_ref = u33_opt_graph([21, 22], [f_dom_ref, f_ver])
+  in_dom_ref = u33_input(blocks, g_dom_ref, row, 21, 4)
+  r_dom_ref = Ir2Opt.run(in_dom_ref, [pass_for(cfg_s)])
+  assert u33_unchanged_exact(r_dom_ref, in_dom_ref) && r_dom_ref.reason == Ir2Opt.ProofRefuted
+  g_dom_miss = u33_opt_graph([22], [f_ver])
+  in_dom_miss = u33_input(blocks, g_dom_miss, row, 21, 4)
+  r_dom_miss = Ir2Opt.run(in_dom_miss, [pass_for(cfg_s)])
+  assert u33_unchanged_exact(r_dom_miss, in_dom_miss) && r_dom_miss.reason == Ir2Opt.MissingFact
+
+  c_vwrong = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    guard: proof, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site),
+    move: Ir2Effects.Select, guard_point: 1, guard_version: 8, version_site: 22, ..u33_safe_guard_config())
+  r_vw = Ir2Opt.run(input, [pass_for(c_vwrong)])
+  assert r_vw.status == Ir2Opt.Unchanged
+
+  # A barrier row (write) is rejected even with valid guard dominance/version proofs.
+  write_row = EffectRow(effects: Ir2Effects.WRITES_MUT, handler_id: Some(2), capability_id: Some(3),
+    continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row())
+  c_wr = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(write_row),
+    guard: proof, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site),
+    move: Ir2Effects.Select, guard_point: 1, guard_version: 7, version_site: 22, ..u33_safe_guard_config())
+  rwr = Ir2Opt.run(input, [pass_for(c_wr)])
+  assert u33_unchanged_exact(rwr, input) && rwr.reason == Ir2Opt.PreconditionFailed
+
+  # Handler invariance failure still rejects guarded Select.
+  c_hm = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    handler_motion: HandlerMotion(capture_invariant: False, ..Ir2Effects.invariant_handler_motion()),
+    guard: proof, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site),
+    move: Ir2Effects.Select, guard_point: 1, guard_version: 7, version_site: 22, ..u33_safe_guard_config())
+  rhm = Ir2Opt.run(input, [pass_for(c_hm)])
+  assert u33_unchanged_exact(rhm, input) && rhm.reason == Ir2Opt.PreconditionFailed
+}
+
+@test
+fn u33_fact_gate_unknown_refuted_missing_and_direct_deopt() {
+  row = u33_row_once()
+  blocks = u33_cse_fixture()
+  cfg = EffectOptConfig(source: Some(0), target: Some(1), source_row: Some(row),
+    target_row: Some(row), ..u33_safe_cse_config())
+  assert List.all([Ir2Facts.Unknown, Ir2Facts.Refuted], |status| {
+    g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), status, 0)
+    input = u33_input(blocks, g, row, 21, 4)
+    want = if status == Ir2Facts.Unknown { Ir2Opt.ProofUnknown } else { Ir2Opt.ProofRefuted }
+    r = Ir2Opt.run(input, [pass_for(cfg)])
+    direct = run_pass(input, cfg)
+    (u33_unchanged_exact(r, input) && r.reason == want
+      && r.counters.skipped == 1 && r.counters.deopts == 1
+      && direct.status == Ir2Opt.Unchanged && direct.reason == want && direct.cost == 0)
+  })
+  g_empty = Ir2Flatten.OptGraph(u33_flatten_graph([21]), Ir2Facts.opt_empty())
+  assert Ir2Flatten.opt_audit(g_empty)
+  in_miss = u33_input(blocks, g_empty, row, 21, 4)
+  rmiss = Ir2Opt.run(in_miss, [pass_for(cfg)])
+  assert u33_unchanged_exact(rmiss, in_miss) && rmiss.reason == Ir2Opt.MissingFact
+  assert run_pass(in_miss, cfg).reason == Ir2Opt.MissingFact
+
+  # Wrong fact kind is missing for this rule.
+  g_wrong = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), Ir2Facts.Proved, 0)
+  in_wrong = u33_input(blocks, g_wrong, row, 21, 4)
+  rwrong = Ir2Opt.run(in_wrong, [pass_for(cfg)])
+  assert u33_unchanged_exact(rwrong, in_wrong) && rwrong.reason == Ir2Opt.MissingFact
+
+  # Unknown/observable input effect row also deopts.
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  unk_row = EffectRow(continuation: ContinuationShape.Unknown, ..Ir2Effects.quiet_row())
+  in_uro = u33_input(blocks, g, unk_row, 21, 4)
+  ruro = Ir2Opt.run(in_uro, [pass_for(cfg)])
+  assert u33_unchanged_exact(ruro, in_uro) && ruro.reason == Ir2Opt.PreconditionFailed
+}
+
+@test
+fn u33_boundaries_budgets_sites_versions() {
+  row = u33_row_once()
+  blocks = u33_cse_fixture()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  cfg = EffectOptConfig(source: Some(0), target: Some(1), source_row: Some(row),
+    target_row: Some(row), ..u33_safe_cse_config())
+
+  # Budget zero and negative.
+  z = u33_input(blocks, g, row, 21, 0)
+  rz = Ir2Opt.run(z, [pass_for(cfg)])
+  assert u33_unchanged_exact(rz, z) && rz.reason == Ir2Opt.BudgetExhausted
+  assert rz.budget == Ir2Opt.Budget(0, 0, 0)
+  neg = u33_input(blocks, g, row, 21, -4)
+  rn = Ir2Opt.run(neg, [pass_for(cfg)])
+  assert u33_unchanged_exact(rn, neg) && rn.reason == Ir2Opt.BudgetExhausted
+  assert rn.budget == Ir2Opt.Budget(0, 0, 0)
+
+  # Minimum successful budget is 1.
+  one = u33_input(blocks, g, row, 21, 1)
+  r1 = Ir2Opt.run(one, [pass_for(cfg)])
+  assert r1.status == Ir2Opt.Changed && r1.budget == Ir2Opt.Budget(1, 1, 0)
+
+  # Empty blocks / invalid site.
+  empty = u33_input([], g, row, 21, 4)
+  re = Ir2Opt.run(empty, [pass_for(cfg)])
+  assert u33_unchanged_exact(re, empty) && re.reason == Ir2Opt.InvalidInput
+  assert List.all([0, -1, 2147483647 + 1], |bad_site| {
+    bi = u33_input(blocks, g, row, bad_site, 4)
+    rb = Ir2Opt.run(bi, [pass_for(cfg)])
+    u33_unchanged_exact(rb, bi) && rb.reason == Ir2Opt.InvalidInput
+  })
+
+  # Maximum site id works when versions have room.
+  max_id = 2147483647
+  gmax = u33_effect_graph(max_id, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  imax = u33_input(blocks, gmax, row, max_id, 4)
+  rmax = Ir2Opt.run(imax, [pass_for(cfg)])
+  assert rmax.status == Ir2Opt.Changed && Ir2Opt.verified(rmax)
+  assert Ir2Facts.opt_version(rmax.graph.facts, max_id) == 1
+
+  # Maximum fact version cannot advance: StaleVersion without saturation.
+  gstale = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, max_id)
+  istale = u33_input(blocks, gstale, row, 21, 4)
+  rstale = Ir2Opt.run(istale, [pass_for(cfg)])
+  assert u33_unchanged_exact(rstale, istale) && rstale.reason == Ir2Opt.StaleVersion
+
+  # Maximum graph generation cannot advance.
+  base = u33_flatten_graph([21])
+  mg = Ir2Flatten.Graph(base.shared_release, max_id, base.edges, base.table,
+    Some(Ir2Flatten.rebuild(max_id, Ir2Flatten.cfg(base.edges, None))))
+  gm = Ir2Flatten.OptGraph(mg, Ir2Facts.opt_create([u33_effect_fact(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)]))
+  assert Ir2Flatten.opt_audit(gm)
+  im = u33_input(blocks, gm, row, 21, 4)
+  rm = Ir2Opt.run(im, [pass_for(cfg)])
+  assert u33_unchanged_exact(rm, im) && rm.reason == Ir2Opt.StaleVersion
+
+  # Guard config boundaries: invalid guard point/site ids.
+  gc = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    move: Ir2Effects.Select, guard_point: 0, guard_version: 0, version_site: 0, ..u33_safe_guard_config())
+  gi = u33_input(u33_hoist_blocks_fixture(), g, row, 21, 4)
+  rg = run_pass(gi, gc)
+  assert rg.status == Ir2Opt.Unchanged && rg.reason == Ir2Opt.InvalidInput
+}
+
+@test
+fn u33_tamper_and_forged_facts_rejected() {
+  row = u33_row_once()
+  blocks = u33_cse_fixture()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  input = u33_input(blocks, g, row, 21, 4)
+  cfg = EffectOptConfig(source: Some(0), target: Some(1), source_row: Some(row),
+    target_row: Some(row), ..u33_safe_cse_config())
+
+  # Forged provenance fails audit.
+  f = List.get(g.facts.facts, 0) match {
+    Some(x) -> x
+    None -> panic("missing")
+  }
+  forged_f = Ir2Facts.OptFact(provenance: "forge", ..f)
+  forged_g = Ir2Flatten.OptGraph(g.graph, Ir2Facts.OptTable(facts: [forged_f], ..g.facts))
+  fi = u33_input(blocks, forged_g, row, 21, 4)
+  rf = Ir2Opt.run(fi, [pass_for(cfg)])
+  assert u33_unchanged_exact(rf, fi) && rf.reason == Ir2Opt.InvalidTable
+
+  # Duplicate fact/site rejected.
+  dup_table = Ir2Facts.opt_create([f, f])
+  di = u33_input(blocks, Ir2Flatten.OptGraph(g.graph, dup_table), row, 21, 4)
+  rd = Ir2Opt.run(di, [pass_for(cfg)])
+  assert u33_unchanged_exact(rd, di) && rd.reason == Ir2Opt.InvalidTable
+
+  # Stale/mismatched site version in table rejected.
+  stale_table = Ir2Facts.opt_table([f], [], [Ir2Facts.SiteVersion(21, 9)], 0)
+  si = u33_input(blocks, Ir2Flatten.OptGraph(g.graph, stale_table), row, 21, 4)
+  rs = Ir2Opt.run(si, [pass_for(cfg)])
+  assert u33_unchanged_exact(rs, si) && rs.reason == Ir2Opt.InvalidTable
+
+  # Forged stale candidate publication is rejected by publish_opt.
+  good = Ir2Opt.run(input, [pass_for(cfg)])
+  assert good.status == Ir2Opt.Changed
+  plan = Ir2Opt.site_publication(g, 21)
+  good_f = List.get(good.graph.facts.facts, 0) match {
+    Some(x) -> x
+    None -> panic("missing good")
+  }
+  tampered_table = Ir2Facts.OptTable(facts: [Ir2Facts.OptFact(provenance: "forge", ..good_f)], ..good.graph.facts)
+  tampered_candidate = Ir2Flatten.OptGraph(good.graph.graph, tampered_table)
+  assert !Ir2Flatten.opt_audit(tampered_candidate)
+  assert Ir2Opt.publish_opt(g, plan, tampered_candidate) == g
+}
+
+@test
+fn u33_preserves_release_order_and_unknown_deopts() {
+  row = u33_row_once()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  blocks = u33_cse_fixture()
+  input = u33_input(blocks, g, row, 21, 4)
+  cfg = EffectOptConfig(source: Some(0), target: Some(1), source_row: Some(row),
+    target_row: Some(row), ..u33_safe_cse_config())
+  r = Ir2Opt.run(input, [pass_for(cfg)])
+  assert r.status == Ir2Opt.Changed
+  # Cleanup/Propagate tail and normal/unwind/branch structure remain; only target call tag changes.
+  assert u33_is_invoke(r.blocks, 1)
+  List.get(r.blocks, 4) match {
+    Some(b) -> b.term match {
+      Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, [])) -> assert True
+      _ -> assert False
+    }
+    None -> assert False
+  }
+  List.get(r.blocks, 5) match {
+    Some(b) -> b.term match {
+      Ir2Cfg.Propagate -> assert True
+      _ -> assert False
+    }
+    None -> assert False
+  }
+  # Unknown continuation row deopts even with otherwise Proved facts.
+  unk = EffectRow(handler_id: Some(2), capability_id: Some(3),
+    continuation: ContinuationShape.Unknown, ..Ir2Effects.quiet_row())
+  ui = u33_input(blocks, g, unk, 21, 4)
+  cfg_u = EffectOptConfig(source: Some(0), target: Some(1), source_row: Some(unk),
+    target_row: Some(unk), ..u33_safe_cse_config())
+  ru = Ir2Opt.run(ui, [pass_for(cfg_u)])
+  assert u33_unchanged_exact(ru, ui) && ru.reason == Ir2Opt.PreconditionFailed
+}
+
+
+@test
+fn u33_backedge_bypass_and_loop_header_are_rejected() {
+  row = u33_row_once()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+
+  # Verified CFG with alternate body/cleanup entries and a backedge from the
+  # body to block2: block1 does not dominate block2 even though 1 < 2.
+  bypass = u33_bypass_loop_blocks()
+  assert Ir2Cfg.verify(bypass)
+  assert u33_strictly_dominates(bypass, 0, 2)
+  assert !u33_strictly_dominates(bypass, 1, 2)
+  input = u33_input(bypass, g, row, 21, 4)
+  cfg_cse = EffectOptConfig(source: Some(1), target: Some(2), source_row: Some(row),
+    target_row: Some(row), ..u33_safe_cse_config())
+  r = Ir2Opt.run(input, [pass_for(cfg_cse)])
+  assert u33_unchanged_exact(r, input) && r.reason == Ir2Opt.PreconditionFailed
+  assert r.counters.applied == 0
+
+  # Verified loop where body backedge block4 enters header/source block2
+  # without target block1; hoisting to block1 is rejected.
+  loop_blocks = u33_loop_header_hoist_blocks()
+  assert Ir2Cfg.verify(loop_blocks)
+  assert u33_strictly_dominates(loop_blocks, 0, 2)
+  assert !u33_strictly_dominates(loop_blocks, 1, 2)
+  row_h = u33_row_hoist()
+  hin = u33_input(loop_blocks, g, row_h, 21, 4)
+  cfg_h = EffectOptConfig(source: Some(2), target: Some(1), source_row: Some(row_h),
+    target_row: Some(row_h), ..u33_safe_hoist_config())
+  rh = Ir2Opt.run(hin, [pass_for(cfg_h)])
+  assert u33_unchanged_exact(rh, hin) && rh.reason == Ir2Opt.PreconditionFailed
+  assert rh.counters.applied == 0
+}
+
+@test
+fn u33_backedge_dependency_is_rejected() {
+  row = u33_row_hoist()
+  blocks = u33_backedge_dep_blocks()
+  assert Ir2Cfg.verify(blocks)
+  assert u33_strictly_dominates(blocks, 0, 1)
+  op = u33_call_view(blocks, 1) match {
+    Some(x) -> x
+    None -> panic("missing backedge source op")
+  }
+  dep_val = Ir2Cfg.EffectResult(Ir2Types.EffectId(5), Ir2Types.OperationId(6), None,
+    [Ir2Cfg.Number(1)], u33_rt())
+  produced = u33_block_results(blocks, 0, 1)
+  assert List.any(produced, |v| v == dep_val)
+  assert u33_args_depend_on(op, produced)
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  input = u33_input(blocks, g, row, 21, 4)
+  cfg = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    target_row: Some(row), ..u33_safe_hoist_config())
+  r = Ir2Opt.run(input, [pass_for(cfg)])
+  assert u33_unchanged_exact(r, input) && r.reason == Ir2Opt.PreconditionFailed
+  assert r.counters.applied == 0
+}
+
+@test
+fn u33_intervening_barriers_block_cse_and_hoist_with_explicit_invariance() {
+  row = u33_row_once()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+
+  cse_with_blocks = u33_cse_with_barrier_blocks()
+  cse_suspend_blocks = u33_cse_suspend_barrier_blocks()
+  cse_write_blocks = u33_cse_write_barrier_blocks()
+  assert Ir2Cfg.verify(cse_with_blocks)
+  assert Ir2Cfg.verify(cse_suspend_blocks)
+  assert Ir2Cfg.verify(cse_write_blocks)
+  cfg_cse = EffectOptConfig(source: Some(0), target: Some(2), source_row: Some(row),
+    target_row: Some(row), ..u33_safe_cse_config())
+  assert cfg_cse.handler_motion == u33_safe_hm()
+  assert List.all([cse_with_blocks, cse_suspend_blocks, cse_write_blocks], |blocks| {
+    inp = u33_input(blocks, g, row, 21, 4)
+    out = Ir2Opt.run(inp, [pass_for(cfg_cse)])
+    u33_unchanged_exact(out, inp) && out.reason == Ir2Opt.PreconditionFailed
+  })
+
+  row_h = u33_row_hoist()
+  hoist_with_blocks = u33_hoist_with_barrier_blocks()
+  hoist_suspend_blocks = u33_hoist_suspend_barrier_blocks()
+  hoist_write_blocks = u33_hoist_write_barrier_blocks()
+  assert Ir2Cfg.verify(hoist_with_blocks)
+  assert Ir2Cfg.verify(hoist_suspend_blocks)
+  assert Ir2Cfg.verify(hoist_write_blocks)
+  cfg_h = EffectOptConfig(source: Some(2), target: Some(0), source_row: Some(row_h),
+    target_row: Some(row_h), ..u33_safe_hoist_config())
+  assert cfg_h.motion.invariant && cfg_h.motion.independent && cfg_h.motion.freshness
+  assert cfg_h.motion.o1 && cfg_h.motion.multiplicity && cfg_h.motion.guards_valid
+  assert cfg_h.handler_motion == u33_safe_hm()
+  assert List.all([hoist_with_blocks, hoist_suspend_blocks, hoist_write_blocks], |blocks| {
+    inp = u33_input(blocks, g, row_h, 21, 4)
+    out = Ir2Opt.run(inp, [pass_for(cfg_h)])
+    u33_unchanged_exact(out, inp) && out.reason == Ir2Opt.PreconditionFailed
+  })
+}
+
+@test
+fn u33_guard_keep_is_noop_and_checks_issued_point_for_all_moves() {
+  row = u33_row_hoist()
+  site = Site(3, [0, 1], 4, Some(7))
+  proof = Ir2Effects.issue(Ir2Effects.GuardNormal, True, 1, 2, Ir2Effects.Nonzero, site)
+  assert Option.is_some(proof)
+  f_dom = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactGuard(Ir2Facts.Dominates(1)), [], [], 0, Ir2Facts.Proved)
+  f_ver = Ir2Facts.opt_fact(2, 22, Ir2Facts.FactGuard(Ir2Facts.VersionAt(7)), [], [], 0, Ir2Facts.Proved)
+  g = u33_opt_graph([21, 22], [f_dom, f_ver])
+  blocks = u33_hoist_blocks_fixture()
+  input = u33_input(blocks, g, row, 21, 4)
+
+  cfg_keep = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    guard: proof, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site),
+    move: Ir2Effects.Keep, guard_point: 1, guard_version: 7, version_site: 22, ..u33_safe_guard_config())
+  rk = Ir2Opt.run(input, [pass_for(cfg_keep)])
+  assert u33_unchanged_exact(rk, input) && rk.reason == Ir2Opt.NoChange
+  assert List.length(rk.blocks) == List.length(blocks)
+  assert rk.decisions == [Ir2Opt.Decision("effect-guard", Ir2Opt.Skipped, Ir2Opt.Unchanged, Ir2Opt.NoChange, 0)]
+
+  cfg_hoist = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    guard: proof, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site),
+    move: Ir2Effects.Hoist, guard_point: 1, guard_version: 7, version_site: 22, ..u33_safe_guard_config())
+  rh = Ir2Opt.run(input, [pass_for(cfg_hoist)])
+  assert rh.status == Ir2Opt.Changed && rh.reason == Ir2Opt.NoDeopt && Ir2Opt.verified(rh)
+
+  # Token issued at point 9 while config claims guard_point 1: even with a
+  # proved Dominates(1) gate fact, Hoist must reject the issued-point mismatch.
+  site_mis = Site(3, [0, 1, 9], 4, Some(7))
+  proof_mis = Ir2Effects.issue(Ir2Effects.GuardNormal, True, 9, 2, Ir2Effects.Nonzero, site_mis)
+  assert Option.is_some(proof_mis)
+  cfg_mis = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    guard: proof_mis, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site_mis),
+    move: Ir2Effects.Hoist, guard_point: 1, guard_version: 7, version_site: 22, ..u33_safe_guard_config())
+  rm = Ir2Opt.run(input, [pass_for(cfg_mis)])
+  assert u33_unchanged_exact(rm, input) && rm.reason == Ir2Opt.PreconditionFailed
+}
+
+@test
+fn u33_cse_version_bounds_validate_0_to_max() {
+  row = u33_row_once()
+  blocks = u33_cse_fixture()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  input = u33_input(blocks, g, row, 21, 4)
+
+  assert List.all([-1, U33_MAX + 1], |v| {
+    cfg = EffectOptConfig(source: Some(0), target: Some(1), source_row: Some(row),
+      target_row: Some(row), source_version: Some(v), target_version: Some(v),
+      ..u33_safe_cse_config())
+    out = Ir2Opt.run(input, [pass_for(cfg)])
+    u33_unchanged_exact(out, input) && out.reason == Ir2Opt.InvalidInput
+  })
+
+  ca = u33_call_view(blocks, 0) match {
+    Some(x) -> x
+    None -> panic("missing cse source")
+  }
+  cb = u33_call_view(blocks, 1) match {
+    Some(x) -> x
+    None -> panic("missing cse target")
+  }
+  hm = u33_safe_hm()
+  assert u33_cse_proved(blocks, ca, row, cb, row, 0, 0, 0, hm)
+  assert u33_cse_proved(blocks, ca, row, cb, row, U33_MAX, U33_MAX, 0, hm)
+  assert !u33_cse_proved(blocks, ca, row, cb, row, -1, 0, 0, hm)
+  assert !u33_cse_proved(blocks, ca, row, cb, row, 0, -1, 0, hm)
+  assert !u33_cse_proved(blocks, ca, row, cb, row, U33_MAX + 1, U33_MAX + 1, 0, hm)
+
+  cfg_max = EffectOptConfig(source: Some(0), target: Some(1), source_row: Some(row),
+    target_row: Some(row), source_version: Some(U33_MAX), target_version: Some(U33_MAX),
+    ..u33_safe_cse_config())
+  rmax = Ir2Opt.run(input, [pass_for(cfg_max)])
+  assert rmax.status == Ir2Opt.Changed && Ir2Opt.verified(rmax)
+}
+
+@test
+fn u33_maximum_state_boundary_branches() {
+  row = u33_row_once()
+  blocks = u33_cse_fixture()
+  g = u33_effect_graph(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  cfg = EffectOptConfig(source: Some(0), target: Some(1), source_row: Some(row),
+    target_row: Some(row), ..u33_safe_cse_config())
+  assert !u33_maximum_state(g)
+
+  # facts.generation at maximum deopts StaleVersion; max-1 advances to max.
+  t = g.facts
+  t_fg = Ir2Facts.opt_table(t.facts, t.dead, t.site_ver, U33_MAX)
+  g_fg = Ir2Flatten.OptGraph(g.graph, t_fg)
+  assert Ir2Flatten.opt_audit(g_fg) && u33_maximum_state(g_fg)
+  r_fg = Ir2Opt.run(u33_input(blocks, g_fg, row, 21, 4), [pass_for(cfg)])
+  assert u33_unchanged_exact(r_fg, u33_input(blocks, g_fg, row, 21, 4))
+  assert r_fg.reason == Ir2Opt.StaleVersion
+  g_fg_near = Ir2Flatten.OptGraph(g.graph,
+    Ir2Facts.opt_table(t.facts, t.dead, t.site_ver, U33_MAX - 1))
+  assert Ir2Flatten.opt_audit(g_fg_near) && !u33_maximum_state(g_fg_near)
+  r_fg_near = Ir2Opt.run(u33_input(blocks, g_fg_near, row, 21, 4), [pass_for(cfg)])
+  assert r_fg_near.status == Ir2Opt.Changed && Ir2Opt.verified(r_fg_near)
+  assert r_fg_near.graph.facts.generation == U33_MAX
+
+  # graph.table.dep_ver at maximum deopts StaleVersion.
+  base = g.graph
+  edge = List.get(base.edges, 0) match {
+    Some(x) -> x
+    None -> panic("missing flatten edge")
+  }
+  keys = edge.ids
+  vmax = Ir2Flatten.Version(keys, U33_MAX)
+  fdep = Ir2Flatten.Fact(100, keys, [vmax], [], True)
+  dep_table = Ir2Flatten.indexed(base.edges, [fdep], [], [vmax])
+  dep_graph = Ir2Flatten.Graph(base.shared_release, base.generation, base.edges, dep_table, base.dom)
+  g_dep = Ir2Flatten.OptGraph(dep_graph, g.facts)
+  assert Ir2Flatten.opt_audit(g_dep) && u33_maximum_state(g_dep)
+  inp_dep = u33_input(blocks, g_dep, row, 21, 4)
+  r_dep = Ir2Opt.run(inp_dep, [pass_for(cfg)])
+  assert u33_unchanged_exact(r_dep, inp_dep) && r_dep.reason == Ir2Opt.StaleVersion
+
+  # facts.site_ver at maximum (extra graph site 22 with no fact) deopts StaleVersion.
+  f21 = u33_effect_fact(21, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  g_sites = u33_opt_graph([21, 22], [f21])
+  assert Ir2Flatten.opt_audit(g_sites)
+  t_smax = Ir2Facts.opt_table([f21], [],
+    [Ir2Facts.SiteVersion(21, 0), Ir2Facts.SiteVersion(22, U33_MAX)], 0)
+  g_smax = Ir2Flatten.OptGraph(g_sites.graph, t_smax)
+  assert Ir2Flatten.opt_audit(g_smax) && u33_maximum_state(g_smax)
+  inp_sm = u33_input(blocks, g_smax, row, 21, 4)
+  r_sm = Ir2Opt.run(inp_sm, [pass_for(cfg)])
+  assert u33_unchanged_exact(r_sm, inp_sm) && r_sm.reason == Ir2Opt.StaleVersion
+
+  # Fact/site version max-1 advances to max under publication.
+  f_near = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.Pure), [], [],
+    U33_MAX - 1, Ir2Facts.Proved)
+  g_near = u33_opt_graph([21], [f_near])
+  assert Ir2Flatten.opt_audit(g_near) && !u33_maximum_state(g_near)
+  r_near = Ir2Opt.run(u33_input(blocks, g_near, row, 21, 4), [pass_for(cfg)])
+  assert r_near.status == Ir2Opt.Changed && Ir2Opt.verified(r_near)
+  assert Ir2Facts.opt_version(r_near.graph.facts, 21) == U33_MAX
+}
+
+@test
+fn u33_permuted_independent_facts_are_deterministic() {
+  row = u33_row_hoist()
+  f_dom = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactGuard(Ir2Facts.Dominates(1)), [], [], 0, Ir2Facts.Proved)
+  f_ver = Ir2Facts.opt_fact(2, 22, Ir2Facts.FactGuard(Ir2Facts.VersionAt(7)), [], [], 0, Ir2Facts.Proved)
+  g1 = u33_opt_graph([21, 22], [f_dom, f_ver])
+  g2 = u33_opt_graph([21, 22], [f_ver, f_dom])
+  assert Ir2Flatten.opt_audit(g1) && Ir2Flatten.opt_audit(g2)
+  site = Site(3, [0, 1], 4, Some(7))
+  proof = Ir2Effects.issue(Ir2Effects.GuardNormal, True, 1, 2, Ir2Effects.Nonzero, site)
+  blocks = u33_hoist_blocks_fixture()
+  cfg = EffectOptConfig(source: Some(1), target: Some(0), source_row: Some(row),
+    guard: proof, guard_target: 2, guard_pred: Ir2Effects.Nonzero, guard_site: Some(site),
+    move: Ir2Effects.Select, guard_point: 1, guard_version: 7, version_site: 22, ..u33_safe_guard_config())
+  r1 = Ir2Opt.run(u33_input(blocks, g1, row, 21, 4), [pass_for(cfg)])
+  r2 = Ir2Opt.run(u33_input(blocks, g2, row, 21, 4), [pass_for(cfg)])
+  assert r1.status == Ir2Opt.Changed && r2.status == Ir2Opt.Changed
+  assert Ir2Opt.verified(r1) && Ir2Opt.verified(r2)
+  assert Ir2Opt.same_blocks(r1.blocks, r2.blocks)
+  assert r1.decisions == r2.decisions && r1.counters == r2.counters
+  assert r1.budget == r2.budget && r1.rolled_back == r2.rolled_back
+  assert Ir2Facts.opt_version(r1.graph.facts, 21) == 1
+  assert Ir2Facts.opt_version(r2.graph.facts, 21) == 1
+  assert Ir2Facts.opt_version(r1.graph.facts, 22) == 0
+  assert Ir2Facts.opt_version(r2.graph.facts, 22) == 0
+  assert Ir2Flatten.opt_accept(r1.graph, 22, Ir2Facts.FactGuard(Ir2Facts.VersionAt(7)))
+  assert Ir2Flatten.opt_accept(r2.graph, 22, Ir2Facts.FactGuard(Ir2Facts.VersionAt(7)))
+  assert List.length(r1.graph.facts.facts) == List.length(r2.graph.facts.facts)
+  assert List.all(r1.graph.facts.facts, |f| {
+    List.any(r2.graph.facts.facts, |x| {
+      x.id == f.id && x.site == f.site && x.version == f.version && x.status == f.status
+    })
+  })
+}
+
+@test
+fn u33_default_configs_do_not_self_certify_invariance() {
+  c = cse_config()
+  h = hoist_config()
+  g = guard_config()
+  assert !c.handler_motion.handler_invariant && !c.handler_motion.state_invariant
+  assert !c.handler_motion.storage_invariant && !c.handler_motion.capture_invariant
+  assert !c.handler_motion.finalizer_free
+  assert !h.handler_motion.handler_invariant && !h.motion.invariant && !h.motion.guards_valid
+  assert !g.handler_motion.state_invariant && !g.motion.independent
+  assert !dce_config().handler_motion.finalizer_free
+}
