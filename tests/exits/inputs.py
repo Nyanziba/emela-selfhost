@@ -22,12 +22,12 @@ with tempfile.TemporaryDirectory(dir='build/exits') as tmp:
     def snapshot(folder):
         return {p: p.read_bytes() if p.is_file() else None for p in folder.rglob('*')}
 
-    def reject(source, out, *args, command='build'):
+    def reject(source, out, *args, command='build', target='js', why=None):
         before = snapshot(root)
         options = ['-o', out] if out else []
-        p = sp.run([sys.argv[1], command, source, '--lib', 'lib', '--target', 'js',
+        p = sp.run([sys.argv[1], command, source, '--lib', 'lib', '--target', target,
                     *options, *args], capture_output=True, timeout=5)
-        assert p.returncode == 1 and (b'JS input' in p.stderr or b'whose JS modules' in p.stderr), p
+        assert p.returncode == 1 and any(w in p.stderr for w in ([why] if why else [b'JS input', b'whose JS modules'])), p
         assert before == snapshot(root)
 
     def use(path):
@@ -93,8 +93,17 @@ pub fn main() {{ assert fetch() == 73 }}
     reject(project, link / '..' / 'app.mjs')
     (root / 'outside').mkdir()
     (src / 'external').symlink_to((root / 'outside').resolve())
-    reject(project, root / 'outside' / 'app.mjs')
+    reject(project, root / 'outside' / 'app.mjs', why=b'src/external`, whose JS modules')
+    # There can be thousands of folders, and every one of them can be a link.
+    for i in range(450):
+        (src / 'many' / f'a-folder-with-a-long-name-{i}').mkdir(parents=True)
+    reject(project, root / 'outside' / 'app.mjs', why=b'src/external`, whose JS modules')
     (src / 'external').unlink()
+    sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', '-o', root / 'outside' / 'app.mjs'],
+           check=True, timeout=5)
+    for name in ['new/', 'new/.', 'new/..']:
+        for target in ['js', 'linux-arm64']:
+            reject(project, str(root / 'outside') + '/' + name, target=target, why=b'it is the name of a folder')
     (root / 'overlap.mjs.modules').symlink_to(project.resolve())
     reject(project, root / 'overlap.mjs')
     # The project itself can be under the reserved directory, even without a link.
@@ -139,4 +148,5 @@ fn check() {{ assert True }}
             reject(project, host, command=command)
             reject(main, host, command=command)
             reject(project, root / 'output.mjs', '--opt-remarks', notes, command=command)
+            reject(project, host, command=command, target='linux-arm64')
 print('ok JS input protection')

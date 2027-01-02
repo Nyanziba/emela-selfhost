@@ -114,8 +114,8 @@ pure fn fetch() -> Int
 pub fn main() {{ assert fetch() == {n} }}
 ''')
         (directory / 'host.mjs').write_text(f'export const answer = () => {n};')
-        name = 'b.mjs' if n == 74 else 'a #%.mjs'
-        assert compile_js(source, root / name).returncode == 0
-        for program in (['a #%.mjs'] if n == 73 else ['a #%.mjs', 'b.mjs']):
+        first, second = 'a #%.mjs', 'b\t\r\n.mjs'
+        assert compile_js(source, root / (second if n == 74 else first)).returncode == 0
+        for program in ([first] if n == 73 else [first, second]):
             sp.run(['node', root / program], check=True, timeout=5)
 print('ok host linking')
