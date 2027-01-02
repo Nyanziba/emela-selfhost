@@ -565,7 +565,7 @@ fn find_state_info(states: List[StateInfo], id: Int) -> Option[StateInfo] {
 }
 
 fn value_supports_escape(v: ValueInfo) -> Bool {
-  v.escapes || v.retained || v.o1 || v.owned
+  v.escapes || v.retained || v.o1 || v.owned || value_pin(v)
 }
 
 fn state_requires_owner_escape(s: StateInfo) -> Bool {
@@ -573,7 +573,7 @@ fn state_requires_owner_escape(s: StateInfo) -> Bool {
 }
 
 fn value_borrower_requires_escape(v: ValueInfo) -> Bool {
-  v.escapes || v.retained || v.o1
+  v.escapes || v.retained || v.o1 || value_pin(v)
 }
 
 fn borrow_crosses_ok(b: BorrowInfo, values: List[ValueInfo]) -> Bool {
@@ -723,16 +723,104 @@ fn borrowed_state_ok(
   }
 }
 
+fn value_borrower_needs_escape(v: ValueInfo, need: Ir2RcFrame.Need) -> Bool {
+  (value_borrower_requires_escape(v) || need.escapes || need.retain
+    || need.o1 || need.pin)
+}
+
+fn converged_value_borrower_ok(
+  b: BorrowInfo,
+  effective_values: List[ValueInfo],
+  needs: List[(Int, Ir2RcFrame.Need)],
+  raw_values: List[ValueInfo]
+) -> Bool {
+  find_value_info(effective_values, b.borrower) match {
+    None -> False
+    Some(v) -> {
+      need = find_effective_need(needs, v.id) match {
+        Some(n) -> n
+        None -> value_need(v)
+      }
+      cross_ok = ((!v.crosses_suspend || b.crosses_suspend)
+        && (!v.crosses_host || b.crosses_host))
+      escape_ok = if value_borrower_needs_escape(v, need) {
+        find_value_info(raw_values, b.owner) match {
+          Some(o) -> value_supports_escape(o)
+          None -> False
+        }
+      } else {
+        True
+      }
+      cross_ok && escape_ok
+    }
+  }
+}
+
+fn converged_state_borrower_ok(
+  b: BorrowInfo,
+  effective_states: List[StateInfo],
+  raw_values: List[ValueInfo]
+) -> Bool {
+  find_state_info(effective_states, b.borrower) match {
+    None -> False
+    Some(s) -> {
+      cross_ok = ((!s.crosses_suspend || b.crosses_suspend)
+        && (!s.crosses_host || b.crosses_host))
+      escape_ok = if state_requires_owner_escape(s) {
+        find_value_info(raw_values, b.owner) match {
+          Some(o) -> value_supports_escape(o)
+          None -> False
+        }
+      } else {
+        True
+      }
+      cross_ok && escape_ok
+    }
+  }
+}
+
+fn converged_borrowed_state_ok(
+  s: StateInfo,
+  raw_values: List[ValueInfo],
+  borrows: List[BorrowInfo],
+  paths: List[PathDrops]
+) -> Bool {
+  s.owner match {
+    None -> False
+    Some(o) -> find_value_info(raw_values, o) match {
+      None -> False
+      Some(ov) -> {
+        covers = covering_state_borrows(s, borrows)
+        cross_s = s.crosses_suspend || List.any(covers, |b| b.crosses_suspend)
+        cross_h = s.crosses_host || List.any(covers, |b| b.crosses_host)
+        crosses_ok = ((!cross_s || ov.crosses_suspend)
+          && (!cross_h || ov.crosses_host))
+        escape_ok = !state_requires_owner_escape(s) || value_supports_escape(ov)
+        crosses_ok && escape_ok && state_borrow_owner_live(s, borrows, paths)
+      }
+    }
+  }
+}
+
 pub fn spec_valid(spec: OwnershipSpec) -> Bool {
   vids = List.map(spec.values, |v| v.id)
   sids = List.map(spec.states, |s| s.id)
   disjoint = List.all(vids, |id| !contains_int(sids, id))
   values_ok = unique_ints(vids) && List.all(spec.values, |v| value_info_valid(v, vids))
+  (vreqs, sreqs) = propagate_requirements(
+    spec.captures, spec.borrows, spec.values, spec.states)
+  eff_values = apply_value_requirements(spec.values, vreqs)
+  eff_states = apply_state_requirements(spec.states, sreqs)
+  eff_needs = solve_effective_needs(eff_values, vreqs)
   states_ok = unique_ints(sids) && List.all(spec.states, |s| {
+    eff = find_state_info(eff_states, s.id) match {
+      Some(x) -> x
+      None -> s
+    }
     if !state_info_valid(s) {
       False
     } else if s.borrowed {
-      borrowed_state_ok(s, spec.values, spec.borrows, spec.paths)
+      converged_borrowed_state_ok(eff, spec.values, spec.borrows, spec.paths)
     } else {
       s.owner match {
         None -> True
@@ -745,15 +833,10 @@ pub fn spec_valid(spec: OwnershipSpec) -> Bool {
   borrows_ok = List.all(spec.borrows, |b| {
     known_borrower = contains_int(vids, b.borrower) || contains_int(sids, b.borrower)
     borrower_ok = if contains_int(vids, b.borrower) {
-      find_value_info(spec.values, b.borrower) match {
-        Some(v) -> value_borrower_ok(b, v, spec.values)
-        None -> False
-      }
+      converged_value_borrower_ok(
+        b, eff_values, eff_needs, spec.values)
     } else if contains_int(sids, b.borrower) {
-      find_state_info(spec.states, b.borrower) match {
-        Some(s) -> state_borrower_ok(b, s, spec.values)
-        None -> False
-      }
+      converged_state_borrower_ok(b, eff_states, spec.values)
     } else {
       False
     }
@@ -768,8 +851,13 @@ pub fn spec_valid(spec: OwnershipSpec) -> Bool {
     spec.balance == None
   } else {
     spec.balance match {
-      Some(b) -> balance_spec_valid(b)
+      Some(b) -> (balance_spec_valid(b)
         && List.any(spec.captures, |c| c == b.capture)
+        && List.all(spec.captures, |c|
+          expected_balance_paths(c, b.env, b.path_stores) match {
+            None -> False
+            Some(xs) -> List.length(spec.captures) <= 1 || xs == b.paths
+          }))
       None -> False
     }
   }
@@ -870,6 +958,7 @@ type ValueRequirement(
   pin: Bool,
   dup: Bool
 )
+  derive Eq
 
 type StateRequirement(
   escapes: Bool,
@@ -879,6 +968,7 @@ type StateRequirement(
   crosses_suspend: Bool,
   crosses_host: Bool
 )
+  derive Eq
 
 fn value_req_identity() -> ValueRequirement {
   ValueRequirement(False, False, False, False, False, False, False)
@@ -971,7 +1061,7 @@ fn capture_value_req(c: CaptureInfo) -> ValueRequirement {
     crosses_suspend: c.crosses_suspend,
     crosses_host: c.crosses_host,
     pin: capture_pins(c),
-    dup: c.mode == Shared
+    dup: c.mode == Shared || c.stores_into_result
   )
 }
 
@@ -986,18 +1076,63 @@ fn capture_state_req(c: CaptureInfo) -> StateRequirement {
   )
 }
 
-fn borrow_value_req(b: BorrowInfo, v: ValueInfo) -> ValueRequirement {
-  escapes = value_borrower_requires_escape(v)
+fn need_for_value_req(v: ValueInfo, req: ValueRequirement) -> Ir2RcFrame.Need {
+  base = value_need(v)
+  if req.pin {
+    Ir2RcFrame.join(base, Ir2RcFrame.Need(False, False, False, True, True))
+  } else {
+    base
+  }
+}
+
+fn value_need_for_requirement(
+  v: ValueInfo,
+  reqs: List[(Int, ValueRequirement)]
+) -> Ir2RcFrame.Need {
+  need_for_value_req(v, find_value_req(reqs, v.id))
+}
+
+fn find_effective_need(
+  needs: List[(Int, Ir2RcFrame.Need)],
+  id: Int
+) -> Option[Ir2RcFrame.Need] {
+  needs match {
+    [] -> None
+    [(k, n), ..tail] -> if k == id { Some(n) } else { find_effective_need(tail, id) }
+  }
+}
+
+fn solve_effective_needs(
+  values: List[ValueInfo],
+  vreqs: List[(Int, ValueRequirement)]
+) -> List[(Int, Ir2RcFrame.Need)] {
+  nodes = List.map(values, |v|
+    Ir2RcFrame.Node(v.id, v.uses, value_need_for_requirement(v, vreqs)))
+  solved = Ir2RcFrame.freeze(nodes) match {
+    Some(xs) -> xs
+    None -> nodes
+  }
+  List.map(solved, |n| (n.key, n.need))
+}
+
+fn borrow_value_req(
+  b: BorrowInfo,
+  v: ValueInfo,
+  need: Ir2RcFrame.Need
+) -> ValueRequirement {
   crossing_s = b.crosses_suspend || v.crosses_suspend
   crossing_h = b.crosses_host || v.crosses_host
+  pin = value_pin(v) || need.pin || needs_host_pin(v.kind, crossing_s, crossing_h)
+  escapes = (value_borrower_requires_escape(v)
+    || need.escapes || need.retain || need.o1 || need.pin)
   ValueRequirement(
     escapes: escapes,
-    retained: escapes || v.retained,
-    o1: v.o1,
+    retained: escapes || v.retained || need.retain,
+    o1: v.o1 || need.o1,
     crosses_suspend: crossing_s,
     crosses_host: crossing_h,
-    pin: needs_host_pin(v.kind, crossing_s, crossing_h),
-    dup: escapes || v.retained
+    pin: pin,
+    dup: escapes || v.retained || need.retain || pin
   )
 }
 
@@ -1062,6 +1197,7 @@ fn gather_borrow_reqs(
   borrows: List[BorrowInfo],
   values: List[ValueInfo],
   states: List[StateInfo],
+  needs: List[(Int, Ir2RcFrame.Need)],
   vreqs: List[(Int, ValueRequirement)]
 ) -> List[(Int, ValueRequirement)] {
   loop go(rest: borrows, vr: vreqs) {
@@ -1069,7 +1205,13 @@ fn gather_borrow_reqs(
       [] -> vr
       [b, ..tail] -> {
         add = find_value_info(values, b.borrower) match {
-          Some(v) -> borrow_value_req(b, v)
+          Some(v) -> {
+            need = find_effective_need(needs, v.id) match {
+              Some(n) -> n
+              None -> value_need(v)
+            }
+            borrow_value_req(b, v, need)
+          }
           None -> find_state_info(states, b.borrower) match {
             Some(s) -> borrow_state_req(b, s)
             None -> value_req_identity()
@@ -1081,12 +1223,75 @@ fn gather_borrow_reqs(
   }
 }
 
+fn gather_borrowed_state_reqs(
+  states: List[StateInfo],
+  borrows: List[BorrowInfo],
+  vreqs: List[(Int, ValueRequirement)]
+) -> List[(Int, ValueRequirement)] {
+  loop go(rest: states, vr: vreqs) {
+    rest match {
+      [] -> vr
+      [s, ..tail] -> {
+        next = if !s.borrowed {
+          vr
+        } else {
+          s.owner match {
+            None -> vr
+            Some(o) -> {
+              covers = covering_state_borrows(s, borrows)
+              cross_s = (s.crosses_suspend
+                || List.any(covers, |b| b.crosses_suspend))
+              cross_h = (s.crosses_host
+                || List.any(covers, |b| b.crosses_host))
+              escapes = state_requires_owner_escape(s)
+              add = ValueRequirement(
+                escapes: escapes,
+                retained: escapes || s.retained,
+                o1: s.o1,
+                crosses_suspend: cross_s,
+                crosses_host: cross_h,
+                pin: s.pinned,
+                dup: escapes || s.retained
+              )
+              add_value_req(vr, o, add)
+            }
+          }
+        }
+        go(tail, next)
+      }
+    }
+  }
+}
+
+fn propagate_requirements(
+  captures: List[CaptureInfo],
+  borrows: List[BorrowInfo],
+  raw_values: List[ValueInfo],
+  raw_states: List[StateInfo]
+) -> (List[(Int, ValueRequirement)], List[(Int, StateRequirement)]) {
+  (v0, s0) = gather_capture_reqs(captures, raw_values, raw_states, [], [])
+  sorted_borrows = sort_borrows(borrows)
+  fuel = 8 * (List.length(raw_values) + List.length(raw_states)
+    + List.length(sorted_borrows) + List.length(captures) + 1) + 8
+  loop go(left: fuel, vr: v0) {
+    effective_values = apply_value_requirements(raw_values, vr)
+    effective_states = apply_state_requirements(raw_states, s0)
+    needs = solve_effective_needs(effective_values, vr)
+    v1 = gather_borrow_reqs(
+      sorted_borrows, effective_values, effective_states, needs, vr)
+    v2 = gather_borrowed_state_reqs(effective_states, sorted_borrows, v1)
+    if v2 == vr || left <= 0 {
+      (v2, s0)
+    } else {
+      go(left - 1, v2)
+    }
+  }
+}
+
 fn gather_requirements(
   spec: OwnershipSpec
 ) -> (List[(Int, ValueRequirement)], List[(Int, StateRequirement)]) {
-  (vr, sr) = gather_capture_reqs(
-    spec.captures, spec.values, spec.states, [], [])
-  (gather_borrow_reqs(spec.borrows, spec.values, spec.states, vr), sr)
+  propagate_requirements(spec.captures, spec.borrows, spec.values, spec.states)
 }
 
 fn apply_value_requirements(
@@ -1154,20 +1359,16 @@ fn plan_values_solved_with_req(
   if !unique_ints(vids) || !List.all(vs, |v| value_info_valid(v, vids)) {
     None
   } else {
-    nodes = List.map(vs, |v| Ir2RcFrame.Node(v.id, v.uses, value_need(v)))
+    nodes = List.map(vs, |v|
+      Ir2RcFrame.Node(v.id, v.uses, value_need_for_requirement(v, reqs)))
     Ir2RcFrame.freeze(nodes) match {
       None -> None
       Some(solved) -> {
         plans = List.map(vs, |v| {
           req = find_value_req(reqs, v.id)
-          base = value_need(v)
-          with_pin = if req.pin {
-            Ir2RcFrame.join(base, Ir2RcFrame.Need(False, False, False, True, True))
-          } else {
-            base
-          }
-          need = List.fold(solved, from: with_pin, f: |acc, n|
-            if n.key == v.id { n.need } else { acc })
+          base = need_for_value_req(v, req)
+          need = List.fold(solved, from: base, f: |acc, n|
+            if n.key == v.id { Ir2RcFrame.join(acc, n.need) } else { acc })
           p = value_plan_with_need(v, need)
           if req.dup {
             ValuePlan(
@@ -1256,7 +1457,8 @@ pub fn analyze_ownership(spec: OwnershipSpec) -> Option[OwnershipAnalysis] {
     None
   } else {
     (vreqs, sreqs) = gather_requirements(spec)
-    linked_values = link_borrow_uses(spec.values, spec.borrows)
+    sorted_borrows = sort_borrows(spec.borrows)
+    linked_values = link_borrow_uses(spec.values, sorted_borrows)
     plan_values_solved_with_req(linked_values, vreqs) match {
       None -> None
       Some((value_plans, vnodes)) -> plan_states_with_req(spec.states, sreqs) match {
@@ -1264,13 +1466,15 @@ pub fn analyze_ownership(spec: OwnershipSpec) -> Option[OwnershipAnalysis] {
         Some(state_plans) -> plan_captures(spec.captures) match {
           None -> None
           Some(capture_plans) -> {
-            checks = List.map(sort_borrows(spec.borrows), |b| {
+            checks = List.map(sorted_borrows, |b| {
               BorrowCheck(b, borrow_owner_live(b, sort_paths(spec.paths)))
             })
             live_ok = List.all(checks, |c| c.owner_live)
             bal_ok = spec.balance match {
               None -> True
-              Some(b) -> balance_ok(b)
+              Some(b) -> (balance_ok(b)
+                && List.all(spec.captures, |c|
+                  balance_ok(BalanceSpec(c, b.env, b.path_stores, b.paths))))
             }
             if live_ok && bal_ok {
               Some(OwnershipAnalysis(value_plans, state_plans,
@@ -1290,29 +1494,32 @@ pub fn analyze_handler(
   captures: List[CaptureInfo],
   states: List[StateInfo]
 ) -> Option[HandlerOwnership] {
-  if !Ir2Types.handler_id_ok(handler_id) || !List.all(captures, |c| {
-    capture_info_valid(c) && c.handler_id == handler_id
-  }) {
+  if (!Ir2Types.handler_id_ok(handler_id) || !unique_capture_keys(captures)
+    || !List.all(captures, |c| {
+      capture_info_valid(c) && c.handler_id == handler_id
+    })) {
     None
   } else {
+    (_, sreqs) = gather_capture_reqs(captures, [], states, [], [])
+    effective_states = apply_state_requirements(states, sreqs)
     plan_captures(captures) match {
       None -> None
-      Some(cps) -> plan_states(states) match {
+      Some(cps) -> plan_states_with_req(states, sreqs) match {
         None -> None
         Some(sps) -> Some(HandlerOwnership(
           handler_id: handler_id,
           captures: cps,
           states: sps,
           captures_escape: List.any(cps, |c| c.escapes),
-          state_escapes: List.any(states, |s| state_heap_required(s)),
+          state_escapes: List.any(effective_states, |s| state_heap_required(s)),
           borrowed_capture: List.any(cps, |c| c.borrowed),
           borrowed_state: List.any(sps, |s| s.borrowed),
-          has_host_pin: List.any(cps, |c| c.pin)
-            || List.any(sps, |s| s.need.pin),
-          crosses_suspend: List.any(cps, |c| c.info.crosses_suspend)
-            || List.any(states, |s| s.crosses_suspend),
-          crosses_host: List.any(cps, |c| c.info.crosses_host)
-            || List.any(states, |s| s.crosses_host)
+          has_host_pin: (List.any(cps, |c| c.pin)
+            || List.any(sps, |s| s.need.pin)),
+          crosses_suspend: (List.any(cps, |c| c.info.crosses_suspend)
+            || List.any(effective_states, |s| s.crosses_suspend)),
+          crosses_host: (List.any(cps, |c| c.info.crosses_host)
+            || List.any(effective_states, |s| s.crosses_host))
         ))
       }
     }
@@ -2930,8 +3137,8 @@ fn u34_determinism_repeat_and_permuted_inputs() {
   s11 = StateInfo(escapes: True, ..state_shape(11, Writer))
   h = Ir2Types.HandlerId(1)
   cap1 = CaptureInfo(handler_id: h, capture: Ir2Types.CaptureValue(0),
-    kind: String, mode: Borrow, crosses_suspend: True, crosses_host: False,
-    stores_into_result: False)
+    kind: String, mode: Shared, crosses_suspend: True, crosses_host: False,
+    stores_into_result: True)
   cap2 = CaptureInfo(handler_id: h, capture: Ir2Types.CaptureValue(1),
     kind: Scalar, mode: Shared, crosses_suspend: False, crosses_host: False,
     stores_into_result: True)
@@ -3365,6 +3572,376 @@ fn u34_pass_opt_fact_permutation_and_tamper_extensions() {
     good.publication.cold)
   assert Ir2Opt.project_opt(graph, bad_reproved) == None
   assert Ir2Opt.publish_opt(graph, bad_reproved, good.graph) == graph
+}
+
+fn u34_balance_for_capture(cap: CaptureInfo) -> BalanceSpec {
+  env = Ir2RcFrame.Object(1, [], True, 0, 0, 0)
+  u34_balance_fixture(cap, env, List.map(path_kinds(), |k| StorePath(k, 0)))
+}
+
+fn u34_value_plan_of(a: OwnershipAnalysis, id: Int) -> ValuePlan {
+  find_value_plan(a.values, id) match {
+    Some(p) -> p
+    None -> panic("missing value plan")
+  }
+}
+
+fn u34_state_plan_of(a: OwnershipAnalysis, id: Int) -> StatePlan {
+  find_state_plan(a.states, id) match {
+    Some(p) -> p
+    None -> panic("missing state plan")
+  }
+}
+
+@test
+fn u34_pin_requirement_reaches_freeze_and_upstream() {
+  h = Ir2Types.HandlerId(1)
+  cap = CaptureInfo(handler_id: h, capture: Ir2Types.CaptureValue(2),
+    kind: String, mode: Borrow, crosses_suspend: True, crosses_host: False,
+    stores_into_result: False)
+  v0 = ValueInfo(id: 1, uses: [2], ..value_shape(1, String))
+  v1 = value_shape(2, Scalar)
+  bspec = u34_balance_for_capture(cap)
+  spec = OwnershipSpec([v0, v1], [], [cap], [], [], Some(bspec))
+  assert spec_valid(spec)
+  a = analyze_ownership(spec) match {
+    Some(x) -> x
+    None -> panic("expected pinned capture analysis")
+  }
+  p0 = u34_value_plan_of(a, 1)
+  p1 = u34_value_plan_of(a, 2)
+  assert p1.need.pin && p1.need.escapes && p1.need.owned
+  assert p1.place == Ir2RcFrame.HeapArena && p1.drop && !p1.borrow
+  assert p1.pin && Ir2RcFrame.pinned(p1.need, p1.place)
+  assert p0.need.pin && p0.pin && p0.drop
+  assert p0.place == Ir2RcFrame.HeapArena && !p0.borrow
+  assert p0.save == False && p1.save
+
+  markers = [(OP_HOST_PIN, 1), (OP_DROP, 2), (OP_SAVE, 2)]
+  blocks = u34_marker_blocks(markers)
+  input = u34_input(blocks, u34_memory_graph(21, Ir2Facts.Proved, 0), 21, 4)
+  out = run_pass(input, config_for(spec))
+  assert u34_unchanged_output(out, input, Ir2Opt.NoChange)
+  assert u34_count_markers(out.blocks) == 3
+  assert u34_term_is_marker(out.blocks, 0, OP_HOST_PIN, 1)
+  assert u34_term_is_marker(out.blocks, 1, OP_DROP, 2)
+  assert u34_term_is_marker(out.blocks, 2, OP_SAVE, 2)
+}
+
+@test
+fn u34_capture_borrowed_state_and_value_chains() {
+  h = Ir2Types.HandlerId(1)
+  paths = u34_paths_empty_drops()
+  graph = u34_memory_graph(21, Ir2Facts.Proved, 0)
+
+  # Chain 1: capture -> borrowed state -> owner. A supporting owner receives
+  # the capture's escape/crossing/pin/save/dup requirements through the state.
+  cap_s = CaptureInfo(handler_id: h,
+    capture: Ir2Types.CaptureStorage(Ir2Types.StorageId(10)), kind: String,
+    mode: Shared, crosses_suspend: True, crosses_host: True,
+    stores_into_result: False)
+  v1 = ValueInfo(id: 1, kind: String, escapes: True,
+    crosses_suspend: True, crosses_host: True, ..value_shape(1, String))
+  s10 = StateInfo(id: 10, borrowed: True, owner: Some(1),
+    ..state_shape(10, Writer))
+  bspec_s = u34_balance_for_capture(cap_s)
+  spec_s = OwnershipSpec([v1], [s10], [cap_s], [], paths, Some(bspec_s))
+  assert spec_valid(spec_s)
+  sa = analyze_ownership(spec_s) match {
+    Some(a) -> a
+    None -> panic("expected capture borrowed-state analysis")
+  }
+  sv1 = u34_value_plan_of(sa, 1)
+  ss10 = u34_state_plan_of(sa, 10)
+  assert sv1.dup && sv1.drop && sv1.pin && sv1.save
+  assert sv1.place == Ir2RcFrame.HeapArena && !sv1.borrow
+  assert ss10.owned && ss10.place == Ir2RcFrame.HeapArena && ss10.need.pin
+  state_markers = [
+    (OP_DUP, 1), (OP_DROP, 1), (OP_HOST_PIN, 1), (OP_SAVE, 1),
+    (OP_STATE_PLACE, 10),
+  ]
+  sblocks = u34_marker_blocks(state_markers)
+  sin = u34_input(sblocks, graph, 21, 4)
+  sout = run_pass(sin, config_for(spec_s))
+  assert u34_unchanged_output(sout, sin, Ir2Opt.NoChange)
+  assert u34_count_markers(sout.blocks) == 5
+
+  # A plain non-supporting owner is rejected against the converged state
+  # requirements instead of silently deleting the owner's four markers.
+  plain = value_shape(1, String)
+  bad_spec = OwnershipSpec([plain], [s10], [cap_s], [], paths, Some(bspec_s))
+  assert !spec_valid(bad_spec) && analyze_ownership(bad_spec) == None
+  bad_in = u34_input(sblocks, graph, 21, 4)
+  assert u34_unchanged_output(run_pass(bad_in, config_for(bad_spec)), bad_in,
+    Ir2Opt.InvalidInput)
+  assert u34_count_markers(bad_in.blocks) == 5
+
+  # Chain 2: capture -> borrowed value -> owner.
+  cap_v = CaptureInfo(handler_id: h, capture: Ir2Types.CaptureValue(2),
+    kind: String, mode: Shared, crosses_suspend: True, crosses_host: False,
+    stores_into_result: False)
+  owner = ValueInfo(id: 1, kind: Scalar, escapes: True,
+    crosses_suspend: True, ..value_shape(1, Scalar))
+  borrower = ValueInfo(id: 2, kind: String,
+    ..value_shape(2, String))
+  b = BorrowInfo(2, 1, 0, 2, True, False)
+  bspec_v = u34_balance_for_capture(cap_v)
+  spec_v = OwnershipSpec([owner, borrower], [], [cap_v], [b], paths,
+    Some(bspec_v))
+  assert spec_valid(spec_v)
+  va = analyze_ownership(spec_v) match {
+    Some(a) -> a
+    None -> panic("expected capture borrower analysis")
+  }
+  ov = u34_value_plan_of(va, 1)
+  bv = u34_value_plan_of(va, 2)
+  assert ov.dup && ov.drop && ov.pin && ov.save
+  assert ov.need.pin && ov.place == Ir2RcFrame.HeapArena
+  assert bv.crosses_suspend && bv.need.pin
+  val_markers = [
+    (OP_DUP, 1), (OP_DROP, 1), (OP_HOST_PIN, 1), (OP_SAVE, 1),
+  ]
+  vblocks = u34_marker_blocks(val_markers)
+  vin = u34_input(vblocks, graph, 21, 4)
+  vout = run_pass(vin, config_for(spec_v))
+  assert u34_unchanged_output(vout, vin, Ir2Opt.NoChange)
+  assert u34_count_markers(vout.blocks) == 4
+
+  plain_owner = value_shape(1, Scalar)
+  bad_v = OwnershipSpec([plain_owner, borrower], [], [cap_v], [b], paths,
+    Some(bspec_v))
+  assert !spec_valid(bad_v) && analyze_ownership(bad_v) == None
+  bad_vin = u34_input(vblocks, graph, 21, 4)
+  assert u34_unchanged_output(run_pass(bad_vin, config_for(bad_v)), bad_vin,
+    Ir2Opt.InvalidInput)
+  # Even with a crossing owner, a capture-induced crossing requires the
+  # borrow interval to record the crossing.
+  noncross_owner = ValueInfo(id: 1, escapes: True, crosses_suspend: True,
+    ..value_shape(1, Scalar))
+  noncross_b = BorrowInfo(2, 1, 0, 2, False, False)
+  assert !spec_valid(OwnershipSpec([noncross_owner, borrower], [],
+    [cap_v], [noncross_b], paths, Some(bspec_v)))
+
+  # Chain 3: synthesized whole-path borrowed state with no BorrowInfo.
+  v3 = ValueInfo(id: 1, kind: String, escapes: True,
+    crosses_suspend: True, ..value_shape(1, String))
+  sb = StateInfo(id: 10, borrowed: True, owner: Some(1), escapes: True,
+    crosses_suspend: True, ..state_shape(10, Writer))
+  synth = OwnershipSpec([v3], [sb], [], [], paths, None)
+  assert spec_valid(synth)
+  sy = analyze_ownership(synth) match {
+    Some(a) -> a
+    None -> panic("expected synthesized state borrow analysis")
+  }
+  yv = u34_value_plan_of(sy, 1)
+  assert yv.dup && yv.drop && yv.save
+  assert yv.place == Ir2RcFrame.HeapArena && yv.need.escapes
+}
+
+@test
+fn u34_multi_hop_and_uses_escape_borrow_chains() {
+  paths = u34_paths_empty_drops()
+
+  # Multi-hop value borrow v3 -> v2 -> v1.
+  v3 = ValueInfo(id: 3, escapes: True, ..value_shape(3, Scalar))
+  v2 = ValueInfo(id: 2, owned: True, ..value_shape(2, Scalar))
+  v1 = ValueInfo(id: 1, owned: True, ..value_shape(1, Scalar))
+  b32 = BorrowInfo(3, 2, 0, 2, False, False)
+  b21 = BorrowInfo(2, 1, 0, 2, False, False)
+  hop_spec = OwnershipSpec([v1, v2, v3], [], [], [b21, b32], paths, None)
+  assert spec_valid(hop_spec)
+  ha = analyze_ownership(hop_spec) match {
+    Some(a) -> a
+    None -> panic("expected multi-hop borrow analysis")
+  }
+  hp1 = u34_value_plan_of(ha, 1)
+  hp2 = u34_value_plan_of(ha, 2)
+  assert hp1.dup && hp1.drop && hp1.place == Ir2RcFrame.HeapArena
+  assert hp2.dup && hp2.drop && hp2.place == Ir2RcFrame.HeapArena
+  hn1 = List.get(ha.nodes, 0) match {
+    Some(n) -> n
+    None -> panic("missing node")
+  }
+  assert List.any(hn1.uses, |u| u == 2)
+
+  # Uses-induced escape: v2 uses escaping v3 while borrowing v1.
+  u2 = ValueInfo(id: 2, uses: [3], ..value_shape(2, Scalar))
+  b21u = BorrowInfo(2, 1, 0, 2, False, False)
+  use_spec = OwnershipSpec([v1, u2, v3], [], [], [b21u], paths, None)
+  assert spec_valid(use_spec)
+  ua = analyze_ownership(use_spec) match {
+    Some(a) -> a
+    None -> panic("expected uses-escape borrow analysis")
+  }
+  up1 = u34_value_plan_of(ua, 1)
+  up2 = u34_value_plan_of(ua, 2)
+  assert up1.dup && up1.drop && up1.place == Ir2RcFrame.HeapArena
+  assert up2.need.escapes && up2.drop
+
+  # A non-escaping owner cannot receive an escaping multi-hop/uses borrower.
+  plain_owner = value_shape(1, Scalar)
+  assert !spec_valid(OwnershipSpec([plain_owner, v2, v3], [],
+    [], [BorrowInfo(2, 1, 0, 2, False, False),
+      BorrowInfo(3, 2, 0, 2, False, False)], paths, None))
+  assert !spec_valid(OwnershipSpec([plain_owner, u2, v3], [],
+    [], [b21u], paths, None))
+}
+
+@test
+fn u34_pinned_value_borrower_crossing_and_dup() {
+  paths = u34_paths_empty_drops()
+  v1 = ValueInfo(id: 1, kind: String, escapes: True,
+    crosses_suspend: True, ..value_shape(1, String))
+  v2 = ValueInfo(id: 2, kind: String, crosses_suspend: True,
+    ..value_shape(2, String))
+  b = BorrowInfo(2, 1, 0, 2, True, False)
+  spec = OwnershipSpec([v1, v2], [], [], [b], paths, None)
+  assert spec_valid(spec)
+  a = analyze_ownership(spec) match {
+    Some(x) -> x
+    None -> panic("expected pinned value borrower analysis")
+  }
+  p1 = u34_value_plan_of(a, 1)
+  p2 = u34_value_plan_of(a, 2)
+  assert p2.pin && p2.save
+  assert p1.dup && p1.drop && p1.pin && p1.save
+  assert p1.place == Ir2RcFrame.HeapArena
+
+  # A crossing pinned String/Bytes borrower over a non-escaping owner fails
+  # validation instead of running with a missing owner dup.
+  plain_cross_owner = ValueInfo(id: 1, crosses_suspend: True,
+    ..value_shape(1, Scalar))
+  bad = OwnershipSpec([plain_cross_owner, v2], [], [], [b], paths, None)
+  assert !spec_valid(bad) && analyze_ownership(bad) == None
+}
+
+@test
+fn u34_same_owner_borrow_permutation_is_deterministic() {
+  v1 = ValueInfo(id: 1, owned: True, ..value_shape(1, Scalar))
+  v2 = value_shape(2, Scalar)
+  v3 = value_shape(3, Scalar)
+  b2 = BorrowInfo(2, 1, 0, 2, False, False)
+  b3 = BorrowInfo(3, 1, 0, 2, False, False)
+  paths = u34_paths_empty_drops()
+  spec = OwnershipSpec([v1, v2, v3], [], [], [b2, b3], paths, None)
+  perm = OwnershipSpec([v1, v2, v3], [], [], [b3, b2], paths, None)
+  assert spec_valid(spec) && spec_valid(perm)
+  a = analyze_ownership(spec)
+  b = analyze_ownership(perm)
+  assert a != None && a == b
+  nodes = a match {
+    Some(x) -> x.nodes
+    None -> panic("missing analysis")
+  }
+  n1 = List.get(nodes, 0) match {
+    Some(n) -> n
+    None -> panic("missing owner node")
+  }
+  assert n1.uses == [2, 3]
+}
+
+@test
+fn u34_capture_stores_into_result_needs_dup_in_all_modes() {
+  h = Ir2Types.HandlerId(1)
+  base_cap = capture_shape(h, Ir2Types.CaptureValue(1), Borrow)
+  cap_borrow = CaptureInfo(mode: Borrow, stores_into_result: True, ..base_cap)
+  cap_move = CaptureInfo(mode: MoveUnique, stores_into_result: True,
+    ..base_cap)
+  graph = u34_memory_graph(21, Ir2Facts.Proved, 0)
+  markers = [(OP_DUP, 1), (OP_DROP, 1)]
+  blocks = u34_marker_blocks(markers)
+
+  assert capture_value_req(cap_borrow).dup
+  borrow_spec = OwnershipSpec([value_shape(1, Scalar)], [], [cap_borrow], [], [],
+    Some(u34_balance_for_capture(cap_borrow)))
+  assert spec_valid(borrow_spec)
+  ba = analyze_ownership(borrow_spec) match {
+    Some(x) -> x
+    None -> panic("expected Borrow stores-into-result analysis")
+  }
+  bp = u34_value_plan_of(ba, 1)
+  assert bp.dup && bp.drop && bp.use_mode == Ir2RcFrame.Dup
+  bin = u34_input(blocks, graph, 21, 4)
+  bout = run_pass(bin, config_for(borrow_spec))
+  assert u34_unchanged_output(bout, bin, Ir2Opt.NoChange)
+  assert u34_count_markers(bout.blocks) == 2
+  assert u34_term_is_marker(bout.blocks, 0, OP_DUP, 1)
+  assert u34_term_is_marker(bout.blocks, 1, OP_DROP, 1)
+
+  assert capture_value_req(cap_move).dup
+  move_spec = OwnershipSpec([value_shape(1, Scalar)], [], [cap_move], [], [],
+    Some(u34_balance_for_capture(cap_move)))
+  assert spec_valid(move_spec)
+  ma = analyze_ownership(move_spec) match {
+    Some(x) -> x
+    None -> panic("expected MoveUnique stores-into-result analysis")
+  }
+  mp = u34_value_plan_of(ma, 1)
+  assert mp.dup && mp.drop && mp.use_mode == Ir2RcFrame.Dup
+  min = u34_input(blocks, graph, 21, 4)
+  mout = run_pass(min, config_for(move_spec))
+  assert u34_unchanged_output(mout, min, Ir2Opt.NoChange)
+  assert u34_count_markers(mout.blocks) == 2
+  assert u34_term_is_marker(mout.blocks, 0, OP_DUP, 1)
+  assert u34_term_is_marker(mout.blocks, 1, OP_DROP, 1)
+}
+
+@test
+fn u34_handler_summary_duplicate_captures_and_state_propagation() {
+  h = Ir2Types.HandlerId(3)
+  c0 = capture_shape(h, Ir2Types.CaptureValue(0), Borrow)
+  dup_cap = CaptureInfo(mode: Shared, ..c0)
+  assert unique_capture_keys([c0, dup_cap]) == False
+  assert analyze_handler(h, [c0, dup_cap], []) == None
+
+  cap_state = CaptureInfo(handler_id: h,
+    capture: Ir2Types.CaptureStorage(Ir2Types.StorageId(10)), kind: String,
+    mode: Shared, crosses_suspend: True, crosses_host: True,
+    stores_into_result: False)
+  st = state_shape(10, Writer)
+  own = analyze_handler(h, [cap_state], [st]) match {
+    Some(x) -> x
+    None -> panic("expected handler state propagation")
+  }
+  assert own.state_escapes && own.has_host_pin
+  assert own.crosses_suspend && own.crosses_host
+  sp = List.get(own.states, 0) match {
+    Some(p) -> p
+    None -> panic("missing handler state plan")
+  }
+  assert sp.owned && sp.need.pin && sp.place == Ir2RcFrame.HeapArena
+}
+
+@test
+fn u34_multi_capture_balance_checks_every_capture() {
+  h = Ir2Types.HandlerId(1)
+  c1 = CaptureInfo(handler_id: h, capture: Ir2Types.CaptureValue(1),
+    kind: Scalar, mode: Shared, crosses_suspend: False, crosses_host: False,
+    stores_into_result: False)
+  c2 = CaptureInfo(handler_id: h, capture: Ir2Types.CaptureValue(2),
+    kind: Scalar, mode: Borrow, crosses_suspend: False, crosses_host: False,
+    stores_into_result: True)
+  env = Ir2RcFrame.Object(1, [], True, 0, 0, 0)
+  stores = u34_stores_by_index()
+  bspec = u34_balance_fixture(c1, env, stores)
+  spec = OwnershipSpec([value_shape(1, Scalar), value_shape(2, Scalar)], [],
+    [c1, c2], [], [], Some(bspec))
+  assert !spec_valid(spec) && analyze_ownership(spec) == None
+
+  # Both captures compatible with the same five-path balance pass.
+  c2_ok = CaptureInfo(mode: Shared, stores_into_result: False, ..c2)
+  ok_spec = OwnershipSpec([value_shape(1, Scalar), value_shape(2, Scalar)], [],
+    [c1, c2_ok], [], [], Some(bspec))
+  assert spec_valid(ok_spec)
+  assert analyze_ownership(ok_spec) != None
+
+  # A second capture with an incompatible environment is structurally invalid.
+  c3 = CaptureInfo(mode: MoveUnique, stores_into_result: False, ..c2)
+  shared_env = Ir2RcFrame.Object(count: 2, ..env)
+  bad_bspec = u34_balance_fixture(c1, shared_env, stores)
+  bad_spec = OwnershipSpec([value_shape(1, Scalar), value_shape(2, Scalar)], [],
+    [c1, c3], [], [], Some(bad_bspec))
+  assert !spec_valid(bad_spec)
 }
 
 fn u34_bad_verify_pass(input: Ir2Opt.PassInput) -> Ir2Opt.PassOutput fails {} uses {} {
