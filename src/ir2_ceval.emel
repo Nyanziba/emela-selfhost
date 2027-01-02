@@ -1,0 +1,3123 @@
+# U36: handler-specialization constant evaluation.
+#
+# This module performs bounded, proof-carrying partial evaluation of pure and
+# total handler operations over constant handler state after specialization.
+# It evaluates constant expressions and memoized self/mutually recursive
+# functions, and rewrites only proven-constant pure/total marker operations in
+# Ir2Cfg IR to constant `Invoke` forms.  Any may-fail, may-defect, host/effect,
+# observable release/finalizer/drop, suspension, interrupt, missing/Unknown/
+# Refuted proof, tampered or invalid state/program, or fuel/memo exhaustion
+# keeps the exact original IR and returns a deterministic deopt outcome.
+#
+# The IR vocabulary has no dedicated constant-evaluation terminator.  As with
+# the U34/U35 marker protocols, constants to fold are represented by
+# `EffectCall` markers of effect `CEVAL_EFFECT`.  The operation id is the
+# program function key and the arguments are constant `Number`/`Bit` values.
+# A successful fold replaces the marker with an `Invoke` carrying the constant
+# result value and constant result type, preserving normal destination, unwind
+# edge, block order and every other operation verbatim.
+
+import Ir2Arena
+import Ir2Cfg
+import Ir2Effects
+import Ir2Effects.{ContinuationShape}
+import Ir2Facts
+import Ir2Flatten
+import Ir2Opt
+import Ir2RcFrame
+import Ir2Types
+
+pub const U36_MAX = 2147483647
+pub const CEVAL_EFFECT = 7000
+# A recursive call consumes host stack; cap active calls so neither the machine
+# nor the JavaScript target can hit a host stack overflow on deeply recursive
+# programs, even with maximum fuel/memo bounds.
+pub const U36_MAX_CALL_DEPTH = 64
+# Static verification depth/visit bounds. Completed checks are memoized, and
+# the visit cap keeps adversarial shared-callee/state-changing programs finite.
+pub const U36_MAX_CHECK_DEPTH = 64
+pub const U36_CHECK_CAP = 8192
+# Expression traversal depth bound shared by structural verification, symbolic
+# checking and evaluation. Kept well below the host JavaScript stack limit so
+# deeply nested expressions deopt with FuelExhausted instead of overflowing.
+pub const U36_MAX_EXPR_DEPTH = 256
+
+# ---- Mandatory contract: core constant evaluation and fold rule ----
+#
+# Rule ID: U36.CEVAL.1
+# IR pattern: `Ir2Cfg.EffectCall` marker terminators of effect `CEVAL_EFFECT`
+#   whose operation id selects a `CevalFunc` in a supplied `CevalProgram` and
+#   whose arguments are constant `Number`/`Bit` values; the function body is a
+#   `CExpr` over constants, parameters, constant handler state `EGetState` /
+#   `ESetState`, total arithmetic/comparison/conditional/sequence nodes, and
+#   calls to other program functions (including self/mutual recursion).  The
+#   pass input also carries a verified `Ir2Cfg.BlockRow` list and an audited
+#   `Ir2Flatten.OptGraph` with a direct Proved gate fact at `PassInput.site`.
+# Preconditions: `Config.budget > 0`; positive site <= 2147483647; valid
+#   program (unique positive keys and fields <= 2147483647, non-negative
+#   arity), valid constant state (unique positive field ids), non-empty unique
+#   scope-matching gate containing `FactEffect(Pure)` or `FactEffect(Total)`,
+#   direct `Ir2Flatten.opt_decide` gate is `Apply` (it wraps
+#   `Ir2Facts.opt_decide`), direct `CevalSpec.proof` is `Proved` (Unknown and
+#   Refuted deopt), graph/fact table audits (`Ir2Flatten.opt_audit`) and
+#   generations/versions are below 2147483647, input effect row is a quiet
+#   pure/total row (known, no suspension, no finalizer/drop, no host/effect/
+#   interrupt/control, continuation `Unused`, `handler_id`/`capability_id`
+#   `None`, empty `storage_ids`), CFG verifies and is a straight-line normal
+#   path ending in `Return` with pads after it; no non-`CEVAL_EFFECT`
+#   EffectCall, Suspend, Resume, Use, With, HandlerCleanup, DropContinuation,
+#   Dispatch, FailControl or DefectControl occurs; every reachable called
+#   function has `Proved` proof and a pure/total row; every expression is
+#   statically total (no `EUnknown`/non-constant nodes) and every division/
+#   remainder divisor is proven nonzero and not the `INT_MIN / -1` pair using
+#   symbolically threaded abstract state through sequence assignments, binary
+#   arguments, branches and calls (the evaluator also re-checks every divisor
+#   and `INT_MIN / -1` defensively at runtime, and that runtime guard is
+#   authoritative for values not statically known); every marker argument is
+#   constant, and marker result values are not conflicting duplicates.
+# Postconditions: on success every `CEVAL_EFFECT` marker in the linear CFG is
+#   replaced by `Ir2Cfg.Invoke` with the constant `Number`/`Bit` result, its
+#   constant result type (`Word`/`Flag`), the original normal destination,
+#   unwind edge and block order; all uses of the old result value/type are
+#   substituted with the constant form; the candidate blocks pass
+#   `Ir2Cfg.verify`; the candidate `Ir2Flatten.OptGraph` is the exact
+#   `Ir2Opt.site_publication` / `project_opt` / `publish_opt` result with
+#   graph/fact generations advanced by one and the site/fact version bumped;
+#   final state, folded count, fuel/steps, memo hits and memo entries are
+#   reported deterministically; cost is 1.  On any failure the exact original
+#   blocks, graph and effects are returned with cost 0; `CevalOutcome` reports
+#   `stop != Done` with `state` equal to the original `CevalSpec.state` (never
+#   a partially mutated evaluation state).
+# Preserves:
+#   - evaluation order: markers are evaluated in block order left-to-right with
+#     arguments evaluated left-to-right and state threaded in order; only the
+#     proven-pure constant marker result is replaced, and all other blocks,
+#     arguments, edges and ordering stay verbatim.
+#   - defects: any expression containing a possible division/remainder defect,
+#     explicit defect control, or may-defect row deopts before evaluation, so
+#     defect presence, location and order are unchanged.
+#   - effects: only constant pure/total CEVAL markers are folded; host I/O,
+#     effect bits, external reads/writes, allocations and non-CEVAL EffectCall
+#     terminators are rejected, and no effect is reordered, added or removed.
+#   - releases: finalizer/drop-observable rows, With, HandlerCleanup and
+#     DropContinuation stop; existing Cleanup/Propagate pads and release edges
+#     are never edited or bypassed.
+#   - suspension: any suspension bit, non-`Unused` continuation (including
+#     Once/TailOnce/Unknown/Multi), Suspend, Resume, Use or interrupt condition
+#     deopts; no suspension point is added or removed.
+#   - failures: failure/defect/break exits, FailControl and DefectControl
+#     deopt or stay verbatim; rejected candidates return the original IR and
+#     preserve failure, cancellation, interrupt and exit order.
+# Deopt conditions: budget 0/negative, invalid input/site/table/program/state,
+#   empty/duplicate/wrong-scope gate, MissingFact/ProofUnknown/ProofRefuted,
+#   missing/duplicate/tampered state or program, non-total or effectful row,
+#   unsupported CFG shape/marker, non-constant argument/expression, division or
+#   remainder by a non-proven-nonzero divisor, missing function/state/argument,
+#   recursion cycle, fuel or memo bound exhaustion, duplicate conflicting marker
+#   values/types, maximum/stale graph generation or version, failed rewrite
+#   verification, mapping rejection or publication mismatch; return the exact
+#   original IR/facts.
+# Budget: `Config.budget` charges 1 for one accepted changed fold and 0 for
+#   every unchanged/deopt; budget 0 or negative returns before analysis.
+#   `CevalSpec.fuel` bounds expression steps/recursive calls (each call and
+#   expression node spends 1) and `CevalSpec.memo_limit` bounds active plus
+#   cached memo entries; exceeding either deopts with no rewrite. Recursive
+#   call depth is separately capped at `U36_MAX_CALL_DEPTH` and expression
+#   traversal depth (including callee bodies) is capped at
+#   `U36_MAX_EXPR_DEPTH`; struct_expr, chk_expr and eval_expr_go all enforce
+#   both an explicit depth and a finite visit budget, deopting with
+#   `FuelExhausted` before host recursion can overflow. Static structural
+#   checks are memoized per completed function and divisor/state checks are
+#   memoized per completed (function, symbolic state) with a finite visit cap
+#   derived from fuel and `U36_CHECK_CAP`; fuel <= 0 short-circuits to
+#   `FuelExhausted` before any check and `check_budget` is monotonic. Check
+#   visits do not consume evaluation fuel, so exact evaluation fuel boundaries
+#   are unchanged.
+# Measures: `CevalResult` reports status/value/state/fuel_left/steps/memo_hits/
+#   memo entries; `CevalOutcome` reports pass output, stop, changed, folded,
+#   value, state, fuel_left, steps and memo_hits; `Ir2Opt.PassOutput` exposes
+#   Changed/Unchanged, reason, cost, candidate blocks and published graph;
+#   `Ir2Opt.Result` exposes decisions, counters, budget, verification and
+#   updated generation/site/fact versions.
+
+# ---- Constant values, handler state, expressions, and program ----
+
+pub enum CVal {
+  CInt(Int)
+  CBool(Bool)
+}
+  derive Eq
+
+pub type StateField(id: Int, value: Int)
+  derive Eq
+
+pub type HandlerState(fields: List[StateField])
+  derive Eq
+
+# Expression semantics: `ESetState(id, v)` checks that field `id` exists,
+# evaluates `v` left-to-right, stores `v` when it is `CInt` (a `CBool` stops
+# with `TypeMismatch`), threads the updated state to the following expression,
+# and yields `CInt(0)` as its own result value.
+pub enum CExpr {
+  EConst(Int)
+  EBool(Bool)
+  EUnknown
+  EParam(Int)
+  EGetState(Int)
+  ESetState(Int, CExpr)
+  EAdd(CExpr, CExpr)
+  ESub(CExpr, CExpr)
+  EMul(CExpr, CExpr)
+  EDiv(CExpr, CExpr)
+  EMod(CExpr, CExpr)
+  ENeg(CExpr)
+  EEq(CExpr, CExpr)
+  ELt(CExpr, CExpr)
+  ELe(CExpr, CExpr)
+  ENot(CExpr)
+  EAnd(CExpr, CExpr)
+  EOr(CExpr, CExpr)
+  EIf(CExpr, CExpr, CExpr)
+  ESeq(CExpr, CExpr)
+  ECall(Int, List[CExpr])
+}
+  derive Eq
+
+pub type CevalFunc(
+  key: Int,
+  arity: Int,
+  body: CExpr,
+  row: Ir2Effects.EffectRow,
+  proof: Ir2Facts.ProofStatus
+)
+  derive Eq
+
+pub type CevalProgram(funcs: List[CevalFunc])
+  derive Eq
+
+pub type MemoKey(key: Int, args: List[CVal], state: List[StateField])
+  derive Eq
+
+pub type MemoEntry(key: MemoKey, value: CVal, state: HandlerState)
+  derive Eq
+
+pub enum CevalStop {
+  Done
+  NonConstant
+  MayFail
+  MayDefect
+  MayDiverge
+  HostEffect
+  ObservableEffect
+  ObservableRelease
+  Suspension
+  Interrupt
+  UnknownEffect
+  NotTotal
+  FuelExhausted
+  MemoExhausted
+  BudgetExhausted
+  Cycle
+  UnknownProof
+  RefutedProof
+  MissingFact
+  MissingFunction
+  MissingState
+  DuplicateState
+  ArityMismatch
+  TypeMismatch
+  InvalidInput
+}
+  derive Eq
+
+pub type CevalResult(
+  status: CevalStop,
+  value: CVal,
+  state: HandlerState,
+  fuel_left: Int,
+  steps: Int,
+  memo_hits: Int,
+  memo: List[MemoEntry]
+)
+  derive Eq
+
+# ---- State and program validation / helpers ----
+
+fn field_at(fields: List[StateField], id: Int) -> Option[StateField] {
+  fields match {
+    [] -> None
+    [f, ..rest] -> if f.id == id { Some(f) } else { field_at(rest, id) }
+  }
+}
+
+fn field_ids_unique(fields: List[StateField], seen: List[Int]) -> Bool {
+  fields match {
+    [] -> True
+    [f, ..rest] -> if List.any(seen, |x| x == f.id) {
+      False
+    } else {
+      field_ids_unique(rest, [f.id, ..seen])
+    }
+  }
+}
+
+pub fn state_valid(state: HandlerState) -> Bool {
+  List.all(state.fields, |f| f.id > 0 && f.id <= U36_MAX)
+    && field_ids_unique(state.fields, [])
+}
+
+pub fn state_get(state: HandlerState, id: Int) -> Option[Int] {
+  field_at(state.fields, id) match {
+    None -> None
+    Some(f) -> Some(f.value)
+  }
+}
+
+pub fn state_has(state: HandlerState, id: Int) -> Bool {
+  field_at(state.fields, id) != None
+}
+
+fn state_set_fields(fields: List[StateField], id: Int, value: Int, acc: List[StateField])
+  -> Option[List[StateField]] {
+  fields match {
+    [] -> None
+    [f, ..rest] -> if f.id == id {
+      Some(List.append(List.reverse(acc), [StateField(id, value), ..rest]))
+    } else {
+      state_set_fields(rest, id, value, [f, ..acc])
+    }
+  }
+}
+
+pub fn state_set(state: HandlerState, id: Int, value: Int) -> Option[HandlerState] {
+  Option.map(state_set_fields(state.fields, id, value, []), |fs| HandlerState(fs))
+}
+
+fn func_keys_unique(xs: List[CevalFunc], seen: List[Int]) -> Bool {
+  xs match {
+    [] -> True
+    [f, ..rest] -> if List.any(seen, |x| x == f.key) {
+      False
+    } else {
+      func_keys_unique(rest, [f.key, ..seen])
+    }
+  }
+}
+
+pub fn program_valid(program: CevalProgram) -> Bool {
+  List.all(program.funcs, |f| f.key > 0 && f.key <= U36_MAX
+    && f.arity >= 0 && f.arity <= U36_MAX)
+    && func_keys_unique(program.funcs, [])
+}
+
+pub fn find_func(program: CevalProgram, key: Int) -> Option[CevalFunc] {
+  program.funcs match {
+    [] -> None
+    [f, ..rest] -> if f.key == key { Some(f) } else { find_func(CevalProgram(rest), key) }
+  }
+}
+
+pub fn memo_key(func_key: Int, args: List[CVal], state: HandlerState) -> MemoKey {
+  MemoKey(func_key, args, state.fields)
+}
+
+fn active_has(active: List[MemoKey], key: MemoKey) -> Bool {
+  List.any(active, |k| k == key)
+}
+
+fn memo_find(memo: List[MemoEntry], key: MemoKey) -> Option[MemoEntry] {
+  memo match {
+    [] -> None
+    [e, ..rest] -> if e.key == key { Some(e) } else { memo_find(rest, key) }
+  }
+}
+
+# ---- Pure/total row and static purity/totality checks ----
+
+fn row_stop(row: Ir2Effects.EffectRow) -> CevalStop {
+  eff = row.effects
+  if !Ir2Effects.row_known(row) || row.unknown {
+    UnknownEffect
+  } else if row.finalizer || row.drop_observable {
+    ObservableRelease
+  } else if row.suspension != 0 || row.continuation == ContinuationShape.Unknown {
+    Suspension
+  } else if (row.continuation == ContinuationShape.Once
+    || row.continuation == ContinuationShape.TailOnce) {
+    Suspension
+  } else if row.continuation != ContinuationShape.Unused {
+    NotTotal
+  } else if row.interrupt_point || Ir2Effects.has(eff, Ir2Effects.MAY_INTERRUPT) {
+    Interrupt
+  } else if Ir2Effects.has(eff, Ir2Effects.HOST_IO) {
+    HostEffect
+  } else if Ir2Effects.has(eff, Ir2Effects.MAY_FAIL) {
+    MayFail
+  } else if Ir2Effects.has(eff, Ir2Effects.MAY_DEFECT) {
+    MayDefect
+  } else if Ir2Effects.has(eff, Ir2Effects.MAY_DIVERGE) {
+    MayDiverge
+  } else if (Ir2Effects.has(eff, Ir2Effects.UNWIND_SENSITIVE)
+    || Ir2Effects.has(eff, Ir2Effects.MAY_LAUNCH_UNWIND)) {
+    ObservableRelease
+  } else if (Ir2Effects.has(eff, Ir2Effects.READS_MUT)
+    || Ir2Effects.has(eff, Ir2Effects.WRITES_MUT)) {
+    ObservableEffect
+  } else if eff != 0 {
+    ObservableEffect
+  } else if !List.is_empty(row.reads) || !List.is_empty(row.writes) {
+    ObservableEffect
+  } else if row.fresh || row.o1 || row.allocates {
+    ObservableEffect
+  } else if row.handler_id != None || row.capability_id != None {
+    ObservableEffect
+  } else if !List.is_empty(row.storage_ids) {
+    ObservableEffect
+  } else if row.exits != Ir2Effects.NORMAL {
+    NotTotal
+  } else if !row.speculatable {
+    NotTotal
+  } else {
+    Done
+  }
+}
+
+fn func_gate(f: CevalFunc) -> CevalStop {
+  if f.proof == Ir2Facts.Unknown {
+    UnknownProof
+  } else if f.proof == Ir2Facts.Refuted {
+    RefutedProof
+  } else {
+    row_stop(f.row)
+  }
+}
+
+# ---- Memoized state-independent structural check ----
+
+type StructState(done: List[Int], visits: Int)
+
+type StructOut(stop: CevalStop, state: StructState)
+
+# Walk a child list iteratively (no list-length recursion) while each
+# expression node still consumes one visit and recursion depth.
+fn struct_exprs(program: CevalProgram, es: List[CExpr], visiting: List[Int],
+  depth: Int, limit: Int, st: StructState) -> StructOut {
+  loop go(rest: es, s: st) {
+    rest match {
+      [] -> StructOut(Done, s)
+      [e, ..tail] -> {
+        r = struct_expr(program, e, visiting, depth, limit, s)
+        if r.stop != Done { r } else { go(tail, r.state) }
+      }
+    }
+  }
+}
+
+fn struct_expr(program: CevalProgram, e: CExpr, visiting: List[Int],
+  depth: Int, limit: Int, st: StructState) -> StructOut {
+  if depth >= U36_MAX_EXPR_DEPTH || st.visits >= limit {
+    StructOut(FuelExhausted, st)
+  } else {
+    st1 = StructState(visits: st.visits + 1, ..st)
+    e match {
+      EConst(_) -> StructOut(Done, st1)
+      EBool(_) -> StructOut(Done, st1)
+      EUnknown -> StructOut(NonConstant, st1)
+      EParam(_) -> StructOut(Done, st1)
+      EGetState(_) -> StructOut(Done, st1)
+      ESetState(_, v) -> struct_expr(program, v, visiting, depth + 1, limit, st1)
+      EAdd(a, b) -> struct_exprs(program, [a, b], visiting, depth + 1, limit, st1)
+      ESub(a, b) -> struct_exprs(program, [a, b], visiting, depth + 1, limit, st1)
+      EMul(a, b) -> struct_exprs(program, [a, b], visiting, depth + 1, limit, st1)
+      EDiv(a, b) -> struct_exprs(program, [a, b], visiting, depth + 1, limit, st1)
+      EMod(a, b) -> struct_exprs(program, [a, b], visiting, depth + 1, limit, st1)
+      ENeg(a) -> struct_expr(program, a, visiting, depth + 1, limit, st1)
+      EEq(a, b) -> struct_exprs(program, [a, b], visiting, depth + 1, limit, st1)
+      ELt(a, b) -> struct_exprs(program, [a, b], visiting, depth + 1, limit, st1)
+      ELe(a, b) -> struct_exprs(program, [a, b], visiting, depth + 1, limit, st1)
+      ENot(a) -> struct_expr(program, a, visiting, depth + 1, limit, st1)
+      EAnd(a, b) -> struct_exprs(program, [a, b], visiting, depth + 1, limit, st1)
+      EOr(a, b) -> struct_exprs(program, [a, b], visiting, depth + 1, limit, st1)
+      EIf(c, t, f) -> {
+        rc = struct_expr(program, c, visiting, depth + 1, limit, st1)
+        if rc.stop != Done {
+          rc
+        } else {
+          rt = struct_expr(program, t, visiting, depth + 1, limit, rc.state)
+          if rt.stop != Done {
+            rt
+          } else {
+            struct_expr(program, f, visiting, depth + 1, limit, rt.state)
+          }
+        }
+      }
+      ESeq(a, b) -> {
+        ra = struct_expr(program, a, visiting, depth + 1, limit, st1)
+        if ra.stop != Done {
+          ra
+        } else {
+          struct_expr(program, b, visiting, depth + 1, limit, ra.state)
+        }
+      }
+      ECall(key, args) -> {
+        ra = struct_exprs(program, args, visiting, depth + 1, limit, st1)
+        if ra.stop != Done {
+          ra
+        } else {
+          s = ra.state
+          find_func(program, key) match {
+            None -> StructOut(MissingFunction, s)
+            Some(f) -> if List.length(args) != f.arity {
+              StructOut(ArityMismatch, s)
+            } else if List.any(s.done, |k| k == key) {
+              StructOut(Done, s)
+            } else if List.any(visiting, |k| k == key) {
+              StructOut(Done, s)
+            } else {
+              g = func_gate(f)
+              if g != Done {
+                StructOut(g, s)
+              } else if List.length(visiting) >= U36_MAX_CHECK_DEPTH {
+                StructOut(FuelExhausted, s)
+              } else {
+                rb = struct_expr(program, f.body, [key, ..visiting],
+                  depth + 1, limit, s)
+                if rb.stop != Done {
+                  rb
+                } else {
+                  StructOut(Done, StructState(
+                    done: [key, ..rb.state.done], visits: rb.state.visits))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+# ---- Symbolically threaded state/divisor check ----
+
+type SymField(id: Int, value: Option[Int])
+  derive Eq
+
+type SymState(fields: List[SymField])
+  derive Eq
+
+fn sym_of_state(state: HandlerState) -> SymState {
+  SymState(List.map(state.fields, |f| SymField(f.id, Some(f.value))))
+}
+
+fn sym_field_at(fs: List[SymField], id: Int) -> Option[SymField] {
+  fs match {
+    [] -> None
+    [f, ..rest] -> if f.id == id { Some(f) } else { sym_field_at(rest, id) }
+  }
+}
+
+fn sym_has(s: SymState, id: Int) -> Bool {
+  sym_field_at(s.fields, id) != None
+}
+
+fn sym_value(s: SymState, id: Int) -> Option[Int] {
+  sym_field_at(s.fields, id) match {
+    None -> None
+    Some(f) -> f.value
+  }
+}
+
+fn sym_set_fields(fs: List[SymField], id: Int, value: Option[Int],
+  acc: List[SymField]) -> Option[List[SymField]] {
+  fs match {
+    [] -> None
+    [f, ..rest] -> if f.id == id {
+      Some(List.append(List.reverse(acc), [SymField(id, value), ..rest]))
+    } else {
+      sym_set_fields(rest, id, value, [f, ..acc])
+    }
+  }
+}
+
+fn sym_set(s: SymState, id: Int, value: Option[Int]) -> Option[SymState] {
+  Option.map(sym_set_fields(s.fields, id, value, []), |fs| SymState(fs))
+}
+
+fn sym_merge_fields(a: List[SymField], b: List[SymField], acc: List[SymField])
+  -> List[SymField] {
+  a match {
+    [] -> List.reverse(acc)
+    [fa, ..rest] -> {
+      v = sym_field_at(b, fa.id) match {
+        None -> None
+        Some(fb) -> if fa.value == fb.value { fa.value } else { None }
+      }
+      sym_merge_fields(rest, b, [SymField(fa.id, v), ..acc])
+    }
+  }
+}
+
+fn sym_merge(a: SymState, b: SymState) -> SymState {
+  SymState(sym_merge_fields(a.fields, b.fields, []))
+}
+
+fn sym_unknown(s: SymState) -> SymState {
+  SymState(List.map(s.fields, |f| SymField(f.id, None)))
+}
+
+type DivCache(key: Int, state: SymState, out_state: SymState, value: Option[CVal])
+  derive Eq
+
+type CheckCtx(fuel: Int, cache: List[DivCache], visiting: List[Int])
+
+type CheckOut(stop: CevalStop, state: SymState, value: Option[CVal], ctx: CheckCtx)
+
+type ChkList(stop: CevalStop, state: SymState, vals: List[Option[CVal]], ctx: CheckCtx)
+
+fn chk_out(stop: CevalStop, state: SymState, ctx: CheckCtx) -> CheckOut {
+  CheckOut(stop, state, None, ctx)
+}
+
+fn chk_ok(state: SymState, value: Option[CVal], ctx: CheckCtx) -> CheckOut {
+  CheckOut(Done, state, value, ctx)
+}
+
+fn int_min() -> Int { -2147483647 - 1 }
+
+fn div_cache_find(cache: List[DivCache], key: Int, state: SymState)
+  -> Option[DivCache] {
+  cache match {
+    [] -> None
+    [e, ..rest] -> if e.key == key && e.state == state {
+      Some(e)
+    } else {
+      div_cache_find(rest, key, state)
+    }
+  }
+}
+
+fn check_budget(fuel: Int) -> Int {
+  if fuel <= 0 {
+    0
+  } else if fuel > U36_CHECK_CAP - 256 {
+    U36_CHECK_CAP
+  } else {
+    fuel + 256
+  }
+}
+
+fn chk_exprs(program: CevalProgram, es: List[CExpr], state: SymState,
+  depth: Int, ctx: CheckCtx) -> ChkList {
+  loop go(rest: es, st: state, c: ctx, acc: []) {
+    rest match {
+      [] -> ChkList(Done, st, List.reverse(acc), c)
+      [e, ..tail] -> {
+        r = chk_expr(program, e, st, depth, c)
+        if r.stop != Done {
+          ChkList(r.stop, r.state, [], r.ctx)
+        } else {
+          go(tail, r.state, r.ctx, [r.value, ..acc])
+        }
+      }
+    }
+  }
+}
+
+fn chk_bin_int(program: CevalProgram, a: CExpr, b: CExpr, op: Int,
+  state: SymState, depth: Int, ctx: CheckCtx) -> CheckOut {
+  rs = chk_exprs(program, [a, b], state, depth, ctx)
+  if rs.stop != Done {
+    CheckOut(rs.stop, rs.state, None, rs.ctx)
+  } else {
+    rs.vals match {
+      [va, vb] -> if op == 3 || op == 4 {
+        (va, vb) match {
+          (Some(CBool(_)), _) -> chk_out(TypeMismatch, rs.state, rs.ctx)
+          (_, Some(CBool(_))) -> chk_out(TypeMismatch, rs.state, rs.ctx)
+          (Some(CInt(x)), Some(CInt(y))) -> if y == 0 || (x == int_min() && y == -1) {
+            chk_out(MayDefect, rs.state, rs.ctx)
+          } else if op == 3 {
+            chk_ok(rs.state, Some(CInt(x / y)), rs.ctx)
+          } else {
+            chk_ok(rs.state, Some(CInt(x % y)), rs.ctx)
+          }
+          (Some(CInt(_)), None) -> chk_out(MayDefect, rs.state, rs.ctx)
+          (None, Some(CInt(y))) -> if y == 0 {
+            chk_out(MayDefect, rs.state, rs.ctx)
+          } else {
+            chk_ok(rs.state, None, rs.ctx)
+          }
+          (None, None) -> chk_out(MayDefect, rs.state, rs.ctx)
+        }
+      } else {
+        (va, vb) match {
+          (Some(CInt(x)), Some(CInt(y))) -> {
+            v = if op == 0 { x + y } else if op == 1 { x - y } else { x * y }
+            chk_ok(rs.state, Some(CInt(v)), rs.ctx)
+          }
+          (Some(CBool(_)), _) -> chk_out(TypeMismatch, rs.state, rs.ctx)
+          (_, Some(CBool(_))) -> chk_out(TypeMismatch, rs.state, rs.ctx)
+          _ -> chk_ok(rs.state, None, rs.ctx)
+        }
+      }
+      _ -> chk_out(TypeMismatch, rs.state, rs.ctx)
+    }
+  }
+}
+
+fn chk_expr(program: CevalProgram, e: CExpr, state: SymState, depth: Int,
+  ctx: CheckCtx) -> CheckOut {
+  if ctx.fuel <= 0 {
+    chk_out(FuelExhausted, state, ctx)
+  } else if depth >= U36_MAX_EXPR_DEPTH {
+    chk_out(FuelExhausted, state, ctx)
+  } else {
+    ctx1 = CheckCtx(fuel: ctx.fuel - 1, ..ctx)
+    e match {
+      EConst(n) -> chk_ok(state, Some(CInt(n)), ctx1)
+      EBool(b) -> chk_ok(state, Some(CBool(b)), ctx1)
+      EUnknown -> chk_out(NonConstant, state, ctx1)
+      EParam(_) -> chk_ok(state, None, ctx1)
+      EGetState(id) -> if !sym_has(state, id) {
+        chk_out(MissingState, state, ctx1)
+      } else {
+        v = sym_value(state, id) match {
+          Some(n) -> Some(CInt(n))
+          None -> None
+        }
+        chk_ok(state, v, ctx1)
+      }
+      ESetState(id, v) -> if !sym_has(state, id) {
+        chk_out(MissingState, state, ctx1)
+      } else {
+        r = chk_expr(program, v, state, depth + 1, ctx1)
+        if r.stop != Done {
+          CheckOut(r.stop, r.state, None, r.ctx)
+        } else {
+          r.value match {
+            Some(CBool(_)) -> chk_out(TypeMismatch, r.state, r.ctx)
+            Some(CInt(n)) -> sym_set(r.state, id, Some(n)) match {
+              Some(ns) -> chk_ok(ns, Some(CInt(0)), r.ctx)
+              None -> chk_out(MissingState, r.state, r.ctx)
+            }
+            None -> sym_set(r.state, id, None) match {
+              Some(ns) -> chk_ok(ns, Some(CInt(0)), r.ctx)
+              None -> chk_out(MissingState, r.state, r.ctx)
+            }
+          }
+        }
+      }
+      EAdd(a, b) -> chk_bin_int(program, a, b, 0, state, depth + 1, ctx1)
+      ESub(a, b) -> chk_bin_int(program, a, b, 1, state, depth + 1, ctx1)
+      EMul(a, b) -> chk_bin_int(program, a, b, 2, state, depth + 1, ctx1)
+      EDiv(a, b) -> chk_bin_int(program, a, b, 3, state, depth + 1, ctx1)
+      EMod(a, b) -> chk_bin_int(program, a, b, 4, state, depth + 1, ctx1)
+      ENeg(a) -> {
+        r = chk_expr(program, a, state, depth + 1, ctx1)
+        if r.stop != Done {
+          CheckOut(r.stop, r.state, None, r.ctx)
+        } else {
+          r.value match {
+            Some(CInt(n)) -> chk_ok(r.state, Some(CInt(-n)), r.ctx)
+            Some(CBool(_)) -> chk_out(TypeMismatch, r.state, r.ctx)
+            None -> chk_ok(r.state, None, r.ctx)
+          }
+        }
+      }
+      EEq(a, b) -> {
+        rs = chk_exprs(program, [a, b], state, depth + 1, ctx1)
+        if rs.stop != Done {
+          CheckOut(rs.stop, rs.state, None, rs.ctx)
+        } else {
+          rs.vals match {
+            [va, vb] -> (va, vb) match {
+              (Some(x), Some(y)) -> chk_ok(rs.state, Some(CBool(x == y)), rs.ctx)
+              _ -> chk_ok(rs.state, None, rs.ctx)
+            }
+            _ -> chk_out(TypeMismatch, rs.state, rs.ctx)
+          }
+        }
+      }
+      ELt(a, b) -> {
+        rs = chk_exprs(program, [a, b], state, depth + 1, ctx1)
+        if rs.stop != Done {
+          CheckOut(rs.stop, rs.state, None, rs.ctx)
+        } else {
+          rs.vals match {
+            [va, vb] -> (va, vb) match {
+              (Some(CInt(x)), Some(CInt(y))) -> chk_ok(rs.state, Some(CBool(x < y)), rs.ctx)
+              (Some(CBool(_)), _) -> chk_out(TypeMismatch, rs.state, rs.ctx)
+              (_, Some(CBool(_))) -> chk_out(TypeMismatch, rs.state, rs.ctx)
+              _ -> chk_ok(rs.state, None, rs.ctx)
+            }
+            _ -> chk_out(TypeMismatch, rs.state, rs.ctx)
+          }
+        }
+      }
+      ELe(a, b) -> {
+        rs = chk_exprs(program, [a, b], state, depth + 1, ctx1)
+        if rs.stop != Done {
+          CheckOut(rs.stop, rs.state, None, rs.ctx)
+        } else {
+          rs.vals match {
+            [va, vb] -> (va, vb) match {
+              (Some(CInt(x)), Some(CInt(y))) -> chk_ok(rs.state, Some(CBool(x <= y)), rs.ctx)
+              (Some(CBool(_)), _) -> chk_out(TypeMismatch, rs.state, rs.ctx)
+              (_, Some(CBool(_))) -> chk_out(TypeMismatch, rs.state, rs.ctx)
+              _ -> chk_ok(rs.state, None, rs.ctx)
+            }
+            _ -> chk_out(TypeMismatch, rs.state, rs.ctx)
+          }
+        }
+      }
+      ENot(a) -> {
+        r = chk_expr(program, a, state, depth + 1, ctx1)
+        if r.stop != Done {
+          CheckOut(r.stop, r.state, None, r.ctx)
+        } else {
+          r.value match {
+            Some(CBool(b)) -> chk_ok(r.state, Some(CBool(!b)), r.ctx)
+            Some(CInt(_)) -> chk_out(TypeMismatch, r.state, r.ctx)
+            None -> chk_ok(r.state, None, r.ctx)
+          }
+        }
+      }
+      EAnd(a, b) -> {
+        ra = chk_expr(program, a, state, depth + 1, ctx1)
+        if ra.stop != Done {
+          CheckOut(ra.stop, ra.state, None, ra.ctx)
+        } else {
+          rb = chk_expr(program, b, ra.state, depth + 1, ra.ctx)
+          if rb.stop != Done {
+            CheckOut(rb.stop, rb.state, None, rb.ctx)
+          } else {
+            ra.value match {
+              Some(CBool(False)) -> chk_ok(ra.state, Some(CBool(False)), rb.ctx)
+              Some(CBool(True)) -> rb.value match {
+                Some(CBool(x)) -> chk_ok(rb.state, Some(CBool(x)), rb.ctx)
+                Some(CInt(_)) -> chk_out(TypeMismatch, rb.state, rb.ctx)
+                None -> chk_ok(rb.state, None, rb.ctx)
+              }
+              Some(CInt(_)) -> chk_out(TypeMismatch, ra.state, rb.ctx)
+              None -> {
+                v = rb.value match {
+                  Some(CBool(False)) -> Some(CBool(False))
+                  _ -> None
+                }
+                chk_ok(sym_merge(ra.state, rb.state), v, rb.ctx)
+              }
+            }
+          }
+        }
+      }
+      EOr(a, b) -> {
+        ra = chk_expr(program, a, state, depth + 1, ctx1)
+        if ra.stop != Done {
+          CheckOut(ra.stop, ra.state, None, ra.ctx)
+        } else {
+          rb = chk_expr(program, b, ra.state, depth + 1, ra.ctx)
+          if rb.stop != Done {
+            CheckOut(rb.stop, rb.state, None, rb.ctx)
+          } else {
+            ra.value match {
+              Some(CBool(True)) -> chk_ok(ra.state, Some(CBool(True)), rb.ctx)
+              Some(CBool(False)) -> rb.value match {
+                Some(CBool(x)) -> chk_ok(rb.state, Some(CBool(x)), rb.ctx)
+                Some(CInt(_)) -> chk_out(TypeMismatch, rb.state, rb.ctx)
+                None -> chk_ok(rb.state, None, rb.ctx)
+              }
+              Some(CInt(_)) -> chk_out(TypeMismatch, ra.state, rb.ctx)
+              None -> {
+                v = rb.value match {
+                  Some(CBool(True)) -> Some(CBool(True))
+                  _ -> None
+                }
+                chk_ok(sym_merge(ra.state, rb.state), v, rb.ctx)
+              }
+            }
+          }
+        }
+      }
+      EIf(c, t, f) -> {
+        rc = chk_expr(program, c, state, depth + 1, ctx1)
+        if rc.stop != Done {
+          CheckOut(rc.stop, rc.state, None, rc.ctx)
+        } else {
+          rt = chk_expr(program, t, rc.state, depth + 1, rc.ctx)
+          if rt.stop != Done {
+            CheckOut(rt.stop, rt.state, None, rt.ctx)
+          } else {
+            rf = chk_expr(program, f, rc.state, depth + 1, rt.ctx)
+            if rf.stop != Done {
+              CheckOut(rf.stop, rf.state, None, rf.ctx)
+            } else {
+              rc.value match {
+                Some(CBool(True)) -> chk_ok(rt.state, rt.value, rf.ctx)
+                Some(CBool(False)) -> chk_ok(rf.state, rf.value, rf.ctx)
+                Some(CInt(_)) -> chk_out(TypeMismatch, rc.state, rf.ctx)
+                None -> {
+                  v = if rt.value == rf.value { rt.value } else { None }
+                  chk_ok(sym_merge(rt.state, rf.state), v, rf.ctx)
+                }
+              }
+            }
+          }
+        }
+      }
+      ESeq(a, b) -> {
+        ra = chk_expr(program, a, state, depth + 1, ctx1)
+        if ra.stop != Done {
+          CheckOut(ra.stop, ra.state, None, ra.ctx)
+        } else {
+          chk_expr(program, b, ra.state, depth + 1, ra.ctx)
+        }
+      }
+      ECall(key, args) -> chk_call(program, key, args, state, depth + 1, ctx1)
+    }
+  }
+}
+
+fn chk_call(program: CevalProgram, key: Int, args: List[CExpr], state: SymState,
+  depth: Int, ctx: CheckCtx) -> CheckOut {
+  rs = chk_exprs(program, args, state, depth, ctx)
+  if rs.stop != Done {
+    CheckOut(rs.stop, rs.state, None, rs.ctx)
+  } else {
+    find_func(program, key) match {
+      None -> chk_out(MissingFunction, rs.state, rs.ctx)
+      Some(f) -> if List.length(args) != f.arity {
+        chk_out(ArityMismatch, rs.state, rs.ctx)
+      } else {
+        g = func_gate(f)
+        if g != Done {
+          chk_out(g, rs.state, rs.ctx)
+        } else if List.any(rs.ctx.visiting, |k| k == key) {
+          chk_ok(sym_unknown(rs.state), None, rs.ctx)
+        } else if List.length(rs.ctx.visiting) >= U36_MAX_CHECK_DEPTH {
+          chk_out(FuelExhausted, rs.state, rs.ctx)
+        } else {
+          div_cache_find(rs.ctx.cache, key, rs.state) match {
+            Some(e) -> chk_ok(e.out_state, e.value, rs.ctx)
+            None -> {
+              innerCtx = CheckCtx(visiting: [key, ..rs.ctx.visiting], ..rs.ctx)
+              br = chk_expr(program, f.body, rs.state, depth, innerCtx)
+              restored = CheckCtx(fuel: br.ctx.fuel, cache: br.ctx.cache,
+                visiting: rs.ctx.visiting)
+              if br.stop != Done {
+                CheckOut(br.stop, br.state, None, restored)
+              } else {
+                entry = DivCache(key, rs.state, br.state, br.value)
+                chk_ok(br.state, br.value,
+                  CheckCtx(cache: [entry, ..br.ctx.cache], visiting: rs.ctx.visiting,
+                    fuel: br.ctx.fuel))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn check_body(program: CevalProgram, state: HandlerState, e: CExpr,
+  visiting: List[Int], fuel: Int) -> CevalStop {
+  if fuel <= 0 {
+    FuelExhausted
+  } else {
+    budget = check_budget(fuel)
+    sr = struct_expr(program, e, visiting, 0, budget, StructState([], 0))
+    if sr.stop != Done {
+      sr.stop
+    } else {
+      ctx = CheckCtx(budget, [], visiting)
+      chk_expr(program, e, sym_of_state(state), 0, ctx).stop
+    }
+  }
+}
+
+# ---- Bounded evaluator with memoization and cycle detection ----
+
+type EvalEnv(
+  state: HandlerState,
+  fuel: Int,
+  memo_limit: Int,
+  memo: List[MemoEntry],
+  active: List[MemoKey],
+  params: List[CVal],
+  steps: Int,
+  memo_hits: Int
+)
+
+type EvalOutcome(status: CevalStop, value: CVal, env: EvalEnv)
+
+fn eval_ok(value: CVal, env: EvalEnv) -> EvalOutcome {
+  EvalOutcome(Done, value, env)
+}
+
+fn eval_stop(stop: CevalStop, env: EvalEnv) -> EvalOutcome {
+  EvalOutcome(stop, CInt(0), env)
+}
+
+fn eval_tick(env: EvalEnv) -> Option[EvalEnv] {
+  if env.fuel <= 0 {
+    None
+  } else {
+    Some(EvalEnv(fuel: env.fuel - 1, steps: env.steps + 1, ..env))
+  }
+}
+
+fn result_of(out: EvalOutcome) -> CevalResult {
+  CevalResult(
+    status: out.status,
+    value: out.value,
+    state: out.env.state,
+    fuel_left: out.env.fuel,
+    steps: out.env.steps,
+    memo_hits: out.env.memo_hits,
+    memo: out.env.memo
+  )
+}
+
+fn failed_result(stop: CevalStop, state: HandlerState, fuel: Int) -> CevalResult {
+  CevalResult(stop, CInt(0), state, fuel, 0, 0, [])
+}
+
+fn eval_args(program: CevalProgram, env: EvalEnv, es: List[CExpr],
+  acc: List[CVal], depth: Int) -> (CevalStop, List[CVal], EvalEnv) {
+  loop go(rest: es, e: env, vals: acc) {
+    rest match {
+      [] -> (Done, List.reverse(vals), e)
+      [x, ..tail] -> {
+        r = eval_expr_go(program, e, x, depth)
+        if r.status != Done {
+          (r.status, [], r.env)
+        } else {
+          go(tail, r.env, [r.value, ..vals])
+        }
+      }
+    }
+  }
+}
+
+fn eval_bin_int(program: CevalProgram, env: EvalEnv, a: CExpr, b: CExpr, op: Int,
+  depth: Int) -> EvalOutcome {
+  (st, vals, env2) = eval_args(program, env, [a, b], [], depth)
+  if st != Done {
+    eval_stop(st, env2)
+  } else {
+    vals match {
+      [CInt(x), CInt(y)] -> {
+        if op == 0 {
+          eval_ok(CInt(x + y), env2)
+        } else if op == 1 {
+          eval_ok(CInt(x - y), env2)
+        } else if op == 2 {
+          eval_ok(CInt(x * y), env2)
+        } else if op == 3 {
+          if y == 0 || (x == (-2147483647 - 1) && y == -1) {
+            eval_stop(MayDefect, env2)
+          } else {
+            eval_ok(CInt(x / y), env2)
+          }
+        } else {
+          if y == 0 || (x == (-2147483647 - 1) && y == -1) {
+            eval_stop(MayDefect, env2)
+          } else {
+            eval_ok(CInt(x % y), env2)
+          }
+        }
+      }
+      _ -> eval_stop(TypeMismatch, env2)
+    }
+  }
+}
+
+fn eval_call_go(program: CevalProgram, env: EvalEnv, key: Int, args: List[CVal],
+  depth: Int) -> EvalOutcome {
+  find_func(program, key) match {
+    None -> eval_stop(MissingFunction, env)
+    Some(f) -> if List.length(args) != f.arity {
+      eval_stop(ArityMismatch, env)
+    } else {
+      k = MemoKey(key, args, env.state.fields)
+      if active_has(env.active, k) {
+        eval_stop(Cycle, env)
+      } else {
+        memo_find(env.memo, k) match {
+          Some(entry) -> eval_ok(
+            entry.value,
+            EvalEnv(state: entry.state, memo_hits: env.memo_hits + 1, ..env)
+          )
+          None -> if List.length(env.memo) + List.length(env.active) >= env.memo_limit {
+            eval_stop(MemoExhausted, env)
+          } else if List.length(env.active) >= U36_MAX_CALL_DEPTH {
+            eval_stop(FuelExhausted, env)
+          } else {
+            bodyEnv = EvalEnv(
+              state: env.state,
+              active: [k, ..env.active],
+              params: args,
+              ..env
+            )
+            r = eval_expr_go(program, bodyEnv, f.body, depth)
+            if r.status != Done {
+              eval_stop(r.status, EvalEnv(active: env.active, params: env.params, ..r.env))
+            } else if List.length(r.env.memo) >= env.memo_limit {
+              eval_stop(MemoExhausted, EvalEnv(active: env.active, params: env.params, ..r.env))
+            } else {
+              entry = MemoEntry(k, r.value, r.env.state)
+              eval_ok(r.value, EvalEnv(
+                state: r.env.state,
+                memo: [entry, ..r.env.memo],
+                active: env.active,
+                params: env.params,
+                ..r.env
+              ))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn eval_expr_go(program: CevalProgram, env: EvalEnv, e: CExpr, depth: Int)
+  -> EvalOutcome {
+  if depth >= U36_MAX_EXPR_DEPTH {
+    eval_stop(FuelExhausted, env)
+  } else {
+    eval_tick(env) match {
+      None -> eval_stop(FuelExhausted, env)
+      Some(next) -> e match {
+      EConst(n) -> eval_ok(CInt(n), next)
+      EBool(b) -> eval_ok(CBool(b), next)
+      EUnknown -> eval_stop(NonConstant, next)
+      EParam(i) -> List.get(next.params, i) match {
+        Some(v) -> eval_ok(v, next)
+        None -> eval_stop(NonConstant, next)
+      }
+      EGetState(id) -> state_get(next.state, id) match {
+        Some(n) -> eval_ok(CInt(n), next)
+        None -> eval_stop(MissingState, next)
+      }
+      ESetState(id, v) -> if !state_has(next.state, id) {
+        eval_stop(MissingState, next)
+      } else {
+        r = eval_expr_go(program, next, v, depth + 1)
+        if r.status != Done {
+          r
+        } else {
+          r.value match {
+            CInt(n) -> state_set(r.env.state, id, n) match {
+              Some(ns) -> eval_ok(CInt(0), EvalEnv(state: ns, ..r.env))
+              None -> eval_stop(MissingState, r.env)
+            }
+            _ -> eval_stop(TypeMismatch, r.env)
+          }
+        }
+      }
+      EAdd(a, b) -> eval_bin_int(program, next, a, b, 0, depth + 1)
+      ESub(a, b) -> eval_bin_int(program, next, a, b, 1, depth + 1)
+      EMul(a, b) -> eval_bin_int(program, next, a, b, 2, depth + 1)
+      EDiv(a, b) -> eval_bin_int(program, next, a, b, 3, depth + 1)
+      EMod(a, b) -> eval_bin_int(program, next, a, b, 4, depth + 1)
+      ENeg(a) -> {
+        r = eval_expr_go(program, next, a, depth + 1)
+        if r.status != Done {
+          r
+        } else {
+          r.value match {
+            CInt(n) -> eval_ok(CInt(-n), r.env)
+            _ -> eval_stop(TypeMismatch, r.env)
+          }
+        }
+      }
+      EEq(a, b) -> {
+        (st, vals, env2) = eval_args(program, next, [a, b], [], depth + 1)
+        if st != Done {
+          eval_stop(st, env2)
+        } else {
+          vals match {
+            [x, y] -> eval_ok(CBool(x == y), env2)
+            _ -> eval_stop(TypeMismatch, env2)
+          }
+        }
+      }
+      ELt(a, b) -> {
+        (st, vals, env2) = eval_args(program, next, [a, b], [], depth + 1)
+        if st != Done {
+          eval_stop(st, env2)
+        } else {
+          vals match {
+            [CInt(x), CInt(y)] -> eval_ok(CBool(x < y), env2)
+            _ -> eval_stop(TypeMismatch, env2)
+          }
+        }
+      }
+      ELe(a, b) -> {
+        (st, vals, env2) = eval_args(program, next, [a, b], [], depth + 1)
+        if st != Done {
+          eval_stop(st, env2)
+        } else {
+          vals match {
+            [CInt(x), CInt(y)] -> eval_ok(CBool(x <= y), env2)
+            _ -> eval_stop(TypeMismatch, env2)
+          }
+        }
+      }
+      ENot(a) -> {
+        r = eval_expr_go(program, next, a, depth + 1)
+        if r.status != Done {
+          r
+        } else {
+          r.value match {
+            CBool(b) -> eval_ok(CBool(!b), r.env)
+            _ -> eval_stop(TypeMismatch, r.env)
+          }
+        }
+      }
+      EAnd(a, b) -> {
+        ra = eval_expr_go(program, next, a, depth + 1)
+        if ra.status != Done {
+          ra
+        } else {
+          ra.value match {
+            CBool(False) -> eval_ok(CBool(False), ra.env)
+            CBool(True) -> {
+              rb = eval_expr_go(program, ra.env, b, depth + 1)
+              if rb.status != Done {
+                rb
+              } else {
+                rb.value match {
+                  CBool(x) -> eval_ok(CBool(x), rb.env)
+                  _ -> eval_stop(TypeMismatch, rb.env)
+                }
+              }
+            }
+            _ -> eval_stop(TypeMismatch, ra.env)
+          }
+        }
+      }
+      EOr(a, b) -> {
+        ra = eval_expr_go(program, next, a, depth + 1)
+        if ra.status != Done {
+          ra
+        } else {
+          ra.value match {
+            CBool(True) -> eval_ok(CBool(True), ra.env)
+            CBool(False) -> {
+              rb = eval_expr_go(program, ra.env, b, depth + 1)
+              if rb.status != Done {
+                rb
+              } else {
+                rb.value match {
+                  CBool(x) -> eval_ok(CBool(x), rb.env)
+                  _ -> eval_stop(TypeMismatch, rb.env)
+                }
+              }
+            }
+            _ -> eval_stop(TypeMismatch, ra.env)
+          }
+        }
+      }
+      EIf(c, t, f) -> {
+        rc = eval_expr_go(program, next, c, depth + 1)
+        if rc.status != Done {
+          rc
+        } else {
+          rc.value match {
+            CBool(True) -> eval_expr_go(program, rc.env, t, depth + 1)
+            CBool(False) -> eval_expr_go(program, rc.env, f, depth + 1)
+            _ -> eval_stop(TypeMismatch, rc.env)
+          }
+        }
+      }
+      ESeq(a, b) -> {
+        ra = eval_expr_go(program, next, a, depth + 1)
+        if ra.status != Done {
+          ra
+        } else {
+          eval_expr_go(program, ra.env, b, depth + 1)
+        }
+      }
+      ECall(key, args) -> {
+        (st, vals, env2) = eval_args(program, next, args, [], depth + 1)
+        if st != Done {
+          eval_stop(st, env2)
+        } else {
+          eval_call_go(program, env2, key, vals, depth + 1)
+        }
+      }
+    }
+    }
+  }
+}
+
+pub fn eval_expr(
+  program: CevalProgram,
+  state: HandlerState,
+  expr: CExpr,
+  fuel: Int,
+  memo_limit: Int
+) -> CevalResult {
+  if !program_valid(program) || !state_valid(state) || fuel < 0 || memo_limit < 0 {
+    failed_result(InvalidInput, state, fuel)
+  } else if fuel <= 0 {
+    failed_result(FuelExhausted, state, fuel)
+  } else {
+    chk = check_body(program, state, expr, [], fuel)
+    if chk != Done {
+      failed_result(chk, state, fuel)
+    } else {
+      env = EvalEnv(state, fuel, memo_limit, [], [], [], 0, 0)
+      result_of(eval_expr_go(program, env, expr, 0))
+    }
+  }
+}
+
+pub fn eval_call(
+  program: CevalProgram,
+  state: HandlerState,
+  key: Int,
+  args: List[CVal],
+  fuel: Int,
+  memo_limit: Int
+) -> CevalResult {
+  if !program_valid(program) || !state_valid(state) || fuel < 0 || memo_limit < 0 {
+    failed_result(InvalidInput, state, fuel)
+  } else {
+    check = find_func(program, key) match {
+      None -> MissingFunction
+      Some(f) -> if List.length(args) != f.arity {
+        ArityMismatch
+      } else {
+        g = func_gate(f)
+        if g != Done { g }
+        else if fuel <= 0 { FuelExhausted }
+        else { check_body(program, state, f.body, [key], fuel) }
+      }
+    }
+    if check != Done {
+      failed_result(check, state, fuel)
+    } else {
+      env = EvalEnv(state, fuel, memo_limit, [], [], [], 0, 0)
+      result_of(eval_call_go(program, env, key, args, 0))
+    }
+  }
+}
+
+# ---- IR marker scanning, constant conversion, and rewrite ----
+
+fn value_of_cval(v: CVal) -> Ir2Cfg.Value {
+  v match {
+    CInt(n) -> Ir2Cfg.Number(n)
+    CBool(b) -> Ir2Cfg.Bit(b)
+  }
+}
+
+fn ty_of_cval(v: CVal) -> Ir2Cfg.Ty {
+  v match {
+    CInt(_) -> Ir2Cfg.Word
+    CBool(_) -> Ir2Cfg.Flag
+  }
+}
+
+fn cval_of_ir(v: Ir2Cfg.Value) -> Option[CVal] {
+  v match {
+    Ir2Cfg.Number(n) -> Some(CInt(n))
+    Ir2Cfg.Bit(b) -> Some(CBool(b))
+    Ir2Cfg.TypedNumber(_, n) -> Some(CInt(n))
+    Ir2Cfg.TypedBit(_, b) -> Some(CBool(b))
+    _ -> None
+  }
+}
+
+type MarkerCall(
+  index: Int,
+  key: Int,
+  raw_args: List[Ir2Cfg.Value],
+  old_value: Ir2Cfg.Value,
+  old_ty: Ir2Cfg.Ty,
+  normal: Option[Int],
+  unwind: Ir2Cfg.UnwindEdge
+)
+
+fn resolve_arg(prev: List[(Ir2Cfg.Value, CVal)], v: Ir2Cfg.Value) -> Option[CVal] {
+  prev match {
+    [] -> cval_of_ir(v)
+    [(ov, cv), ..rest] -> if ov == v { Some(cv) } else { resolve_arg(rest, v) }
+  }
+}
+
+fn resolve_args(
+  prev: List[(Ir2Cfg.Value, CVal)],
+  args: List[Ir2Cfg.Value],
+  acc: List[CVal]
+) -> Option[List[CVal]] {
+  args match {
+    [] -> Some(List.reverse(acc))
+    [a, ..rest] -> resolve_arg(prev, a) match {
+      None -> None
+      Some(v) -> resolve_args(prev, rest, [v, ..acc])
+    }
+  }
+}
+
+fn collect_markers(blocks: List[Ir2Cfg.BlockRow]) -> (CevalStop, List[MarkerCall]) {
+  loop go(rest: blocks, i: 0, acc: []) {
+    rest match {
+      [] -> (Done, List.reverse(acc))
+      [b, ..tail] -> b.term match {
+        Ir2Cfg.EffectCall(e, o, ev, args, rs, n, u, Ir2Cfg.Normal([Ir2Cfg.EffectResult(e2, o2, ev2, args2, rt)])) where e.id == CEVAL_EFFECT && e2 == e && o2 == o && ev2 == ev && args2 == args -> {
+          if !Ir2Types.operation_id_ok(o) || o.id <= 0 {
+            (InvalidInput, List.reverse(acc))
+          } else {
+            oldVal = Ir2Cfg.EffectResult(e, o, ev, args2, rt)
+            oldTy = Ir2Cfg.OperationTy(e, o, rt)
+            m = MarkerCall(i, o.id, args2, oldVal, oldTy, n, u)
+            go(tail, i + 1, [m, ..acc])
+          }
+        }
+        _ -> go(tail, i + 1, acc)
+      }
+    }
+  }
+}
+
+fn cfg_ceval_linear(blocks: List[Ir2Cfg.BlockRow]) -> Bool {
+  n = List.length(blocks)
+  if n < 2 {
+    False
+  } else {
+    loop go(i: 0, ended: False) {
+      if i >= n {
+        ended
+      } else {
+        List.get(blocks, i) match {
+          None -> False
+          Some(b) -> if ended {
+            b.term match {
+              Ir2Cfg.Cleanup(_, _, _) -> go(i + 1, True)
+              Ir2Cfg.Propagate -> go(i + 1, True)
+              _ -> False
+            }
+          } else {
+            b.term match {
+              Ir2Cfg.Return -> go(i + 1, True)
+              Ir2Cfg.Invoke(_, Some(nxt), _, Ir2Cfg.Normal(_)) -> {
+                if nxt == i + 1 { go(i + 1, False) } else { False }
+              }
+              Ir2Cfg.EffectCall(e, _, _, _, _, Some(nxt), _, Ir2Cfg.Normal([_])) where e.id == CEVAL_EFFECT -> {
+                if nxt == i + 1 { go(i + 1, False) } else { False }
+              }
+              _ -> False
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+type FoldMarkers(
+  stop: CevalStop,
+  results: List[CVal],
+  env: EvalEnv
+)
+
+fn eval_markers(
+  program: CevalProgram,
+  markers: List[MarkerCall],
+  state: HandlerState,
+  fuel: Int,
+  memo_limit: Int
+) -> FoldMarkers {
+  env0 = EvalEnv(state, fuel, memo_limit, [], [], [], 0, 0)
+  loop go(rest: markers, env: env0, acc: [], prev: []) {
+    rest match {
+      [] -> FoldMarkers(Done, List.reverse(acc), env)
+      [m, ..tail] -> resolve_args(prev, m.raw_args, []) match {
+        None -> FoldMarkers(NonConstant, List.reverse(acc), env)
+        Some(argvals) -> {
+          chk = find_func(program, m.key) match {
+            None -> MissingFunction
+            Some(f) -> if List.length(argvals) != f.arity {
+              ArityMismatch
+            } else {
+              g = func_gate(f)
+              if g != Done { g }
+              else if env.fuel <= 0 { FuelExhausted }
+              else { check_body(program, env.state, f.body, [m.key], env.fuel) }
+            }
+          }
+          if chk != Done {
+            FoldMarkers(chk, List.reverse(acc), env)
+          } else {
+            r = eval_call_go(program, env, m.key, argvals, 0)
+            if r.status != Done {
+              FoldMarkers(r.status, List.reverse(acc), r.env)
+            } else {
+              go(tail, r.env, [r.value, ..acc],
+                List.append(prev, [(m.old_value, r.value)]))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+type FoldedMarker(
+  index: Int,
+  old_value: Ir2Cfg.Value,
+  old_ty: Ir2Cfg.Ty,
+  new_value: Ir2Cfg.Value,
+  new_ty: Ir2Cfg.Ty
+)
+
+fn zip_folded(markers: List[MarkerCall], results: List[CVal], acc: List[FoldedMarker])
+  -> Option[List[FoldedMarker]] {
+  (markers, results) match {
+    ([], []) -> Some(List.reverse(acc))
+    ([m, ..mr], [v, ..vr]) -> zip_folded(mr, vr,
+      [FoldedMarker(m.index, m.old_value, m.old_ty, value_of_cval(v), ty_of_cval(v)), ..acc])
+    (_, _) -> None
+  }
+}
+
+fn folded_conflicts(xs: List[FoldedMarker], seen: List[FoldedMarker]) -> Bool {
+  xs match {
+    [] -> False
+    [x, ..rest] -> {
+      hit = List.any(seen, |y| (y.old_value == x.old_value && y.new_value != x.new_value)
+        || (y.old_ty == x.old_ty && y.new_ty != x.new_ty))
+      if hit { True } else { folded_conflicts(rest, [x, ..seen]) }
+    }
+  }
+}
+
+fn sub_value(v: Ir2Cfg.Value, xs: List[FoldedMarker]) -> Ir2Cfg.Value {
+  if List.any(xs, |x| x.old_value == v) {
+    loop go(rest: xs, acc: v) {
+      rest match {
+        [] -> acc
+        [x, ..tail] -> if x.old_value == v { go(tail, x.new_value) } else { go(tail, acc) }
+      }
+    }
+  } else {
+    v match {
+      Ir2Cfg.EffectResult(e, o, ev, args, rt) -> Ir2Cfg.EffectResult(e, o, ev, sub_values(args, xs), rt)
+      _ -> v
+    }
+  }
+}
+
+fn sub_values(vs: List[Ir2Cfg.Value], xs: List[FoldedMarker]) -> List[Ir2Cfg.Value] {
+  List.map(vs, |v| sub_value(v, xs))
+}
+
+fn sub_ty(t: Ir2Cfg.Ty, xs: List[FoldedMarker]) -> Ir2Cfg.Ty {
+  loop go(rest: xs, acc: t) {
+    rest match {
+      [] -> acc
+      [x, ..tail] -> if acc == x.old_ty { go(tail, x.new_ty) } else { go(tail, acc) }
+    }
+  }
+}
+
+fn sub_tys(ts: List[Ir2Cfg.Ty], xs: List[FoldedMarker]) -> List[Ir2Cfg.Ty] {
+  List.map(ts, |t| sub_ty(t, xs))
+}
+
+fn sub_unwind(u: Ir2Cfg.UnwindEdge, xs: List[FoldedMarker]) -> Ir2Cfg.UnwindEdge {
+  Ir2Cfg.UnwindEdge(u.dest, sub_values(u.unwind_args, xs))
+}
+
+fn sub_completion(c: Ir2Cfg.Completion, xs: List[FoldedMarker]) -> Ir2Cfg.Completion {
+  c match {
+    Ir2Cfg.Normal(vs) -> Ir2Cfg.Normal(sub_values(vs, xs))
+    _ -> c
+  }
+}
+
+fn sub_term(term: Ir2Cfg.Terminator, xs: List[FoldedMarker]) -> Ir2Cfg.Terminator {
+  term match {
+    Ir2Cfg.Invoke(ts, n, u, c) -> Ir2Cfg.Invoke(sub_tys(ts, xs), n,
+      sub_unwind(u, xs), sub_completion(c, xs))
+    Ir2Cfg.Return -> term
+    Ir2Cfg.Dispatch(o, d, n, u) -> Ir2Cfg.Dispatch(o, d, n, sub_unwind(u, xs))
+    Ir2Cfg.Cleanup(name, r, u) -> Ir2Cfg.Cleanup(name, r, sub_unwind(u, xs))
+    Ir2Cfg.Propagate -> term
+    Ir2Cfg.EffectCall(e, o, ev, args, rs, n, u, c) -> Ir2Cfg.EffectCall(e, o, ev, sub_values(args, xs), sub_tys(rs, xs), n,
+      sub_unwind(u, xs), sub_completion(c, xs))
+    Ir2Cfg.Use(e, o, ev, rs, n, u, c) -> Ir2Cfg.Use(e, o, ev, sub_tys(rs, xs), n, sub_unwind(u, xs),
+      sub_completion(c, xs))
+    Ir2Cfg.With(h, body, cleanup, u) -> Ir2Cfg.With(h, body, cleanup, sub_unwind(u, xs))
+    Ir2Cfg.Suspend(e, o, ev, args, rs, n, u, c) -> Ir2Cfg.Suspend(e, o, ev, sub_values(args, xs), sub_tys(rs, xs), n,
+      sub_unwind(u, xs), sub_completion(c, xs))
+    Ir2Cfg.Resume(cid, args, rs, n, u, c) -> Ir2Cfg.Resume(cid, sub_values(args, xs), sub_tys(rs, xs), n,
+      sub_unwind(u, xs), sub_completion(c, xs))
+    Ir2Cfg.DropContinuation(cid, u) -> Ir2Cfg.DropContinuation(cid, sub_unwind(u, xs))
+    Ir2Cfg.HandlerCleanup(h, r, u) -> Ir2Cfg.HandlerCleanup(h, r, sub_unwind(u, xs))
+    Ir2Cfg.FailControl(r, u) -> Ir2Cfg.FailControl(r, sub_unwind(u, xs))
+    Ir2Cfg.DefectControl(r, u) -> Ir2Cfg.DefectControl(r, sub_unwind(u, xs))
+  }
+}
+
+fn folded_at(xs: List[FoldedMarker], index: Int) -> Option[FoldedMarker] {
+  xs match {
+    [] -> None
+    [x, ..rest] -> if x.index == index { Some(x) } else { folded_at(rest, index) }
+  }
+}
+
+fn marker_at(xs: List[MarkerCall], index: Int) -> Option[MarkerCall] {
+  xs match {
+    [] -> None
+    [x, ..rest] -> if x.index == index { Some(x) } else { marker_at(rest, index) }
+  }
+}
+
+fn rewrite_blocks(
+  blocks: List[Ir2Cfg.BlockRow],
+  markers: List[MarkerCall],
+  folded: List[FoldedMarker]
+) -> List[Ir2Cfg.BlockRow] {
+  # First substitute every old marker result/type globally, then replace each
+  # marker's own terminator with a constant-form Invoke preserving control.
+  substituted = List.map(blocks, |b| Ir2Cfg.BlockRow(
+    sub_tys(b.params, folded), sub_term(b.term, folded)))
+  loop go(rest: substituted, i: 0, acc: []) {
+    rest match {
+      [] -> List.reverse(acc)
+      [b, ..tail] -> marker_at(markers, i) match {
+        None -> go(tail, i + 1, [b, ..acc])
+        Some(mk) -> folded_at(folded, i) match {
+          Some(fx) -> {
+            n = Ir2Cfg.Invoke([fx.new_ty], mk.normal,
+              sub_unwind(mk.unwind, folded),
+              Ir2Cfg.Normal([fx.new_value]))
+            go(tail, i + 1, [Ir2Cfg.BlockRow(b.params, n), ..acc])
+          }
+          None -> go(tail, i + 1, [b, ..acc])
+        }
+      }
+    }
+  }
+}
+
+# ---- Pass adapter ----
+
+pub type CevalSpec(
+  program: CevalProgram,
+  state: HandlerState,
+  gate: List[Ir2Facts.OptFactKind],
+  proof: Ir2Facts.ProofStatus,
+  fuel: Int,
+  memo_limit: Int
+)
+  derive Eq
+
+pub type CevalOutcome(
+  output: Ir2Opt.PassOutput,
+  stop: CevalStop,
+  changed: Bool,
+  folded: Int,
+  value: CVal,
+  state: HandlerState,
+  fuel_left: Int,
+  steps: Int,
+  memo_hits: Int
+)
+
+pub fn pass_rule_id() -> String {
+  "U36.CEVAL.1"
+}
+
+fn gate_stop(d: Ir2Facts.OptDecision) -> CevalStop {
+  d match {
+    Ir2Facts.Apply -> Done
+    Ir2Facts.MissingFact -> MissingFact
+    Ir2Facts.ProofUnknown -> UnknownProof
+    Ir2Facts.ProofRefuted -> RefutedProof
+    Ir2Facts.PreconditionFailed -> InvalidInput
+    Ir2Facts.InvalidTable -> InvalidInput
+  }
+}
+
+fn gate_reason(d: Ir2Facts.OptDecision) -> Ir2Opt.Reason {
+  d match {
+    Ir2Facts.Apply -> Ir2Opt.NoDeopt
+    Ir2Facts.MissingFact -> Ir2Opt.MissingFact
+    Ir2Facts.ProofUnknown -> Ir2Opt.ProofUnknown
+    Ir2Facts.ProofRefuted -> Ir2Opt.ProofRefuted
+    Ir2Facts.PreconditionFailed -> Ir2Opt.PreconditionFailed
+    Ir2Facts.InvalidTable -> Ir2Opt.InvalidTable
+  }
+}
+
+fn stop_reason(stop: CevalStop) -> Ir2Opt.Reason {
+  stop match {
+    Done -> Ir2Opt.NoDeopt
+    MissingFact -> Ir2Opt.MissingFact
+    UnknownProof -> Ir2Opt.ProofUnknown
+    RefutedProof -> Ir2Opt.ProofRefuted
+    FuelExhausted -> Ir2Opt.BudgetExhausted
+    MemoExhausted -> Ir2Opt.BudgetExhausted
+    BudgetExhausted -> Ir2Opt.BudgetExhausted
+    InvalidInput -> Ir2Opt.InvalidInput
+    DuplicateState -> Ir2Opt.InvalidInput
+    _ -> Ir2Opt.PreconditionFailed
+  }
+}
+
+fn pass_unchanged(input: Ir2Opt.PassInput, reason: Ir2Opt.Reason) -> Ir2Opt.PassOutput {
+  Ir2Opt.PassOutput(
+    status: Ir2Opt.Unchanged,
+    reason: reason,
+    blocks: input.blocks,
+    graph: input.graph,
+    effects: input.effects,
+    cost: 0,
+    publication: Ir2Opt.empty_publication()
+  )
+}
+
+fn maximum_graph_state(g: Ir2Flatten.OptGraph) -> Bool {
+  (g.graph.generation >= U36_MAX
+    || g.facts.generation >= U36_MAX
+    || List.any(g.graph.table.dep_ver, |v| v.number >= U36_MAX)
+    || List.any(g.facts.site_ver, |v| v.number >= U36_MAX)
+    || List.any(g.facts.facts, |f| f.version >= U36_MAX))
+}
+
+fn gate_unique(gate: List[Ir2Facts.OptFactKind]) -> Bool {
+  loop go(rest: gate, seen: []) {
+    rest match {
+      [] -> True
+      [k, ..tail] -> if List.any(seen, |x| x == k) {
+        False
+      } else {
+        go(tail, [k, ..seen])
+      }
+    }
+  }
+}
+
+fn gate_matches_scope(gate: List[Ir2Facts.OptFactKind]) -> Bool {
+  List.any(gate, |k| k == Ir2Facts.FactEffect(Ir2Facts.Pure)
+    || k == Ir2Facts.FactEffect(Ir2Facts.Total))
+}
+
+fn check_gate(
+  graph: Ir2Flatten.OptGraph,
+  site: Int,
+  gate: List[Ir2Facts.OptFactKind]
+) -> Ir2Facts.OptDecision {
+  loop go(rest: gate) {
+    rest match {
+      [] -> Ir2Facts.Apply
+      [kind, ..tail] -> {
+        d = Ir2Flatten.opt_decide(graph, site, kind, True)
+        if d == Ir2Facts.Apply { go(tail) } else { d }
+      }
+    }
+  }
+}
+
+fn unchanged_outcome_state(
+  input: Ir2Opt.PassInput,
+  spec: CevalSpec,
+  stop: CevalStop,
+  reason: Ir2Opt.Reason
+) -> CevalOutcome {
+  CevalOutcome(
+    output: pass_unchanged(input, reason),
+    stop: stop,
+    changed: False,
+    folded: 0,
+    value: CInt(0),
+    state: spec.state,
+    fuel_left: 0,
+    steps: 0,
+    memo_hits: 0
+  )
+}
+
+fn failure_outcome(
+  input: Ir2Opt.PassInput,
+  spec: CevalSpec,
+  stop: CevalStop,
+  reason: Ir2Opt.Reason,
+  fuel_left: Int,
+  steps: Int,
+  memo_hits: Int
+) -> CevalOutcome {
+  CevalOutcome(
+    output: pass_unchanged(input, reason),
+    stop: stop,
+    changed: False,
+    folded: 0,
+    value: CInt(0),
+    state: spec.state,
+    fuel_left: fuel_left,
+    steps: steps,
+    memo_hits: memo_hits
+  )
+}
+
+# Rule ID: U36.CEVAL.1 (pass adapter)
+# IR pattern: an `Ir2Opt.PassInput` carrying `CEVAL_EFFECT` marker EffectCall
+#   terminators and an audited `Ir2Flatten.OptGraph` with a Proved gate fact at
+#   `PassInput.site`, plus a `CevalSpec` program/state/proof/fuel/memo bounds.
+# Preconditions: the declared spec gate is non-empty, unique, scope-matching
+#   (`FactEffect(Pure)` or `FactEffect(Total)`), directly checked with
+#   `Ir2Flatten.opt_decide` in addition to the `Ir2Opt.Pass.gate` declaration;
+#   `CevalSpec.proof` is directly `Proved`; `Config.budget > 0`; all core
+#   `U36.CEVAL.1` preconditions hold; the CFG is straight-line and all markers
+#   evaluate successfully within fuel/memo bounds.
+# Postconditions: on success returns `Changed` with cost 1, the verified
+#   constant-form blocks, and the exact `site_publication` / `project_opt` /
+#   `publish_opt` OptGraph; on any failure (stop != Done) returns `Unchanged`
+#   with cost 0, the exact original blocks/graph/effects and `state` equal to
+#   the original `CevalSpec.state` rather than a partially mutated state.
+# Preserves:
+#   - evaluation order: all markers are evaluated and rewritten in linear block
+#     order; non-marker blocks and edges are untouched.
+#   - defects: defect/failure CFG terminators and may-defect expressions deopt
+#     or stay verbatim, keeping defect presence/location/order.
+#   - effects: only pure/total CEVAL markers are folded; host/effect rows and
+#     non-CEVAL EffectCalls deopt, preserving effect order/count.
+#   - releases: finalizer/drop, With/HandlerCleanup/DropContinuation and
+#     Cleanup pads are preserved or rejected before any rewrite.
+#   - suspension: suspension/interrupt/non-Unused continuation rows
+#     (Once/TailOnce/Unknown/Multi) and Suspend/Resume/Use terminators deopt
+#     before any rewrite.
+#   - failures: unknown/refuted/tampered/stale inputs, cycle, fuel/memo
+#     exhaustion, post-verification/publication failure return the original IR
+#     and preserve failure/cancellation/interrupt/exit order.
+# Deopt conditions: budget <= 0, invalid site/blocks/table, invalid program/
+#   state/gate, MissingFact/ProofUnknown/ProofRefuted, stale/max version,
+#   effectful row, unsupported CFG/marker, non-constant/defect/effect/cycle/
+#   fuel/memo stop, conflicting duplicate marker values/types, rewrite verify
+#   failure, mapping rejection or publication mismatch.
+# Budget: one accepted changed fold costs 1; unchanged/deopt cost 0; budget 0
+#   or negative returns original with BudgetExhausted.
+# Measures: `CevalOutcome` exposes stop/changed/folded/value/state/fuel_left/
+#   steps/memo_hits and `PassOutput`; `Ir2Opt.run` exposes decisions/counters/
+#   budget/verification and updated graph/fact versions.
+pub fn fold(input: Ir2Opt.PassInput, spec: CevalSpec) -> CevalOutcome {
+  if input.config.budget <= 0 {
+    unchanged_outcome_state(input, spec, BudgetExhausted, Ir2Opt.BudgetExhausted)
+  } else if input.site <= 0 || input.site > U36_MAX || !Ir2Cfg.verify(input.blocks) {
+    unchanged_outcome_state(input, spec, InvalidInput, Ir2Opt.InvalidInput)
+  } else if !Ir2Flatten.opt_audit(input.graph) {
+    unchanged_outcome_state(input, spec, InvalidInput, Ir2Opt.InvalidTable)
+  } else if (!program_valid(spec.program) || !state_valid(spec.state)
+    || spec.fuel < 0 || spec.memo_limit < 0 || !gate_unique(spec.gate)) {
+    unchanged_outcome_state(input, spec, InvalidInput, Ir2Opt.InvalidInput)
+  } else if List.is_empty(spec.gate) || !gate_matches_scope(spec.gate) {
+    unchanged_outcome_state(input, spec, InvalidInput, Ir2Opt.PreconditionFailed)
+  } else if spec.proof == Ir2Facts.Unknown {
+    unchanged_outcome_state(input, spec, UnknownProof, Ir2Opt.ProofUnknown)
+  } else if spec.proof == Ir2Facts.Refuted {
+    unchanged_outcome_state(input, spec, RefutedProof, Ir2Opt.ProofRefuted)
+  } else {
+    gate = check_gate(input.graph, input.site, spec.gate)
+    if gate != Ir2Facts.Apply {
+      unchanged_outcome_state(input, spec, gate_stop(gate), gate_reason(gate))
+    } else {
+      eff_stop = row_stop(input.effects)
+      if eff_stop != Done {
+        unchanged_outcome_state(input, spec, eff_stop, stop_reason(eff_stop))
+      } else if !cfg_ceval_linear(input.blocks) {
+        unchanged_outcome_state(input, spec, InvalidInput, Ir2Opt.PreconditionFailed)
+      } else {
+        (scan_stop, markers) = collect_markers(input.blocks)
+        if scan_stop != Done {
+          unchanged_outcome_state(input, spec, scan_stop, stop_reason(scan_stop))
+        } else if List.is_empty(markers) {
+          changed_out = Ir2Opt.PassOutput(
+            status: Ir2Opt.Unchanged,
+            reason: Ir2Opt.NoDeopt,
+            blocks: input.blocks,
+            graph: input.graph,
+            effects: input.effects,
+            cost: 0,
+            publication: Ir2Opt.empty_publication()
+          )
+          CevalOutcome(changed_out, Done, False, 0, CInt(0), spec.state,
+            spec.fuel, 0, 0)
+        } else {
+          fr = eval_markers(spec.program, markers, spec.state, spec.fuel, spec.memo_limit)
+          if fr.stop != Done {
+            failure_outcome(input, spec, fr.stop, stop_reason(fr.stop),
+              fr.env.fuel, fr.env.steps, fr.env.memo_hits)
+          } else {
+            zip_folded(markers, fr.results, []) match {
+              None -> failure_outcome(input, spec, NonConstant,
+                Ir2Opt.PreconditionFailed, fr.env.fuel, fr.env.steps,
+                fr.env.memo_hits)
+              Some(folded) -> if folded_conflicts(folded, []) {
+                failure_outcome(input, spec, TypeMismatch,
+                  Ir2Opt.PreconditionFailed, fr.env.fuel, fr.env.steps,
+                  fr.env.memo_hits)
+              } else {
+                next_blocks = rewrite_blocks(input.blocks, markers, folded)
+                if !Ir2Cfg.verify(next_blocks) {
+                  failure_outcome(input, spec, InvalidInput,
+                    Ir2Opt.PostVerificationFailed, fr.env.fuel, fr.env.steps,
+                    fr.env.memo_hits)
+                } else if maximum_graph_state(input.graph) {
+                  failure_outcome(input, spec, InvalidInput,
+                    Ir2Opt.StaleVersion, fr.env.fuel, fr.env.steps,
+                    fr.env.memo_hits)
+                } else {
+                  plan = Ir2Opt.site_publication(input.graph, input.site)
+                  Ir2Opt.project_opt(input.graph, plan) match {
+                    None -> failure_outcome(input, spec, InvalidInput,
+                      Ir2Opt.MappingRejected, fr.env.fuel, fr.env.steps,
+                      fr.env.memo_hits)
+                    Some(candidate) -> {
+                      published = Ir2Opt.publish_opt(input.graph, plan, candidate)
+                      if published != candidate || !Ir2Flatten.opt_audit(published) {
+                        failure_outcome(input, spec, InvalidInput,
+                          Ir2Opt.PostVerificationFailed, fr.env.fuel,
+                          fr.env.steps, fr.env.memo_hits)
+                      } else {
+                        last = List.reverse(fr.results) match {
+                          [] -> CInt(0)
+                          [v, .._] -> v
+                        }
+                        out = Ir2Opt.PassOutput(
+                          status: Ir2Opt.Changed,
+                          reason: Ir2Opt.NoDeopt,
+                          blocks: next_blocks,
+                          graph: published,
+                          effects: input.effects,
+                          cost: 1,
+                          publication: plan
+                        )
+                        CevalOutcome(out, Done, True, List.length(markers), last,
+                          fr.env.state, fr.env.fuel, fr.env.steps, fr.env.memo_hits)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn run_pass(input: Ir2Opt.PassInput, spec: CevalSpec) -> Ir2Opt.PassOutput {
+  fold(input, spec).output
+}
+
+pub fn pass_for(spec: CevalSpec) -> Ir2Opt.Pass {
+  run = |input: Ir2Opt.PassInput| run_pass(input, spec)
+  Ir2Opt.Pass(
+    name: "handler-ceval",
+    rule_id: pass_rule_id(),
+    run: run,
+    gate: spec.gate
+  )
+}
+
+pub fn ceval_pass(spec: CevalSpec) -> Ir2Opt.Pass {
+  pass_for(spec)
+}
+
+# ---- Tests ----
+
+fn u36_row_quiet() -> Ir2Effects.EffectRow {
+  Ir2Effects.quiet_row()
+}
+
+fn u36_func(
+  key: Int,
+  arity: Int,
+  body: CExpr,
+  row: Ir2Effects.EffectRow,
+  proof: Ir2Facts.ProofStatus
+) -> CevalFunc {
+  CevalFunc(key, arity, body, row, proof)
+}
+
+fn u36_prog1(key: Int, arity: Int, body: CExpr) -> CevalProgram {
+  CevalProgram([u36_func(key, arity, body, u36_row_quiet(), Ir2Facts.Proved)])
+}
+
+fn u36_state1(v1: Int) -> HandlerState {
+  HandlerState([StateField(1, v1), StateField(2, 3)])
+}
+
+fn u36_e() -> Ir2Types.EffectId { Ir2Types.EffectId(CEVAL_EFFECT) }
+
+fn u36_op(key: Int) -> Ir2Types.OperationId { Ir2Types.OperationId(key) }
+
+fn u36_rt() -> Ir2Types.Ty { Ir2Types.Con("Int.Int", []) }
+
+fn u36_blocks_args(key: Int, args: List[Ir2Cfg.Value])
+  -> List[Ir2Cfg.BlockRow] {
+  e = u36_e()
+  o = u36_op(key)
+  rt = u36_rt()
+  res = Ir2Cfg.EffectResult(e, o, None, args, rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, args, ts,
+      Some(1), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u36_blocks1(key: Int, value: Int) -> List[Ir2Cfg.BlockRow] {
+  u36_blocks_args(key, [Ir2Cfg.Number(value)])
+}
+
+fn u36_blocks0(key: Int) -> List[Ir2Cfg.BlockRow] {
+  u36_blocks_args(key, [])
+}
+
+fn u36_blocks2(key1: Int, v1: Int, key2: Int) -> List[Ir2Cfg.BlockRow] {
+  e = u36_e()
+  o1 = u36_op(key1)
+  o2 = u36_op(key2)
+  rt = u36_rt()
+  res1 = Ir2Cfg.EffectResult(e, o1, None, [Ir2Cfg.Number(v1)], rt)
+  res2 = Ir2Cfg.EffectResult(e, o2, None, [res1], rt)
+  ts1 = [Ir2Cfg.OperationTy(e, o1, rt)]
+  ts2 = [Ir2Cfg.OperationTy(e, o2, rt)]
+  # Block 1 uses the first marker result as the argument of the second marker,
+  # exercising left-to-right substitution and type rewrite.
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o1, None, [Ir2Cfg.Number(v1)], ts1,
+      Some(1), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([res1]))),
+    Ir2Cfg.BlockRow(ts1, Ir2Cfg.EffectCall(e, o2, None, [res1], ts2,
+      Some(2), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([res2]))),
+    Ir2Cfg.BlockRow(ts2, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u36_key(site: Int) -> Ir2Flatten.Keys {
+  Ir2Flatten.Keys(Ir2Flatten.BindId(1), Ir2Flatten.RegionId(9),
+    Ir2Flatten.BlockId(11), Ir2Flatten.LoweredOpId(site))
+}
+
+fn u36_edge(site: Int) -> Ir2Flatten.Edge {
+  Ir2Flatten.Edge(1, u36_key(site), True, Ir2RcFrame.Normal, Ir2Flatten.BlockId(81),
+    [1], 99, "release", 1, 1, True)
+}
+
+fn u36_graph_kind(
+  site: Int,
+  kind: Ir2Facts.OptFactKind,
+  status: Ir2Facts.ProofStatus,
+  version: Int
+) -> Ir2Flatten.OptGraph {
+  k = u36_key(site)
+  es = [u36_edge(site)]
+  v = Ir2Flatten.Version(k, 4)
+  fs = [Ir2Flatten.Fact(11, k, [v], [], True)]
+  g = Ir2Flatten.Graph(None, 1, es, Ir2Flatten.indexed(es, fs, [], [v]),
+    Some(Ir2Flatten.rebuild(1, Ir2Flatten.cfg(es, None))))
+  of = Ir2Facts.opt_fact(1, site, kind, [], [], version, status)
+  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create([of]))
+}
+
+fn u36_graph(site: Int, status: Ir2Facts.ProofStatus, version: Int)
+  -> Ir2Flatten.OptGraph {
+  u36_graph_kind(site, Ir2Facts.FactEffect(Ir2Facts.Pure), status, version)
+}
+
+fn u36_input(
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  site: Int,
+  budget: Int
+) -> Ir2Opt.PassInput {
+  Ir2Opt.PassInput("Main.ceval", blocks, graph, Ir2Effects.quiet_row(), site,
+    Ir2Opt.Config(budget))
+}
+
+fn u36_spec0(program: CevalProgram, state: HandlerState) -> CevalSpec {
+  CevalSpec(
+    program: program,
+    state: state,
+    gate: [Ir2Facts.FactEffect(Ir2Facts.Pure)],
+    proof: Ir2Facts.Proved,
+    fuel: 128,
+    memo_limit: 64
+  )
+}
+
+fn u36_unchanged_exact(r: CevalOutcome, input: Ir2Opt.PassInput) -> Bool {
+  !r.changed && r.output.status == Ir2Opt.Unchanged
+    && Ir2Opt.same_blocks(r.output.blocks, input.blocks)
+    && r.output.graph == input.graph && r.output.effects == input.effects
+    && r.output.cost == 0
+}
+
+fn u36_count_marker_terms(blocks: List[Ir2Cfg.BlockRow]) -> Int {
+  List.length(List.filter(blocks, |b| b.term match {
+    Ir2Cfg.EffectCall(e, _, _, _, _, _, _, _) -> e.id == CEVAL_EFFECT
+    _ -> False
+  }))
+}
+
+fn u36_fact_body() -> CExpr {
+  # if n <= 1 then 1 else n * fact(n - 1)
+  EIf(ELe(EParam(0), EConst(1)), EConst(1),
+    EMul(EParam(0), ECall(1, [ESub(EParam(0), EConst(1))])))
+}
+
+fn u36_fib_body() -> CExpr {
+  # if n <= 1 then n else fib(n - 1) + fib(n - 2)
+  EIf(ELe(EParam(0), EConst(1)), EParam(0),
+    EAdd(ECall(2, [ESub(EParam(0), EConst(1))]),
+      ECall(2, [ESub(EParam(0), EConst(2))])))
+}
+
+fn u36_fact_program() -> CevalProgram {
+  CevalProgram([u36_func(1, 1, u36_fact_body(), u36_row_quiet(), Ir2Facts.Proved)])
+}
+
+fn u36_fib_program() -> CevalProgram {
+  CevalProgram([u36_func(2, 1, u36_fib_body(), u36_row_quiet(), Ir2Facts.Proved)])
+}
+
+fn u36_double_funcs(i: Int) -> List[CevalFunc] {
+  # f_1() = 1; f_i() = f_{i-1}() + f_{i-1}() for i >= 2.
+  if i <= 1 {
+    [u36_func(1, 0, EConst(1), u36_row_quiet(), Ir2Facts.Proved)]
+  } else {
+    [u36_func(i, 0, EAdd(ECall(i - 1, []), ECall(i - 1, [])),
+      u36_row_quiet(), Ir2Facts.Proved), ..u36_double_funcs(i - 1)]
+  }
+}
+
+@test
+fn u36_constant_state_get_set_folds_to_constants() {
+  program = CevalProgram([
+    u36_func(1, 0, EGetState(1), u36_row_quiet(), Ir2Facts.Proved),
+    u36_func(2, 1,
+      ESeq(ESetState(1, EAdd(EParam(0), EConst(5))), EGetState(1)),
+      u36_row_quiet(), Ir2Facts.Proved),
+  ])
+  st = u36_state1(10)
+  assert state_valid(st) && state_get(st, 1) == Some(10)
+  assert state_get(st, 2) == Some(3) && state_get(st, 9) == None
+  assert state_set(st, 1, 42) == Some(HandlerState([StateField(1, 42), StateField(2, 3)]))
+  assert state_set(st, 9, 1) == None
+  assert !state_valid(HandlerState([StateField(1, 1), StateField(1, 2)]))
+  assert !state_valid(HandlerState([StateField(0, 1)]))
+
+  got = eval_call(program, st, 1, [], 100, 16)
+  assert got.status == Done && got.value == CInt(10)
+  assert got.state == st && got.fuel_left == 99 && got.steps == 1
+
+  setgot = eval_call(program, st, 2, [CInt(7)], 100, 16)
+  assert setgot.status == Done && setgot.value == CInt(12)
+  assert setgot.state == HandlerState([StateField(1, 12), StateField(2, 3)])
+
+  # Direct expression fold and IR pass fold: get/set thread in order and both
+  # markers become constant Invokes with updated normal-destination types.
+  blocks = u36_blocks2(2, 7, 1)
+  # First marker calls key 2 (set/get) with arg 7 -> 12; second calls key 1
+  # (get field 1) with dummy arg 0 -> key 1 arity 0 rejects extra arg, so use
+  # one-arg get wrapper.
+  program2 = CevalProgram([
+    u36_func(1, 1, EGetState(1), u36_row_quiet(), Ir2Facts.Proved),
+    u36_func(2, 1,
+      ESeq(ESetState(1, EAdd(EParam(0), EConst(5))), EGetState(1)),
+      u36_row_quiet(), Ir2Facts.Proved),
+  ])
+  g = u36_graph(21, Ir2Facts.Proved, 0)
+  input = u36_input(blocks, g, 21, 4)
+  spec = u36_spec0(program2, st)
+  assert Ir2Cfg.verify(blocks) && Ir2Flatten.opt_audit(g)
+  r = fold(input, spec)
+  assert r.changed && r.stop == Done && r.folded == 2
+  assert r.output.status == Ir2Opt.Changed && r.output.reason == Ir2Opt.NoDeopt
+  assert r.output.cost == 1 && Ir2Cfg.verify(r.output.blocks)
+  assert u36_count_marker_terms(r.output.blocks) == 0
+  assert Ir2Opt.same_blocks(r.output.blocks, blocks) == False
+  # Marker 1 (key 2 arg 7) -> 12; marker 2 (key 1 arg [marker1 result]) folds
+  # to 12 from threaded constant state, not old state 10.
+  assert r.value == CInt(12)
+  assert r.state == HandlerState([StateField(1, 12), StateField(2, 3)])
+  assert r.fuel_left < 128 && r.steps > 0
+  expected = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([Ir2Cfg.Word], Some(1), Ir2Cfg.UnwindEdge(3, []),
+      Ir2Cfg.Normal([Ir2Cfg.Number(12)]))),
+    Ir2Cfg.BlockRow([Ir2Cfg.Word], Ir2Cfg.Invoke([Ir2Cfg.Word], Some(2),
+      Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([Ir2Cfg.Number(12)]))),
+    Ir2Cfg.BlockRow([Ir2Cfg.Word], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Opt.same_blocks(r.output.blocks, expected)
+  assert Ir2Cfg.run(r.output.blocks) == Ir2Cfg.Done(Ir2Cfg.Normal([Ir2Cfg.Number(12)]))
+  assert r.output.graph.graph.generation == 2 && r.output.graph.facts.generation == 1
+  assert Ir2Facts.opt_version(r.output.graph.facts, 21) == 1
+  assert r.output.publication == Ir2Opt.site_publication(g, 21)
+  assert Ir2Opt.project_opt(g, r.output.publication) == Some(r.output.graph)
+  assert Ir2Opt.publish_opt(g, r.output.publication, r.output.graph) == r.output.graph
+}
+
+@test
+fn u36_defect_expression_remains_unevaluated() {
+  prog = CevalProgram([
+    u36_func(1, 0, EDiv(EConst(10), EConst(0)), u36_row_quiet(), Ir2Facts.Proved),
+    u36_func(2, 0, EMod(EConst(10), EConst(0)), u36_row_quiet(), Ir2Facts.Proved),
+    u36_func(3, 0, EIf(EBool(True), EConst(1), EDiv(EConst(9), EConst(0))),
+      u36_row_quiet(), Ir2Facts.Proved),
+    u36_func(4, 1, EDiv(EConst(10), EParam(0)), u36_row_quiet(), Ir2Facts.Proved),
+    u36_func(5, 0, EDiv(EConst(10), EConst(2)), u36_row_quiet(), Ir2Facts.Proved),
+  ])
+  st = u36_state1(10)
+  assert eval_call(prog, st, 1, [], 50, 16).status == MayDefect
+  assert eval_call(prog, st, 2, [], 50, 16).status == MayDefect
+  assert eval_call(prog, st, 3, [], 50, 16).status == MayDefect
+  # Parameter divisor is not proven nonzero statically -> may-defect stop even
+  # before observing the actual argument value.
+  assert eval_call(prog, st, 4, [CInt(2)], 50, 16).status == MayDefect
+  safe = eval_call(prog, st, 5, [], 50, 16)
+  assert safe.status == Done && safe.value == CInt(5)
+  # Runtime defensive check would catch a defect too.
+  badDirect = eval_expr(prog, st, EAdd(EConst(1), EDiv(EConst(8), EConst(0))), 50, 16)
+  assert badDirect.status == MayDefect
+
+  g = u36_graph(21, Ir2Facts.Proved, 0)
+  blocks = u36_blocks0(1)
+  input = u36_input(blocks, g, 21, 4)
+  r = fold(input, u36_spec0(prog, st))
+  assert u36_unchanged_exact(r, input) && r.stop == MayDefect
+  assert r.output.reason == Ir2Opt.PreconditionFailed
+  assert u36_count_marker_terms(r.output.blocks) == 1
+  assert r.output.graph == g
+  assert Ir2Cfg.run(r.output.blocks) == Ir2Cfg.run(blocks)
+}
+
+@test
+fn u36_effect_host_suspension_release_interrupt_stop() {
+  host = Ir2Effects.EffectRow(effects: Ir2Effects.HOST_IO, speculatable: False,
+    ..Ir2Effects.quiet_row())
+  failRow = Ir2Effects.EffectRow(effects: Ir2Effects.MAY_FAIL, speculatable: False,
+    ..Ir2Effects.quiet_row())
+  defect = Ir2Effects.EffectRow(effects: Ir2Effects.MAY_DEFECT, speculatable: False,
+    ..Ir2Effects.quiet_row())
+  susp = Ir2Effects.EffectRow(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND,
+    ..Ir2Effects.quiet_row())
+  fin = Ir2Effects.EffectRow(finalizer: True, ..Ir2Effects.quiet_row())
+  drop = Ir2Effects.EffectRow(drop_observable: True, ..Ir2Effects.quiet_row())
+  intr = Ir2Effects.EffectRow(interrupt_point: True, ..Ir2Effects.quiet_row())
+  unk = Ir2Effects.EffectRow(unknown: True, ..Ir2Effects.quiet_row())
+  unkcont = Ir2Effects.EffectRow(continuation: ContinuationShape.Unknown,
+    ..Ir2Effects.quiet_row())
+  multi = Ir2Effects.EffectRow(continuation: ContinuationShape.Multi,
+    ..Ir2Effects.quiet_row())
+  reads = Ir2Effects.EffectRow(reads: [4], ..Ir2Effects.quiet_row())
+  writes = Ir2Effects.EffectRow(writes: [4], ..Ir2Effects.quiet_row())
+  fresh = Ir2Effects.EffectRow(fresh: True, ..Ir2Effects.quiet_row())
+  o1 = Ir2Effects.EffectRow(o1: True, ..Ir2Effects.quiet_row())
+  allocs = Ir2Effects.EffectRow(allocates: True, ..Ir2Effects.quiet_row())
+  brk = Ir2Effects.EffectRow(exits: Ir2Effects.BREAK_EXIT, ..Ir2Effects.quiet_row())
+  retx = Ir2Effects.EffectRow(exits: Ir2Effects.RETURN_EXIT, ..Ir2Effects.quiet_row())
+  errx = Ir2Effects.EffectRow(exits: Ir2Effects.ERROR_EXIT, ..Ir2Effects.quiet_row())
+  nonSpec = Ir2Effects.EffectRow(speculatable: False, ..Ir2Effects.quiet_row())
+  readsMut = Ir2Effects.EffectRow(effects: Ir2Effects.READS_MUT,
+    ..Ir2Effects.quiet_row())
+  writesMut = Ir2Effects.EffectRow(effects: Ir2Effects.WRITES_MUT,
+    ..Ir2Effects.quiet_row())
+  bothMut = Ir2Effects.EffectRow(
+    effects: Int.bit_or(Ir2Effects.READS_MUT, Ir2Effects.WRITES_MUT),
+    ..Ir2Effects.quiet_row())
+  once = Ir2Effects.EffectRow(continuation: ContinuationShape.Once,
+    ..Ir2Effects.quiet_row())
+  tailOnce = Ir2Effects.EffectRow(continuation: ContinuationShape.TailOnce,
+    ..Ir2Effects.quiet_row())
+  handlerId = Ir2Effects.EffectRow(handler_id: Some(7), ..Ir2Effects.quiet_row())
+  capabilityId = Ir2Effects.EffectRow(capability_id: Some(3),
+    ..Ir2Effects.quiet_row())
+  storageIds = Ir2Effects.EffectRow(storage_ids: [9],
+    ..Ir2Effects.quiet_row())
+  st = u36_state1(10)
+  assert eval_call(u36_prog1(1, 0, EConst(1)), st, 1, [], 50, 16).status == Done
+
+  rows = [
+    (host, HostEffect),
+    (failRow, MayFail),
+    (defect, MayDefect),
+    (susp, Suspension),
+    (fin, ObservableRelease),
+    (drop, ObservableRelease),
+    (intr, Interrupt),
+    (unk, UnknownEffect),
+    (unkcont, UnknownEffect),
+    (multi, NotTotal),
+    (reads, ObservableEffect),
+    (writes, ObservableEffect),
+    (fresh, ObservableEffect),
+    (o1, ObservableEffect),
+    (allocs, ObservableEffect),
+    (brk, NotTotal),
+    (retx, NotTotal),
+    (errx, NotTotal),
+    (nonSpec, NotTotal),
+    (readsMut, ObservableEffect),
+    (writesMut, ObservableEffect),
+    (bothMut, ObservableEffect),
+    (once, Suspension),
+    (tailOnce, Suspension),
+    (handlerId, ObservableEffect),
+    (capabilityId, ObservableEffect),
+    (storageIds, ObservableEffect),
+  ]
+  assert List.all(rows, |(row, expected) | {
+    p = CevalProgram([u36_func(1, 0, EConst(9), row, Ir2Facts.Proved)])
+    eval_call(p, st, 1, [], 50, 16).status == expected
+  })
+  assert List.all(rows, |(row, _) | {
+    p = CevalProgram([u36_func(1, 0, EConst(9), row, Ir2Facts.Proved)])
+    g = u36_graph(21, Ir2Facts.Proved, 0)
+    blocks = u36_blocks0(1)
+    input = u36_input(blocks, g, 21, 4)
+    r = fold(input, u36_spec0(p, st))
+    u36_unchanged_exact(r, input) && r.stop != Done
+      && r.output.reason == Ir2Opt.PreconditionFailed
+  })
+  # Input effect row itself carrying host/suspension/finalizer/drop/unknown
+  # rejects before any marker rewrite.
+  prog = u36_prog1(1, 0, EConst(9))
+  baseG = u36_graph(21, Ir2Facts.Proved, 0)
+  bs = u36_blocks0(1)
+  checkRows = [host, susp, fin, drop, unk, intr, failRow, defect,
+    writes, fresh, o1, allocs, brk, retx, errx, nonSpec, readsMut, writesMut,
+    bothMut, once, tailOnce, handlerId, capabilityId, storageIds]
+  assert List.all(checkRows, |row| {
+    inp = Ir2Opt.PassInput("Main.ceval", bs, baseG, row, 21, Ir2Opt.Config(4))
+    r = fold(inp, u36_spec0(prog, st))
+    u36_unchanged_exact(r, inp) && r.stop != Done
+      && r.output.reason == Ir2Opt.PreconditionFailed
+  })
+  # Non-CEVAL EffectCall, Suspend, With, HandlerCleanup, DropContinuation in
+  # CFG reject as unsupported effects/releases/suspension.
+  e2 = Ir2Types.EffectId(2)
+  o2 = Ir2Types.OperationId(7)
+  rt = u36_rt()
+  res2 = Ir2Cfg.EffectResult(e2, o2, None, [Ir2Cfg.Number(1)], rt)
+  ts2 = [Ir2Cfg.OperationTy(e2, o2, rt)]
+  effBlocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e2, o2, None, [Ir2Cfg.Number(1)], ts2,
+      Some(1), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([res2]))),
+    Ir2Cfg.BlockRow(ts2, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  hv = Ir2Types.HandlerValue(Ir2Types.HandlerId(1), Ir2Types.EffectId(2), [],
+    [Ir2Types.OperationRef(Ir2Types.EffectId(2), Ir2Types.OperationId(7))])
+  withBlocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 2, Ir2Cfg.UnwindEdge(2, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("release", None, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  suspBlocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Suspend(e2, o2, None, [Ir2Cfg.Number(1)], ts2,
+      Some(1), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([res2]))),
+    Ir2Cfg.BlockRow(ts2, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  cleanupBlocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.HandlerCleanup(Ir2Types.HandlerId(1), None,
+      Ir2Cfg.UnwindEdge(1, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("release", None, Ir2Cfg.UnwindEdge(2, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  dropBlocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.DropContinuation(Ir2Types.ContinuationId(1),
+      Ir2Cfg.UnwindEdge(1, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("release", None, Ir2Cfg.UnwindEdge(2, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert List.all([effBlocks, withBlocks, suspBlocks, cleanupBlocks, dropBlocks], |bsx| {
+    assert Ir2Cfg.verify(bsx)
+    inp = u36_input(bsx, baseG, 21, 4)
+    r = fold(inp, u36_spec0(prog, st))
+    u36_unchanged_exact(r, inp) && r.output.reason == Ir2Opt.PreconditionFailed
+  })
+}
+
+@test
+fn u36_fuel_exceeded_no_change_and_bounds() {
+  prog = u36_fact_program()
+  st = u36_state1(10)
+  ok = eval_call(prog, st, 1, [CInt(5)], 200, 64)
+  assert ok.status == Done && ok.value == CInt(120)
+  assert ok.fuel_left < 200 && ok.steps > 0
+  # tiny fuel stops with FuelExhausted; no partial result.
+  tiny = eval_call(prog, st, 1, [CInt(5)], 3, 64)
+  assert tiny.status == FuelExhausted && tiny.value == CInt(0)
+  zero = eval_call(prog, st, 1, [CInt(5)], 0, 64)
+  assert zero.status == FuelExhausted
+  # memo limit bounds active and cached entries: tiny memo fails with
+  # MemoExhausted instead of looping or returning a partial value.
+  memo0 = eval_call(prog, st, 1, [CInt(0)], 100, 0)
+  assert memo0.status == MemoExhausted
+  memoSmall = eval_call(prog, st, 1, [CInt(5)], 100, 2)
+  assert memoSmall.status == MemoExhausted
+  memoNeg = eval_call(prog, st, 1, [CInt(5)], 100, -1)
+  assert memoNeg.status == InvalidInput
+
+  g = u36_graph(21, Ir2Facts.Proved, 0)
+  blocks = u36_blocks1(1, 5)
+  input = u36_input(blocks, g, 21, 4)
+  spec = CevalSpec(program: prog, state: st,
+    gate: [Ir2Facts.FactEffect(Ir2Facts.Pure)], proof: Ir2Facts.Proved,
+    fuel: 3, memo_limit: 64)
+  r = fold(input, spec)
+  assert u36_unchanged_exact(r, input)
+  assert r.stop == FuelExhausted && r.output.reason == Ir2Opt.BudgetExhausted
+  assert r.output.graph == g && u36_count_marker_terms(r.output.blocks) == 1
+
+  specMemo = CevalSpec(fuel: 128, memo_limit: 2, ..spec)
+  rm = fold(input, specMemo)
+  assert u36_unchanged_exact(rm, input)
+  assert rm.stop == MemoExhausted && rm.output.reason == Ir2Opt.BudgetExhausted
+
+  specZero = CevalSpec(fuel: 0, ..spec)
+  rz = fold(input, specZero)
+  assert u36_unchanged_exact(rz, input)
+  assert rz.stop == FuelExhausted && rz.output.reason == Ir2Opt.BudgetExhausted
+}
+
+@test
+fn u36_self_recursion_memoized_and_keyed_by_args() {
+  factProg = u36_fact_program()
+  fibProg = u36_fib_program()
+  st = u36_state1(10)
+
+  f5 = eval_call(factProg, st, 1, [CInt(5)], 300, 64)
+  assert f5.status == Done && f5.value == CInt(120)
+  # Every argument 0..5 has a distinct memo entry keyed by (key, args, state).
+  argList = [CInt(1), CInt(2), CInt(3), CInt(4), CInt(5)]
+  assert List.all(argList, |a| {
+    List.any(f5.memo, |e| e.key == memo_key(1, [a], st) && e.value == CInt(
+      if a == CInt(1) { 1 } else if a == CInt(2) { 2 }
+      else if a == CInt(3) { 6 } else if a == CInt(4) { 24 } else { 120 }))
+  })
+  assert List.length(f5.memo) == 5
+  f0 = eval_call(factProg, st, 1, [CInt(0)], 100, 64)
+  assert f0.value == CInt(1) && List.length(f0.memo) == 1
+  assert memo_key(1, [CInt(1)], st) != memo_key(1, [CInt(2)], st)
+  assert memo_key(1, [CInt(2)], st) != memo_key(2, [CInt(2)], st)
+  assert memo_key(1, [CInt(2)], st) != memo_key(1, [CInt(2)], HandlerState([StateField(1, 99)]))
+
+  fb6 = eval_call(fibProg, st, 2, [CInt(6)], 400, 64)
+  assert fb6.status == Done && fb6.value == CInt(8)
+  # Memoization produces hits on overlapping recursive subproblems.
+  assert fb6.memo_hits > 0
+  assert List.any(fb6.memo, |e| e.key == memo_key(2, [CInt(3)], st) && e.value == CInt(2))
+  assert List.any(fb6.memo, |e| e.key == memo_key(2, [CInt(4)], st) && e.value == CInt(3))
+  # Different args produce distinct results and keys (wrong keying by function
+  # alone would fail these).
+  fb3 = eval_call(fibProg, st, 2, [CInt(3)], 400, 64)
+  fb4 = eval_call(fibProg, st, 2, [CInt(4)], 400, 64)
+  assert fb3.value == CInt(2) && fb4.value == CInt(3)
+  assert fb3.memo != fb4.memo
+}
+
+@test
+fn u36_cycle_detection_and_termination_before_memo() {
+  st = u36_state1(10)
+  # Direct self-cycle with identical args must be detected as Cycle, not
+  # looped or reported as fuel exhaustion.
+  loopProg = CevalProgram([
+    u36_func(1, 1, ECall(1, [EParam(0)]), u36_row_quiet(), Ir2Facts.Proved),
+  ])
+  cyc = eval_call(loopProg, st, 1, [CInt(3)], 100, 64)
+  assert cyc.status == Cycle && cyc.steps <= 100
+  assert List.length(cyc.memo) == 0
+  # Mutual cycle a(n) -> b(n) -> a(n) is detected too.
+  mutual = CevalProgram([
+    u36_func(1, 1, ECall(2, [EParam(0)]), u36_row_quiet(), Ir2Facts.Proved),
+    u36_func(2, 1, ECall(1, [EParam(0)]), u36_row_quiet(), Ir2Facts.Proved),
+  ])
+  assert eval_call(mutual, st, 1, [CInt(3)], 100, 64).status == Cycle
+  # Growing-argument recursion never repeats a key; FuelExhausted terminates it
+  # (and memo_limit also bounds the active stack).
+  grow = CevalProgram([
+    u36_func(1, 1, ECall(1, [EAdd(EParam(0), EConst(1))]),
+      u36_row_quiet(), Ir2Facts.Proved),
+  ])
+  g1 = eval_call(grow, st, 1, [CInt(0)], 20, 64)
+  assert g1.status == FuelExhausted
+  g2 = eval_call(grow, st, 1, [CInt(0)], 1000, 4)
+  assert g2.status == MemoExhausted
+  # A terminating self-recursion is accepted: each recursive call has a new
+  # key and stores its memo entry before the caller returns.
+  fact = eval_call(u36_fact_program(), st, 1, [CInt(4)], 200, 64)
+  assert fact.status == Done && fact.value == CInt(24)
+  assert List.length(fact.memo) == 4
+  assert List.all(fact.memo, |e| e.key.key == 1 && List.length(e.key.args) == 1)
+  # CFG pass with a cyclic function deopts unchanged.
+  g = u36_graph(21, Ir2Facts.Proved, 0)
+  blocks = u36_blocks1(1, 3)
+  input = u36_input(blocks, g, 21, 4)
+  r = fold(input, u36_spec0(loopProg, st))
+  assert u36_unchanged_exact(r, input) && r.stop == Cycle
+  assert r.output.reason == Ir2Opt.PreconditionFailed
+  assert u36_count_marker_terms(r.output.blocks) == 1
+}
+
+@test
+fn u36_unknown_refuted_missing_stale_tamper_deopt() {
+  st = u36_state1(10)
+  goodBody = EGetState(1)
+  unkProg = CevalProgram([u36_func(1, 0, goodBody, u36_row_quiet(), Ir2Facts.Unknown)])
+  refProg = CevalProgram([u36_func(1, 0, goodBody, u36_row_quiet(), Ir2Facts.Refuted)])
+  goodProg = CevalProgram([u36_func(1, 0, goodBody, u36_row_quiet(), Ir2Facts.Proved)])
+  assert eval_call(unkProg, st, 1, [], 50, 16).status == UnknownProof
+  assert eval_call(refProg, st, 1, [], 50, 16).status == RefutedProof
+  assert eval_call(goodProg, st, 9, [], 50, 16).status == MissingFunction
+  missState = CevalProgram([u36_func(1, 0, EGetState(9), u36_row_quiet(), Ir2Facts.Proved)])
+  assert eval_call(missState, st, 1, [], 50, 16).status == MissingState
+  missSet = CevalProgram([u36_func(1, 0, ESetState(9, EConst(1)), u36_row_quiet(), Ir2Facts.Proved)])
+  assert eval_call(missSet, st, 1, [], 50, 16).status == MissingState
+  # Duplicate program keys and duplicate state fields reject as tampering.
+  dupProg = CevalProgram([
+    u36_func(1, 0, EConst(1), u36_row_quiet(), Ir2Facts.Proved),
+    u36_func(1, 0, EConst(2), u36_row_quiet(), Ir2Facts.Proved),
+  ])
+  assert !program_valid(dupProg)
+  dupState = HandlerState([StateField(1, 1), StateField(1, 2)])
+  assert !state_valid(dupState)
+  assert eval_call(dupProg, st, 1, [], 50, 16).status == InvalidInput
+  assert eval_call(goodProg, dupState, 1, [], 50, 16).status == InvalidInput
+  # Invalid ids / arity / boundary keys.
+  badKey = CevalProgram([u36_func(0, 0, EConst(1), u36_row_quiet(), Ir2Facts.Proved)])
+  assert !program_valid(badKey)
+  maxKey = CevalProgram([u36_func(U36_MAX, 0, EConst(7), u36_row_quiet(), Ir2Facts.Proved)])
+  assert program_valid(maxKey)
+  assert eval_call(maxKey, st, U36_MAX, [], 10, 4).value == CInt(7)
+  assert eval_call(goodProg, st, 1, [CInt(1)], 50, 16).status == ArityMismatch
+  assert eval_call(goodProg, st, 1, [], 50, 16).value == CInt(10)
+
+  blocks = u36_blocks0(1)
+  # Graph fact statuses: Unknown/Refuted/missing/wrong kind deopt distinctly.
+  gUnk = u36_graph(21, Ir2Facts.Unknown, 0)
+  inpUnk = u36_input(blocks, gUnk, 21, 4)
+  rUnk = fold(inpUnk, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rUnk, inpUnk)
+  assert rUnk.output.reason == Ir2Opt.ProofUnknown && rUnk.stop == UnknownProof
+  gRef = u36_graph(21, Ir2Facts.Refuted, 0)
+  inpRef = u36_input(blocks, gRef, 21, 4)
+  rRef = fold(inpRef, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rRef, inpRef)
+  assert rRef.output.reason == Ir2Opt.ProofRefuted && rRef.stop == RefutedProof
+  gGood = u36_graph(21, Ir2Facts.Proved, 0)
+  emptyOpt = Ir2Flatten.OptGraph(gGood.graph, Ir2Facts.opt_empty())
+  inpEmpty = u36_input(blocks, emptyOpt, 21, 4)
+  rEmpty = fold(inpEmpty, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rEmpty, inpEmpty)
+  assert rEmpty.output.reason == Ir2Opt.MissingFact
+  wrongKind = u36_graph_kind(21, Ir2Facts.FactEffect(Ir2Facts.NonSuspend),
+    Ir2Facts.Proved, 0)
+  inpWrong = u36_input(blocks, wrongKind, 21, 4)
+  rWrong = fold(inpWrong, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rWrong, inpWrong)
+  assert rWrong.output.reason == Ir2Opt.MissingFact
+
+  # Direct spec proof Unknown/Refuted deopt independently of the graph gate.
+  inpGood = u36_input(blocks, gGood, 21, 4)
+  rSU = fold(inpGood, CevalSpec(proof: Ir2Facts.Unknown, ..u36_spec0(goodProg, st)))
+  assert u36_unchanged_exact(rSU, inpGood) && rSU.output.reason == Ir2Opt.ProofUnknown
+  rSR = fold(inpGood, CevalSpec(proof: Ir2Facts.Refuted, ..u36_spec0(goodProg, st)))
+  assert u36_unchanged_exact(rSR, inpGood) && rSR.output.reason == Ir2Opt.ProofRefuted
+  # Wrong-scope / empty / duplicate gates deopt.
+  rWG = fold(inpGood, u36_spec0(goodProg, st))
+  assert rWG.changed
+  forWrong = [
+    CevalSpec(gate: [], ..u36_spec0(goodProg, st)),
+    CevalSpec(gate: [Ir2Facts.FactEffect(Ir2Facts.NonSuspend)],
+      ..u36_spec0(goodProg, st)),
+    CevalSpec(gate: [Ir2Facts.FactEffect(Ir2Facts.Pure),
+      Ir2Facts.FactEffect(Ir2Facts.Pure)], ..u36_spec0(goodProg, st)),
+  ]
+  assert List.all(forWrong, |sp| {
+    r = fold(inpGood, sp)
+    u36_unchanged_exact(r, inpGood)
+      && (r.output.reason == Ir2Opt.PreconditionFailed
+        || r.output.reason == Ir2Opt.InvalidInput)
+  })
+
+  # Maximum version/generation is stale and leaves IR unchanged.
+  maxv = U36_MAX
+  gMaxVer = u36_graph(21, Ir2Facts.Proved, maxv)
+  # A fact version at 2147483647 is acceptable to audit but not publishable.
+  inpMax = u36_input(blocks, gMaxVer, 21, 4)
+  rMax = fold(inpMax, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rMax, inpMax)
+  assert rMax.output.reason == Ir2Opt.StaleVersion
+
+  # Tampered graph provenance fails opt_audit -> InvalidTable unchanged.
+  gTampBase = u36_graph(21, Ir2Facts.Proved, 0)
+  f = List.get(gTampBase.facts.facts, 0) match {
+    Some(x) -> x
+    None -> panic("missing fact")
+  }
+  forgedFact = Ir2Facts.OptFact(provenance: "forged", ..f)
+  gTamp = Ir2Flatten.OptGraph(gTampBase.graph,
+    Ir2Facts.OptTable(facts: [forgedFact], ..gTampBase.facts))
+  assert !Ir2Flatten.opt_audit(gTamp)
+  inpTamp = u36_input(blocks, gTamp, 21, 4)
+  rTamp = fold(inpTamp, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rTamp, inpTamp)
+  assert rTamp.output.reason == Ir2Opt.InvalidTable
+  # Duplicate fact entries in the optimization table are rejected by audit.
+  dupFacts = Ir2Facts.OptTable(facts: [f, f], ..gGood.facts)
+  gDupFacts = Ir2Flatten.OptGraph(gGood.graph, dupFacts)
+  assert !Ir2Flatten.opt_audit(gDupFacts)
+  inpDupFacts = u36_input(blocks, gDupFacts, 21, 4)
+  rDupFacts = fold(inpDupFacts, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rDupFacts, inpDupFacts)
+  assert rDupFacts.output.reason == Ir2Opt.InvalidTable
+
+  # Invalid/tampered program, state, site, blocks, budget.
+  assert fold(inpGood, u36_spec0(dupProg, st)).output.reason == Ir2Opt.InvalidInput
+  assert fold(inpGood, u36_spec0(goodProg, dupState)).output.reason == Ir2Opt.InvalidInput
+  badSite = u36_input(blocks, gGood, 0, 4)
+  assert u36_unchanged_exact(fold(badSite, u36_spec0(goodProg, st)), badSite)
+  assert fold(badSite, u36_spec0(goodProg, st)).output.reason == Ir2Opt.InvalidInput
+  badSite2 = u36_input(blocks, gGood, U36_MAX + 1, 4)
+  rSite2 = fold(badSite2, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rSite2, badSite2)
+  assert rSite2.output.reason == Ir2Opt.InvalidInput
+  badBlocks = [Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+  inpBad = Ir2Opt.PassInput("Main.ceval", badBlocks, gGood,
+    Ir2Effects.quiet_row(), 21, Ir2Opt.Config(4))
+  rBadB = fold(inpBad, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rBadB, inpBad)
+  assert rBadB.output.reason == Ir2Opt.InvalidInput
+  zIn = u36_input(blocks, gGood, 21, 0)
+  rZ = fold(zIn, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rZ, zIn)
+  assert rZ.output.reason == Ir2Opt.BudgetExhausted && rZ.stop == BudgetExhausted
+  negIn = u36_input(blocks, gGood, 21, -5)
+  rNeg = fold(negIn, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rNeg, negIn)
+  assert rNeg.output.reason == Ir2Opt.BudgetExhausted
+  # Non-constant marker argument deopts without rewriting any marker.
+  ce = u36_e()
+  o = u36_op(1)
+  rt = u36_rt()
+  unkArg = Ir2Cfg.Runtime(Ir2Types.Con("Int.Int", []), 0)
+  resU = Ir2Cfg.EffectResult(ce, o, None, [unkArg], rt)
+  ts = [Ir2Cfg.OperationTy(ce, o, rt)]
+  noncBlocks2 = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(ce, o, None, [unkArg],
+      ts, Some(1), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([resU]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(noncBlocks2)
+  inpNC = u36_input(noncBlocks2, gGood, 21, 4)
+  rNC = fold(inpNC, u36_spec0(goodProg, st))
+  assert u36_unchanged_exact(rNC, inpNC) && rNC.stop == NonConstant
+  assert rNC.output.reason == Ir2Opt.PreconditionFailed
+}
+
+@test
+fn u36_pass_adapter_publication_rollback_and_determinism() {
+  st = u36_state1(10)
+  prog = CevalProgram([
+    u36_func(1, 1, EAdd(EGetState(1), EGetState(2)), u36_row_quiet(),
+      Ir2Facts.Proved),
+  ])
+  site = 21
+  g = u36_graph(site, Ir2Facts.Proved, 0)
+  blocks = u36_blocks1(1, 0)
+  inp = u36_input(blocks, g, site, 4)
+  spec = u36_spec0(prog, st)
+  pass = pass_for(spec)
+  assert pass.name == "handler-ceval" && pass.rule_id == pass_rule_id()
+  assert pass.gate == [Ir2Facts.FactEffect(Ir2Facts.Pure)]
+  assert ceval_pass(spec).rule_id == pass_rule_id()
+
+  out = run_pass(inp, spec)
+  assert out.status == Ir2Opt.Changed && out.reason == Ir2Opt.NoDeopt
+  assert out.cost == 1 && Ir2Cfg.verify(out.blocks)
+  assert u36_count_marker_terms(out.blocks) == 0
+  expectedBlocks = rewrite_blocks(blocks,
+    [MarkerCall(0, 1, [Ir2Cfg.Number(0)],
+      Ir2Cfg.EffectResult(u36_e(), u36_op(1), None, [Ir2Cfg.Number(0)], u36_rt()),
+      Ir2Cfg.OperationTy(u36_e(), u36_op(1), u36_rt()), Some(1),
+      Ir2Cfg.UnwindEdge(2, []))],
+    [FoldedMarker(0,
+      Ir2Cfg.EffectResult(u36_e(), u36_op(1), None, [Ir2Cfg.Number(0)], u36_rt()),
+      Ir2Cfg.OperationTy(u36_e(), u36_op(1), u36_rt()),
+      Ir2Cfg.Number(13), Ir2Cfg.Word)])
+  assert Ir2Opt.same_blocks(out.blocks, expectedBlocks)
+  assert out.graph.graph.generation == 2 && out.graph.facts.generation == 1
+  assert Ir2Facts.opt_version(out.graph.facts, site) == 1
+  assert Ir2Flatten.opt_accept(out.graph, site, Ir2Facts.FactEffect(Ir2Facts.Pure))
+  assert out.publication == Ir2Opt.site_publication(g, site)
+  assert Ir2Opt.project_opt(g, out.publication) == Some(out.graph)
+  assert Ir2Opt.publish_opt(g, out.publication, out.graph) == out.graph
+  assert Ir2Opt.publish_opt(g, out.publication, g) == g
+
+  # Through the driver: changed, verified, counters/budget/version updated.
+  r = Ir2Opt.run(inp, [pass])
+  assert r.status == Ir2Opt.Changed && r.reason == Ir2Opt.NoDeopt
+  assert Ir2Opt.verified(r)
+  assert r.function == "Main.ceval"
+  assert r.decisions == [Ir2Opt.Decision("handler-ceval", Ir2Opt.Applied,
+    Ir2Opt.Changed, Ir2Opt.NoDeopt, 1)]
+  assert r.counters.visited == 1 && r.counters.applied == 1
+  assert r.counters.rewrites == 1 && r.counters.deopts == 0
+  assert r.counters.facts_updated == 1 && r.counters.versions_updated == 1
+  assert r.budget == Ir2Opt.Budget(4, 1, 3)
+  assert r.verification == Ir2Opt.Verification(True, True, True)
+  assert Ir2Cfg.verify(r.blocks) && Ir2Flatten.opt_audit(r.graph)
+  assert Ir2Cfg.run(r.blocks) == Ir2Cfg.Done(Ir2Cfg.Normal([Ir2Cfg.Number(13)]))
+
+  # Driver budget 0 skips and returns exact original.
+  inp0 = u36_input(blocks, g, site, 0)
+  r0 = Ir2Opt.run(inp0, [pass])
+  assert r0.status == Ir2Opt.Unchanged && r0.reason == Ir2Opt.BudgetExhausted
+  assert Ir2Opt.same_blocks(r0.blocks, blocks) && r0.graph == g
+  assert r0.budget == Ir2Opt.Budget(0, 0, 0)
+  assert Ir2Opt.verified(r0)
+
+  # Every pass deopt/rollback returns exact original graph/blocks/effects.
+  failCases = [
+    (u36_input(blocks, u36_graph(site, Ir2Facts.Unknown, 0), site, 4),
+      Ir2Opt.ProofUnknown),
+    (u36_input(blocks, u36_graph(site, Ir2Facts.Refuted, 0), site, 4),
+      Ir2Opt.ProofRefuted),
+    (u36_input(blocks, u36_graph(site, Ir2Facts.Proved, U36_MAX), site, 4),
+      Ir2Opt.StaleVersion),
+    (Ir2Opt.PassInput("Main.ceval", blocks, g,
+      Ir2Effects.EffectRow(finalizer: True, ..Ir2Effects.quiet_row()),
+      site, Ir2Opt.Config(4)), Ir2Opt.PreconditionFailed),
+    (u36_input(blocks, g, site, 0), Ir2Opt.BudgetExhausted),
+  ]
+  assert List.all(failCases, |(fi, why) | {
+    rf = Ir2Opt.run(fi, [pass])
+    Ir2Opt.verified(rf) && rf.status == Ir2Opt.Unchanged
+      && Ir2Opt.same_blocks(rf.blocks, fi.blocks) && rf.graph == fi.graph
+      && rf.effects == fi.effects && rf.decisions == [
+        Ir2Opt.Decision("handler-ceval", Ir2Opt.Skipped, Ir2Opt.Unchanged,
+          why, 0)
+      ]
+  })
+  # Driver-level rollback simulation: a pass that reports Changed with an
+  # invalid candidate is rolled back by Ir2Opt to the exact original input.
+  badPass = Ir2Opt.Pass("bad-ceval", "TEST.BAD.CEVAL", |pi: Ir2Opt.PassInput| {
+    Ir2Opt.PassOutput(Ir2Opt.Changed, Ir2Opt.NoDeopt, [], pi.graph,
+      pi.effects, 1, Ir2Opt.empty_publication())
+  }, [Ir2Facts.FactEffect(Ir2Facts.Pure)])
+  rb = Ir2Opt.run(inp, [badPass])
+  assert rb.status == Ir2Opt.Unchanged && rb.reason == Ir2Opt.PostVerificationFailed
+  assert Ir2Opt.same_blocks(rb.blocks, blocks) && rb.graph == g
+  assert rb.rolled_back == 1 && rb.counters.rolled_back == 1
+  assert Ir2Opt.verified(rb)
+
+  # Determinism: repeated invocation and permuted independent program function
+  # order produce identical blocks, graph, publication, stop, fuel/steps/memo.
+  prog2 = CevalProgram([u36_func(2, 0, EConst(99), u36_row_quiet(), Ir2Facts.Proved),
+    u36_func(1, 1, EAdd(EGetState(1), EGetState(2)), u36_row_quiet(),
+      Ir2Facts.Proved)])
+  p1 = fold(inp, spec)
+  p2 = fold(inp, spec)
+  pPerm = fold(inp, u36_spec0(prog2, st))
+  assert p1.changed && p2.changed
+  assert Ir2Opt.same_blocks(p1.output.blocks, p2.output.blocks)
+  assert p1.output.graph == p2.output.graph
+  assert p1.output.publication == p2.output.publication
+  assert p1.stop == p2.stop && p1.folded == p2.folded
+  assert p1.fuel_left == p2.fuel_left && p1.steps == p2.steps
+  assert p1.memo_hits == p2.memo_hits && p1.value == p2.value
+  assert p1.state == p2.state
+  assert Ir2Opt.same_blocks(p1.output.blocks, pPerm.output.blocks)
+  assert p1.output.graph == pPerm.output.graph
+  assert p1.output.publication == pPerm.output.publication
+  assert p1.steps == pPerm.steps && p1.fuel_left == pPerm.fuel_left
+  e1 = eval_call(prog, st, 1, [CInt(0)], 100, 16)
+  e2 = eval_call(prog, st, 1, [CInt(0)], 100, 16)
+  assert e1 == e2 && e1.status == Done && e1.value == CInt(13)
+
+  # Boundary max site/id succeeds and advances version, and a malformed marker
+  # op id 0 is rejected as invalid input without changing IR.
+  maxSite = U36_MAX
+  gMaxSite = u36_graph(maxSite, Ir2Facts.Proved, 0)
+  inMaxSite = u36_input(blocks, gMaxSite, maxSite, 4)
+  rMaxSite = fold(inMaxSite, spec)
+  assert rMaxSite.changed && Ir2Cfg.verify(rMaxSite.output.blocks)
+  assert Ir2Facts.opt_version(rMaxSite.output.graph.facts, maxSite) == 1
+  rMaxRun = Ir2Opt.run(inMaxSite, [pass])
+  assert rMaxRun.status == Ir2Opt.Changed && Ir2Opt.verified(rMaxRun)
+  # Maximum fuel value is handled without overflow; maximum graph generation
+  # is stale and leaves the exact original IR/facts.
+  rBigFuel = fold(inp, CevalSpec(fuel: U36_MAX, ..spec))
+  assert rBigFuel.changed && rBigFuel.stop == Done
+  assert Ir2Opt.same_blocks(rBigFuel.output.blocks, p1.output.blocks)
+  gMaxGenGraph = Ir2Flatten.Graph(g.graph.shared_release, U36_MAX,
+    g.graph.edges, g.graph.table,
+    Some(Ir2Flatten.rebuild(U36_MAX,
+      Ir2Flatten.cfg(g.graph.edges, g.graph.shared_release))))
+  gMaxGen = Ir2Flatten.OptGraph(gMaxGenGraph, g.facts)
+  assert Ir2Flatten.opt_audit(gMaxGen)
+  inpMaxGen = u36_input(blocks, gMaxGen, site, 4)
+  rMaxGen = fold(inpMaxGen, spec)
+  assert u36_unchanged_exact(rMaxGen, inpMaxGen)
+  assert rMaxGen.output.reason == Ir2Opt.StaleVersion
+  progMaxKey = CevalProgram([
+    u36_func(U36_MAX, 0, EGetState(U36_MAX),
+      u36_row_quiet(), Ir2Facts.Proved),
+  ])
+  stMax = HandlerState([StateField(U36_MAX, 7)])
+  assert state_valid(stMax) && program_valid(progMaxKey)
+  maxBlocks = u36_blocks0(U36_MAX)
+  # Marker op id max is valid and folds to the max-field constant.
+  inpMaxKey = u36_input(maxBlocks, gMaxSite, maxSite, 4)
+  rMaxKey = fold(inpMaxKey, u36_spec0(progMaxKey, stMax))
+  assert rMaxKey.changed && rMaxKey.value == CInt(7)
+  assert Ir2Cfg.verify(rMaxKey.output.blocks)
+  # Boundary empty blocks rejected.
+  emptyBlocks = u36_input([], g, site, 4)
+  rEmptyBlocks = fold(emptyBlocks, spec)
+  assert u36_unchanged_exact(rEmptyBlocks, emptyBlocks)
+  assert rEmptyBlocks.output.reason == Ir2Opt.InvalidInput
+  # Duplicate conflicting marker old values are rejected. Both markers have
+  # structurally equal EffectResult values but the state-mutating function
+  # yields different constants, so global substitution would be ambiguous.
+  ce = u36_e()
+  co = u36_op(1)
+  crt = u36_rt()
+  cres = Ir2Cfg.EffectResult(ce, co, None, [Ir2Cfg.Number(0)], crt)
+  cts = [Ir2Cfg.OperationTy(ce, co, crt)]
+  dupMarkers = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(ce, co, None, [Ir2Cfg.Number(0)], cts,
+      Some(1), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([cres]))),
+    Ir2Cfg.BlockRow(cts, Ir2Cfg.EffectCall(ce, co, None, [Ir2Cfg.Number(0)], cts,
+      Some(2), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([cres]))),
+    Ir2Cfg.BlockRow(cts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(dupMarkers)
+  stateful = CevalProgram([
+    u36_func(1, 1, ESeq(ESetState(1, EAdd(EGetState(1), EConst(1))),
+      EGetState(1)), u36_row_quiet(), Ir2Facts.Proved),
+  ])
+  inpDup = u36_input(dupMarkers, g, site, 4)
+  rDup = fold(inpDup, u36_spec0(stateful, st))
+  assert u36_unchanged_exact(rDup, inpDup)
+  assert rDup.output.reason == Ir2Opt.PreconditionFailed
+  assert rDup.state == st
+}
+
+
+@test
+fn u36_symbolic_state_divisor_threading_and_mod() {
+  st0 = u36_state1(0)
+  st5 = u36_state1(5)
+  minInt = -2147483647 - 1
+  quiet = u36_row_quiet()
+  prog = CevalProgram([
+    u36_func(1, 0, EMod(EConst(10), EConst(3)), quiet, Ir2Facts.Proved),
+    u36_func(2, 0, EDiv(EConst(minInt), EConst(-1)), quiet, Ir2Facts.Proved),
+    u36_func(3, 0, EMod(EConst(minInt), EConst(-1)), quiet, Ir2Facts.Proved),
+    u36_func(4, 0,
+      ESeq(ESetState(1, EConst(5)), EDiv(EConst(10), EGetState(1))),
+      quiet, Ir2Facts.Proved),
+    u36_func(5, 0,
+      ESeq(ESetState(1, EConst(0)), EDiv(EConst(10), EGetState(1))),
+      quiet, Ir2Facts.Proved),
+    u36_func(6, 0,
+      EDiv(EConst(10), ESeq(ESetState(1, EConst(2)), EGetState(1))),
+      quiet, Ir2Facts.Proved),
+    u36_func(7, 0, ESeq(ESetState(1, EConst(6)), EConst(1)),
+      quiet, Ir2Facts.Proved),
+    u36_func(8, 0, ESeq(ECall(7, []), EDiv(EConst(30), EGetState(1))),
+      quiet, Ir2Facts.Proved),
+    u36_func(9, 1, EDiv(EParam(0), EConst(-1)), quiet, Ir2Facts.Proved),
+  ])
+  setOnly = eval_call(u36_prog1(1, 0, ESetState(1, EConst(42))), st0, 1,
+    [], 50, 16)
+  assert setOnly.status == Done && setOnly.value == CInt(0)
+  assert setOnly.state == HandlerState([StateField(1, 42), StateField(2, 3)])
+  m = eval_call(prog, st0, 1, [], 100, 16)
+  assert m.status == Done && m.value == CInt(1)
+  assert eval_call(prog, st0, 2, [], 50, 16).status == MayDefect
+  assert eval_call(prog, st0, 3, [], 50, 16).status == MayDefect
+  # Threaded state: initial field 1 = 0, but ESetState(1,5) precedes the get.
+  d4 = eval_call(prog, st0, 4, [], 100, 16)
+  assert d4.status == Done && d4.value == CInt(2)
+  assert d4.state == HandlerState([StateField(1, 5), StateField(2, 3)])
+  # Threaded state: initial field 1 = 5, but ESetState(1,0) precedes the get,
+  # so the static proof must reject instead of passing on the entry state.
+  bad5 = eval_call(prog, st5, 5, [], 100, 16)
+  assert bad5.status == MayDefect && bad5.value == CInt(0)
+  assert bad5.state == st5
+  # Sequence in a divisor argument threads state too.
+  d6 = eval_call(prog, st0, 6, [], 100, 16)
+  assert d6.status == Done && d6.value == CInt(5)
+  assert d6.state == HandlerState([StateField(1, 2), StateField(2, 3)])
+  # State threaded through a callee call is visible to the caller.
+  d8 = eval_call(prog, st0, 8, [], 200, 16)
+  assert d8.status == Done && d8.value == CInt(5)
+  assert d8.state == HandlerState([StateField(1, 6), StateField(2, 3)])
+  # Runtime guard is authoritative when the dividend is only a parameter.
+  guard = eval_call(prog, st0, 9, [CInt(minInt)], 100, 16)
+  assert guard.status == MayDefect && guard.value == CInt(0)
+  okDiv = eval_call(prog, st0, 9, [CInt(7)], 100, 16)
+  assert okDiv.status == Done && okDiv.value == CInt(-7)
+
+  g = u36_graph(21, Ir2Facts.Proved, 0)
+  inp = u36_input(u36_blocks0(4), g, 21, 4)
+  rf = fold(inp, u36_spec0(prog, st0))
+  assert rf.changed && rf.value == CInt(2)
+  assert rf.state == HandlerState([StateField(1, 5), StateField(2, 3)])
+  inpBad = u36_input(u36_blocks0(5), g, 21, 4)
+  rbad = fold(inpBad, u36_spec0(prog, st5))
+  assert u36_unchanged_exact(rbad, inpBad) && rbad.stop == MayDefect
+  assert rbad.state == st5
+}
+
+@test
+fn u36_bool_and_typed_marker_values_fold() {
+  st = u36_state1(10)
+  quiet = u36_row_quiet()
+  prog = CevalProgram([
+    u36_func(1, 1, EEq(EGetState(1), EConst(10)), quiet, Ir2Facts.Proved),
+    u36_func(2, 2, EIf(EParam(1), EParam(0), EConst(0)), quiet,
+      Ir2Facts.Proved),
+  ])
+  g = u36_graph(21, Ir2Facts.Proved, 0)
+  bblocks = u36_blocks1(1, 5)
+  br = fold(u36_input(bblocks, g, 21, 4), u36_spec0(prog, st))
+  assert br.changed && br.stop == Done && br.value == CBool(True)
+  expectedBool = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([Ir2Cfg.Flag], Some(1),
+      Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([Ir2Cfg.Bit(True)]))),
+    Ir2Cfg.BlockRow([Ir2Cfg.Flag], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Opt.same_blocks(br.output.blocks, expectedBool)
+  assert Ir2Cfg.verify(br.output.blocks)
+  assert Ir2Cfg.run(br.output.blocks) == Ir2Cfg.Done(Ir2Cfg.Normal([Ir2Cfg.Bit(True)]))
+
+  # TypedNumber/TypedBit marker arguments convert to constant CInt/CBool.
+  tblocks = u36_blocks_args(2,
+    [Ir2Cfg.TypedNumber(Ir2Arena.TypeId(1), 5),
+      Ir2Cfg.TypedBit(Ir2Arena.TypeId(1), True)])
+  tr = fold(u36_input(tblocks, g, 21, 4), u36_spec0(prog, st))
+  assert tr.changed && tr.stop == Done && tr.value == CInt(5)
+  expectedTyped = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([Ir2Cfg.Word], Some(1),
+      Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([Ir2Cfg.Number(5)]))),
+    Ir2Cfg.BlockRow([Ir2Cfg.Word], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Opt.same_blocks(tr.output.blocks, expectedTyped)
+  assert Ir2Cfg.verify(tr.output.blocks)
+  assert Ir2Cfg.run(tr.output.blocks) == Ir2Cfg.Done(Ir2Cfg.Normal([Ir2Cfg.Number(5)]))
+}
+
+@test
+fn u36_doubling_chain_check_memoized_and_fuel_bounded() {
+  st = u36_state1(10)
+  # Without memoized completed structural/divisor checks the shared callee
+  # f_40 = f_39 + f_39 visits 2^39 subtrees before fuel is ever considered.
+  prog = CevalProgram(u36_double_funcs(40))
+  r = eval_call(prog, st, 40, [], 32, 64)
+  assert r.status == FuelExhausted
+  assert r.steps <= 32 && r.state == st
+  # A shorter doubling chain succeeds, including memo hits on the shared callee.
+  shortProg = CevalProgram(u36_double_funcs(12))
+  ok = eval_call(shortProg, st, 12, [], 500, 64)
+  assert ok.status == Done && ok.value == CInt(2048)
+  assert ok.steps <= 500
+}
+
+@test
+fn u36_deep_recursion_stopped_before_host_stack_overflow() {
+  st = u36_state1(10)
+  grow = CevalProgram([
+    u36_func(1, 1, ECall(1, [EAdd(EParam(0), EConst(1))]),
+      u36_row_quiet(), Ir2Facts.Proved),
+  ])
+  # Large fuel and memo limits must not cause a host stack RangeError.
+  r = eval_call(grow, st, 1, [CInt(0)], U36_MAX, U36_MAX)
+  assert r.status == FuelExhausted || r.status == MemoExhausted
+  assert r.steps > 0 && r.steps < 10000
+  assert r.state == st
+  r2 = eval_call(grow, st, 1, [CInt(0)], U36_MAX, U36_MAX_CALL_DEPTH + 10)
+  assert r2.status == FuelExhausted || r2.status == MemoExhausted
+  assert r2.steps > 0 && r2.steps < 10000
+  # Ordinary bounded recursion still succeeds safely.
+  f = eval_call(u36_fact_program(), st, 1, [CInt(8)], 500, 64)
+  assert f.status == Done && f.value == CInt(40320)
+}
+
+@test
+fn u36_exact_fuel_and_memo_boundaries() {
+  prog = u36_fact_program()
+  st = u36_state1(10)
+  needFuel = loop find(f: 1) {
+    if f > 600 {
+      -1
+    } else {
+      r = eval_call(prog, st, 1, [CInt(4)], f, 64)
+      if r.status == Done { f } else { find(f + 1) }
+    }
+  }
+  assert needFuel > 1
+  ok = eval_call(prog, st, 1, [CInt(4)], needFuel, 64)
+  assert ok.status == Done && ok.value == CInt(24) && ok.fuel_left == 0
+  prev = eval_call(prog, st, 1, [CInt(4)], needFuel - 1, 64)
+  assert prev.status == FuelExhausted && prev.value == CInt(0)
+  needMemo = loop find(m: 1) {
+    if m > 20 {
+      -1
+    } else {
+      r = eval_call(prog, st, 1, [CInt(4)], needFuel, m)
+      if r.status == Done { m } else { find(m + 1) }
+    }
+  }
+  assert needMemo == 4
+  mOk = eval_call(prog, st, 1, [CInt(4)], needFuel, needMemo)
+  assert mOk.status == Done && mOk.value == CInt(24)
+  mPrev = eval_call(prog, st, 1, [CInt(4)], needFuel, needMemo - 1)
+  assert mPrev.status == MemoExhausted && mPrev.value == CInt(0)
+}
+
+fn u36_balanced_add(levels: Int) -> CExpr {
+  if levels <= 0 {
+    EConst(1)
+  } else {
+    child = u36_balanced_add(levels - 1)
+    EAdd(child, child)
+  }
+}
+
+@test
+fn u36_deep_expression_nesting_is_bounded() {
+  st = u36_state1(10)
+  quiet = u36_row_quiet()
+  deepAdd = loop wrap(n: 20000, e: EConst(1)) {
+    if n <= 0 { e } else { wrap(n - 1, EAdd(e, EConst(0))) }
+  }
+  deepNeg = loop wrap(n: 20000, e: EConst(1)) {
+    if n <= 0 { e } else { wrap(n - 1, ENeg(e)) }
+  }
+  deepSeq = loop wrap(n: 20000, e: EConst(1)) {
+    if n <= 0 { e } else { wrap(n - 1, ESeq(EConst(0), e)) }
+  }
+  exprs = [deepAdd, deepNeg, deepSeq]
+  # Structural check is the first phase and must stop with FuelExhausted
+  # instead of recursing 20000 levels on the host stack (machine and JS).
+  assert List.all(exprs, |e| {
+    eval_expr(CevalProgram([]), st, e, U36_MAX, 64).status == FuelExhausted
+  })
+  progs = List.map(exprs, |body| CevalProgram([
+    u36_func(1, 0, body, quiet, Ir2Facts.Proved),
+  ]))
+  assert List.all(progs, |p| {
+    eval_call(p, st, 1, [], U36_MAX, U36_MAX).status == FuelExhausted
+  })
+  # The pass adapter's marker check also deopts without overflowing.
+  g = u36_graph(21, Ir2Facts.Proved, 0)
+  blocks = u36_blocks0(1)
+  inp = u36_input(blocks, g, 21, 4)
+  deepProg = CevalProgram([
+    u36_func(1, 0, deepAdd, quiet, Ir2Facts.Proved),
+  ])
+  r = fold(inp, CevalSpec(program: deepProg, state: st,
+    gate: [Ir2Facts.FactEffect(Ir2Facts.Pure)], proof: Ir2Facts.Proved,
+    fuel: U36_MAX, memo_limit: U36_MAX))
+  assert u36_unchanged_exact(r, inp)
+  assert r.stop == FuelExhausted && r.output.reason == Ir2Opt.BudgetExhausted
+}
+
+@test
+fn u36_wide_expression_is_visit_bounded_before_check() {
+  st = u36_state1(10)
+  # Shallow (depth 14) but wide: 2^15 - 1 = 32767 nodes, far above the
+  # structural visit budget, so it must stop before chk runs.
+  wideTree = u36_balanced_add(14)
+  assert eval_expr(CevalProgram([]), st, wideTree, U36_MAX, 64).status
+    == FuelExhausted
+  wideArgs = loop build(n: 10000, acc: []) {
+    if n <= 0 { acc } else { build(n - 1, [EConst(1), ..acc]) }
+  }
+  wideCall = ECall(1, wideArgs)
+  assert eval_expr(CevalProgram([]), st, wideCall, U36_MAX, 64).status
+    == FuelExhausted
+  # A shallow expression well inside both budgets is still accepted.
+  assert eval_expr(CevalProgram([]), st, EAdd(EConst(1), EConst(2)),
+    U36_MAX, 64).status == Done
+}
+
+@test
+fn u36_zero_fuel_short_circuits_before_check() {
+  st = u36_state1(10)
+  quiet = u36_row_quiet()
+  badExpr = EDiv(EConst(10), EConst(0))
+  assert eval_expr(CevalProgram([]), st, badExpr, 0, 16).status == FuelExhausted
+  assert eval_expr(CevalProgram([]), st, EUnknown, 0, 16).status
+    == FuelExhausted
+  badProg = CevalProgram([
+    u36_func(1, 0, EDiv(EConst(10), EConst(0)), quiet, Ir2Facts.Proved),
+    u36_func(2, 0, EGetState(9), quiet, Ir2Facts.Proved),
+  ])
+  assert eval_call(badProg, st, 1, [], 0, 16).status == FuelExhausted
+  assert eval_call(badProg, st, 2, [], 0, 16).status == FuelExhausted
+  # With positive fuel the ordinary static defect/state errors are reported.
+  assert eval_call(badProg, st, 1, [], 1, 16).status == MayDefect
+  assert eval_call(badProg, st, 2, [], 1, 16).status == MissingState
+  assert eval_expr(badProg, st, badExpr, 1, 16).status == MayDefect
+  # Pass adapter with zero fuel on a defective marker reports FuelExhausted /
+  # BudgetExhausted rather than the check stop.
+  g = u36_graph(21, Ir2Facts.Proved, 0)
+  blocks = u36_blocks0(1)
+  inp = u36_input(blocks, g, 21, 4)
+  r = fold(inp, CevalSpec(program: badProg, state: st,
+    gate: [Ir2Facts.FactEffect(Ir2Facts.Pure)], proof: Ir2Facts.Proved,
+    fuel: 0, memo_limit: 64))
+  assert u36_unchanged_exact(r, inp)
+  assert r.stop == FuelExhausted && r.output.reason == Ir2Opt.BudgetExhausted
+  # check_budget is monotonic, fuel <= 0 grants no visits, and it is capped.
+  assert check_budget(-5) == 0 && check_budget(0) == 0
+  assert check_budget(1) == 257
+  assert List.all([-5, 0, 1, 2, 255, 256, 1000, 7935, 7936, 8192, 9000],
+    |f| check_budget(f) <= check_budget(f + 1))
+  assert check_budget(U36_CHECK_CAP) == U36_CHECK_CAP
+  assert check_budget(U36_MAX) == U36_CHECK_CAP
+}
+
+@test
+fn u36_fold_failure_returns_original_spec_state() {
+  st = u36_state1(10)
+  g = u36_graph(21, Ir2Facts.Proved, 0)
+  quiet = u36_row_quiet()
+  two = CevalProgram([
+    u36_func(1, 1, ESeq(ESetState(1, EConst(99)), EConst(1)),
+      quiet, Ir2Facts.Proved),
+    u36_func(2, 1, EConst(2), quiet, Ir2Facts.Proved),
+  ])
+  blocks = u36_blocks2(1, 0, 2)
+  inp = u36_input(blocks, g, 21, 4)
+  # Fuel 4 lets marker 1 mutate field 1 to 99 and then exhausts before marker 2.
+  r = fold(inp, CevalSpec(fuel: 4, memo_limit: 64, ..u36_spec0(two, st)))
+  assert u36_unchanged_exact(r, inp)
+  assert r.stop == FuelExhausted && r.output.reason == Ir2Opt.BudgetExhausted
+  assert r.state == st && r.value == CInt(0) && r.folded == 0
+}
