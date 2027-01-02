@@ -57,6 +57,8 @@ async function input(dir, target) {
 }
 
 try {
+  const asyncHost = run(process.execPath, ["tests/host/async.mjs", compiler]);
+  process.stdout.write(asyncHost.stdout);
   const example = join(out, "library.emel");
   writeFileSync(example, "pub fn twice(n: Int) -> Int { n + n }\n");
   run(compiler, ["check", example, "--lib", lib]);
@@ -100,7 +102,7 @@ try {
     run(compiler, ["build", "tests/host/markup.emelx", "--lib", lib, "--target", target, "--out-dir", dir]);
     const [markup, ...markupArgs] = program(dir, target);
     run(markup, markupArgs);
-    for (const name of ["tasks", "generator"]) {
+    for (const name of ["tasks", "typed_queue", "generator"]) {
       run(compiler, ["build", "tests/host/" + name + ".emel", "--lib", lib, "--target", target, "--out-dir", dir]);
       run(markup, markupArgs);
     }

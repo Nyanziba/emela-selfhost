@@ -112,8 +112,8 @@ Options:
 
 `Pome.toml` names a dependency by the path of its source, as for the official compiler, and
 `[replace]` has its directory: nothing is fetched. `bench/linalg/Pome.toml` is an example with six
-libraries. A dependency may also have parts that this compiler cannot build, such as suspending operations, as long
-as the program does not reach them. `docs/subset.md` has the rules.
+libraries. A dependency may also have parts that this compiler cannot build, such as bindings for another
+target, as long as the program does not reach them. `docs/subset.md` has the rules.
 
 ## Benchmarks
 
@@ -280,9 +280,14 @@ counted permits in order. `Std.Generator` starts on the first `next` and resumes
 suspended `yield` with the next input. Releases run on interruption, including when a
 producer is closed. The host tests exercise these cases on each backend.
 
-This preview does not yet enforce every capability lifetime statically. Host calls
-such as `SystemCommand` and `SystemHttp` still block the calling thread. Timer waits,
-joins and the channel operations above can yield to other tasks.
+A `TestClock` wait advances the virtual clock when the scheduler has no other
+runnable jobs or pending host work. Equal deadlines resume in registration order.
+A handler release can wait, even during cancellation. The JS and C host adapters
+report late errors after releases and let the next test start with a fresh boundary.
+
+Capability lifetime checks are incomplete. The standalone `SystemCommand` and
+`SystemHttp` implementations still use blocking calls. A distribution driver can
+supply its own asynchronous handlers through the host modules below.
 
 ### Standard streams and test state
 
@@ -330,11 +335,21 @@ only the files named explicitly. A file outside the roots keeps an absolute file
 Local host files need a file-backed build. Package imports are discovered from direct
 bindings and static imports and re-exports, without evaluating JS during compilation.
 
-Native builds link synchronous `@external(c, "./path.c", "name")` sources and accept
-system symbols via `@external(c, "name")`. The generated `emela.h` provides the
-synchronous byte buffer and output functions. The bridge copies malloc-owned results,
-rejects NULs in input strings, and repairs invalid UTF-8 from the host. Arrays and
-asynchronous host callbacks are outside this C interface.
+Native builds link `@external(c, "./path.c", "name")` sources and accept
+system symbols via `@external(c, "name")`. The generated `emela.h` declares
+the byte buffer, output functions and task callbacks. The bridge copies malloc-owned
+results, rejects NULs in input strings and repairs invalid UTF-8 from the host.
+
+Declare a host function as `suspend fn` to wait for an asynchronous result.
+JS passes an `AbortSignal` as the final argument. A C function instead receives
+an opaque `em_task *` and reports one completion using the result type's
+`em_complete_*` function. Register timers, descriptor readiness and cancellation
+on the runtime thread. A worker thread may report completion if the host keeps
+a registration alive while the worker runs. Hosts with their own event loops
+can call `em_run_ready` and `em_waits` from a callback. See
+[the executable examples](tests/host/async.mjs) and the generated header.
+Asynchronous host bindings are available for JS and native builds. They do
+not provide a general C array interface or asynchronous exports.
 
 `Std.Command` transports binary input and output via private files on POSIX hosts. It
 distinguishes signals from an explicit exit status and observes the configured combined

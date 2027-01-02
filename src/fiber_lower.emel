@@ -2,6 +2,7 @@
 # after specialization and before ordinary optimization and backend selection.
 # The scheduler itself and direct callees keep the ordinary calling convention.
 import CollectFacts
+import JsFrames
 import Core.{
   Again,
   Any,
@@ -29,28 +30,35 @@ import Core.{
 }
 import Table.{Table}
 
-type Context(entries: Table[String, Bool], functions: Table[String, CoreFn], loops: Table[Int, Int])
+type Context(
+  entries: Table[String, Bool],
+  functions: Table[String, CoreFn],
+  loops: Table[Int, Int],
+  tests: Bool,
+)
 type Term(expr: Core, suspends: Bool)
 type Binding(id: Int, rhs: Term)
 
 fn request(name: String) -> Option[String] {
   name match {
-    "Std.Background.enter"  -> Some("enter")
-    "Std.Background.leave"  -> Some("finish")
-    "Std.Background.submit" -> Some("launch")
-    "Std.Generator.enter"   -> Some("enter")
-    "Std.Generator.leave"   -> Some("finish")
-    "Std.Generator.send"    -> Some("send")
-    "Std.Generator.pull"    -> Some("pull")
-    "Std.Task.enter"        -> Some("enter")
-    "Std.Task.leave"        -> Some("finish")
-    "Std.Task.submit"       -> Some("launch")
-    "Std.Task.receive"      -> Some("await_result")
-    "Std.Task.first"        -> Some("await_first")
-    "Std.Task.choose_first" -> Some("race_mode")
-    "Std.Scheduler.park"    -> Some("wait_signal")
-    "Std.Clock.wait_ms"     -> Some("sleep_ms")
-    _                       -> None
+    "Std.Background.enter"   -> Some("enter")
+    "Std.Background.leave"   -> Some("finish")
+    "Std.Background.submit"  -> Some("launch")
+    "Std.Generator.enter"    -> Some("enter")
+    "Std.Generator.leave"    -> Some("finish")
+    "Std.Generator.send"     -> Some("send")
+    "Std.Generator.pull"     -> Some("pull")
+    "Std.Task.enter"         -> Some("enter")
+    "Std.Task.leave"         -> Some("finish")
+    "Std.Task.submit"        -> Some("launch")
+    "Std.Task.receive"       -> Some("await_result")
+    "Std.Task.first"         -> Some("await_first")
+    "Std.Task.choose_first"  -> Some("race_mode")
+    "Std.Scheduler.park"     -> Some("wait_signal")
+    "Std.Scheduler.host"     -> Some("host")
+    "Std.Clock.wait_ms"      -> Some("sleep_ms")
+    "Std.Clock.virtual_wait" -> Some("wait_until")
+    _                        -> None
   }
 }
 
@@ -68,7 +76,11 @@ fn completed(t: Term) -> Core {
 # Turn host exceptions into scheduler outcomes at every such boundary.
 fn protect(body: Core, id: Int) -> Core {
   caught = Rescue(body, id, [Case(Any, None, direct("rejected", [Local(id)]))])
-  problem = Branch(Core.output_interrupted(), direct("interrupted", []), direct("broken", [Local(id + 1)]))
+  problem = Branch(
+    Core.output_interrupted(),
+    direct("interrupted", []),
+    direct("broken", [Local(id + 1)]),
+  )
   RescueDefect(caught, id + 1, problem)
 }
 
@@ -173,8 +185,54 @@ fn function_value(c: Context, name: String, next: Int) -> (Term, Int) {
   (Term(thunk(next + arity, params, completed(call)), False), next + arity + 3)
 }
 
+# A callback in this list operation takes and returns ordinary values.
+# The call must not cross the erased Step ABI unless something can wait.
+fn immediate_callback(c: Context, name: String, args: List[Core]) -> Bool {
+  if JsFrames.list_callback(name) {
+    List.reverse(args) match {
+      [Closure(_, _, body, _), ..others] -> {
+        !marked(body, c.entries) && List.all(others, |a| !marked(a, c.entries))
+      }
+      _ -> False
+    }
+  } else {
+    False
+  }
+}
+
 fn lower_expr(c: Context, e: Core, next: Int) -> (Term, Int) {
   e match {
+    CallFn(name, _, args, _) where immediate_callback(c, name, args) -> (Term(e, False), next)
+    # Finally is normally expanded by Check into three cleanup paths.
+    # For a suspended body the outcome is a Step. A single guarded
+    # continuation covers success, typed errors, defects and cancellation.
+    Let(
+      value,
+      Rescue(
+        RescueDefect(
+          body,
+          defect,
+          Let(
+            _,
+            Prim("$defect.cycle", []),
+            Let(
+              _,
+              RescueDefect(Seq(_, Local(same)), _, Join([_, Str(note), _])),
+              Prim("$defect.resume", _),
+            ),
+          ),
+        ),
+        _,
+        [Case(Any, None, Let(_, _, Raise(_)))],
+      ),
+      Let(_, release, Local(result)),
+    ) where value == result && defect == same -> {
+      (inner, n) = lower_expr(c, body, next)
+      (closed, n) = lower_expr(c, release, n)
+      action = thunk(n + 2, [n + 5], completed(closed))
+      core = direct("close_scope", [protect(completed(inner), n), action, Str(note)])
+      (Term(core, True), n + 6)
+    }
     Let(id, rhs, body) -> {
       (value, n) = lower_expr(c, rhs, next)
       (after, n) = lower_expr(c, body, n)
@@ -235,7 +293,8 @@ fn lower_expr(c: Context, e: Core, next: Int) -> (Term, Int) {
             Prim("$defect.resume", _),
           ),
         ) where same == id -> ("unwind", release, [Str(note)])
-        _ -> ("escape_defect", recovery, [])
+        _ where c.tests -> ("escape_test", recovery, [])
+        _               -> ("escape_defect", recovery, [])
       }
       (caught, n) = lower_expr(c, handler_body, n)
       action = thunk(n + 2, [id], completed(caught))
@@ -249,8 +308,12 @@ fn needs_runtime(f: CoreFn) -> Bool {
   !Core.all_in(
     f.body,
     |e| e match {
-      CallFn(name, _, _, _) -> name == "Std.Clock.wait_ms" || Option.is_none(request(name))
-      _                     -> True
+      CallFn(name, _, _, _) -> (
+        name == "Std.Clock.wait_ms"
+          || name == "Std.Clock.virtual_wait"
+          || Option.is_none(request(name))
+      )
+      _ -> True
     },
   )
 }
@@ -287,10 +350,13 @@ fn start_id(f: CoreFn) -> Int {
   Core.highest_id(f.body, List.fold(f.params, from: 0, f: Int.max)) + 1
 }
 
-fn wrapper(f: CoreFn) -> CoreFn {
+# The entry of an asynchronous JS program returns a Step. Its runner
+# yields to the host only when no Emela job is ready.
+fn wrapper(f: CoreFn, js: Bool, native: Bool) -> CoreFn {
   n = start_id(f)
   run = CallFn(fiber(f.name), [], List.map(f.params, Local), False)
-  entry = direct("drive", [Closure(n, [], run, False)])
+  start = direct("drive", [Closure(n, [], run, False)])
+  entry = if native { Prim("$c.host:em_io_drive:1", [start]) } else { start }
   out = Local(n + 1)
   result = direct("extract", [out])
   rejected = if f.can_fail {
@@ -300,31 +366,83 @@ fn wrapper(f: CoreFn) -> CoreFn {
   }
   done = Branch(direct("is_error", [out]), rejected, result)
   leave = Branch(direct("is_interrupted", [out]), Prim("Prelude.exit", [Num(141)]), done)
-  body = Let(n + 1, entry, leave)
+  body = if js { entry } else { Let(n + 1, entry, leave) }
   CoreFn(body:, ..f)
 }
 
-pub fn lower(p: Program, root: String) -> Program {
+# Link only when the reachable set actually starts a host task. Ordinary
+# programs and other targets need no event-loop runtime or host imports.
+fn link_host(p: Program, js: Bool) -> Program {
+  operations = [
+    "ready",
+    "take",
+    "failed",
+    "error",
+    "cancel",
+    "idle",
+    "async",
+    "label",
+    "exhausted",
+    "pending",
+    "interrupt",
+    "clear",
+  ]
+  functions = List.fold(operations, from: p.functions, f: |t, op| {
+    name = "Std.Scheduler.host_#{op}"
+    Table.get(t, name) match {
+      None -> t
+      Some(f) -> {
+        binding = if js { "$js.module:$io_#{op}" } else { "$c.host:em_io_#{op}:1" }
+        body = if op == "async" {
+          Num(1)
+        } else {
+          Prim(binding, List.map(f.params, Local))
+        }
+        Table.insert(t, name, CoreFn(body:, ..f))
+      }
+    }
+  })
+  # The event-loop entry, like the original main job, resumes an
+  # erased continuation only after ownership returns from the host.
+  name = "Std.Scheduler.resume_queue"
+  functions = Table.get(functions, name) match {
+    Some(f) -> {
+      body = direct("drive_queue", List.map(f.params, Local))
+      Table.insert(functions, name, CoreFn(body:, ..f))
+    }
+    _ -> functions
+  }
+  Program(functions:, ..p)
+}
+
+pub fn lower(p: Program, root: String, js: Bool) -> Program {
   if !Table.contains(p.functions, "Std.Scheduler.drive") {
     p
   } else {
-    lower_tasks(p, root)
+    lower_tasks(p, root, js)
   }
 }
 
-fn lower_tasks(p: Program, root: String) -> Program {
+fn lower_tasks(p: Program, root: String, js: Bool) -> Program {
   needed = CollectFacts.needed(p, [root])
   if !List.any(needed.functions, needs_runtime) {
     p
   } else {
-    c = Context(reachable(needed.functions), p.functions, Table.empty())
+    host = List.any(needed.functions, |f| f.name == "Std.Scheduler.host")
+    p = if host { link_host(p, js) } else { p }
+    c = Context(reachable(needed.functions), p.functions, Table.empty(), False)
     functions = List.fold(needed.functions, from: p.functions, f: |functions, f| {
       if Table.contains(c.entries, f.name) {
-        (term, n) = lower_expr(c, f.body, start_id(f))
+        tests = String.starts_with(f.name, "$test_runner.part")
+        (term, n) = lower_expr(Context(tests:, ..c), f.body, start_id(f))
         body = protect(completed(term), n)
         copy = CoreFn(name: fiber(f.name), body:, can_fail: False, ..f)
         more = Table.insert(functions, copy.name, copy)
-        if f.name == root { Table.insert(more, root, wrapper(f)) } else { more }
+        if f.name == root {
+          Table.insert(more, root, wrapper(f, host && js, host && !js))
+        } else {
+          more
+        }
       } else {
         functions
       }

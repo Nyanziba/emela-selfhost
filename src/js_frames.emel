@@ -1,0 +1,170 @@
+# Names visible in a JavaScript debugger. A handler operation can be
+# compiled as a separate function when its dictionary captures no state.
+# This pass works after checking so it never changes scope or inference.
+import CollectFacts
+import Core.{CallFn, Closure, Con, Core, CoreFn, FnValue, Let, Make, Program, Seq}
+import Scope.{Globals}
+import Table.{Table}
+
+type Functions(by_name: Table[String, CoreFn])
+
+fn operations(g: Globals, f: CoreFn) -> List[String] {
+  Table.get(g.functions, f.name) match {
+    Some(info) -> info.returns match {
+      Con(name, _) -> Table.get(g.types, name) match {
+        Some(t) -> t.constructors match {
+          [ctor] -> List.map(ctor.fields, |(label, _)| label)
+          _      -> []
+        }
+        None -> []
+      }
+      _ -> []
+    }
+    None -> []
+  }
+}
+
+fn lift_record(
+  base: String,
+  f: CoreFn,
+  labels: List[String],
+  value: Core,
+  table: Functions,
+) -> (Core, Functions) {
+  value match {
+    Let(id, rhs, body) -> {
+      (next, more) = lift_record(base, f, labels, body, table)
+      (Let(id, rhs, next), more)
+    }
+    Seq(head, body) -> {
+      (next, more) = lift_record(base, f, labels, body, table)
+      (Seq(head, next), more)
+    }
+    Make(shape, fields) where List.length(fields) == List.length(labels) -> {
+      (args, functions) = List.fold(
+        List.zip(labels, fields),
+        from: ([], table.by_name),
+        f: |(args, functions), (label, field)| field match {
+          Closure(own, params, body, can_fail) where (!String.starts_with(label, "$")
+            && !Core.mentions(body, own)
+            && List.is_empty(CollectFacts.captures(own, params, body))) -> {
+            name = "#{base}.#{label}"
+            op = CoreFn(name, [], params, body, can_fail, f.types)
+            ([FnValue(name, []), ..args], Table.insert(functions, name, op))
+          }
+          _ -> ([field, ..args], functions)
+        },
+      )
+      (Make(shape, List.reverse(args)), Functions(functions))
+    }
+    _ -> (value, table)
+  }
+}
+
+pub fn lift(g: Globals, p: Program) -> Program {
+  functions = List.fold(Table.values(p.functions), from: p.functions, f: |fs, f| {
+    String.split(f.name, ".$open_") match {
+      [mod_name, owner] where List.is_empty(f.type_params) -> {
+        base = "#{mod_name}.$op.#{owner}"
+        (body, more) = lift_record(base, f, operations(g, f), f.body, Functions(fs))
+        Table.insert(more.by_name, f.name, CoreFn(body:, ..f))
+      }
+      _ -> fs
+    }
+  })
+  Program(functions:, ..p)
+}
+
+# A synchronous List callback can use the original typed specialization.
+# Keep the direct entry and its resumable counterpart separate.
+pub fn list_callback(name: String) -> Bool {
+  String.starts_with(name, "List.") && String.contains(name, "$")
+}
+
+pub fn retained(name: String) -> Bool {
+  String.contains(name, ".$op.") || list_callback(name) || String.starts_with(name, "$fiber.List.")
+}
+
+fn valid_component(name: String) -> Bool {
+  name != ""
+    && List.all(String.code_points(name), |n| {
+      (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 95 || (n >= 48 && n <= 57)
+    })
+}
+
+# Follow only direct calls. An operation creating a dictionary for a
+# local handler does not itself wait merely because it uses that dictionary.
+pub fn host_paths(functions: List[CoreFn]) -> Table[String, Bool] {
+  loop scan(known: Table.empty()) {
+    (next, changed) = List.fold(functions, from: (known, False), f: |(seen, changed), f| {
+      if !String.starts_with(f.name, "$fiber.") || Table.contains(seen, f.name) {
+        (seen, changed)
+      } else if Core.all_in(
+        f.body,
+        |e| e match {
+          CallFn(name, _, _, _) -> !Table.contains(seen, name)
+          Core.Prim(op, _)      -> !String.starts_with(op, "$js.module:")
+          _                     -> True
+        },
+      ) {
+        (seen, changed)
+      } else {
+        (Table.insert(seen, f.name, True), True)
+      }
+    })
+    if changed { scan(next) } else { next }
+  }
+}
+
+pub fn display(f: CoreFn, paths: Table[String, Bool]) -> Option[(String, Bool)] {
+  String.split(f.name, ".$op.") match {
+    [_, full] -> String.split(full, ".") match {
+      [owner, op] where valid_component(owner) && valid_component(op) -> {
+        # A direct host operation owns a generator frame. An immediate
+        # operation may also use a dictionary, but never has to yield here.
+        suspends = Table.contains(paths, f.name)
+        Some(("#{owner}_#{op}", suspends))
+      }
+      _ -> None
+    }
+    _ -> {
+      fiber = String.starts_with(f.name, "$fiber.")
+      base = if fiber { List.join(List.drop(String.split(f.name, "."), 1), ".") } else { f.name }
+      if list_callback(base) {
+        String.split(base, "$") match {
+          [name, ..parameters] -> {
+            params = List.map(parameters, Scope.last_segment)
+            function = Scope.last_segment(name)
+            if valid_component(function) && List.all(params, valid_component) {
+              suffix = if fiber { "$suspend" } else { "" }
+              Some(("List_#{function}#{suffix}$#{List.join(params, "_")}", fiber))
+            } else {
+              None
+            }
+          }
+          _ -> None
+        }
+      } else {
+        None
+      }
+    }
+  }
+}
+
+@test
+fn a_direct_host_path_and_an_immediate_operation_have_distinct_entries() {
+  empty = Table.empty()
+  host = CoreFn("$fiber.Main.wait", [], [], Core.Prim("$js.module:Main.wait", []), False, empty)
+  immediate = CoreFn("Main.$op.Cached.fetch", [], [], Core.Num(42), False, empty)
+  caller = CoreFn(
+    "$fiber.Main.$op.Remote.fetch",
+    [],
+    [],
+    CallFn(host.name, [], [], False),
+    False,
+    empty,
+  )
+  paths = host_paths([caller, immediate, host])
+  assert display(caller, paths) == Some(("Remote_fetch", True))
+  assert display(immediate, paths) == Some(("Cached_fetch", False))
+}

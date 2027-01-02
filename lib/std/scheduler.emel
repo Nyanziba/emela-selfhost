@@ -21,7 +21,8 @@ pub enum Step {
   Rejected(Value)
   Broken(String)
   Interrupted
-  Pending(Request, fn(Step) -> Step)
+  Pending(Request, fn(Step) -> Step, Bool)
+  Outside(String)
 }
 
 enum Request {
@@ -32,7 +33,11 @@ enum Request {
   Await(Ticket)
   First(Group)
   Timer(Int64)
-  Park(Signal)
+  Virtual(Int64)
+  Exhausted(String)
+  Park(Signal, String)
+  Host(Int)
+  Idle(Int)
   Produce(Channel, fn() -> Step)
   Exchange(Channel, Reply)
 }
@@ -45,14 +50,35 @@ pub fn notify(signal: Signal) { State.set(signal.state, 1) }
 pub fn signalled(signal: Signal) -> Bool { State.get(signal.state) == 1 }
 pub fn waiting(signal: Signal) -> Bool { State.get(signal.state) == 0 }
 
+# The compiler connects these operations to the ABI of a reachable
+# suspend binding. Tokens are opaque and owned by one pending request.
+pub fn host(token: Int) -> Step { request(Host(token)) }
+
+fn host_ready(token: Int) -> Bool { False }
+fn host_take(token: Int) -> Value { Value() }
+fn host_failed(token: Int) -> Bool { False }
+fn host_error(token: Int) -> String { "" }
+fn host_label(token: Int) -> String { "" }
+fn host_exhausted() -> Bool { False }
+fn host_cancel(token: Int) {}
+fn host_idle(ms: Int) { Clock.wait_ms(ms) }
+fn host_async() -> Bool { False }
+fn host_pending() -> Bool { False }
+fn host_interrupt() -> String { "" }
+fn host_clear() {}
+fn resume_queue(queue: List[Job]) -> Step { panic("no host continuation") }
+
 fn abandon(action: Request) {
   action match {
-    Park(signal) where waiting(signal)     -> State.set(signal.state, -1)
+    Host(token)                            -> host_cancel(token)
+    Park(signal, _) where waiting(signal)  -> State.set(signal.state, -1)
     Exchange(_, r) where waiting(r.signal) -> State.set(r.signal.state, -1)
     _                                      -> ()
   }
 }
-pub fn park(signal: Signal) { panic("park outside a scheduler") }
+# The concrete name is supplied during specialization.
+pub fn describe[A](value: A) -> String { "capability" }
+pub fn park(signal: Signal, note: String) { panic("park outside a scheduler") }
 
 pub fn ticket() -> Ticket { Ticket(State.open(None)) }
 
@@ -65,30 +91,78 @@ pub fn rejected(problem: Value) -> Step { Rejected(problem) }
 pub fn broken(message: String) -> Step { Broken(message) }
 
 fn unit() -> Step { Returned(Value()) }
-fn request(action: Request) -> Step { Pending(action, |s| s) }
+fn request(action: Request) -> Step { Pending(action, |s| s, False) }
 
 # An ordinary call resumes immediately. Only an actual suspension stores a continuation.
 pub fn bind(step: Step, next: fn(Value) -> Step fails {} uses {}) -> Step {
   step match {
-    Returned(value)         -> next(value)
-    Pending(action, resume) -> Pending(action, |s| bind(resume(s), next))
-    _                       -> step
+    Returned(value)               -> next(value)
+    Pending(action, resume, held) -> Pending(action, |s| bind(resume(s), next), held)
+    _                             -> step
   }
 }
 
 pub fn escape_error(step: Step, next: fn(Value) -> Step fails {} uses {}) -> Step {
   step match {
-    Rejected(problem)       -> next(problem)
-    Pending(action, resume) -> Pending(action, |s| escape_error(resume(s), next))
-    _                       -> step
+    Rejected(problem)             -> next(problem)
+    Pending(action, resume, held) -> Pending(action, |s| escape_error(resume(s), next), held)
+    _                             -> step
   }
 }
 
 pub fn escape_defect(step: Step, next: fn(String) -> Step fails {} uses {}) -> Step {
   step match {
-    Broken(message)         -> next(message)
-    Pending(action, resume) -> Pending(action, |s| escape_defect(resume(s), next))
-    _                       -> step
+    Broken(message)               -> next(message)
+    Pending(action, resume, held) -> Pending(action, |s| escape_defect(resume(s), next), held)
+    _                             -> step
+  }
+}
+
+# Only a test boundary can handle an exception raised outside the host
+# call. An ordinary defect handler such as Exit.attempt cannot catch it.
+pub fn escape_test(step: Step, next: fn(String) -> Step fails {} uses {}) -> Step {
+  step match {
+    Pending(action, resume, held) -> Pending(action, |s| escape_test(resume(s), next), held)
+    Outside(message) -> {
+      host_clear()
+      next(message)
+    }
+    _ where host_pending() -> {
+      message = host_interrupt()
+      host_clear()
+      next(message)
+    }
+    Broken(message) -> {
+      host_clear()
+      next(message)
+    }
+    _ -> {
+      host_clear()
+      step
+    }
+  }
+}
+
+# A release runs to completion even if a task is interrupted while the
+# release is waiting. Retain the flag across every suspended continuation.
+fn shield(step: Step) -> Step {
+  step match {
+    Pending(action, resume, _) -> Pending(action, |s| shield(resume(s)), True)
+    _                          -> step
+  }
+}
+
+pub fn close_scope(step: Step, release: fn(Value) -> Step fails {} uses {}, note: String) -> Step {
+  step match {
+    Pending(action, resume, held) -> Pending(
+      action,
+      |s| close_scope(resume(s), release, note),
+      held,
+    )
+    Returned(_)                    -> bind(shield(release(Value())), |_| step)
+    Rejected(_)                    -> bind(shield(release(Value())), |_| step)
+    Broken(_) where host_pending() -> unwind(Outside(host_interrupt()), release, note)
+    _                              -> unwind(step, release, note)
   }
 }
 
@@ -96,13 +170,20 @@ pub fn escape_defect(step: Step, next: fn(String) -> Step fails {} uses {}) -> S
 # enter a user handler or turn into a Failure returned by Exit.attempt.
 pub fn unwind(step: Step, release: fn(Value) -> Step fails {} uses {}, note: String) -> Step {
   step match {
-    Interrupted             -> bind(release(Value()), |_| Interrupted)
-    Broken(original) -> {
-      closed = escape_defect(release(Value()), |other| Broken("#{original}#{note}#{other}"))
+    Interrupted                   -> bind(shield(release(Value())), |_| Interrupted)
+    Outside(original) -> {
+      closed = escape_defect(
+        shield(release(Value())),
+        |other| Outside("#{original}#{note}#{other}"),
+      )
       bind(closed, |_| step)
     }
-    Pending(action, resume) -> Pending(action, |s| unwind(resume(s), release, note))
-    _                       -> step
+    Broken(original) -> {
+      closed = escape_defect(shield(release(Value())), |other| Broken("#{original}#{note}#{other}"))
+      bind(closed, |_| step)
+    }
+    Pending(action, resume, held) -> Pending(action, |s| unwind(resume(s), release, note), held)
+    _                             -> step
   }
 }
 
@@ -120,7 +201,9 @@ pub fn finish(group: Group) -> Step {
 
 pub fn await_result(ticket: Ticket) -> Step { request(Await(ticket)) }
 pub fn await_first(group: Group) -> Step { request(First(group)) }
-pub fn wait_signal(signal: Signal) -> Step { request(Park(signal)) }
+pub fn wait_signal(signal: Signal, note: String) -> Step { request(Park(signal, note)) }
+
+pub fn wait_until(when: Int64) -> Step { request(Virtual(when)) }
 
 pub fn sleep_ms(ms: Int) -> Step {
   if ms <= 0 { unit() } else { request(Timer(Clock.wall_millis() + Int64.from_int(ms))) }
@@ -131,7 +214,7 @@ pub fn interrupted() -> Step { Interrupted }
 pub fn is_interrupted(step: Step) -> Bool {
   step match {
     Interrupted -> True
-    _ -> False
+    _           -> False
   }
 }
 
@@ -147,6 +230,7 @@ pub fn extract(step: Step) -> Value {
     Returned(value)   -> value
     Rejected(problem) -> problem
     Broken(message)   -> panic(message)
+    Outside(message)  -> panic(message)
     Interrupted       -> panic("interrupted task reached the root")
     Pending(..)       -> panic("unfinished task")
   }
@@ -205,20 +289,31 @@ fn ended(parent: Parent, result: Step, cancelled: Bool) {
 
 # Readiness is a pure observation of the scheduling state. Inspecting a wait must
 # never consume its value or change the order of parked siblings.
+fn interruptible(job: Job) -> Bool {
+  Option.is_none(job.parent) && host_pending()
+}
+
 fn ready(job: Job, now: Int64) -> Bool {
   job.step match {
-    Pending(Finish(group), _) -> (
-      State.get(group.cell).active == 0 || (!job.stopping && stopped(job.parent))
+    Pending(Finish(group), _, held) -> (
+      State.get(group.cell).active == 0 || (!held && !job.stopping && stopped(job.parent))
     )
-    Pending(action, _) -> {
-      if (!job.stopping && stopped(job.parent)) || Option.is_some(first_failure(job.scopes)) {
+    Pending(action, _, held) -> {
+      if !held
+        && (
+          interruptible(job)
+            || (!job.stopping && stopped(job.parent))
+            || Option.is_some(first_failure(job.scopes))
+        ) {
         True
       } else {
         action match {
           Timer(deadline)             -> deadline <= now
+          Virtual(_)                  -> False
           Await(ticket)               -> Option.is_some(State.get(ticket.cell))
           First(group)                -> Option.is_some(State.get(group.cell).first)
-          Park(signal)                -> signalled(signal)
+          Host(token)                 -> host_ready(token)
+          Park(signal, _)             -> signalled(signal)
           Exchange(channel, response) -> Option.is_some(exchanged(channel, response))
           _                           -> True
         }
@@ -228,10 +323,10 @@ fn ready(job: Job, now: Int64) -> Bool {
   }
 }
 
-fn blocked(queue: List[Job]) {
+fn blocked(queue: List[Job]) -> Int {
   deadline = List.fold(queue, from: None, f: |limit, job| {
     job.step match {
-      Pending(Timer(deadline), _) -> limit match {
+      Pending(Timer(deadline), _, _) -> limit match {
         Some(earlier) where earlier < deadline -> limit
         _                                      -> Some(deadline)
       }
@@ -241,24 +336,31 @@ fn blocked(queue: List[Job]) {
   deadline match {
     Some(d) -> {
       ms = d - Clock.wall_millis()
-      if ms > 0 { Clock.wait_ms(if ms > 1000 { 1000 } else { Int64.to_int(ms) }) }
+      if ms > 1000 { 1000 } else if ms <= 0 { 0 } else { Int64.to_int(ms) }
     }
-    None -> panic("deadlock: all tasks are waiting")
+    None -> {
+      waiting = List.any(
+        queue,
+        |job| job.step match {
+          Pending(Host(_), _, _) -> True
+          _                      -> False
+        },
+      )
+      if waiting { -1 } else { -2 }
+    }
   }
 }
 
-fn pick(queue: List[Job]) -> (Job, List[Job]) {
-  loop scan(before: [], rest: queue, now: Clock.wall_millis()) {
+fn pick(queue: List[Job]) -> Option[(Job, List[Job])] {
+  now = Clock.wall_millis()
+  loop scan(before: [], rest: queue) {
     rest match {
-      [] -> {
-        blocked(queue)
-        scan([], queue, Clock.wall_millis())
-      }
+      [] -> None
       [job, ..more] -> {
         if ready(job, now) {
-          (job, List.append(List.reverse(before), more))
+          Some((job, List.append(List.reverse(before), more)))
         } else {
-          scan([job, ..before], more, now)
+          scan([job, ..before], more)
         }
       }
     }
@@ -271,16 +373,26 @@ fn fresh_job(parent: Option[Parent], work: fn() -> Step fails {} uses {}) -> Job
 
 fn answer(action: Request) -> Step {
   action match {
-    Start(work)   -> work()
+    Host(token) -> {
+      if host_failed(token) {
+        why = host_error(token)
+        host_cancel(token)
+        Broken(why)
+      } else {
+        Returned(host_take(token))
+      }
+    }
+    Exhausted(why) -> Broken(why)
+    Start(work)    -> work()
     Exchange(channel, response) -> exchanged(channel, response)
       |> Option.or(Broken("generator has no result"))
     Finish(group) -> State.get(group.cell).failure match {
       None          -> unit()
       Some(failure) -> deliver(group, failure)
     }
-    Await(ticket) -> State.get(ticket.cell) |> Option.or(Broken("task has no result"))
-    First(group)  -> State.get(group.cell).first |> Option.or(Broken("group has no result"))
-    _             -> unit()
+    Await(ticket)  -> State.get(ticket.cell) |> Option.or(Broken("task has no result"))
+    First(group)   -> State.get(group.cell).first |> Option.or(Broken("group has no result"))
+    _              -> unit()
   }
 }
 
@@ -288,7 +400,7 @@ fn answer(action: Request) -> Step {
 # the queue and cannot run until the current task actually waits or ends.
 fn answered(action: Request) -> Bool {
   action match {
-    Park(signal)          -> signalled(signal)
+    Park(signal, _)       -> signalled(signal)
     Exchange(_, response) -> signalled(response.signal)
     _                     -> False
   }
@@ -302,7 +414,7 @@ fn stop_group(group: Group) {
 fn advance(original: Job, queue: List[Job]) -> (Job, List[Job]) {
   loop go(job: original, others: queue) {
     job.step match {
-      Pending(action, resume) -> {
+      Pending(action, resume, held) -> {
         closing = action match {
           Finish(group) -> {
             if job.stopping || stopped(job.parent) { stop_group(group) }
@@ -310,7 +422,10 @@ fn advance(original: Job, queue: List[Job]) -> (Job, List[Job]) {
           }
           _ -> False
         }
-        if !job.stopping && stopped(job.parent) && !answered(action) {
+        if !held && !closing && interruptible(job) {
+          abandon(action)
+          go(Job(step: resume(Outside(host_interrupt())), ..job), others)
+        } else if !held && !job.stopping && stopped(job.parent) && !answered(action) {
           abandon(action)
           step = if closing {
             Pending(
@@ -319,13 +434,18 @@ fn advance(original: Job, queue: List[Job]) -> (Job, List[Job]) {
                 Broken(_) -> resume(s)
                 _         -> resume(Interrupted)
               },
+              True,
             )
           } else {
             resume(Interrupted)
           }
           go(Job(stopping: True, step: step, ..job), others)
         } else {
-          failure = if closing || answered(action) { None } else { first_failure(job.scopes) }
+          failure = if held || closing || answered(action) {
+            None
+          } else {
+            first_failure(job.scopes)
+          }
           failure match {
             Some((group, cause)) -> {
               abandon(action)
@@ -370,21 +490,138 @@ fn advance(original: Job, queue: List[Job]) -> (Job, List[Job]) {
   }
 }
 
-pub fn drive(work: fn() -> Step fails {} uses {}) -> Step {
-  loop go(queue: [fresh_job(None, work)]) {
-    (selected, rest) = pick(queue)
-    (job, more) = advance(selected, rest)
-    job.step match {
-      Pending(..) -> go(List.append(more, [job]))
-      result -> job.parent match {
-        None -> result
-        Some(parent) -> {
-          ended(parent, result, job.stopping)
-          go(more)
+# Only the host wait escapes the ready loop. On JS, returning a pending
+# step releases the event loop. On native the same queue sleeps in poll.
+# With no runnable job and no real timer or host request, advance just
+# one TestClock waiter. Keeping the first minimum preserves FIFO ties.
+fn earliest(queue: List[Job]) -> Option[Int64] {
+  List.fold(
+    queue,
+    from: None,
+    f: |limit, job| job.step match {
+      Pending(Virtual(at), _, _) -> limit match {
+        Some(prior) where prior <= at -> limit
+        _                             -> Some(at)
+      }
+      _ -> limit
+    },
+  )
+}
+
+fn wake_first(queue: List[Job], at: Int64) -> List[Job] {
+  loop scan(before: [], rest: queue) {
+    rest match {
+      [] -> queue
+      [job, ..more] -> job.step match {
+        Pending(Virtual(due), resume, _) where due == at -> {
+          next = Job(step: resume(unit()), ..job)
+          [next, ..List.append(List.reverse(before), more)]
+        }
+        _ -> scan([job, ..before], more)
+      }
+    }
+  }
+}
+
+fn stall(queue: List[Job]) -> List[Job] {
+  earliest(queue) match {
+    None     -> deadlock(queue)
+    Some(at) -> wake_first(queue, at)
+  }
+}
+
+fn deadlock(queue: List[Job]) -> List[Job] {
+  queue match {
+    [] -> panic("deadlock")
+    [job, ..more] -> job.step match {
+      Pending(action, resume, _) -> {
+        reason = action match {
+          Park(_, note) -> {
+            who = if Option.is_none(job.parent) { "the body" } else { "a task" }
+            "deadlock\nnote: #{who} waits in #{note}"
+          }
+          _ -> "deadlock"
+        }
+        abandon(action)
+        [Job(step: resume(Broken(reason)), ..job), ..more]
+      }
+      _ -> queue
+    }
+  }
+}
+
+# When the host has no work, settle the current waits in order. A
+# continuation may start a new wait, which belongs to the next turn.
+fn exhausted(queue: List[Job]) -> List[Job] {
+  earliest(queue) match {
+    Some(at) -> wake_first(queue, at)
+    None -> {
+      notes = List.filter_map(
+        queue,
+        |job| job.step match {
+          Pending(Host(token), _, _) -> Some("\nnote: a task waits for `#{host_label(token)}`")
+          _                          -> None
+        },
+      )
+      count = List.length(notes)
+      etc = if count > 10 { "\nnote: and #{count - 10} more tasks wait" } else { "" }
+      details = String.concat(List.take(notes, 10))
+      List.map(
+        queue,
+        |job| job.step match {
+          Pending(Host(token), resume, held) -> {
+            message = "the host will not complete `#{host_label(token)}`#{details}#{etc}"
+            host_cancel(token)
+            Job(step: Pending(Exhausted(message), resume, held), ..job)
+          }
+          _ -> job
+        },
+      )
+    }
+  }
+}
+
+fn drive_queue(initial: List[Job]) -> Step {
+  loop go(queue: initial, budget: 64) {
+    # Give the host an opportunity to dispatch a timer or descriptor even
+    # when runnable jobs keep handing a value back and forth.
+    if budget == 0 && host_async() {
+      Pending(Idle(0), |_| resume_queue(queue), False)
+    } else {
+      pick(queue) match {
+        None -> {
+          ms = blocked(queue)
+          if ms == -2 {
+            go(stall(queue), 64)
+          } else if ms == -1 && host_exhausted() {
+            go(exhausted(queue), 64)
+          } else if host_async() {
+            Pending(Idle(ms), |_| resume_queue(queue), False)
+          } else {
+            host_idle(ms)
+            go(queue, 64)
+          }
+        }
+        Some((selected, rest)) -> {
+          (job, more) = advance(selected, rest)
+          job.step match {
+            Pending(..) -> go(List.append(more, [job]), budget - 1)
+            result -> job.parent match {
+              None -> if host_pending() { Outside(host_interrupt()) } else { result }
+              Some(parent) -> {
+                ended(parent, result, job.stopping)
+                go(more, budget - 1)
+              }
+            }
+          }
         }
       }
     }
   }
+}
+
+pub fn drive(work: fn() -> Step fails {} uses {}) -> Step {
+  drive_queue([fresh_job(None, work)])
 }
 
 pub fn race_mode(group: Group) -> Step {
@@ -460,6 +697,7 @@ pub fn pull(channel: Channel, input: Value, work: fn() -> Step fails {} uses {})
         Returned(_) -> request(Exchange(channel, response))
         _           -> start
       },
+      False,
     )
   }
 }

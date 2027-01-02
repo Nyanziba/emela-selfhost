@@ -48,7 +48,12 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
   `@key("...")` / `@tag("...")`, and stacked `@external(...)` declarations (including contextual
   `pure fn` on `@external`). JS can call global functions with supported scalar arguments
   and results, for example `@external(js, "Math.abs")`. The test print hooks work on
-  C and WASM. Unsupported bindings are rejected on use during emission.
+  C and WASM. JS and native builds can import local host modules, including
+  `@external` bindings declared as `suspend fn`. Unsupported bindings are rejected
+  on use during emission.
+- Cooperative tasks use a common Emela scheduler. The host bridges for JS and
+  native support suspended callbacks, cancellation, nested releases and
+  exhaustion. See [the host tests](../tests/host/async.mjs).
 
 ## Expressions
 
@@ -171,7 +176,7 @@ only a dependency needs. The version does not matter.
 - `{ path = ".." }` in `[dependencies]` takes the modules of a directory by their own names, as if
   they were in the project. Only this compiler reads that.
 
-A dependency may have declarations that this compiler cannot build: `suspend fn`, `@external`, and what uses them or a missing module. They are taken out of its module,
+A dependency may have declarations that this compiler cannot build, including bindings for a different target or functions that use a missing module. They are taken out of its module,
 and the error comes only where the program reaches one:
 
 ```
@@ -180,8 +185,8 @@ error: Main:3:13: `Dep.fetch` cannot be used: Dep:6:23: there is no module `Std.
 
 ## Left out
 
-In the program itself: generic effect declarations, arbitrary nested effect sets, `suspend` and fibers,
-general C and WASM FFI, and `derive` rules inside `trait` bodies. Also
+In the program itself: generic effect declarations, arbitrary nested effect sets,
+full C and WASM FFI, and `derive` rules inside `trait` bodies. Also
 Float patterns, and `Record(field: v, ..base)` that changes a type parameter.
 
 ## Differences
