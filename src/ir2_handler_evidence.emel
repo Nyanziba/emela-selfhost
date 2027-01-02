@@ -38,11 +38,13 @@ import Ir2Types
 #   capability/storage capture shape, matching explicit evidence (if present),
 #   an ordered innermost-first dynamic scope stack (inner `EvTable` shadows or
 #   conflicts outer `EvWith`; inner `EvWith` shadows outer for the same effect),
-#   CFG `With` scopes whose membership is proven by unwind-chain reachability
-#   to the matching cleanup pad, and no branch conflict, held/reassigned
-#   variable, captured handler value, invalid binding, recursive call or
-#   exhausted analysis budget. Any CFG scope whose exit/membership cannot be
-#   proven deopts conservatively as Unknown.
+#   CFG `With` scopes only on the direct body target (`dest == body`, which is
+#   unconditionally inside `With` on entry), and no branch conflict,
+#   held/reassigned variable, captured handler value, invalid binding,
+#   recursive call or exhausted analysis budget. Any CFG continuation leaving
+#   the direct body target (`dest != body`) pops the binding and marks the
+#   context unknown because `Ir2Cfg` has no explicit handler-exit or cleanup
+#   ownership marker to prove multi-block membership.
 # Postconditions: every analyzed operation site has a Resolution carrying the
 #   original Lookup, a three-state Ir2Facts.ProofStatus, an EvidenceClass, an
 #   optional ConcreteCall and candidates. Proved resolutions have `resolved =
@@ -216,8 +218,8 @@ pub type BoundClosure(index: Int, closure: ClosureArg)
 
 # One ordered dynamic scope entry. `WithFrame` carries `(binding, body, cleanup)`:
 # evaluator scopes use body = cleanup = -1 (unbounded); CFG scopes carry the
-# block indices needed for unwind-chain membership checks. `TableFrame` carries
-# the entries and completeness of an `EvTable` scope.
+# block indices and are retained only at the direct body target (`dest == body`).
+# `TableFrame` carries the entries and completeness of an `EvTable` scope.
 pub enum ScopeFrame {
   WithFrame(HandlerBinding, Int, Int)
   TableFrame(List[TableEntry], Bool)
@@ -1003,7 +1005,12 @@ fn eval_expr(program: EvProgram, expr: EvExpr, state: EvalState) -> EvalState {
             Some(c) -> {
               captures_ok = List.all(c.captures, |x| Ir2Types.capture_ok(x))
               handlers_ok = List.all(c.captured_handlers, |b| handler_binding_ok(b))
-              captured_ids = sorted_unique_handlers(List.map(c.captured_handlers, |b| b.hv.handler_id))
+              captured_ids = sorted_unique_handlers(List.filter_map(c.captured_handlers,
+                |b| if Ir2Types.handler_id_ok(b.hv.handler_id) {
+                  Some(b.hv.handler_id)
+                } else {
+                  None
+                }))
               invoke_named(program, c.name, args, spent.ctx, spent, captured_ids,
                 !captures_ok || !handlers_ok)
             }
@@ -1023,7 +1030,11 @@ fn eval_expr(program: EvProgram, expr: EvExpr, state: EvalState) -> EvalState {
         }
         EvExpr.EvHold(slot, binding, body) -> {
           base = spent.ctx
-          inner_ctx = EvidenceContext(held: set_held(base.held, slot, binding, False), ..base)
+          inner_ctx = if handler_binding_ok(binding) {
+            EvidenceContext(held: set_held(base.held, slot, binding, False), ..base)
+          } else {
+            EvidenceContext(invalid: True, ..base)
+          }
           out = eval_expr(program, body, EvalState(ctx: inner_ctx, resolutions: spent.resolutions,
             stack: spent.stack, remaining: spent.remaining, exhausted: spent.exhausted))
           EvalState(ctx: restore_lexical(base, out.ctx), resolutions: out.resolutions,
@@ -1031,7 +1042,11 @@ fn eval_expr(program: EvProgram, expr: EvExpr, state: EvalState) -> EvalState {
         }
         EvExpr.EvReassign(slot, binding, body) -> {
           base = spent.ctx
-          inner_ctx = EvidenceContext(held: set_held(base.held, slot, binding, True), ..base)
+          inner_ctx = if handler_binding_ok(binding) {
+            EvidenceContext(held: set_held(base.held, slot, binding, True), ..base)
+          } else {
+            EvidenceContext(invalid: True, ..base)
+          }
           out = eval_expr(program, body, EvalState(ctx: inner_ctx, resolutions: spent.resolutions,
             stack: spent.stack, remaining: spent.remaining, exhausted: spent.exhausted))
           EvalState(ctx: restore_lexical(base, out.ctx), resolutions: out.resolutions,
@@ -1112,6 +1127,8 @@ pub fn evaluate(program: EvProgram, expr: EvExpr, budget: Int) -> EvalOutcome {
     downgrade_resolutions(final.resolutions, EvidenceReason.BudgetExhausted)
   } else if final.ctx.unknown {
     downgrade_resolutions(final.resolutions, EvidenceReason.UnknownEvidence)
+  } else if final.ctx.capture_unknown {
+    downgrade_resolutions(final.resolutions, EvidenceReason.CaptureMismatch)
   } else {
     final.resolutions
   }
@@ -1121,8 +1138,13 @@ pub fn evaluate(program: EvProgram, expr: EvExpr, budget: Int) -> EvalOutcome {
 # ---- CFG evidence flow ----
 #
 # This CFG flow analysis feeds `block_resolutions` and the connected `run_pass`
-# adapter. Unlike the standalone EvProgram evaluator above, CFG scopes use
-# unwind-chain reachability to their cleanup pad to decide membership.
+# adapter. `Ir2Cfg.With` has no explicit normal-exit or cleanup-pad ownership
+# marker, so a CFG binding is propagated only onto its direct body target
+# (`dest == body`, unconditionally inside `With` on entry). Any continuation
+# leaving that direct body target pops the hidden frame and marks the
+# destination context unknown instead of guessing scope membership from block
+# indices. The standalone `EvProgram` evaluator above keeps lexical `EvWith`
+# resolution for multi-step simulated scopes.
 
 pub type CfgFlow(index: Int, context: EvidenceContext)
   derive Eq
@@ -1148,327 +1170,90 @@ fn flow_lookup(flows: List[CfgFlow], index: Int) -> Option[EvidenceContext] {
   }
 }
 
-# Follow a terminator's unwind edge (None for Return/Propagate).
-fn unwind_dest(term: Ir2Cfg.Terminator) -> Option[Int] {
-  term match {
-    Ir2Cfg.Invoke(_, _, u, _) -> Some(u.dest)
-    Ir2Cfg.Return -> None
-    Ir2Cfg.Dispatch(_, _, _, u) -> Some(u.dest)
-    Ir2Cfg.Cleanup(_, _, u) -> Some(u.dest)
-    Ir2Cfg.Propagate -> None
-    Ir2Cfg.EffectCall(_, _, _, _, _, _, u, _) -> Some(u.dest)
-    Ir2Cfg.Use(_, _, _, _, _, u, _) -> Some(u.dest)
-    Ir2Cfg.With(_, _, _, u) -> Some(u.dest)
-    Ir2Cfg.Suspend(_, _, _, _, _, _, u, _) -> Some(u.dest)
-    Ir2Cfg.Resume(_, _, _, _, u, _) -> Some(u.dest)
-    Ir2Cfg.DropContinuation(_, u) -> Some(u.dest)
-    Ir2Cfg.HandlerCleanup(_, _, u) -> Some(u.dest)
-    Ir2Cfg.FailControl(_, u) -> Some(u.dest)
-    Ir2Cfg.DefectControl(_, u) -> Some(u.dest)
-  }
-}
-
-# A block is inside With(h, body, cleanup, u) only if its unwind chain reaches
-# `cleanup` without bypassing it. Unwind edges in verified CFGs move forward;
-# the fuel bound keeps malformed/unbounded inputs terminating conservatively.
-fn unwind_chain_reaches(
-  blocks: List[Ir2Cfg.BlockRow],
-  current: Int,
-  cleanup: Int,
-  fuel: Int
-) -> Bool {
-  if fuel <= 0 {
-    False
-  } else {
-    List.get(blocks, current) match {
-      None -> False
-      Some(b) -> unwind_dest(b.term) match {
-        None -> False
-        Some(next) -> if next == cleanup {
-          True
-        } else if next <= current {
-          False
-        } else {
-          unwind_chain_reaches(blocks, next, cleanup, fuel - 1)
-        }
-      }
-    }
-  }
-}
-
-fn inside_with_scope(blocks: List[Ir2Cfg.BlockRow], cleanup: Int, dest: Int) -> Bool {
-  if dest == cleanup {
-    False
-  } else {
-    unwind_chain_reaches(blocks, dest, cleanup, List.length(blocks) + 1)
-  }
-}
-
-fn with_cleanup_count(blocks: List[Ir2Cfg.BlockRow], cleanup: Int) -> Int {
-  loop go(rest: blocks, n: 0) {
-    rest match {
-      [] -> n
-      [b, ..tail] -> {
-        next = b.term match {
-          Ir2Cfg.With(_, _, c, _) -> if c == cleanup { n + 1 } else { n }
-          _ -> n
-        }
-        go(tail, next)
-      }
-    }
-  }
-}
-
-fn with_cleanup_pad_ok(blocks: List[Ir2Cfg.BlockRow], cleanup: Int) -> Bool {
-  List.get(blocks, cleanup) match {
-    None -> False
-    Some(b) -> b.params == [] && Ir2Cfg.pad(b) && (b.term match {
-      Ir2Cfg.Propagate -> False
-      Ir2Cfg.HandlerCleanup(_, _, _) -> False
-      _ -> True
-    })
-  }
-}
-
-fn opt_dest_list(n: Option[Int]) -> List[Int] {
-  n match {
-    None -> []
-    Some(d) -> [d]
-  }
-}
-
-# Candidate lexical body region for a `With`: normal and nested-With body
-# edges stay in the region while their destination stays before the cleanup
-# pad; a continuation after a nested With remains in the enclosing body.
-# Unwind edges are deliberately not followed; the region is used only to prove
-# that no block outside the With body unwinds into its cleanup pad.
-fn with_region_next(
-  blocks: List[Ir2Cfg.BlockRow],
-  body: Int,
-  cleanup: Int,
-  x: Int
-) -> List[Int] {
-  List.get(blocks, x) match {
-    None -> []
-    Some(b) -> b.term match {
-      Ir2Cfg.With(_, inner_body, inner_cleanup, inner_u) -> {
-        a = if inner_body != cleanup && inner_body != x { [inner_body] } else { [] }
-        b1 = if inner_cleanup != cleanup && inner_cleanup != inner_body && inner_cleanup != x {
-          [inner_cleanup, ..a]
-        } else { a }
-        if inner_u.dest != cleanup && inner_u.dest != inner_cleanup
-          && inner_u.dest != inner_body && inner_u.dest != x {
-          [inner_u.dest, ..b1]
-        } else { b1 }
-      }
-      Ir2Cfg.Invoke(_, n, _, _) -> opt_dest_list(n)
-      Ir2Cfg.Dispatch(_, _, n, _) -> [n]
-      Ir2Cfg.Cleanup(_, _, _) -> []
-      Ir2Cfg.Propagate -> []
-      Ir2Cfg.EffectCall(_, _, _, _, _, n, _, _) -> opt_dest_list(n)
-      Ir2Cfg.Use(_, _, _, _, n, _, _) -> opt_dest_list(n)
-      Ir2Cfg.Suspend(_, _, _, _, _, n, _, _) -> opt_dest_list(n)
-      Ir2Cfg.Resume(_, _, _, n, _, _) -> opt_dest_list(n)
-      Ir2Cfg.DropContinuation(_, _) -> []
-      Ir2Cfg.HandlerCleanup(_, _, _) -> []
-      Ir2Cfg.FailControl(_, _) -> []
-      Ir2Cfg.DefectControl(_, _) -> []
-      Ir2Cfg.Return -> []
-    }
-  }
-}
-
-fn with_region_allowed(
-  blocks: List[Ir2Cfg.BlockRow],
-  body: Int,
-  cleanup: Int,
-  x: Int,
-  nested: Bool
-) -> Bool {
-  if x == body || nested {
-    True
-  } else {
-    List.get(blocks, x) match {
-      None -> False
-      Some(b) -> b.term match {
-        Ir2Cfg.With(_, _, _, _) -> True
-        _ -> List.all(with_region_next(blocks, body, cleanup, x), |d| d < cleanup)
-      }
-    }
-  }
-}
-
-fn with_region_go(
-  blocks: List[Ir2Cfg.BlockRow],
-  body: Int,
-  cleanup: Int,
-  todo: List[(Int, Bool)],
-  seen: List[(Int, Bool)],
-  out: List[Int]
-) -> List[Int] {
-  todo match {
-    [] -> out
-    [(x, nested), ..rest] -> {
-      valid = x >= 0 && x < List.length(blocks) && x != cleanup
-      already = List.any(seen, |(sx, sn)| sx == x && (sn || !nested))
-      if !valid || already || !with_region_allowed(blocks, body, cleanup, x, nested) {
-        with_region_go(blocks, body, cleanup, rest, seen, out)
-      } else {
-        child_nested = nested || (List.get(blocks, x) match {
-          Some(b) -> b.term match {
-            Ir2Cfg.With(_, _, _, _) -> True
-            _ -> False
-          }
-          None -> False
-        })
-        next = List.map(with_region_next(blocks, body, cleanup, x), |d| (d, child_nested))
-        next_out = if List.any(out, |o| o == x) { out } else { [x, ..out] }
-        with_region_go(blocks, body, cleanup, List.append(rest, next),
-          [(x, nested), ..seen], next_out)
-      }
-    }
-  }
-}
-
-fn outside_unwinds_to_cleanup(
-  blocks: List[Ir2Cfg.BlockRow],
-  with_index: Int,
-  cleanup: Int,
-  region: List[Int]
-) -> Bool {
-  loop go(rest: blocks, cur: 0) {
-    rest match {
-      [] -> False
-      [_, ..tail] -> {
-        outside = cur != with_index && cur != cleanup
-          && !List.any(region, |r| r == cur)
-        bad = outside && unwind_chain_reaches(blocks, cur, cleanup, List.length(blocks) + 1)
-        if bad { True } else { go(tail, cur + 1) }
-      }
-    }
-  }
-}
-
-# A With binding is only usable when its cleanup pad is dedicated to that one
-# With and no unwind path from outside its candidate body region enters the
-# pad. Shared/multi-block pads (including nested Withs lowered onto one pad)
-# cannot prove scope membership and deopt conservatively.
-fn with_cleanup_dedicated(
-  blocks: List[Ir2Cfg.BlockRow],
-  index: Int,
-  body: Int,
-  cleanup: Int,
-  u: Ir2Cfg.UnwindEdge
-) -> Bool {
-  if cleanup != u.dest || body <= index || cleanup <= index || body == cleanup {
-    False
-  } else if !with_cleanup_pad_ok(blocks, cleanup) {
-    False
-  } else if with_cleanup_count(blocks, cleanup) != 1 {
-    False
-  } else if !inside_with_scope(blocks, cleanup, body) {
-    False
-  } else {
-    region = with_region_go(blocks, body, cleanup, [(body, False)], [], [])
-    !outside_unwinds_to_cleanup(blocks, index, cleanup, region)
-  }
-}
-
-# Drop dynamic With frames not provably inside their scope at `dest`; an
-# unbounded evaluator WithFrame (body < 0) and all TableFrames stay active.
-fn filter_frames(
-  blocks: List[Ir2Cfg.BlockRow],
-  frames: List[ScopeFrame],
-  dest: Int
-) -> List[ScopeFrame] {
+# Filter hidden CFG With frames for an edge destination. Evaluator frames
+# (`body < 0`) and TableFrames stay active. A CFG frame is provably in scope only
+# at its direct body target (`dest == body`); any other destination drops the
+# frame and reports that a binding was left, which forces the destination
+# context unknown conservatively.
+fn filter_frames(frames: List[ScopeFrame], dest: Int)
+  -> (List[ScopeFrame], Bool) {
   frames match {
-    [] -> []
+    [] -> ([], False)
     [f, ..rest] -> {
-      kept = filter_frames(blocks, rest, dest)
-      keep = f match {
-        ScopeFrame.WithFrame(_, body, cleanup) -> if body < 0 {
-          True
+      (kept, dropped) = filter_frames(rest, dest)
+      f match {
+        ScopeFrame.WithFrame(_, body, _) -> if body < 0 {
+          ([f, ..kept], dropped)
+        } else if dest == body {
+          ([f, ..kept], dropped)
         } else {
-          inside_with_scope(blocks, cleanup, dest)
+          (kept, True)
         }
-        ScopeFrame.TableFrame(_, _) -> True
+        ScopeFrame.TableFrame(_, _) -> ([f, ..kept], dropped)
       }
-      if keep { [f, ..kept] } else { kept }
     }
   }
 }
 
-fn restrict_scopes_for_edge(
-  blocks: List[Ir2Cfg.BlockRow],
-  ctx: EvidenceContext,
-  dest: Int
-) -> EvidenceContext {
-  EvidenceContext(frames: filter_frames(blocks, ctx.frames, dest), ..ctx)
+fn restrict_scopes_for_edge(ctx: EvidenceContext, dest: Int) -> EvidenceContext {
+  (frames, dropped) = filter_frames(ctx.frames, dest)
+  EvidenceContext(frames: frames, unknown: ctx.unknown || dropped, ..ctx)
 }
 
-fn edge_to(blocks: List[Ir2Cfg.BlockRow], dest: Int, ctx: EvidenceContext)
-  -> (Int, EvidenceContext) {
-  (dest, restrict_scopes_for_edge(blocks, ctx, dest))
+fn edge_to(dest: Int, ctx: EvidenceContext) -> (Int, EvidenceContext) {
+  (dest, restrict_scopes_for_edge(ctx, dest))
 }
 
-fn option_edge(blocks: List[Ir2Cfg.BlockRow], n: Option[Int], ctx: EvidenceContext)
+fn option_edge(n: Option[Int], ctx: EvidenceContext)
   -> List[(Int, EvidenceContext)] {
   n match {
     None -> []
-    Some(d) -> [edge_to(blocks, d, ctx)]
+    Some(d) -> [edge_to(d, ctx)]
   }
 }
 
 fn term_edges(
-  blocks: List[Ir2Cfg.BlockRow],
-  index: Int,
   term: Ir2Cfg.Terminator,
   ctx: EvidenceContext
 ) -> List[(Int, EvidenceContext)] {
   term match {
-    Ir2Cfg.Invoke(_, n, u, _) -> List.append(option_edge(blocks, n, ctx), [edge_to(blocks, u.dest, ctx)])
+    Ir2Cfg.Invoke(_, n, u, _) -> List.append(option_edge(n, ctx), [edge_to(u.dest, ctx)])
     Ir2Cfg.Return -> []
-    Ir2Cfg.Dispatch(_, _, n, u) -> [edge_to(blocks, n, ctx), edge_to(blocks, u.dest, ctx)]
-    Ir2Cfg.Cleanup(_, _, u) -> [edge_to(blocks, u.dest, ctx)]
+    Ir2Cfg.Dispatch(_, _, n, u) -> [edge_to(n, ctx), edge_to(u.dest, ctx)]
+    Ir2Cfg.Cleanup(_, _, u) -> [edge_to(u.dest, ctx)]
     Ir2Cfg.Propagate -> []
-    Ir2Cfg.EffectCall(_, _, _, _, _, n, u, _) -> List.append(option_edge(blocks, n, ctx), [edge_to(blocks, u.dest, ctx)])
-    Ir2Cfg.Use(_, _, _, _, n, u, _) -> List.append(option_edge(blocks, n, ctx), [edge_to(blocks, u.dest, ctx)])
+    Ir2Cfg.EffectCall(_, _, _, _, _, n, u, _) -> List.append(option_edge(n, ctx), [edge_to(u.dest, ctx)])
+    Ir2Cfg.Use(_, _, _, _, n, u, _) -> List.append(option_edge(n, ctx), [edge_to(u.dest, ctx)])
     Ir2Cfg.With(h, body, cleanup, u) -> {
       binding = HandlerBinding(h, handler_state_of(h))
-      binding_ok = handler_binding_ok(binding)
-      dedicated = binding_ok && with_cleanup_dedicated(blocks, index, body, cleanup, u)
-      body_ctx = if !binding_ok {
-        EvidenceContext(invalid: True, ..ctx)
-      } else if dedicated {
-        EvidenceContext(
+      if !handler_binding_ok(binding) {
+        bad_ctx = EvidenceContext(invalid: True, ..ctx)
+        edges = [edge_to(body, bad_ctx), edge_to(cleanup, bad_ctx)]
+        if u.dest == cleanup {
+          edges
+        } else {
+          List.append(edges, [edge_to(u.dest, bad_ctx)])
+        }
+      } else {
+        body_ctx = EvidenceContext(
           frames: [ScopeFrame.WithFrame(binding, body, cleanup), ..ctx.frames],
           ..ctx
         )
-      } else {
-        # Shared cleanup pads, unwind edges from outside the body region, and
-        # unprovable membership (for example cleanup < body) can leak the
-        # binding outside its scope: enter the body conservatively unknown and
-        # never push the frame.
-        EvidenceContext(unknown: True, ..ctx)
-      }
-      cleanup_ctx = if binding_ok && !dedicated {
-        EvidenceContext(unknown: True, ..ctx)
-      } else {
-        ctx
-      }
-      edges = [edge_to(blocks, body, body_ctx), edge_to(blocks, cleanup, cleanup_ctx)]
-      if u.dest == cleanup {
-        edges
-      } else {
-        List.append(edges, [edge_to(blocks, u.dest, ctx)])
+        leave_ctx = EvidenceContext(unknown: True, ..ctx)
+        edges = [edge_to(body, body_ctx), edge_to(cleanup, leave_ctx)]
+        if u.dest == cleanup {
+          edges
+        } else {
+          List.append(edges, [edge_to(u.dest, leave_ctx)])
+        }
       }
     }
-    Ir2Cfg.Suspend(_, _, _, _, _, n, u, _) -> List.append(option_edge(blocks, n, ctx), [edge_to(blocks, u.dest, ctx)])
-    Ir2Cfg.Resume(_, _, _, n, u, _) -> List.append(option_edge(blocks, n, ctx), [edge_to(blocks, u.dest, ctx)])
-    Ir2Cfg.DropContinuation(_, u) -> [edge_to(blocks, u.dest, ctx)]
-    Ir2Cfg.HandlerCleanup(_, _, u) -> [edge_to(blocks, u.dest, ctx)]
-    Ir2Cfg.FailControl(_, u) -> [edge_to(blocks, u.dest, ctx)]
-    Ir2Cfg.DefectControl(_, u) -> [edge_to(blocks, u.dest, ctx)]
+    Ir2Cfg.Suspend(_, _, _, _, _, n, u, _) -> List.append(option_edge(n, ctx), [edge_to(u.dest, ctx)])
+    Ir2Cfg.Resume(_, _, _, n, u, _) -> List.append(option_edge(n, ctx), [edge_to(u.dest, ctx)])
+    Ir2Cfg.DropContinuation(_, u) -> [edge_to(u.dest, ctx)]
+    Ir2Cfg.HandlerCleanup(_, _, u) -> [edge_to(u.dest, ctx)]
+    Ir2Cfg.FailControl(_, u) -> [edge_to(u.dest, ctx)]
+    Ir2Cfg.DefectControl(_, u) -> [edge_to(u.dest, ctx)]
   }
 }
 
@@ -1530,7 +1315,6 @@ fn cfg_site_at(sites: List[Int], index: Int) -> Int {
 # edges. Repeated rounds merge at loop headers until the flow map is stable; if
 # the bounded iteration does not converge the caller deopts all resolutions.
 fn propagate_round_go(
-  all: List[Ir2Cfg.BlockRow],
   rest: List[Ir2Cfg.BlockRow],
   flows: List[CfgFlow],
   index: Int
@@ -1540,9 +1324,9 @@ fn propagate_round_go(
     [b, ..tail] -> {
       next = flow_lookup(flows, index) match {
         None -> flows
-        Some(ctx) -> add_pending_edges(flows, term_edges(all, index, b.term, ctx))
+        Some(ctx) -> add_pending_edges(flows, term_edges(b.term, ctx))
       }
-      propagate_round_go(all, tail, next, index + 1)
+      propagate_round_go(tail, next, index + 1)
     }
   }
 }
@@ -1552,7 +1336,7 @@ fn propagate_round(
   flows: List[CfgFlow],
   index: Int
 ) -> List[CfgFlow] {
-  propagate_round_go(blocks, blocks, flows, index)
+  propagate_round_go(blocks, flows, index)
 }
 
 fn cfg_flow_fixpoint(
@@ -1695,10 +1479,14 @@ pub fn block_resolutions(
       })
     }
     if exhausted {
-      List.map(checked, |e| CfgResolution(e.block_index,
-        Resolution(site: e.resolution.site, lookup: e.resolution.lookup, status: Ir2Facts.Unknown,
-          classification: e.resolution.classification, resolved: None,
-          reason: EvidenceReason.BudgetExhausted, candidates: e.resolution.candidates)))
+      List.map(checked, |e| if e.resolution.reason == EvidenceReason.InvalidInput {
+        e
+      } else {
+        CfgResolution(e.block_index,
+          Resolution(site: e.resolution.site, lookup: e.resolution.lookup, status: Ir2Facts.Unknown,
+            classification: e.resolution.classification, resolved: None,
+            reason: EvidenceReason.BudgetExhausted, candidates: e.resolution.candidates))
+      })
     } else {
       checked
     }
@@ -3161,7 +2949,7 @@ fn u30_suspend_blocks(hv: Ir2Types.HandlerValue, ev: Option[Ir2Types.HandlerEvid
 }
 
 # With at 0 (body 1, cleanup 2), body EffectCall at 1 exits normally to
-# successor block 3 after cleanup; block 3 must not see the handler binding.
+# successor block 3; block 3 must not retain the handler binding.
 fn u30_with_exit_blocks(hv: Ir2Types.HandlerValue) -> List[Ir2Cfg.BlockRow] {
   e = u30_e()
   o = u30_o()
@@ -3280,9 +3068,8 @@ fn u30_cfg_loops_with_exit_and_suspend_adapter() {
     _ -> False
   }
 
-  # A normal body exit whose unwind chain no longer reaches the dedicated
-  # cleanup pad pops the With binding: the successor EffectCall has no handler,
-  # never the old one.
+  # Leaving the direct With body conservatively poisons the destination context
+  # as Unknown; it must never retain the old handler binding.
   exit_blocks = u30_with_exit_blocks(hv1)
   assert Ir2Cfg.verify(exit_blocks)
   er = analyze_blocks(exit_blocks, [0, 21, 0, 24, 0, 0, 0], 64)
@@ -3297,7 +3084,7 @@ fn u30_cfg_loops_with_exit_and_suspend_adapter() {
     None -> panic("missing successor resolution")
   }
   assert e_after.site == 24
-  assert e_after.status == Ir2Facts.Unknown && e_after.reason == EvidenceReason.NoHandler
+  assert e_after.status == Ir2Facts.Unknown && e_after.reason == EvidenceReason.UnknownEvidence
   assert e_after.resolved == None && e_after.lookup == Lookup(e, o, None)
   assert e_after.classification == UnknownHandler
   # Two terminators match the same operation site (inside and after the
@@ -3318,8 +3105,8 @@ fn u30_cfg_loops_with_exit_and_suspend_adapter() {
   assert l_one.status != Ir2Facts.Proved && l_one.resolved == None
   assert l_one.status == Ir2Facts.Unknown && l_one.reason == EvidenceReason.BranchMismatch
   assert l_one.lookup == Lookup(e, o, None)
-  # Both With scopes share cleanup pad 4, so neither binding is provably
-  # dedicated; the header deopts with no leaked handler candidates.
+  # The loop merge includes an edge that left the direct With body target, so
+  # the header deopts with no leaked handler candidates.
   assert l_one.classification == BranchSelected([])
   assert l_one.candidates == []
   l_input = u30_proved_input(loop_blocks, 21, 4)
@@ -3930,8 +3717,8 @@ fn u30_cfg_with_unwind_chain_scope_membership() {
   hv1 = u30_cfg_hv1()
   hv2 = u30_cfg_hv2()
 
-  # Post-with block whose unwind chain bypasses the cleanup pad is outside the
-  # scope.
+  # The operation in the direct With body is proved; a continuation past that
+  # direct body target deopts Unknown rather than retaining the binding.
   post = u30_post_with_blocks(hv1)
   assert Ir2Cfg.verify(post)
   pr = analyze_blocks(post, [0, 111, 112, 0, 0, 0, 0], 64)
@@ -3945,36 +3732,39 @@ fn u30_cfg_with_unwind_chain_scope_membership() {
     None -> panic("missing post-with resolution")
   }
   assert p_after.site == 112 && p_after.status == Ir2Facts.Unknown
-  assert p_after.reason == EvidenceReason.NoHandler && p_after.resolved == None
+  assert p_after.reason == EvidenceReason.UnknownEvidence && p_after.resolved == None
   assert p_after.classification == UnknownHandler
 
-  # Nested scopes: inner operation sees inner handler; an outer-only block
-  # after inner normal exit but before the inner cleanup pad sees only outer.
+  # Nested scopes are multi-block continuations: only the outer With's direct
+  # body target can carry its frame, so entering the inner With leaves the outer
+  # body and both later operations deopt Unknown conservatively.
   nested = u30_nested_with_blocks(hv1, hv2)
   assert Ir2Cfg.verify(nested)
   nr = analyze_blocks(nested, [0, 0, 121, 0, 0, 122, 0, 0, 0], 64)
   assert List.length(nr) == 2
   n_inner = u30_one(nr)
-  assert n_inner.site == 121 && n_inner.status == Ir2Facts.Proved
-  assert n_inner.resolved == Some(ConcreteCall(e, o, h2, Ir2Types.CapabilityId(6),
-    Ir2Types.StorageId(8), handler_state_of(hv2), [Ir2Cfg.Number(9)]))
+  assert n_inner.site == 121 && n_inner.status == Ir2Facts.Unknown
+  assert n_inner.reason == EvidenceReason.UnknownEvidence && n_inner.resolved == None
+  assert n_inner.classification == UnknownHandler
   n_outer = List.get(nr, 1) match {
     Some(r) -> r
     None -> panic("missing outer resolution")
   }
-  assert n_outer.site == 122 && n_outer.status == Ir2Facts.Proved
-  assert n_outer.resolved == Some(ConcreteCall(e, o, h1, Ir2Types.CapabilityId(4),
-    Ir2Types.StorageId(5), handler_state_of(hv1), [Ir2Cfg.Number(9)]))
+  assert n_outer.site == 122 && n_outer.status == Ir2Facts.Unknown
+  assert n_outer.reason == EvidenceReason.UnknownEvidence && n_outer.resolved == None
+  assert n_outer.classification == UnknownHandler
 
-  # When cleanup precedes body, unwind edges cannot reach it: membership is
-  # unprovable and the body operation deopts Unknown conservatively.
+  # A direct body target is unconditionally inside its With on entry even when
+  # the cleanup pad appears earlier in block order.
   inverted = u30_inverted_with_blocks(hv1)
   assert Ir2Cfg.verify(inverted)
   ir = analyze_blocks(inverted, [0, 0, 0, 131, 0, 0], 64)
   assert List.length(ir) == 1
   r_inv = u30_one(ir)
-  assert r_inv.site == 131 && r_inv.status == Ir2Facts.Unknown
-  assert r_inv.reason == EvidenceReason.UnknownEvidence && r_inv.resolved == None
+  assert r_inv.site == 131 && r_inv.status == Ir2Facts.Proved
+  assert r_inv.reason == EvidenceReason.Resolved
+  assert r_inv.resolved == Some(ConcreteCall(e, o, h1, Ir2Types.CapabilityId(4),
+    Ir2Types.StorageId(5), handler_state_of(hv1), [Ir2Cfg.Number(9)]))
 }
 
 fn u30_two_edge(
@@ -4206,7 +3996,7 @@ fn u30_pass_tamper_and_permutation_determinism() {
 }
 
 @test
-fn u30_dedicated_multi_block_with_scope_stays_active() {
+fn u30_dedicated_multi_block_with_scope_deopts_conservatively() {
   e = u30_e()
   o = u30_o()
   o8 = Ir2Types.OperationId(8)
@@ -4230,6 +4020,9 @@ fn u30_dedicated_multi_block_with_scope_stays_active() {
     Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
   ]
   assert Ir2Cfg.verify(blocks)
+  # The direct body operation at block 1 is still positively proved, while the
+  # multi-block continuation at block 2 leaves that body target and deopts
+  # Unknown because Ir2Cfg cannot prove the continuation stays in scope.
   rs = analyze_blocks(blocks, [0, 151, 152], 64)
   assert List.length(rs) == 2
   r7 = u30_one(rs)
@@ -4238,7 +4031,9 @@ fn u30_dedicated_multi_block_with_scope_stays_active() {
     Some(r) -> r
     None -> panic("missing second operation")
   }
-  assert r8.status == Ir2Facts.Proved && r8.reason == EvidenceReason.Resolved
+  assert r8.site == 152 && r8.status == Ir2Facts.Unknown
+  assert r8.reason == EvidenceReason.UnknownEvidence && r8.resolved == None
+  assert r8.classification == UnknownHandler
 }
 
 fn u30_shared_cleanup_post_with_blocks(hv: Ir2Types.HandlerValue)
@@ -4422,7 +4217,7 @@ fn u30_loop_invalid_input_and_unverified_with_unwind_edges() {
   assert List.length(ur) == 1
   u = u30_one(ur)
   assert u.site == 181 && u.status == Ir2Facts.Unknown
-  assert u.reason == EvidenceReason.NoHandler && u.resolved == None
+  assert u.reason == EvidenceReason.UnknownEvidence && u.resolved == None
 
   # term_dests must include With.unwind.dest so an unverified backward unwind
   # edge marks reachable blocks loop-affected.
@@ -4438,4 +4233,234 @@ fn u30_loop_invalid_input_and_unverified_with_unwind_edges() {
   b = u30_one(br)
   assert b.site == 182 && b.status == Ir2Facts.Unknown
   assert b.reason == EvidenceReason.BranchMismatch && b.resolved == None
+}
+
+fn u30_counterexample_1a_blocks(hv: Ir2Types.HandlerValue)
+  -> List[Ir2Cfg.BlockRow] {
+  e = u30_e()
+  o = u30_o()
+  rt = u30_rt()
+  res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 4, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(2), Ir2Cfg.UnwindEdge(4, []),
+      Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(3), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u30_counterexample_1b_blocks(
+  hv1: Ir2Types.HandlerValue,
+  hv2: Ir2Types.HandlerValue
+) -> List[Ir2Cfg.BlockRow] {
+  e = u30_e()
+  o = u30_o()
+  rt = u30_rt()
+  res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv1, 1, 5, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv2, 2, 3, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(4), Ir2Cfg.UnwindEdge(3, []),
+      Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("inner", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(6), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(7, []))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u30_counterexample_1c_blocks(
+  hv1: Ir2Types.HandlerValue,
+  hv2: Ir2Types.HandlerValue
+) -> List[Ir2Cfg.BlockRow] {
+  e = u30_e()
+  o = u30_o()
+  rt = u30_rt()
+  res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv1, 1, 5, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(2), Ir2Cfg.UnwindEdge(5, []),
+      Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv2, 3, 4, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(6), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("h2", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(7, []))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+@test
+fn u30_cfg_with_conservative_continuations_counterexamples() {
+  e = u30_e()
+  o = u30_o()
+  hv1 = u30_cfg_hv1()
+  hv2 = u30_cfg_hv2()
+  hv2_other = u30_hv(2, 3, [
+    Ir2Types.CaptureCapability(Ir2Types.CapabilityId(6)),
+    Ir2Types.CaptureStorage(Ir2Types.StorageId(8)),
+  ], [7])
+
+  # Counterexample 1A: a post-With EffectCall shares the cleanup pad. The
+  # direct body block is block 1; block 2 leaves that body target and must not
+  # inherit hv1 evidence.
+  b1a = u30_counterexample_1a_blocks(hv1)
+  assert Ir2Cfg.verify(b1a)
+  r1a = analyze_blocks(b1a, [0, 0, 201, 0, 0, 0], 64)
+  assert List.length(r1a) == 1
+  a = u30_one(r1a)
+  assert a.site == 201 && a.status == Ir2Facts.Unknown
+  assert a.reason == EvidenceReason.UnknownEvidence && a.resolved == None
+  assert a.classification == UnknownHandler
+
+  # Counterexample 1B: the inner With sets nested state that previously leaked
+  # hv1 into the post-outer-With block 4. Leaving each direct body target keeps
+  # the destination context unknown.
+  b1b = u30_counterexample_1b_blocks(hv1, hv2)
+  assert Ir2Cfg.verify(b1b)
+  r1b = analyze_blocks(b1b, [0, 0, 0, 0, 202, 0, 0, 0], 64)
+  assert List.length(r1b) == 1
+  bp = u30_one(r1b)
+  assert bp.site == 202 && bp.status == Ir2Facts.Unknown
+  assert bp.reason == EvidenceReason.UnknownEvidence && bp.resolved == None
+  assert bp.classification == UnknownHandler
+
+  # Counterexample 1C: sequential Withs share an enclosing ensure pad. At
+  # block 3 the outer hv1 frame was already popped when leaving its direct body,
+  # so the effect-1 call must not resolve to hv1.
+  b1c = u30_counterexample_1c_blocks(hv1, hv2_other)
+  assert Ir2Cfg.verify(b1c)
+  r1c = analyze_blocks(b1c, [0, 0, 0, 203, 0, 0, 0, 0], 64)
+  assert List.length(r1c) == 1
+  cp = u30_one(r1c)
+  assert cp.site == 203 && cp.status == Ir2Facts.Unknown
+  assert cp.reason == EvidenceReason.UnknownEvidence && cp.resolved == None
+  assert cp.classification == UnknownHandler
+}
+
+@test
+fn u30_invalid_bindings_capture_unknown_and_downgrade() {
+  e = u30_e()
+  o = u30_o()
+  b1 = u30_b1()
+  bad_state = HandlerBinding(u30_h1_hv(), [-1])
+
+  # EvHold and EvReassign reject invalid bindings instead of installing them.
+  out_hold = u30_eval(EvHold(3, bad_state,
+    EvPerform(e, o, None, [Ir2Cfg.Number(1)], 211)))
+  assert out_hold.context.invalid
+  rh = u30_one(out_hold.resolutions)
+  assert rh.site == 211 && rh.status == Ir2Facts.Unknown
+  assert rh.reason == EvidenceReason.InvalidInput && rh.resolved == None
+
+  out_re = u30_eval(EvHold(3, b1, EvReassign(3, bad_state,
+    EvPerform(e, o, None, [Ir2Cfg.Number(1)], 212))))
+  assert out_re.context.invalid
+  rr = u30_one(out_re.resolutions)
+  assert rr.site == 212 && rr.status == Ir2Facts.Unknown
+  assert rr.reason == EvidenceReason.InvalidInput && rr.resolved == None
+
+  # capture_unknown from one branch downgrades a Proved resolution from the
+  # other branch when evaluate finishes.
+  cap_branch = EvBranch(
+    EvCaptureHandler(bad_state, EvDone),
+    EvWith(b1, EvPerform(e, o, None, [Ir2Cfg.Number(1)], 213))
+  )
+  out_cap = u30_eval(cap_branch)
+  assert out_cap.context.capture_unknown && !out_cap.context.invalid
+  rc = u30_one(out_cap.resolutions)
+  assert rc.site == 213 && rc.status == Ir2Facts.Unknown
+  assert rc.reason == EvidenceReason.CaptureMismatch && rc.resolved == None
+
+  # EvCallParam validates captured handler ids before adding them to
+  # captured_ids; an invalid id is not copied and the result is downgraded.
+  bad_hv = Ir2Types.HandlerValue(Ir2Types.HandlerId(-1), e, [], [])
+  bad_binding = HandlerBinding(bad_hv, [])
+  program = EvProgram([
+    EvFunc("Main.wrapper", 1, EvCallParam(0, [])),
+    EvFunc("Main.callee", 0, EvPerform(e, o, None, [Ir2Cfg.Number(1)], 214)),
+  ])
+  closure = EvArg.ArgClosure(ClosureArg("Main.callee", [], [bad_binding]))
+  out_p = evaluate(program, EvCall("Main.wrapper", [closure]), 256)
+  assert out_p.context.capture_unknown
+  rp = u30_one(out_p.resolutions)
+  assert rp.site == 214 && rp.status == Ir2Facts.Unknown
+  assert rp.reason == EvidenceReason.CaptureMismatch && rp.resolved == None
+  assert rp.classification == UnknownHandler && rp.candidates == []
+}
+
+@test
+fn u30_invalid_with_edges_and_exhaustion_preserve_invalid_input() {
+  e = u30_e()
+  o = u30_o()
+  rt = u30_rt()
+  res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+
+  # An invalid CFG With binding propagates invalid: True to the body, cleanup
+  # and unwind destinations so operations there report InvalidInput.
+  bad_hv = Ir2Types.HandlerValue(Ir2Types.HandlerId(-1), e, [], [])
+  invalid_edges = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(bad_hv, 1, 2, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(4), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(4), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  rs = analyze_blocks(invalid_edges, [0, 0, 221, 222, 0, 0], 64)
+  assert List.length(rs) == 2
+  r_clean = u30_one(rs)
+  assert r_clean.site == 221 && r_clean.status == Ir2Facts.Unknown
+  assert r_clean.reason == EvidenceReason.InvalidInput && r_clean.resolved == None
+  r_unwind = List.get(rs, 1) match {
+    Some(r) -> r
+    None -> panic("missing unwind resolution")
+  }
+  assert r_unwind.site == 222 && r_unwind.status == Ir2Facts.Unknown
+  assert r_unwind.reason == EvidenceReason.InvalidInput && r_unwind.resolved == None
+
+  # A later block exhausting budget must not overwrite an earlier InvalidInput
+  # resolution with BudgetExhausted.
+  bad_e = Ir2Types.EffectId(-1)
+  bad_res = Ir2Cfg.EffectResult(bad_e, o, None, [Ir2Cfg.Number(9)], rt)
+  bad_ts = [Ir2Cfg.OperationTy(bad_e, o, rt)]
+  budget_blocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(bad_e, o, None, [Ir2Cfg.Number(9)],
+      bad_ts, Some(1), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([bad_res]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(2), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  entries = block_resolutions(budget_blocks, [231, 232, 0, 0], 1)
+  assert List.length(entries) == 2
+  first = List.get(entries, 0) match {
+    Some(x) -> x
+    None -> panic("missing first budget entry")
+  }
+  assert first.block_index == 0 && first.resolution.site == 231
+  assert first.resolution.status == Ir2Facts.Unknown
+  assert first.resolution.reason == EvidenceReason.InvalidInput
+  assert first.resolution.resolved == None
+  second = List.get(entries, 1) match {
+    Some(x) -> x
+    None -> panic("missing second budget entry")
+  }
+  assert second.block_index == 1 && second.resolution.site == 232
+  assert second.resolution.status == Ir2Facts.Unknown
+  assert second.resolution.reason == EvidenceReason.BudgetExhausted
+  assert second.resolution.resolved == None
 }
