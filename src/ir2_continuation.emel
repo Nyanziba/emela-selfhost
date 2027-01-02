@@ -24,23 +24,31 @@ import Ir2Types
 # Rule ID: U32.CONT.ANALYZE.1
 # IR pattern: an `Ir2Cfg.BlockRow` list containing `Resume(cid, ...)` or
 #   `DropContinuation(cid, ...)` terminators, continuation-typed `Value`s
-#   (`Continuation(cid, ...)`) and `Suspend` terminators, paired with the
-#   continuation id and linear closure state (`Fresh` / `InvokeOnce` /
-#   `DropWithoutInvoke`).
+#   (`Continuation(cid, ...)`), `ContinuationTy(cid)` block params/result types
+#   and `Suspend` terminators, paired with the continuation id and linear
+#   closure state (`Fresh` / `InvokeOnce` / `DropWithoutInvoke`).
 # Preconditions: `Ir2Cfg.verify(blocks)` and valid continuation id; only
 #   statically observable terminator values and the supplied linear closure
 #   state are used (no runtime profile or dynamic decision).
 # Postconditions: `ContinuationUsage` reports the exact number of matching
-#   `Resume`/`DropContinuation` uses, the number of tail-position resumes
-#   (a `Resume` whose completion is `Normal` and whose normal destination is a
-#   `Return` block), whether any continuation value escapes through terminator
-#   arguments, unwind arguments or `Normal` completion values (including
-#   `Invoke` completions), the count of all `Suspend` terminators in the block
-#   graph (all suspends are counted regardless of effect/operation), and
-#   whether the derived use shape is consistent with the linear closure state.
-#   `classify_shape` is total and conservative: an inconsistent use count, an
-#   escaping continuation, an
-#   invalid/unverified CFG or a non-Proved proof yields `Unknown`.
+#   `Resume`/`DropContinuation` uses on blocks reachable from entry block 0
+#   over normal, unwind, `With` and `Dispatch` edges. A use in a reachable
+#   cycle (including `Invoke`/`Dispatch(Loop)` back-edges) contributes an
+#   unbounded multi-use count (2) and is never tail. Unreachable blocks are
+#   ignored. A tail resume must be reachable, non-cyclic, have `Normal`
+#   completion, a `Return` normal destination, a direct `Propagate` unwind
+#   target with empty unwind args, and must not be enclosed by an active
+#   reachable `With` body/cleanup scope. Escapes include continuation values
+#   in terminator args/unwind args/Normal completions, `ContinuationTy(cid)`
+#   in `BlockRow.params`, and `ContinuationTy(cid)` in terminator result types
+#   even on non-Normal completions. Suspend terminators are counted on
+#   reachable blocks regardless of effect/operation. The derived shape is
+#   consistent with the linear closure state only when limits hold (`Fresh`
+#   requires zero drops and zero or multi resumes; `InvokeOnce` requires one
+#   resume and zero drops; `DropWithoutInvoke` requires zero resumes and at
+#   most one drop). `classify_shape` is total and conservative: an inconsistent
+#   use count, an escaping continuation, an invalid/unverified CFG or a
+#   non-Proved proof yields `Unknown`.
 # Preserves:
 #   - evaluation order: analysis only reads blocks; it never reorders values or
 #     terminators and uses left-to-right value identity checks.
@@ -68,6 +76,18 @@ pub type ContinuationUsage(
 )
   derive Eq
 
+fn ty_has_cont(t: Ir2Cfg.Ty, cid: Ir2Types.ContinuationId) -> Bool {
+  t match {
+    Ir2Cfg.ContinuationTy(c) -> c == cid
+    Ir2Cfg.Canonical(_, inner) -> ty_has_cont(inner, cid)
+    _ -> False
+  }
+}
+
+fn tys_have_cont(ts: List[Ir2Cfg.Ty], cid: Ir2Types.ContinuationId) -> Bool {
+  List.any(ts, |t| ty_has_cont(t, cid))
+}
+
 fn value_has_cont(v: Ir2Cfg.Value, cid: Ir2Types.ContinuationId) -> Bool {
   v match {
     Ir2Cfg.Continuation(c, _, _) -> c == cid
@@ -94,6 +114,82 @@ fn is_normal_completion(c: Ir2Cfg.Completion) -> Bool {
   }
 }
 
+fn opt_dest(d: Option[Int]) -> List[Int] {
+  d match {
+    Some(x) -> [x]
+    None -> []
+  }
+}
+
+fn term_edges(t: Ir2Cfg.Terminator) -> List[Int] {
+  t match {
+    Ir2Cfg.Invoke(_, n, u, _) -> List.append([u.dest], opt_dest(n))
+    Ir2Cfg.Return -> []
+    Ir2Cfg.Dispatch(_, _, n, u) -> [n, u.dest]
+    Ir2Cfg.Cleanup(_, _, u) -> [u.dest]
+    Ir2Cfg.Propagate -> []
+    Ir2Cfg.EffectCall(_, _, _, _, _, n, u, _) -> List.append([u.dest], opt_dest(n))
+    Ir2Cfg.Use(_, _, _, _, n, u, _) -> List.append([u.dest], opt_dest(n))
+    Ir2Cfg.With(_, body, cleanup, u) -> [body, cleanup, u.dest]
+    Ir2Cfg.Suspend(_, _, _, _, _, n, u, _) -> List.append([u.dest], opt_dest(n))
+    Ir2Cfg.Resume(_, _, _, n, u, _) -> List.append([u.dest], opt_dest(n))
+    Ir2Cfg.DropContinuation(_, u) -> [u.dest]
+    Ir2Cfg.HandlerCleanup(_, _, u) -> [u.dest]
+    Ir2Cfg.FailControl(_, u) -> [u.dest]
+    Ir2Cfg.DefectControl(_, u) -> [u.dest]
+  }
+}
+
+fn reachable_from(blocks: List[Ir2Cfg.BlockRow], starts: List[Int]) -> List[Int] {
+  loop go(pending: starts, seen: []) {
+    pending match {
+      [] -> seen
+      [i, ..rest] -> if i < 0 || i >= List.length(blocks) || List.any(seen, |x| x == i) {
+        go(rest, seen)
+      } else {
+        targets = List.get(blocks, i) match {
+          Some(b) -> term_edges(b.term)
+          None -> []
+        }
+        go(List.append(rest, targets), [i, ..seen])
+      }
+    }
+  }
+}
+
+fn node_in_cycle(blocks: List[Ir2Cfg.BlockRow], i: Int) -> Bool {
+  if i < 0 || i >= List.length(blocks) {
+    False
+  } else {
+    targets = List.get(blocks, i) match {
+      Some(b) -> term_edges(b.term)
+      None -> []
+    }
+    List.any(targets, |d| List.any(reachable_from(blocks, [d]), |x| x == i))
+  }
+}
+
+fn with_scope_starts(blocks: List[Ir2Cfg.BlockRow], reachable: List[Int]) -> List[Int] {
+  loop go(rest: reachable, acc: []) {
+    rest match {
+      [] -> acc
+      [i, ..tail] -> List.get(blocks, i) match {
+        Some(b) -> b.term match {
+          Ir2Cfg.With(_, body, cleanup, u) -> {
+            go(tail, List.append(acc, [body, cleanup, u.dest]))
+          }
+          _ -> go(tail, acc)
+        }
+        None -> go(tail, acc)
+      }
+    }
+  }
+}
+
+fn active_with_nodes(blocks: List[Ir2Cfg.BlockRow], reachable: List[Int]) -> List[Int] {
+  reachable_from(blocks, with_scope_starts(blocks, reachable))
+}
+
 fn tail_destination(blocks: List[Ir2Cfg.BlockRow], n: Option[Int]) -> Bool {
   n match {
     None -> False
@@ -107,54 +203,99 @@ fn tail_destination(blocks: List[Ir2Cfg.BlockRow], n: Option[Int]) -> Bool {
   }
 }
 
+fn tail_resume_ok(
+  blocks: List[Ir2Cfg.BlockRow],
+  idx: Int,
+  n: Option[Int],
+  u: Ir2Cfg.UnwindEdge,
+  comp: Ir2Cfg.Completion,
+  cyclic: Bool,
+  active_with: List[Int]
+) -> Bool {
+  if cyclic || List.any(active_with, |x| x == idx) {
+    False
+  } else if !is_normal_completion(comp) {
+    False
+  } else if u.unwind_args != [] {
+    False
+  } else if !tail_destination(blocks, n) {
+    False
+  } else {
+    List.get(blocks, u.dest) match {
+      Some(b) -> b.term match {
+        Ir2Cfg.Propagate -> True
+        _ -> False
+      }
+      None -> False
+    }
+  }
+}
+
 fn term_cont_use(
   blocks: List[Ir2Cfg.BlockRow],
+  idx: Int,
   b: Ir2Cfg.BlockRow,
-  cid: Ir2Types.ContinuationId
+  cid: Ir2Types.ContinuationId,
+  cyclic: Bool,
+  active_with: List[Int]
 ) -> (Int, Int, Int, Bool, Int) {
+  param_esc = tys_have_cont(b.params, cid)
   b.term match {
-    Ir2Cfg.Resume(c, args, _, n, u, comp) -> {
-      used = (values_have_cont(args, cid)
-        || values_have_cont(u.unwind_args, cid)
-        || completion_has_cont(comp, cid))
+    Ir2Cfg.Resume(c, args, rs, n, u, comp) -> {
+      used = (param_esc || tys_have_cont(rs, cid) || values_have_cont(args, cid)
+        || values_have_cont(u.unwind_args, cid) || completion_has_cont(comp, cid))
       if c == cid {
-        tail = is_normal_completion(comp) && tail_destination(blocks, n)
-        (1, 0, if tail { 1 } else { 0 }, used, 0)
+        amount = if cyclic { 2 } else { 1 }
+        tail = tail_resume_ok(blocks, idx, n, u, comp, cyclic, active_with)
+        (amount, 0, if tail { 1 } else { 0 }, used, 0)
       } else {
         (0, 0, 0, used, 0)
       }
     }
-    Ir2Cfg.DropContinuation(c, u) -> if c == cid {
-      (0, 1, 0, values_have_cont(u.unwind_args, cid), 0)
-    } else {
-      (0, 0, 0, values_have_cont(u.unwind_args, cid), 0)
+    Ir2Cfg.DropContinuation(c, u) -> {
+      used = param_esc || values_have_cont(u.unwind_args, cid)
+      if c == cid {
+        (0, if cyclic { 2 } else { 1 }, 0, used, 0)
+      } else {
+        (0, 0, 0, used, 0)
+      }
     }
-    Ir2Cfg.Invoke(_, _, u, comp) -> {
-      (0, 0, 0, (values_have_cont(u.unwind_args, cid)
-        || completion_has_cont(comp, cid)), 0)
+    Ir2Cfg.Invoke(ts, _, u, comp) -> {
+      (0, 0, 0, (param_esc || tys_have_cont(ts, cid)
+        || values_have_cont(u.unwind_args, cid) || completion_has_cont(comp, cid)), 0)
     }
-    Ir2Cfg.Dispatch(_, _, _, u) -> (0, 0, 0, values_have_cont(u.unwind_args, cid), 0)
-    Ir2Cfg.Cleanup(_, _, u) -> (0, 0, 0, values_have_cont(u.unwind_args, cid), 0)
-    Ir2Cfg.Propagate -> (0, 0, 0, False, 0)
-    Ir2Cfg.Return -> (0, 0, 0, False, 0)
-    Ir2Cfg.EffectCall(_, _, _, args, _, _, u, comp) -> {
-      (0, 0, 0, (values_have_cont(args, cid)
-        || values_have_cont(u.unwind_args, cid)
-        || completion_has_cont(comp, cid)), 0)
+    Ir2Cfg.Dispatch(_, _, _, u) -> {
+      (0, 0, 0, (param_esc || values_have_cont(u.unwind_args, cid)), 0)
     }
-    Ir2Cfg.Use(_, _, _, _, _, u, comp) -> {
-      (0, 0, 0, (values_have_cont(u.unwind_args, cid)
-        || completion_has_cont(comp, cid)), 0)
+    Ir2Cfg.Cleanup(_, _, u) -> {
+      (0, 0, 0, (param_esc || values_have_cont(u.unwind_args, cid)), 0)
     }
-    Ir2Cfg.With(_, _, _, u) -> (0, 0, 0, values_have_cont(u.unwind_args, cid), 0)
-    Ir2Cfg.Suspend(_, _, _, args, _, _, u, comp) -> {
-      (0, 0, 0, (values_have_cont(args, cid)
-        || values_have_cont(u.unwind_args, cid)
-        || completion_has_cont(comp, cid)), 1)
+    Ir2Cfg.Propagate -> (0, 0, 0, param_esc, 0)
+    Ir2Cfg.Return -> (0, 0, 0, param_esc, 0)
+    Ir2Cfg.EffectCall(_, _, _, args, rs, _, u, comp) -> {
+      (0, 0, 0, (param_esc || tys_have_cont(rs, cid) || values_have_cont(args, cid)
+        || values_have_cont(u.unwind_args, cid) || completion_has_cont(comp, cid)), 0)
     }
-    Ir2Cfg.HandlerCleanup(_, _, u) -> (0, 0, 0, values_have_cont(u.unwind_args, cid), 0)
-    Ir2Cfg.FailControl(_, u) -> (0, 0, 0, values_have_cont(u.unwind_args, cid), 0)
-    Ir2Cfg.DefectControl(_, u) -> (0, 0, 0, values_have_cont(u.unwind_args, cid), 0)
+    Ir2Cfg.Use(_, _, _, rs, _, u, comp) -> {
+      (0, 0, 0, (param_esc || tys_have_cont(rs, cid)
+        || values_have_cont(u.unwind_args, cid) || completion_has_cont(comp, cid)), 0)
+    }
+    Ir2Cfg.With(_, _, _, u) -> {
+      (0, 0, 0, (param_esc || values_have_cont(u.unwind_args, cid)), 0)
+    }
+    Ir2Cfg.Suspend(_, _, _, args, rs, _, u, comp) -> {
+      (0, 0, 0, (param_esc || tys_have_cont(rs, cid) || values_have_cont(args, cid)
+        || values_have_cont(u.unwind_args, cid) || completion_has_cont(comp, cid)), 1)
+    }
+    Ir2Cfg.HandlerCleanup(_, _, u) -> {
+      (0, 0, 0, (param_esc || values_have_cont(u.unwind_args, cid)), 0)
+    }
+    Ir2Cfg.FailControl(_, u) -> {
+      (0, 0, 0, (param_esc || values_have_cont(u.unwind_args, cid)), 0)
+    }
+    Ir2Cfg.DefectControl(_, u) -> {
+      (0, 0, 0, (param_esc || values_have_cont(u.unwind_args, cid)), 0)
+    }
   }
 }
 
@@ -166,8 +307,11 @@ pub fn analyze_usage(
   if !Ir2Types.continuation_id_ok(cid) || !Ir2Cfg.verify(blocks) {
     ContinuationUsage(0, 0, 0, True, 0, linear, False)
   } else {
+    reachable = reachable_from(blocks, [0])
+    active_with = active_with_nodes(blocks, reachable)
     loop go(
       rest: blocks,
+      idx: 0,
       resumes: 0,
       drops: 0,
       tails: 0,
@@ -179,13 +323,16 @@ pub fn analyze_usage(
           consistent = !escapes && (
             (linear == Ir2Handlers.DropWithoutInvoke && resumes == 0 && drops <= 1)
               || (linear == Ir2Handlers.InvokeOnce && resumes == 1 && drops == 0)
-              || (linear == Ir2Handlers.Fresh && (resumes == 0 || resumes > 1))
+              || (linear == Ir2Handlers.Fresh && drops == 0 && (resumes == 0 || resumes > 1))
           )
           ContinuationUsage(resumes, drops, tails, escapes, suspends, linear, consistent)
         }
-        [b, ..tail] -> {
-          (r, d, t, e, s) = term_cont_use(blocks, b, cid)
-          go(tail, resumes + r, drops + d, tails + t,
+        [b, ..tail] -> if !List.any(reachable, |x| x == idx) {
+          go(tail, idx + 1, resumes, drops, tails, escapes, suspends)
+        } else {
+          cyclic = node_in_cycle(blocks, idx)
+          (r, d, t, e, s) = term_cont_use(blocks, idx, b, cid, cyclic, active_with)
+          go(tail, idx + 1, resumes + r, drops + d, tails + t,
             escapes || e, suspends + s)
         }
       }
@@ -222,50 +369,53 @@ pub fn classify_shape(
 # IR pattern: verified `Ir2Cfg.BlockRow` list with a classified continuation
 #   shape plus `ContinuationSpec` facts: handler/effect/continuation ids,
 #   linear closure state, handler body `EffectRow`, state slot list and
-#   escaping/finalizer/immutable-state flags, and the Proved gate.
-# Preconditions: non-empty declared gate containing either the matching
-#   `FactHandler(KnownOperation(effect, handler))` or `FactEffect(NonSuspend)`
-#   when suspend removal is requested; `spec.proof == Proved`; `Ir2Cfg.verify`
-#   and `Ir2Flatten.opt_audit` hold; valid ids; the IR is consistent with the
-#   spec (every `Continuation(cid, handler, effect)` with the spec continuation
-#   id, `Handler`/`With` handler value and known call evidence present in the
-#   blocks must match `spec.handler_id` and `spec.effect_id`); 
-#   `spec.body.continuation` equals the derived shape;
-#   row_known(body) is true and has no observable finalizer/drop for any
-#   rewrite; budget > 0; graph/fact generations and affected versions are below
-#   2147483647; suspend removal additionally requires
-#   `spec.suspend_proof == Proved`, a Proved `FactEffect(NonSuspend)` in the
-#   gate, body row with zero suspension/interrupt point, and no observable
-#   finalizer/drop.
+#   escaping/finalizer/immutable-state flags, and the conjunctive Proved gate.
+# Preconditions: non-empty declared gate containing the matching
+#   `FactHandler(KnownOperation(effect, handler))`; suspend removal additionally
+#   requires `FactEffect(NonSuspend)` in the gate and `spec.suspend_proof ==
+#   Proved`; `spec.proof == Proved`; `Ir2Cfg.verify` and
+#   `Ir2Flatten.opt_audit` hold; valid ids including suspend effect/operation;
+#   `input.effects` is `row_known`, has no observable finalizer/drop, and is
+#   consistent with `spec.body` (same summary, continuation, finalizer/drop);
+#   the IR is consistent with the spec (every `Continuation(cid, handler,
+#   effect)` with the spec continuation id, `Handler`/`With` handler value and
+#   known call evidence present in the blocks must match `spec.handler_id` and
+#   `spec.effect_id`; Suspend evidence matches `spec.suspend_effect`);
+#   `spec.body.continuation` equals the derived shape; `row_known(body)` is
+#   true; budget > 0; graph/fact generations and affected versions are below
+#   2147483647. Suspend removal also requires zero body/input suspension and
+#   interrupt point, single-operation scope where every `Suspend` in the blocks
+#   is the declared `(suspend_effect, suspend_operation)` pair (bound to the
+#   `input.site` NonSuspend fact) and at least one such Suspend exists.
 # Postconditions:
-#   - Unused: `DropContinuation(cid, u)` becomes `HandlerCleanup(handler_id,
-#     None, u)` (same completion transfer, no continuation), no closure/frame.
-#   - TailOnce: `Resume(cid, ...)` becomes a direct `Invoke` with identical
-#     result types, destinations, unwind edge and completion; closure/frame
-#     counts are 0 when body/continuation provably non-suspending, non-escaping
-#     and finalizer-free.
-#   - Once: with non-escaping state, non-suspending body, no finalizer/drop,
-#     `Resume` is lowered as a stack closure invocation (closure 1, frame 0);
-#     otherwise original CPS/frame is preserved unchanged.
-#   - Multi: plan metadata records SharedFrame (immutable state, closure 1,
-#     shared frame 1) only when `body.writes` is empty and no state slot is
-#     mutated; otherwise mutated state slots (derived from `body.writes`
-#     regardless of `immutable_state`) select CopyOnWriteFrame (closure 1,
-#     shared frame 1, `cow_slots = mutated_slots`) or DuplicateFrame
-#     (multiplicity closures/frames). The IR rewrite itself is uniform:
-#     every non-PreserveCps continuation action currently emits the same
-#     `Resume -> Invoke` (and optional suspend removal) transform, so
-#     SharedFrame/CopyOnWriteFrame/DuplicateFrame differ only in plan metadata
-#     and do not synthesize distinct frame allocation/copy IR nodes yet.
-#     Unknown/unsafe state/row keeps original CPS.
-#   - Non-suspending body: every `Suspend` matching the declared target
-#     `(suspend_effect, suspend_operation)` becomes the identical `EffectCall`
-#     terminator, removing the suspend point/frame save.
+#   - Unused: only when no effective suspension and no finalizer/drop;
+#     `DropContinuation(cid, u)` becomes `HandlerCleanup(handler_id, None, u)`
+#     (same completion transfer, no continuation), closure/frame counts 0.
+#   - TailOnce: direct call only when non-escaping, non-suspending, no
+#     finalizer/drop and every matching `Resume` arg is a trivial literal;
+#     `Resume(cid, ...)` becomes a direct `Invoke` with identical result types,
+#     destinations, unwind edge and completion; closure/frame counts 0.
+#   - Once: with escaping state/suspension/finalizer the plan is PreserveCps;
+#     otherwise plan metadata reports StackClosure (closure 1, frame 0) with
+#     reason UnsafeFallback because Ir2Cfg cannot represent a closure object.
+#   - Multi: finalizer/drop (spec or body row) yields PreserveCps/Finalizer.
+#     Otherwise plan metadata records SharedFrame (immutable state, closure 1,
+#     frame 1), CopyOnWriteFrame (closure 1, frame 1, `cow_slots =
+#     mutated_slots`) or DuplicateFrame (multiplicity closures/frames) with
+#     reason UnsafeFallback. No Multi/SharedFrame/CopyOnWriteFrame/
+#     DuplicateFrame/StackClosure plan rewrites `Resume` to `Invoke`:
+#     lowering conservatively preserves the original CPS blocks until Ir2Cfg
+#     can represent frame duplication/COW/closure allocation. All of these
+#     unrepresentable actions are metadata-only plans, never Changed output.
+#   - Non-suspending body: under a Ready plan, every `Suspend` matching the
+#     declared single `(suspend_effect, suspend_operation)` pair becomes the
+#     identical `EffectCall` terminator, removing the suspend point/frame save.
 #   - Every changed candidate passes `Ir2Cfg.verify`; the graph is published
 #     through `Ir2Opt.site_publication` / `project_opt` / `publish_opt`.
 # Preserves:
 #   - evaluation order: values, arguments, result types and left-to-right order
-#     are unchanged; the rewrites keep the same dest/unwind edges and completion.
+#     are unchanged; the rewrites keep the same dest/unwind edges and completion;
+#     non-trivial Resume args are never silently discarded.
 #   - defects: completions, unwind edges, Cleanup/HandlerCleanup records and all
 #     defect blocks remain at the same positions and order; no rewrite runs on
 #     non-Proved/unknown/contradictory proofs.
@@ -276,19 +426,21 @@ pub fn classify_shape(
 #     release order/count are untouched; observable finalizer/drop rows deopt
 #     continuation lowering and suspend removal.
 #   - suspension: every unremoved Suspend stays in place; removal requires the
-#     Proved NonSuspend fact, zero suspension/interrupt body row and no finalizer
-#     and only rewrites the matching operation, keeping completion values.
+#     Proved NonSuspend fact, zero suspension/interrupt body/input row and no
+#     finalizer and only rewrites the matching single operation, keeping
+#     completion values.
 #   - failures: Fail/Defect/Interrupt/Break/ReleaseCutOff/LaunchUnwind
 #     completions and their order are preserved byte-for-byte; rejected shapes
 #     return the exact original blocks/graph/effects.
 # Deopt conditions: budget 0/negative, invalid site/ids/blocks, non-audited
 #   graph/table, empty or mismatched gate, MissingFact/Unknown/Refuted proof,
-#   `spec.proof` or `spec.suspend_proof` not Proved, invalid/inconsistent use
-#   shape, escaping continuation, spec/IR handler or continuation mismatch,
-#   body.continuation mismatch with the derived shape, unsafe
-#   Once/TailOnce fallback, unknown body row, observable finalizer/drop,
-#   stale/maximum version/generation, failed projection/publication or
-#   post-verification; original IR is returned.
+#   unknown/inconsistent input.effects, `spec.proof` or `spec.suspend_proof`
+#   not Proved, invalid/inconsistent use shape, escaping continuation,
+#   spec/IR handler or continuation or suspend mismatch, body.continuation
+#   mismatch with the derived shape, unsafe Once/TailOnce fallback, non-trivial
+#   Resume args, unknown body row, observable finalizer/drop, stale/maximum
+#   version/generation, failed projection/publication or post-verification;
+#   original IR is returned.
 # Budget: one accepted changed candidate costs 1 from `Ir2Opt.Config.budget`;
 #   unchanged/deopt cost 0; budget 0 returns original IR before any analysis
 #   (the returned plan is a deterministic PreserveCps placeholder with
@@ -390,17 +542,56 @@ fn count_remaining_suspends(
   }
 }
 
+fn suspend_scope_ok(
+  blocks: List[Ir2Cfg.BlockRow],
+  eff: Ir2Types.EffectId,
+  op: Ir2Types.OperationId
+) -> Bool {
+  loop go(rest: blocks, found: False) {
+    rest match {
+      [] -> found
+      [b, ..tail] -> b.term match {
+        Ir2Cfg.Suspend(e, o, _, _, _, _, _, _) -> {
+          if e == eff && o == op { go(tail, True) } else { False }
+        }
+        _ -> go(tail, found)
+      }
+    }
+  }
+}
+
+fn trivial_value(v: Ir2Cfg.Value) -> Bool {
+  v match {
+    Ir2Cfg.Number(_) -> True
+    Ir2Cfg.Bit(_) -> True
+    Ir2Cfg.TypedNumber(_, _) -> True
+    Ir2Cfg.TypedBit(_, _) -> True
+    _ -> False
+  }
+}
+
+fn resume_args_trivial(
+  blocks: List[Ir2Cfg.BlockRow],
+  cid: Ir2Types.ContinuationId
+) -> Bool {
+  List.all(blocks, |b| b.term match {
+    Ir2Cfg.Resume(c, args, _, _, _, _) -> if c == cid {
+      List.all(args, |v| trivial_value(v))
+    } else {
+      True
+    }
+    _ -> True
+  })
+}
+
 fn spec_suspend_removal_ok(blocks: List[Ir2Cfg.BlockRow], spec: ContinuationSpec) -> Bool {
   if !spec.remove_suspends { False }
   else if spec.suspend_proof != Ir2Facts.Proved { False }
   else if !List.any(spec.gate, |k| k == Ir2Facts.FactEffect(Ir2Facts.NonSuspend)) { False }
   else if !Ir2Effects.row_known(spec.body) || spec.body.suspension != 0 || spec.body.interrupt_point { False }
   else if spec.body.finalizer || spec.body.drop_observable || spec.finalizer { False }
+  else if !suspend_scope_ok(blocks, spec.suspend_effect, spec.suspend_operation) { False }
   else { True }
-}
-
-fn spec_body_ok(spec: ContinuationSpec) -> Bool {
-  Ir2Effects.row_known(spec.body) && !spec.body.finalizer && !spec.body.drop_observable
 }
 
 fn mutated_state_slots(spec: ContinuationSpec) -> List[Int] {
@@ -414,11 +605,16 @@ fn handler_value_matches_spec(h: Ir2Types.HandlerValue, spec: ContinuationSpec) 
 fn call_identity_matches_spec(
   e: Ir2Types.EffectId,
   ev: Option[Ir2Types.HandlerEvidence],
+  expected_e: Ir2Types.EffectId,
   spec: ContinuationSpec
 ) -> Bool {
-  ev match {
-    Some(Ir2Types.Known(h, _, _)) -> e == spec.effect_id && h == spec.handler_id
-    _ -> True
+  if e != expected_e {
+    False
+  } else {
+    ev match {
+      Some(Ir2Types.Known(h, _, _)) -> h == spec.handler_id
+      _ -> True
+    }
   }
 }
 
@@ -451,6 +647,7 @@ fn unwind_matches_spec(u: Ir2Cfg.UnwindEdge, spec: ContinuationSpec) -> Bool {
 }
 
 fn effect_spec_ok(
+  expected_e: Ir2Types.EffectId,
   e: Ir2Types.EffectId,
   ev: Option[Ir2Types.HandlerEvidence],
   args: List[Ir2Cfg.Value],
@@ -458,7 +655,7 @@ fn effect_spec_ok(
   c: Ir2Cfg.Completion,
   spec: ContinuationSpec
 ) -> Bool {
-  call_identity_matches_spec(e, ev, spec)
+  call_identity_matches_spec(e, ev, expected_e, spec)
     && values_match_spec(args, spec)
     && unwind_matches_spec(u, spec)
     && completion_matches_spec(c, spec)
@@ -474,16 +671,16 @@ fn term_matches_spec(t: Ir2Cfg.Terminator, spec: ContinuationSpec) -> Bool {
     Ir2Cfg.Cleanup(_, _, u) -> unwind_matches_spec(u, spec)
     Ir2Cfg.Propagate -> True
     Ir2Cfg.EffectCall(e, _, ev, args, _, _, u, c) -> {
-      effect_spec_ok(e, ev, args, u, c, spec)
+      effect_spec_ok(spec.effect_id, e, ev, args, u, c, spec)
     }
     Ir2Cfg.Use(e, _, ev, _, _, u, c) -> {
-      effect_spec_ok(e, ev, [], u, c, spec)
+      effect_spec_ok(spec.effect_id, e, ev, [], u, c, spec)
     }
     Ir2Cfg.With(h, _, _, u) -> {
       handler_value_matches_spec(h, spec) && unwind_matches_spec(u, spec)
     }
     Ir2Cfg.Suspend(e, _, ev, args, _, _, u, c) -> {
-      effect_spec_ok(e, ev, args, u, c, spec)
+      effect_spec_ok(spec.suspend_effect, e, ev, args, u, c, spec)
     }
     Ir2Cfg.Resume(_, args, _, _, u, c) -> {
       values_match_spec(args, spec)
@@ -517,7 +714,7 @@ pub fn plan_for(blocks: List[Ir2Cfg.BlockRow], spec: ContinuationSpec) -> Contin
     shared_frame: False,
     cow_slots: [],
     mutated_slots: mutated,
-    remove_suspends: removal_ok,
+    remove_suspends: False,
     usage: usage,
     reason: Ready
   )
@@ -535,17 +732,20 @@ pub fn plan_for(blocks: List[Ir2Cfg.BlockRow], spec: ContinuationSpec) -> Contin
   } else if shape == ContinuationShape.Unknown {
     reason = if !usage.consistent || usage.escapes { InconsistentShape } else { UnknownShape }
     ContinuationPlan(reason: reason, ..base)
-  } else if !spec_body_ok(spec) {
+  } else if !Ir2Effects.row_known(spec.body) {
     ContinuationPlan(reason: UnknownRow, ..base)
+  } else if spec.finalizer || spec.body.finalizer || spec.body.drop_observable {
+    ContinuationPlan(reason: Finalizer, ..base)
   } else if spec.body.continuation != shape {
     ContinuationPlan(reason: Contradiction, ..base)
   } else {
     shape match {
       ContinuationShape.Unused -> {
-        if spec.finalizer {
-          ContinuationPlan(reason: Finalizer, ..base)
+        if effective_suspends {
+          ContinuationPlan(reason: Suspension, ..base)
         } else {
-          ContinuationPlan(action: NoContinuation, closure_count: 0, frame_count: 0, ..base)
+          ContinuationPlan(action: NoContinuation, closure_count: 0, frame_count: 0,
+            remove_suspends: removal_ok, ..base)
         }
       }
       ContinuationShape.TailOnce -> {
@@ -553,10 +753,11 @@ pub fn plan_for(blocks: List[Ir2Cfg.BlockRow], spec: ContinuationSpec) -> Contin
           ContinuationPlan(reason: StateEscape, ..base)
         } else if effective_suspends {
           ContinuationPlan(reason: Suspension, ..base)
-        } else if spec.finalizer {
-          ContinuationPlan(reason: Finalizer, ..base)
+        } else if !resume_args_trivial(blocks, spec.continuation_id) {
+          ContinuationPlan(reason: UnsafeFallback, ..base)
         } else {
-          ContinuationPlan(action: DirectCall, closure_count: 0, frame_count: 0, ..base)
+          ContinuationPlan(action: DirectCall, closure_count: 0, frame_count: 0,
+            remove_suspends: removal_ok, ..base)
         }
       }
       ContinuationShape.Once -> {
@@ -564,32 +765,28 @@ pub fn plan_for(blocks: List[Ir2Cfg.BlockRow], spec: ContinuationSpec) -> Contin
           ContinuationPlan(reason: StateEscape, ..base)
         } else if effective_suspends {
           ContinuationPlan(reason: Suspension, ..base)
-        } else if spec.finalizer {
-          ContinuationPlan(reason: Finalizer, ..base)
         } else {
           ContinuationPlan(action: StackClosure, closure_count: 1, frame_count: 0,
-            stack_closure: True, ..base)
+            stack_closure: True, reason: UnsafeFallback, ..base)
         }
       }
       ContinuationShape.Multi -> {
         multiplicity = if usage.resumes > 0 { usage.resumes } else { 1 }
-        if !Ir2Effects.row_known(spec.body) {
-          ContinuationPlan(reason: UnknownRow, ..base)
-        } else if spec.state_escapes {
+        if spec.state_escapes {
           ContinuationPlan(action: DuplicateFrame, closure_count: multiplicity,
-            frame_count: multiplicity, ..base)
-        } else if effective_suspends || spec.finalizer || spec.body.finalizer || spec.body.drop_observable {
+            frame_count: multiplicity, reason: UnsafeFallback, ..base)
+        } else if effective_suspends {
           ContinuationPlan(action: DuplicateFrame, closure_count: multiplicity,
-            frame_count: multiplicity, ..base)
+            frame_count: multiplicity, reason: UnsafeFallback, ..base)
         } else if spec.immutable_state && mutated == [] && spec.body.writes == [] {
           ContinuationPlan(action: SharedFrame, closure_count: 1, frame_count: 1,
-            shared_frame: True, ..base)
+            shared_frame: True, reason: UnsafeFallback, ..base)
         } else if mutated != [] {
           ContinuationPlan(action: CopyOnWriteFrame, closure_count: 1, frame_count: 1,
-            shared_frame: True, cow_slots: mutated, ..base)
+            shared_frame: True, cow_slots: mutated, reason: UnsafeFallback, ..base)
         } else {
           ContinuationPlan(action: DuplicateFrame, closure_count: multiplicity,
-            frame_count: multiplicity, ..base)
+            frame_count: multiplicity, reason: UnsafeFallback, ..base)
         }
       }
       ContinuationShape.Unknown -> ContinuationPlan(reason: UnknownShape, ..base)
@@ -602,16 +799,18 @@ pub fn plan_for(blocks: List[Ir2Cfg.BlockRow], spec: ContinuationSpec) -> Contin
 # Rule ID: U32.CONT.REWRITE.1
 # IR pattern: verified blocks containing `Resume(cid, ...)`,
 #   `DropContinuation(cid, ...)` and/or matching `Suspend(e, o, ...)`.
-# Preconditions: driven only by a `ContinuationPlan` whose action is not
-#   PreserveCps and whose proof/row checks succeeded.
+# Preconditions: driven only by a `ContinuationPlan` with `reason == Ready`;
+#   Unused uses NoContinuation, TailOnce uses DirectCall with every matching
+#   Resume arg trivial; PreserveCps may remove suspends only when Ready and
+#   remove_suspends is set. StackClosure/SharedFrame/CopyOnWriteFrame/
+#   DuplicateFrame are never lowered by this Ir2Cfg rewrite.
 # Postconditions: DropContinuation -> HandlerCleanup(handler_id, None, u);
-#   Resume -> Invoke with identical result types, normal destination, unwind
-#   edge and completion; matching Suspend -> EffectCall with identical ids,
-#   evidence, args, results, destinations, unwind and completion. All
-#   non-PreserveCps continuation actions (DirectCall, StackClosure, SharedFrame,
-#   CopyOnWriteFrame, DuplicateFrame) use this same uniform Resume -> Invoke IR
-#   rewrite; frame-sharing/COW/duplication differences live only in the plan
-#   metadata and do not yet add distinct IR nodes.
+#   DirectCall Resume -> Invoke with identical result types, normal
+#   destination, unwind edge and completion after proving all Resume args are
+#   trivial literals (no non-trivial arg is silently dropped); matching
+#   Suspend -> EffectCall with identical ids, evidence, args, results,
+#   destinations, unwind and completion. Plans with reason != Ready return the
+#   original blocks unchanged; non-representable actions preserve original CPS.
 # Preserves:
 #   - evaluation order: args/values/results stay in the original order.
 #   - defects: completions/unwind edges/records are copied unchanged.
@@ -620,8 +819,8 @@ pub fn plan_for(blocks: List[Ir2Cfg.BlockRow], spec: ContinuationSpec) -> Contin
 #   - suspension: only Suspend terminators covered by the Proved NonSuspend
 #     plan are converted; all others stay.
 #   - failures: all non-normal completions and failure blocks stay identical.
-# Deopt conditions: not a rewrite rule entry point; callers must deopt on any
-#   failed precondition before invoking it.
+# Deopt conditions: any plan with reason != Ready, non-trivial Resume args,
+#   or unrepresentable StackClosure/Multi action returns original blocks.
 # Budget: one rewrite pass is linear in blocks; the pass charges 1 on change.
 # Measures: changed block list is structurally compared and re-verified.
 
@@ -665,23 +864,37 @@ pub fn lower_blocks(
   spec: ContinuationSpec,
   plan: ContinuationPlan
 ) -> List[Ir2Cfg.BlockRow] {
-  if plan.action == PreserveCps {
+  if plan.reason != Ready {
+    blocks
+  } else if plan.action == PreserveCps {
     if plan.remove_suspends {
       rewrite_suspends(blocks, spec.suspend_effect, spec.suspend_operation)
     } else {
       blocks
     }
-  } else {
-    shaped = if plan.action == NoContinuation {
-      rewrite_drop(blocks, spec.continuation_id, spec.handler_id)
-    } else {
-      rewrite_resume(blocks, spec.continuation_id)
-    }
+  } else if plan.action == NoContinuation {
+    shaped = rewrite_drop(blocks, spec.continuation_id, spec.handler_id)
     if plan.remove_suspends {
       rewrite_suspends(shaped, spec.suspend_effect, spec.suspend_operation)
     } else {
       shaped
     }
+  } else if plan.action == DirectCall {
+    if !resume_args_trivial(blocks, spec.continuation_id) {
+      blocks
+    } else {
+      shaped = rewrite_resume(blocks, spec.continuation_id)
+      if plan.remove_suspends {
+        rewrite_suspends(shaped, spec.suspend_effect, spec.suspend_operation)
+      } else {
+        shaped
+      }
+    }
+  } else {
+    # StackClosure, SharedFrame, CopyOnWriteFrame and DuplicateFrame need
+    # closure/frame allocation or COW duplication IR that Ir2Cfg cannot
+    # represent; preserve the original CPS blocks conservatively.
+    blocks
   }
 }
 
@@ -690,15 +903,20 @@ pub fn lower_blocks(
 # Rule ID: U32.CONT.PASS.1
 # IR pattern: `Ir2Opt.PassInput` with verified `blocks`, audited `OptGraph`,
 #   valid positive site and `Config.budget > 0`, matched to a
-#   `ContinuationSpec` and its declared fact gate.
+#   `ContinuationSpec` and its declared conjunctive fact gate.
 # Preconditions: budget > 0; positive site <= 2147483647; `Ir2Cfg.verify`;
 #   `Ir2Flatten.opt_audit`; non-empty declared gate accepted by the graph's
 #   `opt_decide` (every listed fact must be Proved/current/audited); the gate
-#   contains the matching `FactHandler(KnownOperation(effect, handler))` or
-#   `FactEffect(NonSuspend)`; when suspend removal is requested the gate must
-#   contain `FactEffect(NonSuspend)`; `spec.proof == Proved` and, for suspend
-#   removal, `spec.suspend_proof == Proved`; graph/fact generations and affected
-#   versions are below 2147483647.
+#   must contain the matching `FactHandler(KnownOperation(effect, handler))`
+#   and, when suspend removal is requested, additionally contain
+#   `FactEffect(NonSuspend)` (conjunctive, never one instead of the other);
+#   `input.effects` is known and consistent with `spec.body` with no
+#   observable finalizer/drop/suspension contradiction; `spec.proof == Proved`
+#   and, for suspend removal, `spec.suspend_proof == Proved`, with all Suspend
+#   blocks in single-operation scope matching the declared suspend pair bound
+#   to the `input.site` NonSuspend fact; graph/fact generations and affected
+#   versions are below 2147483647. Unrepresentable metadata-only actions
+#   (StackClosure/Multi) deopt unchanged rather than emitting a lossy rewrite.
 # Postconditions: on success returns Changed with verified candidate blocks,
 #   effect row unchanged, cost 1, and graph equal to the audited U20
 #   `site_publication` projection/publish; on no change returns Unchanged with
@@ -714,9 +932,10 @@ pub fn lower_blocks(
 # Deopt conditions: budget 0/negative, invalid site/ids/blocks, non-audited
 #   table, empty/unrecognized/mismatched gate, MissingFact/ProofUnknown/
 #   ProofRefuted/PreconditionFailed/InvalidTable gate result, `spec.proof` or
-#   suspend proof not Proved, invalid/inconsistent shape, unsafe fallback,
-#   stale/maximum version or generation, failed projection/publication or
-#   post-verification; return original IR unchanged.
+#   suspend proof not Proved, unknown/inconsistent input.effects, invalid/
+#   inconsistent shape, unsafe fallback, non-trivial Resume args, stale/maximum
+#   version or generation, failed projection/publication or post-verification;
+#   return original IR unchanged.
 # Budget: one accepted rewrite costs 1; deopt/no-change costs 0; budget 0
 #   returns before any analysis.
 # Measures: `PassOutput` status/reason/cost/blocks/graph/effects/publication;
@@ -765,9 +984,20 @@ fn gate_has_fact(gate: List[Ir2Facts.OptFactKind], kind: Ir2Facts.OptFactKind) -
 }
 
 fn recognized_gate(spec: ContinuationSpec) -> Bool {
-  (List.any(spec.gate, |k| k == Ir2Facts.FactHandler(
+  List.any(spec.gate, |k| k == Ir2Facts.FactHandler(
     Ir2Facts.KnownOperation(spec.effect_id.id, spec.handler_id.id)))
-    || List.any(spec.gate, |k| k == Ir2Facts.FactEffect(Ir2Facts.NonSuspend)))
+}
+
+fn continuation_input_row_ok(
+  effects: Ir2Effects.EffectRow,
+  spec: ContinuationSpec
+) -> Bool {
+  Ir2Effects.row_known(effects)
+    && !Ir2Effects.observable_finalizer(effects)
+    && effects.continuation == spec.body.continuation
+    && effects.finalizer == spec.body.finalizer
+    && effects.drop_observable == spec.body.drop_observable
+    && Ir2Effects.summary_of(effects) == Ir2Effects.summary_of(spec.body)
 }
 
 pub type ContinuationOutcome(
@@ -824,64 +1054,63 @@ pub fn lower(input: Ir2Opt.PassInput, spec: ContinuationSpec) -> ContinuationOut
   if input.config.budget <= 0 {
     ContinuationOutcome(untouched_plan(spec), unchanged(input, Ir2Opt.BudgetExhausted), False)
   } else {
-    base_plan = plan_for(input.blocks, spec)
+    plan = plan_for(input.blocks, spec)
     if input.site <= 0 || input.site > 2147483647 {
-      unchanged_outcome(input, base_plan, Ir2Opt.InvalidInput)
+      unchanged_outcome(input, plan, Ir2Opt.InvalidInput)
     } else if (!Ir2Types.continuation_id_ok(spec.continuation_id)
       || !Ir2Types.handler_id_ok(spec.handler_id) || !Ir2Types.effect_id_ok(spec.effect_id)
       || !Ir2Types.effect_id_ok(spec.suspend_effect)
       || !Ir2Types.operation_id_ok(spec.suspend_operation) || !Ir2Cfg.verify(input.blocks)) {
-      unchanged_outcome(input, base_plan, Ir2Opt.InvalidInput)
+      unchanged_outcome(input, plan, Ir2Opt.InvalidInput)
     } else if !Ir2Flatten.opt_audit(input.graph) {
-      unchanged_outcome(input, base_plan, Ir2Opt.InvalidTable)
+      unchanged_outcome(input, plan, Ir2Opt.InvalidTable)
+    } else if !continuation_input_row_ok(input.effects, spec) {
+      unchanged_outcome(input, plan, Ir2Opt.PreconditionFailed)
     } else if List.is_empty(spec.gate) || !recognized_gate(spec) {
-      unchanged_outcome(input, base_plan, Ir2Opt.PreconditionFailed)
+      unchanged_outcome(input, plan, Ir2Opt.PreconditionFailed)
     } else if spec.remove_suspends && !gate_has_fact(spec.gate, Ir2Facts.FactEffect(Ir2Facts.NonSuspend)) {
-      unchanged_outcome(input, base_plan, Ir2Opt.PreconditionFailed)
+      unchanged_outcome(input, plan, Ir2Opt.PreconditionFailed)
     } else {
       gate = check_gate(input.graph, input.site, spec.gate)
       if gate != Ir2Facts.Apply {
-        unchanged_outcome(input, base_plan, pass_reason(gate))
+        unchanged_outcome(input, plan, pass_reason(gate))
       } else if spec.proof == Ir2Facts.Unknown {
-        unchanged_outcome(input, base_plan, Ir2Opt.ProofUnknown)
+        unchanged_outcome(input, plan, Ir2Opt.ProofUnknown)
       } else if spec.proof == Ir2Facts.Refuted {
-        unchanged_outcome(input, base_plan, Ir2Opt.ProofRefuted)
+        unchanged_outcome(input, plan, Ir2Opt.ProofRefuted)
       } else if spec.remove_suspends && spec.suspend_proof == Ir2Facts.Unknown {
-        unchanged_outcome(input, base_plan, Ir2Opt.ProofUnknown)
+        unchanged_outcome(input, plan, Ir2Opt.ProofUnknown)
       } else if spec.remove_suspends && spec.suspend_proof == Ir2Facts.Refuted {
-        unchanged_outcome(input, base_plan, Ir2Opt.ProofRefuted)
+        unchanged_outcome(input, plan, Ir2Opt.ProofRefuted)
       } else if maximum_graph_state(input.graph) {
-        unchanged_outcome(input, base_plan, Ir2Opt.StaleVersion)
+        unchanged_outcome(input, plan, Ir2Opt.StaleVersion)
+      } else if plan.reason != Ready || plan.action == PreserveCps {
+        unchanged_outcome(input, plan, plan_reason_to_opt(plan))
       } else {
-        plan = plan_for(input.blocks, spec)
-        if plan.reason != Ready || plan.action == PreserveCps {
-          unchanged_outcome(input, plan, plan_reason_to_opt(plan))
+        candidate = lower_blocks(input.blocks, spec, plan)
+        if Ir2Opt.same_blocks(candidate, input.blocks) {
+          unchanged_outcome(input, plan, Ir2Opt.NoDeopt)
+        } else if !Ir2Cfg.verify(candidate) {
+          unchanged_outcome(input, plan, Ir2Opt.PostVerificationFailed)
         } else {
-          candidate = lower_blocks(input.blocks, spec, plan)
-          if Ir2Opt.same_blocks(candidate, input.blocks) {
-            unchanged_outcome(input, plan, Ir2Opt.NoDeopt)
-          } else if !Ir2Cfg.verify(candidate) {
-            unchanged_outcome(input, plan, Ir2Opt.PostVerificationFailed)
-          } else {
-            plan_pub = Ir2Opt.site_publication(input.graph, input.site)
-            Ir2Opt.project_opt(input.graph, plan_pub) match {
-              None -> unchanged_outcome(input, plan, Ir2Opt.MappingRejected)
-              Some(cand_graph) -> {
-                published = Ir2Opt.publish_opt(input.graph, plan_pub, cand_graph)
-                if published != cand_graph || !Ir2Flatten.opt_audit(published) {
-                  unchanged_outcome(input, plan, Ir2Opt.PostVerificationFailed)
-                } else {
-                  out = Ir2Opt.PassOutput(
-                    status: Ir2Opt.Changed,
-                    reason: Ir2Opt.NoDeopt,
-                    blocks: candidate,
-                    graph: published,
-                    effects: input.effects,
-                    cost: 1,
-                    publication: plan_pub
-                  )
-                  ContinuationOutcome(plan, out, True)
-                }
+          plan_pub = Ir2Opt.site_publication(input.graph, input.site)
+          Ir2Opt.project_opt(input.graph, plan_pub) match {
+            None -> unchanged_outcome(input, plan, Ir2Opt.MappingRejected)
+            Some(cand_graph) -> {
+              published = Ir2Opt.publish_opt(input.graph, plan_pub, cand_graph)
+              if published != cand_graph || !Ir2Flatten.opt_audit(published) {
+                unchanged_outcome(input, plan, Ir2Opt.PostVerificationFailed)
+              } else {
+                out = Ir2Opt.PassOutput(
+                  status: Ir2Opt.Changed,
+                  reason: Ir2Opt.NoDeopt,
+                  blocks: candidate,
+                  graph: published,
+                  effects: input.effects,
+                  cost: 1,
+                  publication: plan_pub
+                )
+                ContinuationOutcome(plan, out, True)
               }
             }
           }
@@ -905,19 +1134,35 @@ pub fn pass_for(spec: ContinuationSpec) -> Ir2Opt.Pass {
   )
 }
 
-# Convenience adapter for suspend/frame-save removal under a NonSuspend gate.
+# Convenience adapter for suspend/frame-save removal under a conjunctive
+# KnownOperation + NonSuspend gate at input.site.
 pub fn suspend_pass_for(
   spec: ContinuationSpec,
   effect_id: Ir2Types.EffectId,
   operation_id: Ir2Types.OperationId
 ) -> Ir2Opt.Pass {
   # The caller's suspend proof is preserved and required to be Proved; this
-  # adapter never fabricates proof evidence.
+  # adapter never fabricates proof evidence. The gate is conjunctive: the
+  # continuation KnownOperation proof plus NonSuspend for the target suspend
+  # operation bound to input.site.
+  known = Ir2Facts.FactHandler(Ir2Facts.KnownOperation(
+    spec.effect_id.id, spec.handler_id.id))
+  base_gate = if gate_has_fact(spec.gate, known) {
+    spec.gate
+  } else {
+    List.append(spec.gate, [known])
+  }
+  non_suspend = Ir2Facts.FactEffect(Ir2Facts.NonSuspend)
+  full_gate = if gate_has_fact(base_gate, non_suspend) {
+    base_gate
+  } else {
+    List.append(base_gate, [non_suspend])
+  }
   adjusted = ContinuationSpec(
     remove_suspends: True,
     suspend_effect: effect_id,
     suspend_operation: operation_id,
-    gate: [Ir2Facts.FactEffect(Ir2Facts.NonSuspend)],
+    gate: full_gate,
     ..spec
   )
   run = |input: Ir2Opt.PassInput| run_pass(input, adjusted)
@@ -925,7 +1170,7 @@ pub fn suspend_pass_for(
     name: "continuation-suspend-elimination",
     rule_id: pass_rule_id(),
     run: run,
-    gate: [Ir2Facts.FactEffect(Ir2Facts.NonSuspend)]
+    gate: full_gate
   )
 }
 
@@ -939,6 +1184,12 @@ fn u32c_se() -> Ir2Types.EffectId { Ir2Types.EffectId(6) }
 fn u32c_so() -> Ir2Types.OperationId { Ir2Types.OperationId(8) }
 fn u32c_rt() -> Ir2Types.Ty { Ir2Types.Con("Int.Int", []) }
 
+fn u32c_hv() -> Ir2Types.HandlerValue {
+  Ir2Types.HandlerValue(u32c_h(), u32c_e(),
+    [Ir2Types.CaptureCapability(Ir2Types.CapabilityId(4))],
+    [Ir2Types.OperationRef(u32c_e(), u32c_o())])
+}
+
 fn u32c_blocks_tail() -> List[Ir2Cfg.BlockRow] {
   cid = u32c_cid()
   rt = u32c_rt()
@@ -946,7 +1197,41 @@ fn u32c_blocks_tail() -> List[Ir2Cfg.BlockRow] {
   [Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(1),
     Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
-   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32c_blocks_tail_in_with() -> List[Ir2Cfg.BlockRow] {
+  cid = u32c_cid()
+  rt = u32c_rt()
+  ts = [Ir2Cfg.RuntimeTy(rt)]
+  [Ir2Cfg.BlockRow([], Ir2Cfg.With(u32c_hv(), 1, 3, Ir2Cfg.UnwindEdge(3, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(2),
+     Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+   Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("scope", None, Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32c_blocks_tail_dispatch_unwind() -> List[Ir2Cfg.BlockRow] {
+  cid = u32c_cid()
+  rt = u32c_rt()
+  ts = [Ir2Cfg.RuntimeTy(rt)]
+  [Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(1),
+    Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+   Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Dispatch(Ir2Cfg.Attempt(1), 0, 3, Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([Ir2Cfg.CaughtTy], Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32c_blocks_tail_cleanup_unwind() -> List[Ir2Cfg.BlockRow] {
+  cid = u32c_cid()
+  rt = u32c_rt()
+  ts = [Ir2Cfg.RuntimeTy(rt)]
+  [Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(1),
+    Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+   Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("release", None, Ir2Cfg.UnwindEdge(3, []))),
    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
 }
 
@@ -974,11 +1259,11 @@ fn u32c_blocks_multi() -> List[Ir2Cfg.BlockRow] {
   rt = u32c_rt()
   ts = [Ir2Cfg.RuntimeTy(rt)]
   r = Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)])
-  [Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(1),
-    Ir2Cfg.UnwindEdge(4, []), r)),
-   Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
-   Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(2)], ts, Some(3),
-    Ir2Cfg.UnwindEdge(4, []), r)),
+  [Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(1), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([]))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(2),
+     Ir2Cfg.UnwindEdge(4, []), r)),
+   Ir2Cfg.BlockRow(ts, Ir2Cfg.Resume(cid, [Ir2Cfg.Number(2)], ts, Some(3),
+     Ir2Cfg.UnwindEdge(4, []), r)),
    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
@@ -996,7 +1281,40 @@ fn u32c_blocks_suspend() -> List[Ir2Cfg.BlockRow] {
    Ir2Cfg.BlockRow(ts, Ir2Cfg.Resume(cid, [Ir2Cfg.Number(2)], rts, Some(2),
      Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
    Ir2Cfg.BlockRow(rts, Ir2Cfg.Return),
-   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32c_blocks_suspend_known_evidence() -> List[Ir2Cfg.BlockRow] {
+  cid = u32c_cid()
+  se = u32c_se()
+  so = u32c_so()
+  rt = u32c_rt()
+  ts = [Ir2Cfg.OperationTy(se, so, rt)]
+  rts = [Ir2Cfg.RuntimeTy(rt)]
+  ev = Some(Ir2Types.Known(u32c_h(), Ir2Types.CapabilityId(2), Ir2Types.StorageId(3)))
+  [Ir2Cfg.BlockRow([], Ir2Cfg.Suspend(se, so, ev, [Ir2Cfg.Number(1)], ts,
+    Some(1), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([Ir2Cfg.EffectResult(se, so, ev, [Ir2Cfg.Number(1)], rt)]))),
+   Ir2Cfg.BlockRow(ts, Ir2Cfg.Resume(cid, [Ir2Cfg.Number(2)], rts, Some(2),
+     Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+   Ir2Cfg.BlockRow(rts, Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32c_blocks_suspend_mixed() -> List[Ir2Cfg.BlockRow] {
+  cid = u32c_cid()
+  se = u32c_se()
+  so = u32c_so()
+  rt = u32c_rt()
+  ts = [Ir2Cfg.OperationTy(se, so, rt)]
+  ts9 = [Ir2Cfg.OperationTy(se, Ir2Types.OperationId(9), rt)]
+  rts = [Ir2Cfg.RuntimeTy(rt)]
+  [Ir2Cfg.BlockRow([], Ir2Cfg.Suspend(se, so, None, [Ir2Cfg.Number(1)], ts,
+    Some(1), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([Ir2Cfg.EffectResult(se, so, None, [Ir2Cfg.Number(1)], rt)]))),
+   Ir2Cfg.BlockRow(ts, Ir2Cfg.Suspend(se, Ir2Types.OperationId(9), None, [Ir2Cfg.Number(2)], ts9,
+     Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([Ir2Cfg.EffectResult(se, Ir2Types.OperationId(9), None, [Ir2Cfg.Number(2)], rt)]))),
+   Ir2Cfg.BlockRow(ts9, Ir2Cfg.Resume(cid, [Ir2Cfg.Number(3)], rts, Some(3),
+     Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+   Ir2Cfg.BlockRow(rts, Ir2Cfg.Return),
    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
 }
 
@@ -1012,6 +1330,16 @@ fn u32c_blocks_escape() -> List[Ir2Cfg.BlockRow] {
    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
 }
 
+fn u32c_blocks_non_trivial_args() -> List[Ir2Cfg.BlockRow] {
+  cid = u32c_cid()
+  rt = u32c_rt()
+  ts = [Ir2Cfg.RuntimeTy(rt)]
+  [Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Runtime(rt, 3)], ts, Some(1),
+    Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+   Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
 fn u32c_blocks_invoke_completion_escape() -> List[Ir2Cfg.BlockRow] {
   cid = u32c_cid()
   rt = u32c_rt()
@@ -1020,11 +1348,22 @@ fn u32c_blocks_invoke_completion_escape() -> List[Ir2Cfg.BlockRow] {
   cv = Ir2Cfg.Continuation(cid, u32c_h(), u32c_e())
   [Ir2Cfg.BlockRow([], Ir2Cfg.Invoke(cts, Some(1),
     Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([cv]))),
-   Ir2Cfg.BlockRow(cts, Ir2Cfg.Return),
+   Ir2Cfg.BlockRow(cts, Ir2Cfg.Invoke([], Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([]))),
    Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(3),
-    Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+     Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32c_blocks_non_normal_result_escape() -> List[Ir2Cfg.BlockRow] {
+  cid = u32c_cid()
+  cts = [Ir2Cfg.ContinuationTy(cid)]
+  rec = Ir2Cfg.FailureRecord(Ir2Cfg.TypedError(9, 0, 0), [])
+  [Ir2Cfg.BlockRow([], Ir2Cfg.Invoke(cts, Some(1),
+    Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Fail(rec, None))),
+   Ir2Cfg.BlockRow(cts, Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
 }
 
@@ -1040,6 +1379,49 @@ fn u32c_blocks_fail_resume() -> List[Ir2Cfg.BlockRow] {
    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
 }
 
+fn u32c_blocks_cycle_invoke() -> List[Ir2Cfg.BlockRow] {
+  cid = u32c_cid()
+  rt = u32c_rt()
+  ts = [Ir2Cfg.RuntimeTy(rt)]
+  [Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(1),
+    Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+   Ir2Cfg.BlockRow(ts, Ir2Cfg.Invoke([], Some(0), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([]))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32c_blocks_cycle_dispatch() -> List[Ir2Cfg.BlockRow] {
+  cid = u32c_cid()
+  rt = u32c_rt()
+  ts = [Ir2Cfg.RuntimeTy(rt)]
+  [Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(1),
+    Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+   Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Dispatch(Ir2Cfg.Loop(1), 0, 0, Ir2Cfg.UnwindEdge(3, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32c_blocks_cycle_drop() -> List[Ir2Cfg.BlockRow] {
+  cid = u32c_cid()
+  [Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(1), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([]))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.DropContinuation(cid, Ir2Cfg.UnwindEdge(2, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Dispatch(Ir2Cfg.Loop(1), 0, 1, Ir2Cfg.UnwindEdge(3, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32c_blocks_unreachable_resume() -> List[Ir2Cfg.BlockRow] {
+  cid = u32c_cid()
+  rt = u32c_rt()
+  ts = [Ir2Cfg.RuntimeTy(rt)]
+  [Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(1),
+    Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+   Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(2)], ts, Some(3),
+     Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+   Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
 fn u32c_blocks_wrong_handler() -> List[Ir2Cfg.BlockRow] {
   cid = u32c_cid()
   rt = u32c_rt()
@@ -1048,7 +1430,7 @@ fn u32c_blocks_wrong_handler() -> List[Ir2Cfg.BlockRow] {
     [Ir2Types.OperationRef(u32c_e(), u32c_o())])
   [Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 3, Ir2Cfg.UnwindEdge(3, []))),
    Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(2),
-    Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+     Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(4, []))),
    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
@@ -1062,7 +1444,7 @@ fn u32c_blocks_wrong_effect() -> List[Ir2Cfg.BlockRow] {
     [Ir2Types.OperationRef(Ir2Types.EffectId(9), u32c_o())])
   [Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 3, Ir2Cfg.UnwindEdge(3, []))),
    Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(1)], ts, Some(2),
-    Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
+     Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, cid.id)]))),
    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(4, []))),
    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
@@ -1078,10 +1460,9 @@ fn u32c_edge(site: Int) -> Ir2Flatten.Edge {
     [1], 99, "release", 1, 1, True)
 }
 
-fn u32c_graph_kind(
+fn u32c_graph_specs(
   site: Int,
-  kind: Ir2Facts.OptFactKind,
-  status: Ir2Facts.ProofStatus,
+  specs: List[(Int, Ir2Facts.OptFactKind, Ir2Facts.ProofStatus)],
   version: Int
 ) -> Ir2Flatten.OptGraph {
   k = u32c_key(site)
@@ -1090,8 +1471,24 @@ fn u32c_graph_kind(
   fs = [Ir2Flatten.Fact(11, k, [v], [], True)]
   g = Ir2Flatten.Graph(None, 1, es, Ir2Flatten.indexed(es, fs, [], [v]),
     Some(Ir2Flatten.rebuild(1, Ir2Flatten.cfg(es, None))))
-  of = Ir2Facts.opt_fact(1, site, kind, [], [], version, status)
-  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create([of]))
+  facts = loop go(rest: specs, acc: []) {
+    rest match {
+      [] -> List.reverse(acc)
+      [(id, kind, status), ..tail] -> {
+        go(tail, [Ir2Facts.opt_fact(id, site, kind, [], [], version, status), ..acc])
+      }
+    }
+  }
+  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create(facts))
+}
+
+fn u32c_graph_kind(
+  site: Int,
+  kind: Ir2Facts.OptFactKind,
+  status: Ir2Facts.ProofStatus,
+  version: Int
+) -> Ir2Flatten.OptGraph {
+  u32c_graph_specs(site, [(1, kind, status)], version)
 }
 
 fn u32c_graph(site: Int, status: Ir2Facts.ProofStatus, version: Int)
@@ -1101,13 +1498,36 @@ fn u32c_graph(site: Int, status: Ir2Facts.ProofStatus, version: Int)
     status, version)
 }
 
-fn u32c_input(
+fn u32c_graph_suspend(
+  site: Int,
+  ns_status: Ir2Facts.ProofStatus,
+  version: Int
+) -> Ir2Flatten.OptGraph {
+  u32c_graph_specs(site, [
+    (1, Ir2Facts.FactHandler(Ir2Facts.KnownOperation(u32c_e().id, u32c_h().id)), Ir2Facts.Proved),
+    (2, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), ns_status)
+  ], version)
+}
+
+fn u32c_input_for(
   blocks: List[Ir2Cfg.BlockRow],
   graph: Ir2Flatten.OptGraph,
   site: Int,
+  budget: Int,
+  spec: ContinuationSpec
+) -> Ir2Opt.PassInput {
+  Ir2Opt.PassInput("Cont.h", blocks, graph, spec.body, site,
+    Ir2Opt.Config(budget))
+}
+
+fn u32c_input_effects(
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  effects: Ir2Effects.EffectRow,
+  site: Int,
   budget: Int
 ) -> Ir2Opt.PassInput {
-  Ir2Opt.PassInput("Cont.h", blocks, graph, Ir2Effects.quiet_row(), site,
+  Ir2Opt.PassInput("Cont.h", blocks, graph, effects, site,
     Ir2Opt.Config(budget))
 }
 
@@ -1137,6 +1557,14 @@ fn u32c_body(shape: ContinuationShape) -> Ir2Effects.EffectRow {
 
 fn u32c_spec_shape(shape: ContinuationShape) -> ContinuationSpec {
   ContinuationSpec(body: u32c_body(shape), ..u32c_spec())
+}
+
+fn u32c_suspend_spec(shape: ContinuationShape) -> ContinuationSpec {
+  ContinuationSpec(remove_suspends: True, body: u32c_body(shape),
+    gate: [
+      Ir2Facts.FactHandler(Ir2Facts.KnownOperation(u32c_e().id, u32c_h().id)),
+      Ir2Facts.FactEffect(Ir2Facts.NonSuspend)
+    ], ..u32c_spec())
 }
 
 fn u32c_has_resume(blocks: List[Ir2Cfg.BlockRow], cid: Ir2Types.ContinuationId) -> Bool {
@@ -1178,12 +1606,22 @@ fn u32c_has_suspend_matching(
   })
 }
 
+fn u32c_fact_semantics(g: Ir2Flatten.OptGraph) -> List[(Int, Int, Ir2Facts.OptFactKind, Int, Ir2Facts.ProofStatus)] {
+  List.map(g.facts.facts, |f| (f.id, f.site, f.kind, f.version, f.status))
+}
+
+fn u32c_same_fact_set(a: Ir2Flatten.OptGraph, b: Ir2Flatten.OptGraph) -> Bool {
+  fa = u32c_fact_semantics(a)
+  fb = u32c_fact_semantics(b)
+  List.length(fa) == List.length(fb)
+    && List.all(fa, |x| List.any(fb, |y| y == x))
+}
+
 # ---- Tests ----
 
 @test
 fn u32c_analysis_and_shapes() {
   cid = u32c_cid()
-  # Usage derivation from actual IR.
   tu = analyze_usage(u32c_blocks_tail(), cid, Ir2Handlers.InvokeOnce)
   assert tu.resumes == 1 && tu.drops == 0 && tu.tail_resumes == 1
   assert !tu.escapes && tu.suspend_terms == 0 && tu.consistent
@@ -1196,10 +1634,11 @@ fn u32c_analysis_and_shapes() {
   uu = analyze_usage(u32c_blocks_unused(), cid, Ir2Handlers.DropWithoutInvoke)
   assert uu.resumes == 0 && uu.drops == 1 && uu.consistent
   assert classify_shape(uu, Ir2Handlers.DropWithoutInvoke, Ir2Facts.Proved) == ContinuationShape.Unused
+  # Fresh with a drop is a contradiction (never Unused / never consistent).
+  assert !analyze_usage(u32c_blocks_unused(), cid, Ir2Handlers.Fresh).consistent
   mu = analyze_usage(u32c_blocks_multi(), cid, Ir2Handlers.Fresh)
   assert mu.resumes == 2 && mu.drops == 0 && mu.consistent
   assert classify_shape(mu, Ir2Handlers.Fresh, Ir2Facts.Proved) == ContinuationShape.Multi
-  # Invalid resume shapes are conservatively Unknown.
   assert classify_shape(tu, Ir2Handlers.Fresh, Ir2Facts.Proved) == ContinuationShape.Unknown
   assert classify_shape(mu, Ir2Handlers.InvokeOnce, Ir2Facts.Proved) == ContinuationShape.Unknown
   badDrop = analyze_usage(u32c_blocks_tail(), cid, Ir2Handlers.DropWithoutInvoke)
@@ -1207,19 +1646,57 @@ fn u32c_analysis_and_shapes() {
   eu = analyze_usage(u32c_blocks_escape(), cid, Ir2Handlers.InvokeOnce)
   assert eu.escapes && !eu.consistent
   assert classify_shape(eu, Ir2Handlers.InvokeOnce, Ir2Facts.Proved) == ContinuationShape.Unknown
-  # Continuation passed in an Invoke Normal completion escapes (blocker regression).
   ic = u32c_blocks_invoke_completion_escape()
   assert Ir2Cfg.verify(ic)
   iu = analyze_usage(ic, cid, Ir2Handlers.InvokeOnce)
-  assert iu.resumes == 1 && iu.tail_resumes == 1 && iu.escapes && !iu.consistent
+  assert iu.resumes == 1 && iu.tail_resumes == 0 && iu.escapes && !iu.consistent
   assert classify_shape(iu, Ir2Handlers.InvokeOnce, Ir2Facts.Proved) == ContinuationShape.Unknown
-  # Tail detection requires a Normal completion; Fail completion to Return is not tail.
+  # ContinuationTy in BlockRow.params / terminator result types on a non-Normal
+  # completion escapes even without a Normal completion value.
+  nre = u32c_blocks_non_normal_result_escape()
+  assert Ir2Cfg.verify(nre)
+  nue = analyze_usage(nre, cid, Ir2Handlers.InvokeOnce)
+  assert nue.escapes && !nue.consistent
+  # Fail-completion Resume to Return is not tail.
   fb = u32c_blocks_fail_resume()
   assert Ir2Cfg.verify(fb)
   fu = analyze_usage(fb, cid, Ir2Handlers.InvokeOnce)
   assert fu.resumes == 1 && fu.tail_resumes == 0 && fu.consistent
   assert classify_shape(fu, Ir2Handlers.InvokeOnce, Ir2Facts.Proved) == ContinuationShape.Once
-  # Invalid IR/blocks produce an inconsistent usage.
+  # Unreachable Resume does not inflate usage; reachable Resume still tail.
+  ur = u32c_blocks_unreachable_resume()
+  assert Ir2Cfg.verify(ur)
+  uru = analyze_usage(ur, cid, Ir2Handlers.InvokeOnce)
+  assert uru.resumes == 1 && uru.tail_resumes == 1 && uru.consistent
+  assert classify_shape(uru, Ir2Handlers.InvokeOnce, Ir2Facts.Proved) == ContinuationShape.TailOnce
+  # Invoke back-edge cycle: cyclic Resume is unbounded, never Once/TailOnce.
+  ci = u32c_blocks_cycle_invoke()
+  assert Ir2Cfg.verify(ci)
+  ciu = analyze_usage(ci, cid, Ir2Handlers.InvokeOnce)
+  assert ciu.resumes == 2 && ciu.tail_resumes == 0 && !ciu.consistent
+  assert classify_shape(ciu, Ir2Handlers.InvokeOnce, Ir2Facts.Proved) == ContinuationShape.Unknown
+  cif = analyze_usage(ci, cid, Ir2Handlers.Fresh)
+  assert cif.resumes == 2 && cif.drops == 0 && cif.consistent
+  assert classify_shape(cif, Ir2Handlers.Fresh, Ir2Facts.Proved) == ContinuationShape.Multi
+  # Dispatch(Loop) back-edge cycle.
+  cd = u32c_blocks_cycle_dispatch()
+  assert Ir2Cfg.verify(cd)
+  cdu = analyze_usage(cd, cid, Ir2Handlers.InvokeOnce)
+  assert cdu.resumes == 2 && cdu.tail_resumes == 0 && !cdu.consistent
+  assert classify_shape(cdu, Ir2Handlers.InvokeOnce, Ir2Facts.Proved) == ContinuationShape.Unknown
+  cdf = analyze_usage(cd, cid, Ir2Handlers.Fresh)
+  assert cdf.resumes == 2 && cdf.consistent
+  assert classify_shape(cdf, Ir2Handlers.Fresh, Ir2Facts.Proved) == ContinuationShape.Multi
+  # Cyclic DropContinuation in a Dispatch loop is unbounded and contradictory.
+  cdr = u32c_blocks_cycle_drop()
+  assert Ir2Cfg.verify(cdr)
+  cdd = analyze_usage(cdr, cid, Ir2Handlers.DropWithoutInvoke)
+  assert cdd.drops == 2 && !cdd.consistent
+  assert classify_shape(cdd, Ir2Handlers.DropWithoutInvoke, Ir2Facts.Proved) == ContinuationShape.Unknown
+  cdfr = analyze_usage(cdr, cid, Ir2Handlers.Fresh)
+  assert cdfr.drops == 2 && !cdfr.consistent
+  dd = analyze_usage(u32c_blocks_unused(), cid, Ir2Handlers.DropWithoutInvoke)
+  assert dd.drops == 1
   inv = analyze_usage([], cid, Ir2Handlers.InvokeOnce)
   assert !inv.consistent
   badCid = analyze_usage(u32c_blocks_tail(), Ir2Types.ContinuationId(-1), Ir2Handlers.InvokeOnce)
@@ -1227,13 +1704,49 @@ fn u32c_analysis_and_shapes() {
 }
 
 @test
+fn u32c_tail_requires_direct_propagate_no_with() {
+  cid = u32c_cid()
+  # TailOnce rejects Dispatch catch unwind, Cleanup unwind, and active With.
+  du = u32c_blocks_tail_dispatch_unwind()
+  cu = u32c_blocks_tail_cleanup_unwind()
+  wu = u32c_blocks_tail_in_with()
+  assert Ir2Cfg.verify(du) && Ir2Cfg.verify(cu) && Ir2Cfg.verify(wu)
+  duu = analyze_usage(du, cid, Ir2Handlers.InvokeOnce)
+  cuu = analyze_usage(cu, cid, Ir2Handlers.InvokeOnce)
+  wuu = analyze_usage(wu, cid, Ir2Handlers.InvokeOnce)
+  assert duu.resumes == 1 && duu.tail_resumes == 0 && duu.consistent
+  assert cuu.resumes == 1 && cuu.tail_resumes == 0 && cuu.consistent
+  assert wuu.resumes == 1 && wuu.tail_resumes == 0 && wuu.consistent
+  assert classify_shape(duu, Ir2Handlers.InvokeOnce, Ir2Facts.Proved) == ContinuationShape.Once
+  assert classify_shape(cuu, Ir2Handlers.InvokeOnce, Ir2Facts.Proved) == ContinuationShape.Once
+  assert classify_shape(wuu, Ir2Handlers.InvokeOnce, Ir2Facts.Proved) == ContinuationShape.Once
+  specOnce = u32c_spec_shape(ContinuationShape.Once)
+  g = u32c_graph(21, Ir2Facts.Proved, 0)
+  assert plan_for(du, specOnce).shape == ContinuationShape.Once
+  assert plan_for(cu, specOnce).shape == ContinuationShape.Once
+  assert plan_for(wu, specOnce).shape == ContinuationShape.Once
+  assert plan_for(du, specOnce).action != DirectCall
+  assert plan_for(cu, specOnce).action != DirectCall
+  assert plan_for(wu, specOnce).action != DirectCall
+  # None of these may become a DirectCall/TailOnce rewrite.
+  assert !lower(u32c_input_for(du, g, 21, 4, specOnce), specOnce).changed
+  assert !lower(u32c_input_for(cu, g, 21, 4, specOnce), specOnce).changed
+  assert !lower(u32c_input_for(wu, g, 21, 4, specOnce), specOnce).changed
+}
+
+@test
 fn u32c_lowering_shapes_and_counts() {
   site = 21
+  specT = u32c_spec_shape(ContinuationShape.TailOnce)
+  specO = u32c_spec_shape(ContinuationShape.Once)
+  specM = ContinuationSpec(linear: Ir2Handlers.Fresh,
+    body: u32c_body(ContinuationShape.Multi), ..specT)
   # Unused: no continuation, handler body control stays.
-  specU = ContinuationSpec(linear: Ir2Handlers.DropWithoutInvoke, ..u32c_spec())
+  specU = ContinuationSpec(linear: Ir2Handlers.DropWithoutInvoke,
+    body: u32c_body(ContinuationShape.Unused), ..specT)
   bU = u32c_blocks_unused()
   gU = u32c_graph(site, Ir2Facts.Proved, 0)
-  rU = lower(u32c_input(bU, gU, site, 4), specU)
+  rU = lower(u32c_input_for(bU, gU, site, 4, specU), specU)
   assert rU.changed && rU.output.status == Ir2Opt.Changed && rU.output.cost == 1
   assert rU.plan.shape == ContinuationShape.Unused && rU.plan.action == NoContinuation
   assert rU.plan.closure_count == 0 && rU.plan.frame_count == 0
@@ -1241,81 +1754,120 @@ fn u32c_lowering_shapes_and_counts() {
   assert u32c_has_handler_cleanup(rU.output.blocks, u32c_h())
   assert Ir2Cfg.verify(rU.output.blocks)
   assert Ir2Cfg.run(rU.output.blocks) == Ir2Cfg.run(bU)
-
-  # TailOnce: direct call/loop, no closure/frame.
+  # TailOnce: direct call with no closure/frame.
   bT = u32c_blocks_tail()
   gT = u32c_graph(site, Ir2Facts.Proved, 0)
-  specT = u32c_spec_shape(ContinuationShape.TailOnce)
-  rT = lower(u32c_input(bT, gT, site, 4), specT)
+  rT = lower(u32c_input_for(bT, gT, site, 4, specT), specT)
   assert rT.changed && rT.plan.shape == ContinuationShape.TailOnce
   assert rT.plan.action == DirectCall && rT.plan.closure_count == 0 && rT.plan.frame_count == 0
   assert !u32c_has_resume(rT.output.blocks, u32c_cid()) && u32c_has_invoke_blocks(rT.output.blocks) == 1
   assert Ir2Cfg.verify(rT.output.blocks) && Ir2Cfg.run(rT.output.blocks) == Ir2Cfg.run(bT)
-  # Tail-resumptive equivalence: result/id as well as completion match.
-
-  # Once: stack closure if non-escaping, non-suspending, no finalizer -> closure 1 frame 0.
+  # Once StackClosure and Multi frame actions are not representable in Ir2Cfg:
+  # they report metadata but conservatively keep the original CPS blocks.
   bO = u32c_blocks_once()
   gO = u32c_graph(site, Ir2Facts.Proved, 0)
-  specO = u32c_spec_shape(ContinuationShape.Once)
-  rO = lower(u32c_input(bO, gO, site, 4), specO)
-  assert rO.changed && rO.plan.shape == ContinuationShape.Once
-  assert rO.plan.action == StackClosure && rO.plan.stack_closure
-  assert rO.plan.closure_count == 1 && rO.plan.frame_count == 0
-  assert !u32c_has_resume(rO.output.blocks, u32c_cid())
-  assert Ir2Cfg.verify(rO.output.blocks) && Ir2Cfg.run(rO.output.blocks) == Ir2Cfg.run(bO)
-  # Once with escaping state / finalizer / suspension preserves original CPS/frame.
+  rO = lower(u32c_input_for(bO, gO, site, 4, specO), specO)
+  assert !rO.changed && rO.plan.shape == ContinuationShape.Once
+  assert rO.plan.action == StackClosure && rO.plan.reason == UnsafeFallback
+  assert Ir2Opt.same_blocks(rO.output.blocks, bO)
+  assert u32c_has_resume(rO.output.blocks, u32c_cid())
+  assert rO.output.reason == Ir2Opt.PreconditionFailed
+  # Once with escaping state / finalizer / suspension preserves original CPS.
   escSpec = ContinuationSpec(state_escapes: True, ..specO)
-  eO = lower(u32c_input(bO, gO, site, 4), escSpec)
+  eO = lower(u32c_input_for(bO, gO, site, 4, escSpec), escSpec)
   assert !eO.changed && eO.plan.action == PreserveCps && eO.plan.reason == StateEscape
   assert eO.plan.closure_count == 1 && eO.plan.frame_count == 1
   assert Ir2Opt.same_blocks(eO.output.blocks, bO) && eO.output.reason == Ir2Opt.PreconditionFailed
-  finO = lower(u32c_input(bO, gO, site, 4), ContinuationSpec(finalizer: True, ..specO))
+  finO = lower(u32c_input_for(bO, gO, site, 4, ContinuationSpec(finalizer: True, ..specO)),
+    ContinuationSpec(finalizer: True, ..specO))
   assert !finO.changed && finO.plan.action == PreserveCps && finO.plan.reason == Finalizer
   assert Ir2Opt.same_blocks(finO.output.blocks, bO)
-
-  # Multi immutable: shared frame/closure; mutable slots COW copy.
+  # Multi immutable/mutable metadata, but never Resume -> Invoke.
   bM = u32c_blocks_multi()
   gM = u32c_graph(site, Ir2Facts.Proved, 0)
-  specM = ContinuationSpec(linear: Ir2Handlers.Fresh,
-    body: u32c_body(ContinuationShape.Multi), ..specT)
-  rM = lower(u32c_input(bM, gM, site, 4), specM)
-  assert rM.changed && rM.plan.shape == ContinuationShape.Multi
+  rM = lower(u32c_input_for(bM, gM, site, 4, specM), specM)
+  assert !rM.changed && rM.plan.shape == ContinuationShape.Multi
   assert rM.plan.action == SharedFrame && rM.plan.shared_frame
   assert rM.plan.closure_count == 1 && rM.plan.frame_count == 1
-  assert rM.plan.cow_slots == [] && !u32c_has_resume(rM.output.blocks, u32c_cid())
-  assert Ir2Cfg.verify(rM.output.blocks) && Ir2Cfg.run(rM.output.blocks) == Ir2Cfg.run(bM)
+  assert rM.plan.reason == UnsafeFallback
+  assert rM.plan.cow_slots == [] && u32c_has_resume(rM.output.blocks, u32c_cid())
+  assert Ir2Opt.same_blocks(rM.output.blocks, bM)
   mutRow = Ir2Effects.EffectRow(effects: Ir2Effects.WRITES_MUT, speculatable: False,
     writes: [10], continuation: ContinuationShape.Multi, ..Ir2Effects.quiet_row())
   specC = ContinuationSpec(linear: Ir2Handlers.Fresh, immutable_state: False,
     state_slots: [10, 11], body: mutRow, ..specM)
-  rC = lower(u32c_input(bM, gM, site, 4), specC)
-  assert rC.changed && rC.plan.action == CopyOnWriteFrame && rC.plan.shared_frame
+  rC = lower(u32c_input_for(bM, gM, site, 4, specC), specC)
+  assert !rC.changed && rC.plan.action == CopyOnWriteFrame && rC.plan.shared_frame
   assert rC.plan.cow_slots == [10] && rC.plan.mutated_slots == [10]
-  assert rC.plan.cow_slots != [] && !List.any(rC.plan.cow_slots, |x| x == 11)
-  assert Ir2Cfg.verify(rC.output.blocks) && Ir2Cfg.run(rC.output.blocks) == Ir2Cfg.run(bM)
-  # immutable_state=True with writes is contradictory: never SharedFrame; it
-  # derives mutated slots from body.writes and uses COW (or duplicate) instead.
+  assert rC.plan.reason == UnsafeFallback
+  assert Ir2Opt.same_blocks(rC.output.blocks, bM)
   specIM = ContinuationSpec(state_slots: [10, 11], body: mutRow, ..specM)
-  rIM = lower(u32c_input(bM, gM, site, 4), specIM)
-  assert rIM.changed && rIM.plan.action == CopyOnWriteFrame
+  rIM = lower(u32c_input_for(bM, gM, site, 4, specIM), specIM)
+  assert !rIM.changed && rIM.plan.action == CopyOnWriteFrame
   assert rIM.plan.mutated_slots == [10] && rIM.plan.cow_slots == [10]
+  assert Ir2Opt.same_blocks(rIM.output.blocks, bM)
   specIMNoSlot = ContinuationSpec(state_slots: [], body: mutRow, ..specM)
   pIMNoSlot = plan_for(bM, specIMNoSlot)
   assert pIMNoSlot.action == DuplicateFrame && pIMNoSlot.mutated_slots == []
-  # Multi escaping/finalizer/suspending falls back to duplicate frame, no sharing.
   specD = ContinuationSpec(linear: Ir2Handlers.Fresh, state_escapes: True, ..specM)
-  rD = lower(u32c_input(bM, gM, site, 4), specD)
-  assert rD.changed && rD.plan.action == DuplicateFrame && !rD.plan.shared_frame
+  rD = lower(u32c_input_for(bM, gM, site, 4, specD), specD)
+  assert !rD.changed && rD.plan.action == DuplicateFrame && !rD.plan.shared_frame
   assert rD.plan.closure_count == 2 && rD.plan.frame_count == 2 && rD.plan.cow_slots == []
-  assert Ir2Cfg.verify(rD.output.blocks) && Ir2Cfg.run(rD.output.blocks) == Ir2Cfg.run(bM)
+  assert rD.plan.reason == UnsafeFallback
+  assert Ir2Opt.same_blocks(rD.output.blocks, bM)
   specF = ContinuationSpec(linear: Ir2Handlers.Fresh, finalizer: True, ..specM)
-  rF = lower(u32c_input(bM, gM, site, 4), specF)
-  assert rF.changed && rF.plan.action == DuplicateFrame && rF.plan.frame_count == 2
-  # Honest metadata-only multi-frame distinction: all Multi actions emit the
-  # same Resume -> Invoke IR transform and differ only in plan metadata.
-  assert Ir2Opt.same_blocks(rM.output.blocks, rC.output.blocks)
-  assert Ir2Opt.same_blocks(rM.output.blocks, rD.output.blocks)
-  assert Ir2Opt.same_blocks(rM.output.blocks, rIM.output.blocks)
+  rF = lower(u32c_input_for(bM, gM, site, 4, specF), specF)
+  assert !rF.changed && rF.plan.action == PreserveCps && rF.plan.reason == Finalizer
+  assert Ir2Opt.same_blocks(rF.output.blocks, bM) && u32c_has_resume(rF.output.blocks, u32c_cid())
+}
+
+@test
+fn u32c_multi_finalizer_args_and_unrepresentable() {
+  site = 21
+  specT = u32c_spec_shape(ContinuationShape.TailOnce)
+  specM = ContinuationSpec(linear: Ir2Handlers.Fresh,
+    body: u32c_body(ContinuationShape.Multi), ..specT)
+  bM = u32c_blocks_multi()
+  g = u32c_graph(site, Ir2Facts.Proved, 0)
+  # Multi with finalizer/drop in spec or body row deopts to PreserveCps/Finalizer.
+  pF = plan_for(bM, ContinuationSpec(linear: Ir2Handlers.Fresh, finalizer: True,
+    body: u32c_body(ContinuationShape.Multi), ..specT))
+  assert pF.action == PreserveCps && pF.reason == Finalizer
+  pBodyF = plan_for(bM, ContinuationSpec(linear: Ir2Handlers.Fresh,
+    body: Ir2Effects.EffectRow(continuation: ContinuationShape.Multi,
+      finalizer: True, ..Ir2Effects.quiet_row()), ..specT))
+  assert pBodyF.action == PreserveCps && pBodyF.reason == Finalizer
+  pBodyD = plan_for(bM, ContinuationSpec(linear: Ir2Handlers.Fresh,
+    body: Ir2Effects.EffectRow(continuation: ContinuationShape.Multi,
+      drop_observable: True, ..Ir2Effects.quiet_row()), ..specT))
+  assert pBodyD.action == PreserveCps && pBodyD.reason == Finalizer
+  rF = lower(u32c_input_for(bM, g, site, 4,
+    ContinuationSpec(linear: Ir2Handlers.Fresh, finalizer: True,
+      body: u32c_body(ContinuationShape.Multi), ..specT)),
+    ContinuationSpec(linear: Ir2Handlers.Fresh, finalizer: True,
+      body: u32c_body(ContinuationShape.Multi), ..specT))
+  assert !rF.changed && Ir2Opt.same_blocks(rF.output.blocks, bM)
+  assert u32c_has_resume(rF.output.blocks, u32c_cid())
+  # Non-trivial Resume args are never silently dropped.
+  bNT = u32c_blocks_non_trivial_args()
+  assert Ir2Cfg.verify(bNT)
+  pNT = plan_for(bNT, specT)
+  assert pNT.shape == ContinuationShape.TailOnce && pNT.action == PreserveCps
+  assert pNT.reason == UnsafeFallback
+  rNT = lower(u32c_input_for(bNT, g, site, 4, specT), specT)
+  assert !rNT.changed && rNT.output.reason == Ir2Opt.PreconditionFailed
+  assert Ir2Opt.same_blocks(rNT.output.blocks, bNT)
+  assert u32c_has_resume(rNT.output.blocks, u32c_cid())
+  # Direct lower_blocks cannot rewrite non-trivial args even with a forged Ready plan.
+  forged = ContinuationPlan(shape: ContinuationShape.TailOnce, action: DirectCall,
+    closure_count: 0, frame_count: 0, stack_closure: False, shared_frame: False,
+    cow_slots: [], mutated_slots: [], remove_suspends: False,
+    usage: pNT.usage, reason: Ready)
+  assert Ir2Opt.same_blocks(lower_blocks(bNT, specT, forged), bNT)
+  # StackClosure/Multi/COW/Duplicate never erase Resume terminators into Invoke.
+  assert Ir2Opt.same_blocks(lower_blocks(u32c_blocks_once(), u32c_spec_shape(ContinuationShape.Once),
+    plan_for(u32c_blocks_once(), u32c_spec_shape(ContinuationShape.Once))), u32c_blocks_once())
+  assert Ir2Opt.same_blocks(lower_blocks(bM, specM, plan_for(bM, specM)), bM)
 }
 
 @test
@@ -1324,12 +1876,10 @@ fn u32c_non_suspending_removes_suspend_and_frame() {
   bS = u32c_blocks_suspend()
   assert Ir2Cfg.verify(bS)
   assert u32c_has_suspend_matching(bS, u32c_se(), u32c_so())
-  gS = u32c_graph_kind(site, Ir2Facts.FactEffect(Ir2Facts.NonSuspend),
-    Ir2Facts.Proved, 0)
-  spec = ContinuationSpec(remove_suspends: True,
-    body: u32c_body(ContinuationShape.TailOnce),
-    gate: [Ir2Facts.FactEffect(Ir2Facts.NonSuspend)], ..u32c_spec())
-  out = lower(u32c_input(bS, gS, site, 4), spec)
+  gS = u32c_graph_suspend(site, Ir2Facts.Proved, 0)
+  assert Ir2Flatten.opt_audit(gS)
+  spec = u32c_suspend_spec(ContinuationShape.TailOnce)
+  out = lower(u32c_input_for(bS, gS, site, 4, spec), spec)
   assert out.changed && out.output.status == Ir2Opt.Changed
   assert out.plan.shape == ContinuationShape.TailOnce
   assert out.plan.action == DirectCall && out.plan.frame_count == 0 && out.plan.closure_count == 0
@@ -1340,53 +1890,133 @@ fn u32c_non_suspending_removes_suspend_and_frame() {
     _ -> False
   })
   assert Ir2Cfg.verify(out.output.blocks) && Ir2Cfg.run(out.output.blocks) == Ir2Cfg.run(bS)
-  # Suspend proof Unknown/Refuted or gate/tamper deopts unchanged.
-  unk = lower(u32c_input(bS, gS, site, 4),
+  # Suspend evidence with Known handler and a distinct suspend_effect is valid.
+  bSK = u32c_blocks_suspend_known_evidence()
+  assert Ir2Cfg.verify(bSK)
+  pk = plan_for(bSK, spec)
+  assert pk.shape == ContinuationShape.TailOnce && pk.action == DirectCall && pk.reason == Ready
+  # Mixed suspend operations violate single-operation scope.
+  bSM = u32c_blocks_suspend_mixed()
+  assert Ir2Cfg.verify(bSM)
+  pm = plan_for(bSM, spec)
+  assert pm.action == PreserveCps && pm.reason == Contradiction && !pm.remove_suspends
+  # Suspend proof Unknown/Refuted, bad gate, bad graph, suspending row deopt.
+  unk = lower(u32c_input_for(bS, gS, site, 4,
+    ContinuationSpec(suspend_proof: Ir2Facts.Unknown, ..spec)),
     ContinuationSpec(suspend_proof: Ir2Facts.Unknown, ..spec))
   assert !unk.changed && unk.output.reason == Ir2Opt.ProofUnknown
   assert Ir2Opt.same_blocks(unk.output.blocks, bS) && u32c_has_suspend_matching(unk.output.blocks, u32c_se(), u32c_so())
-  ref = lower(u32c_input(bS, gS, site, 4),
+  ref = lower(u32c_input_for(bS, gS, site, 4,
+    ContinuationSpec(suspend_proof: Ir2Facts.Refuted, ..spec)),
     ContinuationSpec(suspend_proof: Ir2Facts.Refuted, ..spec))
   assert !ref.changed && ref.output.reason == Ir2Opt.ProofRefuted
   assert Ir2Opt.same_blocks(ref.output.blocks, bS)
-  # Suspending body row contradicts NonSuspend proof and deopts.
   suspRow = Ir2Effects.EffectRow(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND,
     continuation: ContinuationShape.TailOnce, ..Ir2Effects.quiet_row())
-  contra = lower(u32c_input(bS, gS, site, 4),
-    ContinuationSpec(body: suspRow, ..spec))
+  contraSpec = ContinuationSpec(body: suspRow, ..spec)
+  contra = lower(u32c_input_for(bS, gS, site, 4, contraSpec), contraSpec)
   assert !contra.changed && Ir2Opt.same_blocks(contra.output.blocks, bS)
-  assert contra.output.reason == Ir2Opt.PreconditionFailed
-  # Missing NonSuspend gate fact in spec deopts as precondition failure.
-  noGate = lower(u32c_input(bS, gS, site, 4),
-    ContinuationSpec(gate: [Ir2Facts.FactHandler(
-      Ir2Facts.KnownOperation(u32c_e().id, u32c_h().id))], ..spec))
+  # Missing NonSuspend or KnownOperation gate deopts as precondition failure.
+  noNSGate = ContinuationSpec(gate: [Ir2Facts.FactHandler(
+    Ir2Facts.KnownOperation(u32c_e().id, u32c_h().id))], ..spec)
+  noGate = lower(u32c_input_for(bS, gS, site, 4, noNSGate), noNSGate)
   assert !noGate.changed && Ir2Opt.same_blocks(noGate.output.blocks, bS)
+  noKnown = ContinuationSpec(gate: [Ir2Facts.FactEffect(Ir2Facts.NonSuspend)], ..spec)
+  noKnownOut = lower(u32c_input_for(bS, gS, site, 4, noKnown), noKnown)
+  assert !noKnownOut.changed && noKnownOut.output.reason == Ir2Opt.PreconditionFailed
+  assert Ir2Opt.same_blocks(noKnownOut.output.blocks, bS)
   # Graph gate Unknown/Refuted deopts with exact original IR.
-  gUnk = u32c_graph_kind(site, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), Ir2Facts.Unknown, 0)
-  u = lower(u32c_input(bS, gUnk, site, 4), spec)
+  gUnk = u32c_graph_suspend(site, Ir2Facts.Unknown, 0)
+  u = lower(u32c_input_for(bS, gUnk, site, 4, spec), spec)
   assert !u.changed && u.output.reason == Ir2Opt.ProofUnknown
   assert Ir2Opt.same_blocks(u.output.blocks, bS) && u.output.graph == gUnk
-  gRef = u32c_graph_kind(site, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), Ir2Facts.Refuted, 0)
-  r = lower(u32c_input(bS, gRef, site, 4), spec)
+  gRef = u32c_graph_suspend(site, Ir2Facts.Refuted, 0)
+  r = lower(u32c_input_for(bS, gRef, site, 4, spec), spec)
   assert !r.changed && r.output.reason == Ir2Opt.ProofRefuted
   assert Ir2Opt.same_blocks(r.output.blocks, bS) && r.output.graph == gRef
-  # suspend_pass_for preserves (never fabricates) the caller suspend proof.
+  # suspend_pass_for is conjunctive and preserves the caller suspend proof.
   sp = suspend_pass_for(spec, u32c_se(), u32c_so())
-  spIn = u32c_input(bS, gS, site, 4)
+  spIn = u32c_input_for(bS, gS, site, 4, spec)
   spGood = Ir2Opt.run(spIn, [sp])
   assert spGood.status == Ir2Opt.Changed && Ir2Cfg.verify(spGood.blocks)
-  spUnk = suspend_pass_for(ContinuationSpec(suspend_proof: Ir2Facts.Unknown, ..spec),
-    u32c_se(), u32c_so())
+  assert sp.gate == [
+    Ir2Facts.FactHandler(Ir2Facts.KnownOperation(u32c_e().id, u32c_h().id)),
+    Ir2Facts.FactEffect(Ir2Facts.NonSuspend)
+  ]
+  unkSpec = ContinuationSpec(suspend_proof: Ir2Facts.Unknown, ..spec)
+  spUnk = suspend_pass_for(unkSpec, u32c_se(), u32c_so())
   ru = Ir2Opt.run(spIn, [spUnk])
   assert ru.status == Ir2Opt.Unchanged && ru.reason == Ir2Opt.ProofUnknown
   assert Ir2Opt.same_blocks(ru.blocks, bS)
   assert u32c_has_suspend_matching(ru.blocks, u32c_se(), u32c_so())
-  spRef = suspend_pass_for(ContinuationSpec(suspend_proof: Ir2Facts.Refuted, ..spec),
-    u32c_se(), u32c_so())
+  refSpec = ContinuationSpec(suspend_proof: Ir2Facts.Refuted, ..spec)
+  spRef = suspend_pass_for(refSpec, u32c_se(), u32c_so())
   rr = Ir2Opt.run(spIn, [spRef])
   assert rr.status == Ir2Opt.Unchanged && rr.reason == Ir2Opt.ProofRefuted
   assert Ir2Opt.same_blocks(rr.blocks, bS)
   assert u32c_has_suspend_matching(rr.blocks, u32c_se(), u32c_so())
+}
+
+@test
+fn u32c_input_row_gate_and_plan_rejection() {
+  site = 21
+  blocks = u32c_blocks_tail()
+  specT = u32c_spec_shape(ContinuationShape.TailOnce)
+  g = u32c_graph(site, Ir2Facts.Proved, 0)
+  # Input effect row must be known and consistent with spec body.
+  badRows = [
+    Ir2Effects.EffectRow(unknown: True, continuation: ContinuationShape.TailOnce, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(continuation: ContinuationShape.Unknown, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(continuation: ContinuationShape.Once, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(continuation: ContinuationShape.TailOnce, finalizer: True, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(continuation: ContinuationShape.TailOnce, drop_observable: True, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(continuation: ContinuationShape.TailOnce, suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(continuation: ContinuationShape.TailOnce, writes: [10], ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(continuation: ContinuationShape.TailOnce, effects: Ir2Effects.HOST_IO, speculatable: False, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(continuation: ContinuationShape.TailOnce, exits: Ir2Effects.ERROR_EXIT, ..Ir2Effects.quiet_row())
+  ]
+  assert List.all(badRows, |row| {
+    r = lower(u32c_input_effects(blocks, g, row, site, 4), specT)
+    !r.changed && r.output.reason == Ir2Opt.PreconditionFailed
+      && Ir2Opt.same_blocks(r.output.blocks, blocks)
+      && r.output.effects == row && r.output.graph == g
+  })
+  # Good matching row works.
+  good = lower(u32c_input_for(blocks, g, site, 4, specT), specT)
+  assert good.changed && good.output.reason == Ir2Opt.NoDeopt
+  # Gate requires KnownOperation; NonSuspend alone is not enough.
+  onlyNS = ContinuationSpec(gate: [Ir2Facts.FactEffect(Ir2Facts.NonSuspend)], ..specT)
+  assert lower(u32c_input_for(blocks, g, site, 4, onlyNS), onlyNS).output.reason == Ir2Opt.PreconditionFailed
+  # Rejected plan defaults remove_suspends False and lower_blocks guards reason.
+  bS = u32c_blocks_suspend()
+  suspSpec = u32c_suspend_spec(ContinuationShape.TailOnce)
+  gS = u32c_graph_suspend(site, Ir2Facts.Proved, 0)
+  okPlan = plan_for(bS, suspSpec)
+  assert okPlan.reason == Ready && okPlan.remove_suspends
+  badPlan = plan_for(bS, ContinuationSpec(proof: Ir2Facts.Unknown, ..suspSpec))
+  assert badPlan.reason == ProofUnknown && !badPlan.remove_suspends
+  assert Ir2Opt.same_blocks(lower_blocks(bS, ContinuationSpec(proof: Ir2Facts.Unknown, ..suspSpec), badPlan), bS)
+  assert u32c_has_suspend_matching(lower_blocks(bS, suspSpec, badPlan), u32c_se(), u32c_so())
+  # Rejected plan with remove_suspends never rewrites suspends even if forced.
+  forged = ContinuationPlan(remove_suspends: True, ..badPlan)
+  assert Ir2Opt.same_blocks(lower_blocks(bS, suspSpec, forged), bS)
+  # Unused with suspension in blocks/body deopts as Suspension, never frame 0.
+  specU = ContinuationSpec(linear: Ir2Handlers.DropWithoutInvoke,
+    body: u32c_body(ContinuationShape.Unused), ..specT)
+  bSusDrop = [Ir2Cfg.BlockRow([], Ir2Cfg.DropContinuation(u32c_cid(),
+    Ir2Cfg.UnwindEdge(1, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Suspend(u32c_se(), u32c_so(), None, [], [],
+      None, Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+  # Not a verified graph because Suspend unwind params/order need a pad; use
+  # body suspension row instead.
+  suspDropSpec = ContinuationSpec(linear: Ir2Handlers.DropWithoutInvoke,
+    body: Ir2Effects.EffectRow(continuation: ContinuationShape.Unused,
+      suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, ..Ir2Effects.quiet_row()), ..specT)
+  pU = plan_for(u32c_blocks_unused(), suspDropSpec)
+  assert pU.shape == ContinuationShape.Unused && pU.action == PreserveCps
+  assert pU.reason == Suspension && !pU.remove_suspends
+  assert pU.frame_count == 1
 }
 
 @test
@@ -1397,9 +2027,8 @@ fn u32c_unknown_refuted_budget_stale_tamper_boundaries() {
   pass = pass_for(spec)
   assert pass.name == "continuation-lowering" && pass.rule_id == "U32.CONT.PASS.1"
   assert pass.rule_id == pass_rule_id() && pass.gate == spec.gate
-  # Normal pass adapter and driver verification/version updates.
   g = u32c_graph(site, Ir2Facts.Proved, 0)
-  inp = u32c_input(blocks, g, site, 4)
+  inp = u32c_input_for(blocks, g, site, 4, spec)
   r1 = Ir2Opt.run(inp, [pass])
   assert r1.status == Ir2Opt.Changed && r1.reason == Ir2Opt.NoDeopt
   assert Ir2Opt.verified(r1) && Ir2Cfg.verify(r1.blocks) && Ir2Flatten.opt_audit(r1.graph)
@@ -1407,20 +2036,19 @@ fn u32c_unknown_refuted_budget_stale_tamper_boundaries() {
   assert Ir2Facts.opt_version(r1.graph.facts, site) == 1
   assert r1.effects == inp.effects && r1.budget == Ir2Opt.Budget(4, 1, 3)
   assert r1.counters == Ir2Opt.Counters(1, 1, 0, 0, 1, 0, 1, 1)
-  # Determinism repeated runs/direct lower.
   d1 = lower(inp, spec)
   d2 = lower(inp, spec)
   assert d1.plan == d2.plan && d1.changed == d2.changed
   assert Ir2Opt.same_blocks(d1.output.blocks, d2.output.blocks)
   assert d1.output.graph == d2.output.graph && d1.output.publication == d2.output.publication
   assert Ir2Opt.same_result(r1, Ir2Opt.run(inp, [pass]))
-  # Missing fact / wrong kind / Unknown / Refuted graph facts deopt unchanged.
+  # Missing fact / Unknown / Refuted graph facts deopt unchanged.
   assert List.all([
     (Ir2Facts.Unknown, Ir2Opt.ProofUnknown),
     (Ir2Facts.Refuted, Ir2Opt.ProofRefuted)
   ], |(status, reason)| {
     gg = u32c_graph(site, status, 0)
-    ii = u32c_input(blocks, gg, site, 4)
+    ii = u32c_input_for(blocks, gg, site, 4, spec)
     rr = Ir2Opt.run(ii, [pass])
     ok1 = rr.status == Ir2Opt.Unchanged && rr.reason == reason
       && Ir2Opt.same_blocks(rr.blocks, blocks) && rr.graph == gg
@@ -1430,11 +2058,11 @@ fn u32c_unknown_refuted_budget_stale_tamper_boundaries() {
     ok1 && ok2
   })
   missing = Ir2Flatten.OptGraph(g.graph, Ir2Facts.opt_empty())
-  mi = u32c_input(blocks, missing, site, 4)
+  mi = u32c_input_for(blocks, missing, site, 4, spec)
   assert run_pass(mi, spec).reason == Ir2Opt.MissingFact
   assert Ir2Opt.run(mi, [pass]).reason == Ir2Opt.MissingFact
   wrong = u32c_graph_kind(site, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
-  wi = u32c_input(blocks, wrong, site, 4)
+  wi = u32c_input_for(blocks, wrong, site, 4, spec)
   assert run_pass(wi, spec).reason == Ir2Opt.MissingFact
   assert Ir2Opt.run(wi, [pass]).reason == Ir2Opt.MissingFact
   # Direct proof field Unknown/Refuted deopts even with Proved graph gate.
@@ -1446,9 +2074,9 @@ fn u32c_unknown_refuted_budget_stale_tamper_boundaries() {
   assert Ir2Opt.same_blocks(pRef.output.blocks, blocks)
   # Budget zero/negative unchanged before analysis.
   assert List.all([0, -7], |b| {
-    z = Ir2Opt.run(u32c_input(blocks, g, site, b), [pass])
-    zz = run_pass(u32c_input(blocks, g, site, b), spec)
-    zl = lower(u32c_input(blocks, g, site, b), spec)
+    z = Ir2Opt.run(u32c_input_for(blocks, g, site, b, spec), [pass])
+    zz = run_pass(u32c_input_for(blocks, g, site, b, spec), spec)
+    zl = lower(u32c_input_for(blocks, g, site, b, spec), spec)
     z.status == Ir2Opt.Unchanged && z.reason == Ir2Opt.BudgetExhausted
       && Ir2Opt.same_blocks(z.blocks, blocks) && z.graph == g
       && zz.reason == Ir2Opt.BudgetExhausted && zz.cost == 0
@@ -1457,14 +2085,15 @@ fn u32c_unknown_refuted_budget_stale_tamper_boundaries() {
       && !zl.plan.usage.consistent
   })
   # Budget 0 returns before analysis even for malformed/unverifiable input.
-  zeroBad = lower(u32c_input([], g, 0, 0), ContinuationSpec(proof: Ir2Facts.Unknown, ..spec))
+  zeroBad = lower(u32c_input_effects([], g, Ir2Effects.quiet_row(), 0, 0),
+    ContinuationSpec(proof: Ir2Facts.Unknown, ..spec))
   assert !zeroBad.changed && zeroBad.output.reason == Ir2Opt.BudgetExhausted
   assert zeroBad.plan.reason == UnsafeFallback && zeroBad.plan.shape == ContinuationShape.Unknown
-  # Stale maximum version and maximum generation.
+  # Stale maximum version and generation.
   maxv = 2147483647
   staleG = u32c_graph(site, Ir2Facts.Proved, maxv)
   assert Ir2Flatten.opt_audit(staleG)
-  si = u32c_input(blocks, staleG, site, 4)
+  si = u32c_input_for(blocks, staleG, site, 4, spec)
   sr = run_pass(si, spec)
   assert sr.status == Ir2Opt.Unchanged && sr.reason == Ir2Opt.StaleVersion
   assert Ir2Opt.same_blocks(sr.blocks, blocks) && sr.graph == staleG
@@ -1478,21 +2107,21 @@ fn u32c_unknown_refuted_budget_stale_tamper_boundaries() {
   mopt = Ir2Flatten.OptGraph(mg, Ir2Facts.opt_create([Ir2Facts.opt_fact(1, site,
     Ir2Facts.FactHandler(Ir2Facts.KnownOperation(u32c_e().id, u32c_h().id)),
     [], [], 0, Ir2Facts.Proved)]))
-  mi2 = u32c_input(blocks, mopt, site, 4)
+  mi2 = u32c_input_for(blocks, mopt, site, 4, spec)
   assert run_pass(mi2, spec).reason == Ir2Opt.StaleVersion
   assert Ir2Opt.run(mi2, [pass]).reason == Ir2Opt.StaleVersion
   # Invalid site/ids/blocks/empty gate.
-  assert run_pass(u32c_input(blocks, g, 0, 4), spec).reason == Ir2Opt.InvalidInput
-  assert run_pass(u32c_input(blocks, g, -3, 4), spec).reason == Ir2Opt.InvalidInput
-  assert run_pass(u32c_input(blocks, g, maxv + 1, 4), spec).reason == Ir2Opt.InvalidInput
-  assert run_pass(u32c_input([], g, site, 4), spec).reason == Ir2Opt.InvalidInput
-  assert run_pass(u32c_input(blocks, g, site, 4),
-    ContinuationSpec(continuation_id: Ir2Types.ContinuationId(-1), ..spec)).reason == Ir2Opt.InvalidInput
-  assert run_pass(u32c_input(blocks, g, site, 4),
-    ContinuationSpec(handler_id: Ir2Types.HandlerId(-1), ..spec)).reason == Ir2Opt.InvalidInput
-  assert run_pass(u32c_input(blocks, g, site, 4),
-    ContinuationSpec(gate: [], ..spec)).reason == Ir2Opt.PreconditionFailed
-  # Tamper: forged provenance, duplicate fact and stale site version fail audit.
+  assert run_pass(u32c_input_for(blocks, g, 0, 4, spec), spec).reason == Ir2Opt.InvalidInput
+  assert run_pass(u32c_input_for(blocks, g, -3, 4, spec), spec).reason == Ir2Opt.InvalidInput
+  assert run_pass(u32c_input_for(blocks, g, maxv + 1, 4, spec), spec).reason == Ir2Opt.InvalidInput
+  assert run_pass(u32c_input_for([], g, site, 4, spec), spec).reason == Ir2Opt.InvalidInput
+  badCidSpec = ContinuationSpec(continuation_id: Ir2Types.ContinuationId(-1), ..spec)
+  assert run_pass(u32c_input_for(blocks, g, site, 4, badCidSpec), badCidSpec).reason == Ir2Opt.InvalidInput
+  badHSpec = ContinuationSpec(handler_id: Ir2Types.HandlerId(-1), ..spec)
+  assert run_pass(u32c_input_for(blocks, g, site, 4, badHSpec), badHSpec).reason == Ir2Opt.InvalidInput
+  emptyGate = ContinuationSpec(gate: [], ..spec)
+  assert run_pass(u32c_input_for(blocks, g, site, 4, emptyGate), emptyGate).reason == Ir2Opt.PreconditionFailed
+  # Tamper: forged provenance, duplicate fact/id/kind and stale versions fail audit.
   baseFact = List.get(g.facts.facts, 0) match {
     Some(f) -> f
     None -> panic("missing fact")
@@ -1500,22 +2129,35 @@ fn u32c_unknown_refuted_budget_stale_tamper_boundaries() {
   forged = Ir2Flatten.OptGraph(g.graph,
     Ir2Facts.OptTable(facts: [Ir2Facts.OptFact(provenance: "forge", ..baseFact)], ..g.facts))
   assert !Ir2Flatten.opt_audit(forged)
-  fi = u32c_input(blocks, forged, site, 4)
+  fi = u32c_input_for(blocks, forged, site, 4, spec)
   assert run_pass(fi, spec).reason == Ir2Opt.InvalidTable
   assert Ir2Opt.run(fi, [pass]).reason == Ir2Opt.InvalidTable
   assert Ir2Opt.same_blocks(run_pass(fi, spec).blocks, blocks)
   dup = Ir2Flatten.OptGraph(g.graph, Ir2Facts.opt_create([baseFact, baseFact]))
-  di = u32c_input(blocks, dup, site, 4)
+  di = u32c_input_for(blocks, dup, site, 4, spec)
   assert run_pass(di, spec).reason == Ir2Opt.InvalidTable
+  # Duplicate (site, kind) with distinct ids is also rejected.
+  kind = Ir2Facts.FactHandler(Ir2Facts.KnownOperation(u32c_e().id, u32c_h().id))
+  dupKind = u32c_graph_specs(site, [(1, kind, Ir2Facts.Proved),
+    (2, kind, Ir2Facts.Proved)], 0)
+  assert !Ir2Flatten.opt_audit(dupKind)
+  assert run_pass(u32c_input_for(blocks, dupKind, site, 4, spec), spec).reason == Ir2Opt.InvalidTable
   staleTable = Ir2Facts.OptTable(facts: [baseFact],
     site_ver: [Ir2Facts.SiteVersion(site, 3)], ..g.facts)
   staleV = Ir2Flatten.OptGraph(g.graph, staleTable)
   assert !Ir2Flatten.opt_audit(staleV)
-  assert run_pass(u32c_input(blocks, staleV, site, 4), spec).reason == Ir2Opt.InvalidTable
+  assert run_pass(u32c_input_for(blocks, staleV, site, 4, spec), spec).reason == Ir2Opt.InvalidTable
+  # Dropped gate fact is MissingFact; stale fact version below site version is InvalidTable.
+  staleFactTable = Ir2Facts.OptTable(
+    facts: [Ir2Facts.OptFact(version: 1, provenance: Ir2Facts.opt_provenance(site, 1, kind, Ir2Facts.Proved), ..baseFact)],
+    ..g.facts)
+  staleFact = Ir2Flatten.OptGraph(g.graph, staleFactTable)
+  assert !Ir2Flatten.opt_audit(staleFact)
+  assert run_pass(u32c_input_for(blocks, staleFact, site, 4, spec), spec).reason == Ir2Opt.InvalidTable
   # Tampered blocks rejected before any rewrite.
   badBlocks = [Ir2Cfg.BlockRow([], Ir2Cfg.Propagate), Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
   assert !Ir2Cfg.verify(badBlocks)
-  bi = u32c_input(badBlocks, g, site, 4)
+  bi = u32c_input_for(badBlocks, g, site, 4, spec)
   assert run_pass(bi, spec).reason == Ir2Opt.InvalidInput
   assert Ir2Opt.same_blocks(run_pass(bi, spec).blocks, badBlocks)
   # Forged post candidate rejected by U20 publication.
@@ -1531,22 +2173,63 @@ fn u32c_unknown_refuted_budget_stale_tamper_boundaries() {
   assert Ir2Opt.publish_opt(g, goodOut.publication, forgedPost) == g
   # Boundary maximum positive site works and advances version.
   hiG = u32c_graph(maxv, Ir2Facts.Proved, 0)
-  hiIn = u32c_input(blocks, hiG, maxv, 4)
+  hiIn = u32c_input_for(blocks, hiG, maxv, 4, spec)
   hi = run_pass(hiIn, spec)
   assert hi.status == Ir2Opt.Changed && hi.cost == 1 && Ir2Cfg.verify(hi.blocks)
   assert Ir2Facts.opt_version(hi.graph.facts, maxv) == 1
   hir = Ir2Opt.run(hiIn, [pass])
   assert hir.status == Ir2Opt.Changed && Ir2Opt.verified(hir)
-  # Empty/gate boundary and suspension adapter exposes NonSuspend gate.
-  sp = suspend_pass_for(spec, u32c_se(), u32c_so())
+  # Empty/gate boundary and suspension adapter exposes conjunctive gate.
+  sp = suspend_pass_for(u32c_suspend_spec(ContinuationShape.TailOnce), u32c_se(), u32c_so())
   assert sp.name == "continuation-suspend-elimination"
-  assert sp.gate == [Ir2Facts.FactEffect(Ir2Facts.NonSuspend)]
+  assert sp.gate == [
+    Ir2Facts.FactHandler(Ir2Facts.KnownOperation(u32c_e().id, u32c_h().id)),
+    Ir2Facts.FactEffect(Ir2Facts.NonSuspend)
+  ]
   # Unknown shape (escape) deopts exact original IR.
   eb = u32c_blocks_escape()
-  er = lower(u32c_input(eb, u32c_graph(maxv, Ir2Facts.Proved, 0), maxv, 4), spec)
+  er = lower(u32c_input_for(eb, u32c_graph(maxv, Ir2Facts.Proved, 0), maxv, 4, spec), spec)
   assert !er.changed && er.output.reason == Ir2Opt.PreconditionFailed
   assert er.plan.shape == ContinuationShape.Unknown
   assert Ir2Opt.same_blocks(er.output.blocks, eb)
+}
+
+@test
+fn u32c_permutation_determinism_and_stale_multi_fact() {
+  site = 21
+  bS = u32c_blocks_suspend()
+  spec = u32c_suspend_spec(ContinuationShape.TailOnce)
+  kindK = Ir2Facts.FactHandler(Ir2Facts.KnownOperation(u32c_e().id, u32c_h().id))
+  kindN = Ir2Facts.FactEffect(Ir2Facts.NonSuspend)
+  gAB = u32c_graph_specs(site, [(1, kindK, Ir2Facts.Proved),
+    (2, kindN, Ir2Facts.Proved)], 0)
+  gBA = u32c_graph_specs(site, [(2, kindN, Ir2Facts.Proved),
+    (1, kindK, Ir2Facts.Proved)], 0)
+  assert Ir2Flatten.opt_audit(gAB) && Ir2Flatten.opt_audit(gBA)
+  r1 = lower(u32c_input_for(bS, gAB, site, 4, spec), spec)
+  r2 = lower(u32c_input_for(bS, gBA, site, 4, spec), spec)
+  assert r1.changed && r2.changed && r1.output.reason == r2.output.reason
+  assert r1.plan == r2.plan && r1.output.cost == r2.output.cost
+  assert Ir2Opt.same_blocks(r1.output.blocks, r2.output.blocks)
+  assert u32c_same_fact_set(r1.output.graph, r2.output.graph)
+  # Permuting the gate list alone gives exactly the same result.
+  specSwap = ContinuationSpec(gate: [kindN, kindK], ..spec)
+  r3 = lower(u32c_input_for(bS, gAB, site, 4, specSwap), specSwap)
+  assert r3.plan == r1.plan && r3.changed == r1.changed
+  assert Ir2Opt.same_blocks(r3.output.blocks, r1.output.blocks)
+  assert r3.output.graph == r1.output.graph && r3.output.reason == r1.output.reason
+  # Multi-fact stale version: one fact below site version fails audit.
+  staleFacts = Ir2Facts.OptTable(
+    facts: List.map(gAB.facts.facts, |f| if f.kind == kindN {
+      Ir2Facts.OptFact(version: 1,
+        provenance: Ir2Facts.opt_provenance(site, 1, f.kind, f.status), ..f)
+    } else { f }),
+    ..gAB.facts)
+  staleGraph = Ir2Flatten.OptGraph(gAB.graph, staleFacts)
+  assert !Ir2Flatten.opt_audit(staleGraph)
+  si = u32c_input_for(bS, staleGraph, site, 4, spec)
+  assert run_pass(si, spec).reason == Ir2Opt.InvalidTable
+  assert Ir2Opt.run(si, [pass_for(spec)]).reason == Ir2Opt.InvalidTable
 }
 
 @test
@@ -1560,10 +2243,10 @@ fn u32c_spec_ir_validation_and_shape_mismatch() {
   assert Ir2Cfg.verify(wh) && Ir2Cfg.verify(we)
   ph = plan_for(wh, specTail)
   pe = plan_for(we, specTail)
-  assert ph.reason == Contradiction && ph.action == PreserveCps && ph.shape == ContinuationShape.TailOnce
-  assert pe.reason == Contradiction && pe.action == PreserveCps && pe.shape == ContinuationShape.TailOnce
-  rh = lower(u32c_input(wh, g, site, 4), specTail)
-  re = lower(u32c_input(we, g, site, 4), specTail)
+  assert ph.reason == Contradiction && ph.action == PreserveCps && ph.shape == ContinuationShape.Once
+  assert pe.reason == Contradiction && pe.action == PreserveCps && pe.shape == ContinuationShape.Once
+  rh = lower(u32c_input_for(wh, g, site, 4, specTail), specTail)
+  re = lower(u32c_input_for(we, g, site, 4, specTail), specTail)
   assert !rh.changed && rh.output.reason == Ir2Opt.PreconditionFailed
   assert !re.changed && re.output.reason == Ir2Opt.PreconditionFailed
   assert Ir2Opt.same_blocks(rh.output.blocks, wh)
@@ -1573,22 +2256,24 @@ fn u32c_spec_ir_validation_and_shape_mismatch() {
   mismatch = ContinuationSpec(body: u32c_body(ContinuationShape.Once), ..specTail)
   pm = plan_for(bT, mismatch)
   assert pm.shape == ContinuationShape.TailOnce && pm.reason == Contradiction && pm.action == PreserveCps
-  rm = lower(u32c_input(bT, g, site, 4), mismatch)
+  rm = lower(u32c_input_for(bT, g, site, 4, mismatch), mismatch)
   assert !rm.changed && rm.output.reason == Ir2Opt.PreconditionFailed
   assert Ir2Opt.same_blocks(rm.output.blocks, bT)
-  # Fail-completion Resume is Once (not TailOnce) and never DirectCall/0-frame.
+  # Fail-completion Resume is Once (not TailOnce) and never rewritten.
   bF = u32c_blocks_fail_resume()
   specOnce = u32c_spec_shape(ContinuationShape.Once)
-  rf = lower(u32c_input(bF, g, site, 4), specOnce)
-  assert rf.changed && rf.plan.shape == ContinuationShape.Once
+  rf = lower(u32c_input_for(bF, g, site, 4, specOnce), specOnce)
+  assert !rf.changed && rf.plan.shape == ContinuationShape.Once
   assert rf.plan.action == StackClosure && rf.plan.frame_count == 0
+  assert rf.plan.reason == UnsafeFallback
+  assert Ir2Opt.same_blocks(rf.output.blocks, bF)
   assert Ir2Cfg.verify(rf.output.blocks) && Ir2Cfg.run(rf.output.blocks) == Ir2Cfg.run(bF)
   # Invoke completion continuation escape deopts unchanged as InconsistentShape.
   ic = u32c_blocks_invoke_completion_escape()
   specIC = u32c_spec_shape(ContinuationShape.TailOnce)
   pi = plan_for(ic, specIC)
   assert pi.shape == ContinuationShape.Unknown && pi.reason == InconsistentShape
-  ri = lower(u32c_input(ic, g, site, 4), specIC)
+  ri = lower(u32c_input_for(ic, g, site, 4, specIC), specIC)
   assert !ri.changed && ri.output.reason == Ir2Opt.PreconditionFailed
   assert Ir2Opt.same_blocks(ri.output.blocks, ic) && ri.output.graph == g
 }
@@ -1600,12 +2285,9 @@ fn u32c_wrong_implementation_guards() {
   specOnce = u32c_spec_shape(ContinuationShape.Once)
   specMulti = ContinuationSpec(linear: Ir2Handlers.Fresh,
     body: u32c_body(ContinuationShape.Multi), ..u32c_spec())
-  # 1. Multi with mutable slot must never be reported as shared immutable state,
-  # and immutable_state=True with writes must still derive mutated slots.
   mutRow = Ir2Effects.EffectRow(effects: Ir2Effects.WRITES_MUT, speculatable: False,
     writes: [10], continuation: ContinuationShape.Multi, ..Ir2Effects.quiet_row())
   bM = u32c_blocks_multi()
-  gM = u32c_graph(site, Ir2Facts.Proved, 0)
   specMut = ContinuationSpec(linear: Ir2Handlers.Fresh, immutable_state: False,
     state_slots: [10], body: mutRow, ..specMulti)
   pMut = plan_for(bM, specMut)
@@ -1618,9 +2300,7 @@ fn u32c_wrong_implementation_guards() {
   assert pImmMut.cow_slots == [10]
   assert plan_for(bM, ContinuationSpec(linear: Ir2Handlers.Fresh,
     body: u32c_body(ContinuationShape.Multi), ..specMulti)).action == SharedFrame
-  # 2. Once must not use stack closure when state escapes/finalizer/suspends.
   bO = u32c_blocks_once()
-  gO = u32c_graph(site, Ir2Facts.Proved, 0)
   pEsc = plan_for(bO, ContinuationSpec(state_escapes: True, ..specOnce))
   assert pEsc.shape == ContinuationShape.Once && pEsc.action == PreserveCps
   assert !pEsc.stack_closure && pEsc.frame_count == 1
@@ -1630,7 +2310,6 @@ fn u32c_wrong_implementation_guards() {
   assert pSusp.action == PreserveCps && pSusp.reason == Suspension
   pFin = plan_for(bO, ContinuationSpec(finalizer: True, ..specOnce))
   assert pFin.action == PreserveCps && pFin.reason == Finalizer
-  # 3. Unknown row must deopt, not optimistically share/lower.
   unkRow = Ir2Effects.EffectRow(unknown: True,
     continuation: ContinuationShape.Multi, ..Ir2Effects.quiet_row())
   pUnkRow = plan_for(bM, ContinuationSpec(linear: Ir2Handlers.Fresh, body: unkRow, ..specMulti))
@@ -1638,23 +2317,24 @@ fn u32c_wrong_implementation_guards() {
   unkCont = Ir2Effects.EffectRow(continuation: ContinuationShape.Unknown, ..Ir2Effects.quiet_row())
   pUnkCont = plan_for(bM, ContinuationSpec(linear: Ir2Handlers.Fresh, body: unkCont, ..specMulti))
   assert pUnkCont.action == PreserveCps
-  # 4. Non-suspending removal requires Proved suspend proof and no suspending row.
   bS = u32c_blocks_suspend()
-  pSuspOk = plan_for(bS, ContinuationSpec(remove_suspends: True,
-    body: u32c_body(ContinuationShape.TailOnce),
-    gate: [Ir2Facts.FactEffect(Ir2Facts.NonSuspend)], ..specTail))
+  suspSpec = u32c_suspend_spec(ContinuationShape.TailOnce)
+  pSuspOk = plan_for(bS, suspSpec)
   assert pSuspOk.remove_suspends && pSuspOk.action == DirectCall && pSuspOk.frame_count == 0
   pSuspNoGate = plan_for(bS, ContinuationSpec(remove_suspends: True, ..specTail))
   assert !pSuspNoGate.remove_suspends && pSuspNoGate.action == PreserveCps
-  # 5. TailOnce direct lowering preserves every original block completion/edge.
   bT = u32c_blocks_tail()
-  rT = lower(u32c_input(bT, u32c_graph(site, Ir2Facts.Proved, 0), site, 4), specTail)
+  rT = lower(u32c_input_for(bT, u32c_graph(site, Ir2Facts.Proved, 0), site, 4, specTail), specTail)
   assert rT.changed
   origRun = Ir2Cfg.run(bT)
   newRun = Ir2Cfg.run(rT.output.blocks)
   assert origRun == newRun && origRun != Ir2Cfg.Invalid
-  # 6. Invalid linear/use shape combination is Unknown and unchanged.
   bU = u32c_blocks_unused()
   pBad = plan_for(bU, ContinuationSpec(linear: Ir2Handlers.InvokeOnce, ..specTail))
   assert pBad.shape == ContinuationShape.Unknown && pBad.action == PreserveCps
 }
+
+
+
+
+
