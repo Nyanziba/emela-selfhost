@@ -247,6 +247,11 @@ from the compiler's command-line entry point.
 - `Driver.check` runs parsing, name resolution, type, effect and error checking without
   specializing, generating code or requiring a main function. It returns only the
   project's own documents and syntax trees. `emelac check` uses this entry point.
+- `Driver.analyze` additionally retains resolved result and parameter types, propagated error
+  tags and effects, and the owner, binding slot and inferred type at each local reference.
+  A handler that consumes an error removes that error from the caller's inferred set.
+- `Pome.discover` accepts readers for directories, manifests and module lists so tools can
+  inspect a previous revision with the same module visibility as a filesystem project.
 - `Driver.emit` builds from the snapshot. `Driver.tests` and `Driver.emit_tests` select by
   substring and give a tool the ordered names and the runner of `[cmd.test.events]`.
   The stream ends with the `done` event even after a failed test. `emelac test` retains

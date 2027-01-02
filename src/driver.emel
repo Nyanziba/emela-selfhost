@@ -4,6 +4,7 @@ import Attempt
 import Capabilities.{Missing}
 import CCodegen
 import COutput
+import CollectFacts
 import Check.{ConstCompileError, ConstItem, FnItem}
 import Core.{
   Any,
@@ -102,6 +103,7 @@ pub error Failure(message: String)
 
 ## `imports` and `is_dependency` are those of its `ModuleFile`.
 type Source(
+  markup: Bool,
   name: String,
   text: String,
   imports: Option[Table[String, String]],
@@ -268,7 +270,7 @@ fn is_path_input(s: String) -> Bool {
 ## `a.emel`.
 fn is_source(path: String) -> Bool {
   name = String.to_ascii_lowercase(path)
-  name == "pome.toml" || String.ends_with(name, "/pome.toml") || String.ends_with(name, ".emel")
+  name == "pome.toml" || String.ends_with(name, "/pome.toml") || String.ends_with(name, ".emel") || String.ends_with(name, ".emelx")
 }
 
 fn is_legacy_hex(cli: Cli) -> Bool {
@@ -394,7 +396,7 @@ pub fn load_resolved(
       PomeError(message:) -> fail Failure("error: #{message}")
     }
     (Some(input), m, files)
-  } else if String.ends_with(input, ".emel") {
+  } else if String.ends_with(input, ".emel") || String.ends_with(input, ".emelx") {
     if !Fs.exists(input) {
       fail Failure("error: file `#{input}` does not exist")
     }
@@ -417,7 +419,7 @@ pub fn load_resolved(
 fn sources(project: Project) -> List[Source] fails Failure {
   library = read_module_files(project.library, [])
   own = List.map(project.documents, |d| {
-    Source(d.file.name, d.text, d.file.imports, d.file.is_dependency)
+    Source(String.ends_with(d.file.path, ".emelx"), d.file.name, d.text, d.file.imports, d.file.is_dependency)
   })
   List.append(library, own)
 }
@@ -428,10 +430,15 @@ pub fn check(project: Project, target: Option[String]) -> List[(Document, Module
   analyze(project, target).modules
 }
 
-## Inferred parts of a top-level signature for editor hints and signature lints.
-pub type Signature(returns: String, effects: List[String], errors: List[String])
+## Keep the resolved types for comparisons across modules. Display names alone cannot
+## distinguish identically named declarations from two different imports.
+pub type Signature(
+  returns: String, effects: List[String], errors: List[String],
+  parameters: List[(String, Ty)], result: Ty,
+)
 
 pub type Analysis(
+  locals: Table[String, Table[Int, Infer.LocalUse]],
   modules: List[(Document, Module)],
   signatures: Table[String, Signature],
 )
@@ -442,7 +449,7 @@ pub fn signature(analysis: Analysis, name: String) -> Option[Signature] {
 
 pub fn analyze(project: Project, target: Option[String]) -> Analysis fails Failure {
   goal = resolve_goal(target, project.manifest)
-  (units, globals, _) = check_program(goal.target, sources(project))
+  (units, globals, _, refs) = inspect_program(goal.target, sources(project), True)
   by_name = List.fold(units, from: Table.empty(), f: |t, u| Table.insert(t, u.source.name, u.original))
   requirements = List.head(units) |> Option.map(|u| u.required) |> Option.or(Table.empty())
   modules = List.filter_map(project.documents, |doc| {
@@ -461,16 +468,29 @@ pub fn analyze(project: Project, target: Option[String]) -> Analysis fails Failu
             None -> t
             Some(info) -> {
               caps = Table.get(requirements, name) |> Option.or([])
-              sig = Signature(Infer.show(info.returns), List.sort(List.append(info.effects, caps)), info.fails)
+              sig = Signature(
+                Infer.show(info.returns), List.sort(List.append(info.effects, caps)), info.fails,
+                info.params, info.returns,
+              )
               Table.insert(t, name, sig)
             }
+          }
+        }
+        ConstantDecl(c) -> {
+          name = "#{m.name}.#{c.name}"
+          Table.get(globals.consts, name) match {
+            Some(info) -> {
+              sig = Signature(Infer.show(info.ty), [], [], [], info.ty)
+              Table.insert(t, name, sig)
+            }
+            None -> t
           }
         }
         _ -> t
       }
     })
   })
-  Analysis(modules, signatures)
+  Analysis(refs.locals, modules, signatures)
 }
 
 ## Checks, builds and writes a program. Returns its path. On the native target the C compiler
@@ -671,13 +691,13 @@ fn read_module_files(files: List[ModuleFile], acc: List[Source]) -> List[Source]
     [] -> List.reverse(acc)
     [f, ..rest] -> {
       text = read_text(f.path)
-      read_module_files(rest, [Source(f.name, text, f.imports, f.is_dependency), ..acc])
+      read_module_files(rest, [Source(String.ends_with(f.path, ".emelx"), f.name, text, f.imports, f.is_dependency), ..acc])
     }
   }
 }
 
 fn source_of(name: String, text: String) -> Source {
-  Source(name, text, None, False)
+  Source(False, name, text, None, False)
 }
 
 fn pair_sources(args: List[String], acc: List[Source]) -> List[Source] fails Failure {
@@ -702,6 +722,7 @@ fn build_bytes(
   checked = Attempt.complete(globals, checked)
   entry_name = if is_test { "$test_runner.main" } else { entry }
   raw_program = if is_test { with_tests(globals, checked, units, events) } else { checked }
+  verify_bindings(raw_program, entry_name)
   mono_program = Mono.specialize(globals, raw_program) escape {
     MonoError(message:) -> fail Failure("error: #{message}")
   }
@@ -760,15 +781,21 @@ fn shown_function(name: String) -> String {
 ## it needs an effect, everything is checked again without it.
 fn check_program(target: Target, modules: List[Source]) -> (List[Unit], Globals, Program)
   fails Failure {
+  (units, globals, program, _) = inspect_program(target, modules, False)
+  (units, globals, program)
+}
+
+fn inspect_program(target: Target, modules: List[Source], observe: Bool)
+  -> (List[Unit], Globals, Program, Infer.Observations) fails Failure {
   known = List.fold(modules, from: Table.empty(), f: |m, s| {
     Table.insert(m, s.name, Option.is_none(s.imports))
   })
   loop go(units: read(modules, known)) {
-    result = Ok(check_modules(target, units)) escape {
+    result = Ok(check_modules(target, units, observe)) escape {
       Refused(mistakes:) -> Err(mistakes)
     }
     result match {
-      Ok((globals, program)) -> (units, globals, program)
+      Ok((globals, program, refs)) -> (units, globals, program, refs)
       Err(mistakes)          -> go(leave_out(units, mistakes))
     }
   }
@@ -875,12 +902,15 @@ fn one_round[S, E](
   }
 }
 
-fn check_modules(target: Target, units: List[Unit]) -> (Globals, Program)
+fn check_modules(target: Target, units: List[Unit], observe: Bool)
+  -> (Globals, Program, Infer.Observations)
   fails Refused | Failure {
   (globals0, cnt) = declare(units)
   validate_all_imports(units, globals0)
   validate_all_derives(units, globals0)
   io_graph0 = Infer.empty_io_graph(cnt.next_io, cnt.pure_sinks)
+  empty = Infer.Observations(Table.empty())
+  io_graph0 = if observe { IoGraph(observations: Some(empty), ..io_graph0) } else { io_graph0 }
   fail_graph0 = Infer.empty_fail_graph(cnt.next_fail, cnt.fail_sinks, cnt.fail_seeds)
   (globals1, inferred_fns, const_fns, io_graph1, fail_graph1) = check_inferred(
     units,
@@ -925,7 +955,18 @@ fn check_modules(target: Target, units: List[Unit]) -> (Globals, Program)
   globals = Globals(functions:, ..globals)
   check_poly_recursion(units, checked0)
   check_consts_pure(units, io_graph2)
-  (globals, check_and_resolve_fails(units, fail_graph2, checked0))
+  (program, tags) = check_and_resolve_fails(units, fail_graph2, checked0, observe)
+  listed = List.fold(Table.keys(tags), from: globals.functions, f: |t, name| {
+    Table.get(t, name) match {
+      Some(info) -> {
+        concrete = Table.get(tags, name) |> Option.or([])
+        extra = List.filter(concrete, |k| !List.any(info.fails, |s| s == k))
+        Table.insert(t, name, FnInfo(fails: List.sort(List.append(info.fails, extra)), ..info))
+      }
+      None -> t
+    }
+  })
+  (Globals(functions: listed, ..globals), program, Option.or(io_graph2.observations, empty))
 }
 
 fn policy_of(profile: Option[String], target: Target) -> Policy fails Failure {
@@ -1075,8 +1116,9 @@ fn check_and_resolve_fails(
   units: List[Unit],
   fail_graph: FailGraph,
   program: Program,
-) -> Program fails Failure {
-  fail_active = Check.solve_fails(fail_graph) escape {
+  observe: Bool,
+) -> (Program, Table[String, List[String]]) fails Failure {
+  (fail_active, tags) = Check.solve_and_describe(fail_graph, observe) escape {
     ConstCompileError(module:, at:, message:) -> {
       src = List.find(units, |u| u.source.name == module) match {
         Some(u) -> u.source
@@ -1085,7 +1127,7 @@ fn check_and_resolve_fails(
       fail located(src, at, message)
     }
   }
-  Check.resolve_fails(fail_active, fail_graph, program)
+  (Check.resolve_fails(fail_active, fail_graph, program), tags)
 }
 
 ## The message for a mistake, with its line and column.
@@ -1162,7 +1204,9 @@ fn gives(parsed: Parsed) -> List[Given] {
 }
 
 fn parse(source: Source, known: Table[String, Bool]) -> Parsed fails CompileError {
-  (parsed, unread) = if source.is_dependency {
+  (parsed, unread) = if source.markup {
+    (Parser.parse_markup(source.name, source.text), [])
+  } else if source.is_dependency {
     Parser.parse_dependency(source.name, source.text)
   } else {
     (Parser.parse(source.name, source.text), [])
@@ -1417,35 +1461,49 @@ fn is_valid_external_print_attr(e: ExternalAttr) -> Bool {
   is_js || is_c || is_wasm
 }
 
-fn validate_external_attrs(f: Function, needed_lang: String) -> () fails CompileError {
-  (has_needed, _) = loop go(rest: f.externals, seen: [], found: False) {
+fn validate_external_attrs(f: Function) -> () fails CompileError {
+  loop go(rest: f.externals, seen: []) {
     rest match {
-      [] -> (found, seen)
+      [] -> ()
       [e, ..more] -> {
         if e.target != "js" && e.target != "c" && e.target != "wasm" {
           fail CompileError(f.at, "unknown `@external` target language `#{e.target}`")
         }
         argc = List.length(e.args)
-        if argc != 1 && argc != 2 {
+        if (argc != 1 && argc != 2) || List.any(e.args, |s| s == "" || String.contains(s, "\u{0}")) {
           fail CompileError(f.at, "invalid `@external` arguments for `#{f.name}`")
         }
         if List.any(seen, |x| x == e.target) {
           fail CompileError(f.at, "duplicate `@external` attribute for target `#{e.target}`")
         }
-        if !is_valid_external_print_attr(e) {
-          fail CompileError(f.at, "unsupported `@external` declaration")
-        }
-        go(more, [e.target, ..seen], found || e.target == needed_lang)
+        go(more, [e.target, ..seen])
       }
     }
   }
-  if !has_needed {
-    fail CompileError(
-      f.at,
-      "`@external` function `#{f.name}` has no declaration for target `#{needed_lang}`",
-    )
+}
+
+fn js_argument(ty: Ty, x: Core) -> Core {
+  if ty == TEXT { Prim("$js.decode", [x]) } else if ty == Con("Bool.Bool", []) { Prim("$js.bool", [x]) } else { x }
+}
+
+fn js_result(ty: Ty, value: Core) -> Core {
+  if ty == TEXT { Prim("$js.encode", [value]) } else if ty == Con("Bool.Bool", []) { Prim("$js.int", [value]) } else if ty == UNIT { Seq(value, Num(0)) } else { value }
+}
+
+# The absence of a binding is a build diagnostic, never a check diagnostic.
+# Test runners have a different root and therefore a different reachable set.
+fn verify_bindings(program: Program, entry: String) -> () fails Failure {
+  external = List.any(Table.values(program.functions), |f| f.body match {
+    Prim("$missing-external", _) -> True
+    _ -> False
+  })
+  if external {
+    needed = CollectFacts.needed(program, [entry])
+    List.each(needed.functions, |f| f.body match {
+      Prim("$missing-external", [Str(why)]) -> fail Failure("error[E5001]: #{why}")
+      _ -> ()
+    })
   }
-  ()
 }
 
 fn check_external(target: Target, g: Globals, scope: Scope, f: Function) -> CoreFn
@@ -1465,20 +1523,32 @@ fn check_external(target: Target, g: Globals, scope: Scope, f: Function) -> Core
     Wasm -> "wasm"
     _    -> "c"
   }
-  validate_external_attrs(f, needed_lang)
-  valid_sig = List.is_empty(info.type_params)
-    && (info.params match {
-      [(_, pty)] -> pty == TEXT
-      _          -> False
-    })
-    && info.returns == UNIT
-    && List.is_empty(info.fails)
-  if valid_sig {
-    body = Prim("Std.Process.write", [Num(1), Join([Local(0), Str("\n")])])
-    CoreFn(info.name, [], [0], body, False, Table.empty())
-  } else {
-    fail CompileError(f.at, "unsupported `@external` declaration")
+  validate_external_attrs(f)
+  variant = List.find(f.externals, |e| e.target == needed_lang)
+  ids = List.range(0, List.length(info.params))
+  params = List.map(info.type_params, |p| p.name)
+  body = variant match {
+    Some(attr) where is_valid_external_print_attr(attr) -> {
+      single_text = info.params match {
+        [(_, ty)] -> ty == TEXT
+        _ -> False
+      }
+      if !single_text || !List.is_empty(params) || info.returns != UNIT || !List.is_empty(info.fails) {
+        fail CompileError(f.at, "unsupported `@external` print signature")
+      }
+      Prim("Std.Process.write", [Num(1), Join([Local(0), Str("\n")])])
+    }
+    Some(ExternalAttr("js", [binding])) where List.is_empty(info.fails) -> {
+      if List.any(String.split(binding, "."), |part| part == "") {
+        fail CompileError(f.at, "invalid global JavaScript name")
+      }
+      args = List.map(List.zip(info.params, ids), |((_, ty), i)| js_argument(ty, Local(i)))
+      js_result(info.returns, Prim("$js.global:#{binding}", args))
+    }
+    None -> Prim("$missing-external", [Str("`@external` function `#{f.name}` has no declaration for target `#{needed_lang}`")])
+    Some(_) -> Prim("$missing-external", [Str("unsupported `@external` binding for `#{f.name}` on `#{needed_lang}`")])
   }
+  CoreFn(info.name, params, ids, body, False, Table.empty())
 }
 
 fn check_decls(
@@ -1748,7 +1818,7 @@ pub fn stdout_print(text: String) -> () { () }
 fn verdict(dep: String, main: String) -> String {
   library = List.map(SMALL_LIBRARY, |(name, text)| source_of(name, text))
   visible = Some(Table.insert(Table.empty(), "Dep", "Dep"))
-  own = [Source("Dep", dep, visible, True), Source("Main", main, visible, False)]
+  own = [Source(False, "Dep", dep, visible, True), Source(False, "Main", main, visible, False)]
   {
     _ = check_program(Js, List.append(library, own))
     "ok"
@@ -1771,7 +1841,7 @@ pub handler Still: Camera {
   fn take(at) { at }
 }
 
-@external(c, "sum")
+@external(c, "")
 pub fn sum(a: Int, b: Int) -> Int uses {}
 
 pub fn double(n: Int) -> Int { n + n }
@@ -1806,7 +1876,7 @@ fn a_dependency_can_have_effects() {
 
 @test
 fn what_needs_an_effect_cannot_be_used() {
-  external = "Dep:15:8: unsupported `@external` declaration"
+  external = "Dep:15:8: invalid `@external` arguments for `sum`"
   total = "`Dep.total` cannot be used: Dep:19:33: `Dep.sum` cannot be used: #{external}"
   uses = |expression| verdict(DEPENDENCY, "import Dep\n\nfn main() { #{expression} }")
   assert uses("Dep.sum(1, 2)") == "error: Main:3:13: `Dep.sum` cannot be used: #{external}"
@@ -1964,4 +2034,30 @@ fn the_text_of_a_program_is_next_to_it() {
   }
   assert in_project("machine") == "p/target/emela/machine/main"
   assert in_project("native") == "p/target/emela/native/main"
+}
+
+@test
+fn tooling_keeps_solved_errors_and_local_bindings() -> () fails Failure {
+  text = """
+error Invalid
+pub fn reject(n: Int) {
+  fail Invalid
+  n
+}
+pub fn indirect(n: Int) { reject(n) }
+pub fn safe(n: Int) { indirect(n) escape { Invalid -> 0 } }
+"""
+  docs = List.map(SMALL_LIBRARY, |(name, src)| Document(ModuleFile(name, name, None, True), src))
+  own = Document(ModuleFile("Lib", "lib.emel", Some(Table.empty()), False), text)
+  checked = analyze(Project(None, None, [own, ..docs], []), Some("js"))
+  first = signature(checked, "Lib.indirect") |> Option.or_fail(Failure("missing fact"))
+  assert first.errors == ["Lib.Invalid"]
+  assert first.returns == "Int"
+  last = signature(checked, "Lib.safe") |> Option.or_fail(Failure("missing fact"))
+  assert List.is_empty(last.errors)
+  locals = Table.get(checked.locals, "Lib") |> Option.or_fail(Failure("missing fact"))
+  reads = List.filter(Table.values(locals), |u| u.name == "n")
+  assert List.length(reads) == 3
+  assert List.all(reads, |u| u.display == "Int")
+  assert List.any(reads, |u| u.owner == "Lib.safe")
 }

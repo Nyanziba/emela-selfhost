@@ -46,8 +46,9 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
 - Attributes: `@test` (0-parameter test functions with bodies; failing tests report failure and
   exit 1), `@intrinsic` (for `lib/`), `@doc(...)`, `@deprecated(...)`, `@internal`, field/variant
   `@key("...")` / `@tag("...")`, and stacked `@external(...)` declarations (including contextual
-  `pure fn` on `@external`, strictly validating `@external(js, "console.log")`,
-  `@external(c, ..., "emela_test_print")`, and `@external(wasm, ...)` print hooks).
+  `pure fn` on `@external`). JS can call global functions with supported scalar arguments
+  and results, for example `@external(js, "Math.abs")`. The test print hooks work on
+  C and WASM. Unsupported bindings are rejected on use during emission.
 
 ## Expressions
 
@@ -73,6 +74,12 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
   propagation through higher-order functions (e.g. `List.map`), rigid hidden error-set soundness,
   and uniform indirect-call error propagation across all targets.
 - `Record(field: v, ..base)` and `record.field`.
+- `ensure` conditions, including a pattern and `where`, with an `instead` block.
+- Synchronous `for` over a producer, including nested loops and `break`.
+- Markup in `.emelx` documents, including fragments, lazy children and interpolation.
+- Top-level functions accepting callbacks with declared user effects. Each invocation
+  supplies the dictionary of the enclosing handler. The checker also tracks the
+  transitive error set through direct calls and `escape`.
 - `&& || !`.
 - Blocks, bindings with patterns, local functions, `|x| body` and typed `|x: T| body`, `if`,
   `match` with `where` or `if`, `loop name(p: v) { .. }`, `fail`, `escape` (including wildcard `_ -> ...`
@@ -93,7 +100,9 @@ to cover every value.
 `String`, `UInt`, `UInt64`, `UInt8`, `Std.Array`, `Std.Bytes`, `Std.Cause`, `Std.Console`,
 `Std.Duration`, `Std.Dynamic`, `Std.Dynamic.Number`, `Std.Dynamic.Presence`, `Std.Exit`, `Std.Fs`,
 `Std.Instant`, `Std.Json`, `Std.Map`, `Std.Path`, `Std.Process`, `Std.Set`, `Std.Shape`, `Std.Clock`,
-`Std.Env`, `Std.FileSystem` and `Std.State`, in `lib/`.
+`Std.Env`, `Std.FileSystem`, `Std.State`, `Std.Seq` and `Std.Task`, in `lib/`. `Std.Seq`
+supports producers, transformations, short-circuit consumers and folds. Non-suspending
+`Std.Task` work runs to completion at start. Multiple joins return the same value.
 A module of `Std` is in a program only if something imports it.
 
 `Std.State` supports named cells, `get`, `set` and `update`, and unnamed state through
@@ -171,9 +180,9 @@ error: Main:3:13: `Dep.fetch` cannot be used: Dep:6:23: there is no module `Std.
 
 ## Left out
 
-In the program itself: generic effect declarations, higher-order user effect sets, `suspend` and fibers,
-general FFI `@external` beyond the test print hook, and `derive` rules inside `trait` bodies. Also
-`ensure`, Float patterns, and `Record(field: v, ..base)` that changes a type parameter.
+In the program itself: generic effect declarations, arbitrary nested effect sets, `suspend` and fibers,
+general C and WASM FFI, and `derive` rules inside `trait` bodies. Also
+Float patterns, and `Record(field: v, ..base)` that changes a type parameter.
 
 ## Differences
 
@@ -181,8 +190,7 @@ general FFI `@external` beyond the test print hook, and `derive` rules inside `t
   User effects of local functions and lambdas are captured at creation. The self-hosted
   checker does not yet enforce all lifetime, identity and visibility restrictions of a
   capability. It is not a substitute for the reference checker in those cases.
-- Words that Emela keeps for later (`mod`, ..) can be names, and what is experimental in the library (the
-  bits of a Float, in `Float` and `Std.Bytes`) needs no `[experimental]` in `Pome.toml`.
+- Standalone `emelac` does not enforce the `[experimental]` feature gate for float bits.
 - A failed `assert` writes `defect: assertion failed`, without the expression and its values.
 - A generic function cannot be used for types that are nested in each other more than 24 levels deep.
 - In machine code and with `--target native`, recursion depth is limited by a stack of 1 GiB rather than the

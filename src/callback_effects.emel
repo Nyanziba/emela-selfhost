@@ -1,0 +1,144 @@
+# A callback with a concrete user effect receives the dictionary present
+# where the callback is invoked. A closure over the caller's dictionary
+# would ignore local handlers installed by the receiving function.
+import Lexer.{CompileError}
+import Providers.{World, actual, is_interface, local, qualify, slot, variable}
+import Syntax.{
+  Arg, Arrow, Bind, Binder, Block, Call, CapabilityOf, Do, Expr, Function, FunctionDecl,
+  Lambda, Module, Name, Named, Param, TypeExpr, Uses, Variable,
+}
+import Table.{Table}
+import Transform
+
+pub type Callback(index: Int, name: String, args: Int, keys: List[String], ty: TypeExpr)
+pub type Signatures(items: Table[String, List[Callback]])
+
+fn descriptor(w: World, m: Module, i: Int, p: Param) -> Option[Callback] {
+  p.ty match {
+    Arrow(args, result, Some(Uses(names, at)), errors) -> {
+      (known, left) = List.partition(names, |n| is_interface(w, m, n))
+      if List.is_empty(known) { None } else {
+        keys = List.sort(List.map(known, |n| qualify(m, n)))
+        hidden = List.map(keys, |k| Named(local(m, actual(w, k)), [], at))
+        ty = Arrow(List.append(args, hidden), result, Some(Uses(left, at)), errors)
+        Some(Callback(i, p.name, List.length(args), keys, ty))
+      }
+    }
+    _ -> None
+  }
+}
+
+pub fn signatures(w: World, modules: List[Module]) -> Signatures {
+  Signatures(List.fold(modules, from: Table.empty(), f: |index, m| {
+    List.fold(m.decls, from: index, f: |t, decl| {
+      decl match {
+        FunctionDecl(f) -> {
+          cs = List.filter_map(List.enumerate(f.params), |(i,p)| descriptor(w, m, i, p))
+          if List.is_empty(cs) { t } else { Table.insert(t, "#{m.name}.#{f.name}", cs) }
+        }
+        _ -> t
+      }
+    })
+  }))
+}
+
+fn arguments(m: Module, cb: Callback, at: Int) -> List[Arg] {
+  List.map(cb.keys, |k| Arg("", Expr(CapabilityOf(local(m, k), []), at)))
+}
+
+fn names(count: Int, at: Int) -> List[String] {
+  loop go(n: count, result: []) {
+    if n <= 0 { result } else { go(n - 1, ["$callback:#{at}:#{n}", ..result]) }
+  }
+}
+
+fn wrapper(cb: Callback, head: Expr, extra: List[Arg], bind: List[String]) -> Expr {
+  at = head.at
+  ns = names(cb.args, at)
+  xs = List.map(ns, |n| Arg("", variable(n, at)))
+  params = List.map(List.append(ns, bind), |n| (Binder(n, at), None))
+  Expr(Lambda(params, Expr(Call(head, List.append(xs, extra)), at)), at)
+}
+
+fn supply(cb: Callback, value: Expr) -> Expr {
+  bind = List.map(cb.keys, slot)
+  at = value.at
+  value.node match {
+    Lambda(params, body) -> {
+      extra = List.map(bind, |n| (Binder(n, at), None))
+      Expr(Lambda(List.append(params, extra), body), at)
+    }
+    Variable(_) -> wrapper(cb, value, [], bind)
+    _ -> {
+      # A computed function value is evaluated once before entering the callee.
+      temp = "$callback:#{at}"
+      arg = Bind(Binder(temp, at), None, value)
+      call = wrapper(cb, variable(temp, at), [], bind)
+      Expr(Block([arg, Do(call)]), at)
+    }
+  }
+}
+
+fn visit(m: Module, sigs: Signatures, params: List[Callback], e: Expr) -> Expr fails CompileError {
+  fn child(x: Expr, bound: List[String]) -> Expr fails CompileError {
+    active = List.filter(params, |cb| !List.any(bound, |n| n == cb.name))
+    visit(m, sigs, active, x)
+  }
+  e.node match {
+    Call(Expr(Variable(Name("$local", n)), at), args) -> {
+      xs = List.map(args, |a| Arg(a.label, child(a.value, [])))
+      extra = List.find(params, |cb| cb.name == n)
+        |> Option.map(|cb| arguments(m, cb, at))
+        |> Option.or([])
+      Expr(Call(Expr(Variable(Name("$local", n)), at), List.append(xs, extra)), e.at)
+    }
+    Variable(Name("$local", n)) -> List.find(params, |cb| cb.name == n) match {
+      Some(cb) -> wrapper(cb, e, arguments(m, cb, e.at), [])
+      None -> e
+    }
+    Call(Expr(Variable(n), at), args) -> {
+      needs = Table.get(sigs.items, qualify(m, n)) |> Option.or([])
+      xs = List.map(List.enumerate(args), |(i,a)| {
+        target = List.find(needs, |cb| if a.label == "" { cb.index == i } else { cb.name == a.label })
+        x = child(a.value, [])
+        v = target match { None -> x
+          Some(cb) -> supply(cb, x) }
+        Arg(a.label, v)
+      })
+      Expr(Call(Expr(Variable(n), at), xs), e.at)
+    }
+    _ -> Transform.children(e, child)
+  }
+}
+
+pub fn elaborate(m: Module, sigs: Signatures) -> Module fails CompileError {
+  if Table.is_empty(sigs.items) { m } else {
+    ds = List.map(m.decls, |decl| {
+      decl match {
+        FunctionDecl(f) -> {
+          cs = Table.get(sigs.items, "#{m.name}.#{f.name}") |> Option.or([])
+          params = List.map(f.params, |p| {
+            List.find(cs, |cb| cb.name == p.name) match {
+              Some(cb) -> Param(p.name, cb.ty)
+              None -> p
+            }
+          })
+          body = Option.map(f.body, |b| visit(m, sigs, cs, b))
+          FunctionDecl(Function(params:, body:, ..f))
+        }
+        _ -> decl
+      }
+    })
+    Module(decls: ds, ..m)
+  }
+}
+
+pub fn provided(ps: List[(Syntax.Pattern, Option[TypeExpr])]) -> List[String] {
+  List.filter_map(ps, |(p,_)| p match {
+    Binder(n, _) -> String.split(n, "$effect:") match {
+      ["", key] -> Some(key)
+      _ -> None
+    }
+    _ -> None
+  })
+}

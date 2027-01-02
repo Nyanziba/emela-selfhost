@@ -63,6 +63,14 @@ try {
   run(compiler, ["check", example, "-o", join(out, "should-not-exist")], 1);
   writeFileSync(example, "pub fn twice(n: Int) -> Int { False }\n");
   assert.match(run(compiler, ["check", example, "--lib", lib], 1).stderr, /Main:1:/);
+  const badPrint = run(compiler, ["build", "tests/rejected/bad_external_sig.emel", "--lib", lib,
+    "--target", "js", "-o", join(out, "invalid.mjs")], 1);
+  assert.match(badPrint.stderr, /unsupported `@external` print signature/);
+  const jsOnly = "tests/rejected/external_js_only.emel";
+  run(compiler, ["check", jsOnly, "--lib", lib, "--target", "native"]);
+  const missing = run(compiler, ["build", jsOnly, "--lib", lib, "--target", "native",
+    "-o", join(out, "no-binding")], 1);
+  assert.match(missing.stderr, /^error\[E5001\]: .*no declaration.*`c`/);
   const driver = join(out, "driver");
   run(compiler, ["build", "tests/host/driver", "--lib", lib, "-o", driver]);
   const source = resolve("tests/host/events.emel");
@@ -70,6 +78,16 @@ try {
   for (const target of ["asm", "js", "native", "wasm"]) {
     const dir = join(out, target);
     mkdirSync(dir);
+    run(compiler, ["build", "tests/host/markup.emelx", "--lib", lib, "--target", target, "--out-dir", dir]);
+    const [markup, ...markupArgs] = program(dir, target);
+    run(markup, markupArgs);
+    const foreign = ["build", "tests/host/external.emel", "--lib", lib, "--target", target, "--out-dir", dir];
+    if (target === "js") {
+      run(compiler, foreign);
+      run(markup, markupArgs);
+    } else {
+      assert.match(run(compiler, foreign, 1).stderr, /external|E5001/);
+    }
     if (target !== "wasm") {
       run(compiler, ["build", "tests/host/io.emel", "--lib", lib, "--target", target, "--out-dir", dir]);
       await input(dir, target);
