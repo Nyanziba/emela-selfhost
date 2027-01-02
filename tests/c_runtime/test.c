@@ -301,17 +301,17 @@ static void defects(Word *sp) {
 }
 
 static void process(Word *sp) {
-  assert(em_arg_count() == 3);
+  assert(em_cli_arg_count() == 3);
   SAME(em_program_path(sp), "./test");
   Word path = em_own_path(sp);
   uint32_t n = em_size(path);
   assert(n > 5 && em_byte(path, 0) == '/' && em_exists(path));
   SAME(em_slice(sp, path, n - 5, n), "/test");
-  SAME(em_arg_at(sp, 0), "unit");
-  SAME(em_arg_at(sp, 1), "");
-  SAME(em_arg_at(sp, 2), "a b");
-  SAME(em_arg_at(sp, 3), "");
-  SAME(em_arg_at(sp, -1), "");
+  SAME(em_cli_arg_at(sp, 0), "unit");
+  SAME(em_cli_arg_at(sp, 1), "");
+  SAME(em_cli_arg_at(sp, 2), "a b");
+  SAME(em_cli_arg_at(sp, 3), "");
+  SAME(em_cli_arg_at(sp, -1), "");
   em_write(UINT32_MAX, TEXT("ignored"));
   em_write(1, TEXT(""));
   signal(SIGCHLD, SIG_IGN);
@@ -584,7 +584,7 @@ static void bench(Word *sp) {
 }
 
 static int em_main(Word *sp) {
-  assert(em_arg_count());
+  assert(em_cli_arg_count());
   const char *mode = em_argv[1];
   if (!strcmp(mode, "unit")) {
     holes(sp);
