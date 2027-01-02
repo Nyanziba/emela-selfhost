@@ -1,0 +1,398 @@
+import Ir2Effects
+import Ir2Effects.{EffectSummary, Motion, Site}
+import Ir2Handlers
+import Ir2Handlers.{LinearClosure}
+
+pub enum ResumeShape {
+  Unused
+  TailOnce
+  Once
+  Multi
+  Unknown
+}
+  derive Eq
+
+# body is the handler body's effect summary excluding the resumed continuation;
+# continuation is the summary of the resumed computation;
+# resume says how the handler uses the continuation.
+pub type HandlerOp(effect_id: Int, handler_id: Int, args: List[Int], state: List[Int], body: EffectSummary,
+  continuation: EffectSummary, resume: ResumeShape, state_escapes: Bool, immutable_state: Bool,
+  finalizer: Bool)
+  derive Eq
+
+fn union(xs: List[Int], ys: List[Int]) -> List[Int] {
+  List.fold(List.append(xs, ys), [], |acc, v| {
+    if List.any(acc, |x| x == v) { acc } else { List.append(acc, [v]) }
+  })
+}
+
+# Sound join of two summaries: OR effect, suspension and exit bits; AND speculatable;
+# union reads and writes preserving order without duplicates; OR fresh, o1, allocates and interrupt_point.
+pub fn merge(a: EffectSummary, b: EffectSummary) -> EffectSummary {
+  EffectSummary(
+    effects: Int.bit_or(a.effects, b.effects),
+    suspension: Int.bit_or(a.suspension, b.suspension),
+    exits: Int.bit_or(a.exits, b.exits),
+    speculatable: a.speculatable && b.speculatable,
+    reads: union(a.reads, b.reads),
+    writes: union(a.writes, b.writes),
+    fresh: a.fresh || b.fresh,
+    o1: a.o1 || b.o1,
+    allocates: a.allocates || b.allocates,
+    interrupt_point: a.interrupt_point || b.interrupt_point,
+  )
+}
+
+# DropWithoutInvoke is Unused even when multiple is set; otherwise multiple gives Multi.
+# InvokeOnce is TailOnce in tail position and Once otherwise; unresolved Fresh is Unknown.
+pub fn resume_shape(closure: LinearClosure, tail: Bool, multiple: Bool) -> ResumeShape {
+  if closure == Ir2Handlers.DropWithoutInvoke {
+    Unused
+  } else if multiple {
+    Multi
+  } else if closure == Ir2Handlers.InvokeOnce {
+    if tail { TailOnce } else { Once }
+  } else {
+    Unknown
+  }
+}
+
+# Unknown resume has no inlined observable summary. Unused observes only the handler body;
+# all other shapes observe the join of the handler body and the resumed continuation.
+pub fn exposed(op: HandlerOp) -> Option[EffectSummary] {
+  if op.resume == Unknown {
+    None
+  } else if op.resume == Unused {
+    Some(op.body)
+  } else {
+    Some(merge(op.body, op.continuation))
+  }
+}
+
+# True only for a known TailOnce resume: the handler body runs as a direct call in tail
+# position, so no continuation closure or frame is needed. Unknown and other shapes deopt.
+pub fn direct_style(op: HandlerOp) -> Bool {
+  op.resume == TailOnce
+}
+
+# Requires direct_style plus a handler body with no suspension and no interrupt point.
+# This can avoid the handler continuation frame, though a normal call is still possible.
+pub fn frame_free(op: HandlerOp) -> Bool {
+  direct_style(op) && op.body.suspension == 0 && !op.body.interrupt_point
+}
+
+# A single Once continuation with non-escaping state, non-suspending handler body and no
+# finalizer can use a stack closure. Other resume shapes, escaping state, suspension and
+# finalizers deopt.
+pub fn stack_closure(op: HandlerOp) -> Bool {
+  op.resume == Once && !op.state_escapes && op.body.suspension == 0 && !op.finalizer
+}
+
+# A Multi continuation can share the continuation only when handler state is immutable,
+# the handler body does not suspend and no finalizer runs. Escaping state is not required
+# by immutable_state; other resume shapes, mutable state, suspension and finalizers deopt.
+pub fn share_continuation(op: HandlerOp) -> Bool {
+  op.resume == Multi && op.immutable_state && !op.finalizer && op.body.suspension == 0
+}
+
+# Non-empty handler state that does not escape, has no finalizer and runs in a non-suspending
+# handler body can be promoted to SSA values. Empty or escaping state, finalizers and
+# suspension deopt.
+pub fn promote_state(op: HandlerOp) -> Bool {
+  op.state != [] && !op.state_escapes && !op.finalizer && op.body.suspension == 0
+}
+
+fn one_shot(resume: ResumeShape) -> Bool {
+  resume == TailOnce || resume == Once
+}
+
+# Removing an operation when its result is unused is sound only when result_used is false,
+# the exposed summary is known and satisfies dce (pure, total, non-suspending), the resume
+# is TailOnce or Once (at most one continuation invocation), and no finalizer runs.
+# Unknown resume, Multi/Unused, finalizer, any effect, exit or suspension, and a used
+# result all deopt.
+pub fn removable(op: HandlerOp, result_used: Bool) -> Bool {
+  if result_used || op.finalizer || !one_shot(op.resume) {
+    False
+  } else {
+    exposed(op) match {
+      None -> False
+      Some(s) -> Ir2Effects.dce(s)
+    }
+  }
+}
+
+fn cse_summary_ok(s: EffectSummary) -> Bool {
+  Ir2Effects.dce(s) && !s.fresh && !s.o1 && !s.allocates
+}
+
+# CSE of two handler operations requires the same effect, handler and args, equal versions,
+# both exposed summaries known and satisfying dce without fresh/o1/allocates, both resumes
+# TailOnce or Once, strict dominance of normal_point over use_at, and no finalizer.
+# Any mismatch, unknown expose, dominance failure, allocation effect or finalizer deopts.
+pub fn cse_ok(a: HandlerOp, b: HandlerOp, version_a: Int, version_b: Int, normal_point: Int,
+  use_at: Site) -> Bool {
+  same = a.effect_id == b.effect_id && a.handler_id == b.handler_id && a.args == b.args
+  same_version = version_a == version_b
+  dominated = Ir2Effects.strict_dom(normal_point, use_at)
+  one_shot_resume = one_shot(a.resume) && one_shot(b.resume)
+  if !same || !same_version || !dominated || !one_shot_resume || a.finalizer || b.finalizer {
+    False
+  } else {
+    exposed(a) match {
+      None -> False
+      Some(sa) -> exposed(b) match {
+        None -> False
+        Some(sb) -> cse_summary_ok(sa) && cse_summary_ok(sb)
+      }
+    }
+  }
+}
+
+# Hoisting a handler operation requires a known exposed summary satisfying licm with the
+# given motion (which already checks sharing, effects, speculation and entry safety) and no
+# finalizer. Unknown resume, finalizer and any licm failure deopt.
+pub fn hoist_ok(op: HandlerOp, motion: Motion) -> Bool {
+  if op.finalizer {
+    False
+  } else {
+    exposed(op) match {
+      None -> False
+      Some(s) -> Ir2Effects.licm(s, motion)
+    }
+  }
+}
+
+pub enum Rewrite {
+  Inline
+  DirectCall
+  FrameFree
+  StateToSsa
+  StackClosure
+  ShareContinuation
+  RemoveIfUnused
+}
+  derive Eq
+
+fn add_rewrite(xs: List[Rewrite], r: Rewrite, ok: Bool) -> List[Rewrite] {
+  if ok { List.append(xs, [r]) } else { xs }
+}
+
+# Rewrites in deterministic order: Inline, DirectCall, FrameFree, StateToSsa,
+# StackClosure, ShareContinuation, RemoveIfUnused.
+pub fn rewrites(op: HandlerOp, result_used: Bool) -> List[Rewrite] {
+  r1 = add_rewrite([], Inline, exposed(op) != None)
+  r2 = add_rewrite(r1, DirectCall, direct_style(op))
+  r3 = add_rewrite(r2, FrameFree, frame_free(op))
+  r4 = add_rewrite(r3, StateToSsa, promote_state(op))
+  r5 = add_rewrite(r4, StackClosure, stack_closure(op))
+  r6 = add_rewrite(r5, ShareContinuation, share_continuation(op))
+  add_rewrite(r6, RemoveIfUnused, removable(op, result_used))
+}
+
+@test
+fn handler_opt_resume_shape_cases() {
+  assert resume_shape(Ir2Handlers.DropWithoutInvoke, False, False) == Unused
+  assert resume_shape(Ir2Handlers.DropWithoutInvoke, True, False) == Unused
+  assert resume_shape(Ir2Handlers.DropWithoutInvoke, True, True) == Unused
+  assert resume_shape(Ir2Handlers.InvokeOnce, False, False) == Once
+  assert resume_shape(Ir2Handlers.InvokeOnce, True, False) == TailOnce
+  assert resume_shape(Ir2Handlers.InvokeOnce, False, True) == Multi
+  assert resume_shape(Ir2Handlers.InvokeOnce, True, True) == Multi
+  assert resume_shape(Ir2Handlers.Fresh, False, False) == Unknown
+  assert resume_shape(Ir2Handlers.Fresh, True, False) == Unknown
+  assert resume_shape(Ir2Handlers.Fresh, False, True) == Multi
+}
+
+@test
+fn handler_opt_merge_join() {
+  q = Ir2Effects.quiet()
+  assert merge(q, q) == q
+  a = EffectSummary(effects: Ir2Effects.MAY_DEFECT, suspension: Ir2Effects.SUSPENDS_OUTWARD,
+    exits: Ir2Effects.NORMAL + Ir2Effects.BREAK_EXIT, speculatable: False,
+    reads: [1, 2], writes: [3, 4], fresh: True, o1: False, allocates: False, interrupt_point: False)
+  b = EffectSummary(effects: Ir2Effects.MAY_INTERRUPT, suspension: Ir2Effects.HAS_INTERNAL_SUSPEND,
+    exits: Ir2Effects.RETURN_EXIT, speculatable: True,
+    reads: [2, 5], writes: [4, 6], fresh: False, o1: True, allocates: True, interrupt_point: True)
+  j = merge(a, b)
+  assert j.effects == Ir2Effects.MAY_DEFECT + Ir2Effects.MAY_INTERRUPT
+  assert j.suspension == Ir2Effects.SUSPENDS_OUTWARD + Ir2Effects.HAS_INTERNAL_SUSPEND
+  assert j.exits == Ir2Effects.NORMAL + Ir2Effects.BREAK_EXIT + Ir2Effects.RETURN_EXIT
+  assert !j.speculatable
+  assert j.reads == [1, 2, 5] && j.writes == [3, 4, 6]
+  assert j.fresh && j.o1 && j.allocates && j.interrupt_point
+  assert merge(b, a).reads == [2, 5, 1] && merge(b, a).writes == [4, 6, 3]
+  assert !merge(b, a).speculatable
+  dup = EffectSummary(reads: [4, 4, 7], writes: [9, 9], ..q)
+  merged = merge(dup, EffectSummary(reads: [7, 8, 4], writes: [9, 2], ..q))
+  assert merged.reads == [4, 7, 8] && merged.writes == [9, 2]
+  assert merged.effects == 0 && merged.speculatable
+}
+
+@test
+fn handler_opt_exposed_summary() {
+  q = Ir2Effects.quiet()
+  dirty = EffectSummary(effects: Ir2Effects.WRITES_MUT, ..q)
+  base = HandlerOp(1, 2, [3], [4], q, dirty, TailOnce, False, True, False)
+  assert exposed(HandlerOp(resume: Unknown, ..base)) == None
+  assert exposed(HandlerOp(resume: Unused, ..base)) == Some(q)
+  assert exposed(HandlerOp(resume: Unused, body: dirty, continuation: q, ..base)) == Some(dirty)
+  assert exposed(HandlerOp(resume: Once, ..base)) == Some(merge(q, dirty))
+  assert exposed(HandlerOp(resume: TailOnce, ..base)) == Some(merge(q, dirty))
+  assert exposed(HandlerOp(resume: Multi, ..base)) == Some(merge(q, dirty))
+  assert exposed(base) == Some(dirty)
+}
+
+@test
+fn handler_opt_direct_and_frame() {
+  q = Ir2Effects.quiet()
+  base = HandlerOp(1, 2, [], [], q, q, TailOnce, False, True, False)
+  assert direct_style(base) && frame_free(base)
+  assert List.all([Once, Multi, Unused, Unknown], |r| !direct_style(HandlerOp(resume: r, ..base)))
+  assert !frame_free(HandlerOp(resume: Once, ..base))
+  assert !frame_free(HandlerOp(resume: Multi, ..base))
+  assert !frame_free(HandlerOp(resume: Unused, ..base))
+  assert !frame_free(HandlerOp(resume: Unknown, ..base))
+  susp = EffectSummary(suspension: Ir2Effects.SUSPENDS_OUTWARD, ..q)
+  inner = EffectSummary(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, ..q)
+  interrupt = EffectSummary(interrupt_point: True, ..q)
+  assert !frame_free(HandlerOp(body: susp, ..base))
+  assert !frame_free(HandlerOp(body: inner, ..base))
+  assert !frame_free(HandlerOp(body: interrupt, ..base))
+  assert frame_free(HandlerOp(continuation: inner, ..base))
+}
+
+@test
+fn handler_opt_closure_and_share_cases() {
+  q = Ir2Effects.quiet()
+  once = HandlerOp(1, 2, [], [5], q, q, Once, False, True, False)
+  assert stack_closure(once) && !share_continuation(once)
+  assert !stack_closure(HandlerOp(resume: TailOnce, ..once))
+  assert !stack_closure(HandlerOp(resume: Multi, ..once))
+  assert !stack_closure(HandlerOp(resume: Unused, ..once))
+  assert !stack_closure(HandlerOp(resume: Unknown, ..once))
+  assert !stack_closure(HandlerOp(state_escapes: True, ..once))
+  assert !stack_closure(HandlerOp(finalizer: True, ..once))
+  assert !stack_closure(HandlerOp(body: EffectSummary(suspension: Ir2Effects.SUSPENDS_OUTWARD, ..q), ..once))
+  assert !stack_closure(HandlerOp(body: EffectSummary(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, ..q), ..once))
+  assert stack_closure(HandlerOp(immutable_state: False, ..once))
+
+  multi = HandlerOp(1, 2, [], [5], q, q, Multi, False, True, False)
+  assert share_continuation(multi) && !stack_closure(multi)
+  assert !share_continuation(HandlerOp(immutable_state: False, ..multi))
+  assert !share_continuation(HandlerOp(finalizer: True, ..multi))
+  assert !share_continuation(HandlerOp(body: EffectSummary(suspension: Ir2Effects.SUSPENDS_OUTWARD, ..q), ..multi))
+  assert !share_continuation(HandlerOp(body: EffectSummary(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, ..q), ..multi))
+  assert !share_continuation(HandlerOp(resume: Once, ..multi))
+  assert !share_continuation(HandlerOp(resume: TailOnce, ..multi))
+  assert !share_continuation(HandlerOp(resume: Unused, ..multi))
+  assert !share_continuation(HandlerOp(resume: Unknown, ..multi))
+  assert share_continuation(HandlerOp(state_escapes: True, ..multi))
+}
+
+@test
+fn handler_opt_promote_state_cases() {
+  q = Ir2Effects.quiet()
+  base = HandlerOp(1, 2, [], [5], q, q, Multi, False, True, False)
+  assert promote_state(base)
+  assert !promote_state(HandlerOp(state: [], ..base))
+  assert !promote_state(HandlerOp(state_escapes: True, ..base))
+  assert !promote_state(HandlerOp(finalizer: True, ..base))
+  assert !promote_state(HandlerOp(body: EffectSummary(suspension: Ir2Effects.SUSPENDS_OUTWARD, ..q), ..base))
+  assert !promote_state(HandlerOp(body: EffectSummary(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, ..q), ..base))
+  assert promote_state(HandlerOp(resume: Unknown, ..base))
+}
+
+@test
+fn handler_opt_removable_cases() {
+  q = Ir2Effects.quiet()
+  base = HandlerOp(1, 2, [], [], q, q, TailOnce, False, True, False)
+  assert removable(base, False)
+  assert !removable(base, True)
+  assert removable(HandlerOp(resume: Once, ..base), False)
+  assert !removable(HandlerOp(resume: Multi, ..base), False)
+  assert !removable(HandlerOp(resume: Unused, ..base), False)
+  assert !removable(HandlerOp(resume: Unknown, ..base), False)
+  assert !removable(HandlerOp(finalizer: True, ..base), False)
+  assert !removable(HandlerOp(body: EffectSummary(effects: Ir2Effects.MAY_DEFECT, ..q), ..base), False)
+  assert !removable(HandlerOp(body: EffectSummary(effects: Ir2Effects.MAY_DIVERGE, ..q), ..base), False)
+  assert !removable(HandlerOp(body: EffectSummary(suspension: Ir2Effects.SUSPENDS_OUTWARD, ..q), ..base), False)
+  assert !removable(HandlerOp(body: EffectSummary(exits: Ir2Effects.BREAK_EXIT, ..q), ..base), False)
+  assert !removable(HandlerOp(resume: Once, continuation: EffectSummary(effects: Ir2Effects.READS_MUT, ..q), ..base), False)
+  assert !removable(HandlerOp(resume: Once, continuation: EffectSummary(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, ..q), ..base), False)
+}
+
+@test
+fn handler_opt_cse_cases() {
+  q = Ir2Effects.quiet()
+  a = HandlerOp(1, 2, [3, 4], [], q, q, TailOnce, False, True, False)
+  b = HandlerOp(1, 2, [3, 4], [9], q, q, Once, False, True, False)
+  site = Site(9, [1, 3], 4, Some(2))
+  assert cse_ok(a, b, 5, 5, 3, site)
+  assert cse_ok(a, a, 5, 5, 1, site)
+  assert !cse_ok(a, b, 5, 6, 3, site)
+  assert !cse_ok(a, b, 5, 5, 6, site)
+  assert !cse_ok(a, b, 5, 5, 9, site)
+  assert !cse_ok(HandlerOp(effect_id: 4, ..a), b, 5, 5, 3, site)
+  assert !cse_ok(HandlerOp(handler_id: 4, ..a), b, 5, 5, 3, site)
+  assert !cse_ok(HandlerOp(args: [3], ..a), b, 5, 5, 3, site)
+  assert !cse_ok(HandlerOp(args: [4, 3], ..a), b, 5, 5, 3, site)
+  assert !cse_ok(HandlerOp(resume: Multi, ..a), b, 5, 5, 3, site)
+  assert !cse_ok(a, HandlerOp(resume: Unused, ..b), 5, 5, 3, site)
+  assert !cse_ok(HandlerOp(resume: Unknown, ..a), b, 5, 5, 3, site)
+  assert !cse_ok(HandlerOp(finalizer: True, ..a), b, 5, 5, 3, site)
+  assert !cse_ok(a, HandlerOp(finalizer: True, ..b), 5, 5, 3, site)
+  assert !cse_ok(HandlerOp(body: EffectSummary(effects: Ir2Effects.MAY_DEFECT, ..q), ..a), b, 5, 5, 3, site)
+  assert !cse_ok(a, HandlerOp(continuation: EffectSummary(effects: Ir2Effects.WRITES_MUT, ..q), ..b), 5, 5, 3, site)
+  assert !cse_ok(HandlerOp(body: EffectSummary(suspension: Ir2Effects.SUSPENDS_OUTWARD, ..q), ..a), b, 5, 5, 3, site)
+  assert !cse_ok(HandlerOp(body: EffectSummary(fresh: True, ..q), ..a), b, 5, 5, 3, site)
+  assert !cse_ok(a, HandlerOp(body: EffectSummary(o1: True, ..q), ..b), 5, 5, 3, site)
+  assert !cse_ok(HandlerOp(body: EffectSummary(allocates: True, ..q), ..a), b, 5, 5, 3, site)
+}
+
+@test
+fn handler_opt_hoist_cases() {
+  q = Ir2Effects.quiet()
+  m = Motion(True, True, True, True, True, False, q, True, True, True)
+  e = Motion(entry: True, ..m)
+  base = HandlerOp(1, 2, [], [], q, q, TailOnce, False, True, False)
+  assert hoist_ok(base, m) && hoist_ok(base, e)
+  assert !hoist_ok(HandlerOp(finalizer: True, ..base), m)
+  assert !hoist_ok(HandlerOp(resume: Unknown, ..base), m)
+  x = Ir2Effects.external_default()
+  assert !hoist_ok(HandlerOp(body: x, ..base), m)
+  assert hoist_ok(HandlerOp(body: x, ..base), e)
+  assert hoist_ok(HandlerOp(resume: Once, body: q, continuation: x, ..base), e)
+  assert !hoist_ok(HandlerOp(resume: Once, body: q, continuation: x, ..base), m)
+  assert !hoist_ok(HandlerOp(body: EffectSummary(fresh: True, ..q), ..base), e)
+  assert !hoist_ok(HandlerOp(body: EffectSummary(effects: Ir2Effects.READS_MUT, ..q), ..base), e)
+  assert !hoist_ok(base, Motion(invariant: False, ..m))
+  assert !hoist_ok(base, Motion(guards_valid: False, ..m))
+}
+
+@test
+fn handler_opt_rewrites_order() {
+  q = Ir2Effects.quiet()
+  direct = HandlerOp(1, 2, [], [5], q, q, TailOnce, False, True, False)
+  assert rewrites(direct, False) == [Inline, DirectCall, FrameFree, StateToSsa, RemoveIfUnused]
+  assert rewrites(direct, True) == [Inline, DirectCall, FrameFree, StateToSsa]
+  once = HandlerOp(1, 2, [], [5], q, q, Once, False, True, False)
+  assert rewrites(once, False) == [Inline, StateToSsa, StackClosure, RemoveIfUnused]
+  assert rewrites(once, True) == [Inline, StateToSsa, StackClosure]
+  multi = HandlerOp(1, 2, [], [5], q, q, Multi, False, True, False)
+  assert rewrites(multi, False) == [Inline, StateToSsa, ShareContinuation]
+  unknown = HandlerOp(1, 2, [], [], q, q, Unknown, False, True, False)
+  assert rewrites(unknown, False) == []
+  unused = HandlerOp(1, 2, [], [], q, q, Unused, False, True, False)
+  assert rewrites(unused, False) == [Inline]
+  finalizer = HandlerOp(1, 2, [], [5], q, q, TailOnce, False, True, True)
+  assert rewrites(finalizer, False) == [Inline, DirectCall, FrameFree]
+  no_state = HandlerOp(1, 2, [], [], q, q, TailOnce, False, True, False)
+  assert rewrites(no_state, False) == [Inline, DirectCall, FrameFree, RemoveIfUnused]
+  impure = HandlerOp(1, 2, [], [], EffectSummary(effects: Ir2Effects.MAY_DEFECT, ..q), q, TailOnce, False, True, False)
+  assert rewrites(impure, False) == [Inline, DirectCall, FrameFree]
+  susp = HandlerOp(1, 2, [], [5], EffectSummary(suspension: Ir2Effects.SUSPENDS_OUTWARD, ..q), q, TailOnce, False, True, False)
+  assert rewrites(susp, False) == [Inline, DirectCall]
+  escaping = HandlerOp(1, 2, [], [5], q, q, Once, True, True, False)
+  assert rewrites(escaping, False) == [Inline, RemoveIfUnused]
+}
