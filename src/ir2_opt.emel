@@ -1,0 +1,1569 @@
+# IRv2 optimization pass driver (U20).
+#
+# This module is the single place that sequences optimization passes over
+# Ir2Cfg block rows together with their handler-aware effect row and their
+# Ir2Flatten.OptGraph facts. It never imports an exit module and never decides
+# how a particular exit emits code.
+
+import Ir2Cfg
+import Ir2Effects
+import Ir2Effects.{ContinuationShape}
+import Ir2Facts
+import Ir2Flatten
+import Ir2RcFrame
+import Ir2Types
+
+# Budget/configuration for one optimization run. A budget of zero (or a
+# negative budget, which is treated as zero) means that no pass may rewrite.
+pub type Config(budget: Int)
+pub fn configured(budget: Int) -> Config {
+  Config(budget)
+}
+
+# One pass invocation receives the function name, the current IR blocks, the
+# current OptGraph (flatten graph + optimization fact table), the handler-aware
+# effect row for the function/body, the target optimization site and the
+# budget/configuration. The input is immutable; passes return a candidate in
+# PassOutput instead of editing it.
+pub type PassInput(
+  function: String,
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  effects: Ir2Effects.EffectRow,
+  site: Int,
+  config: Config
+)
+
+pub enum Status {
+  Changed
+  Unchanged
+}
+  derive Eq
+
+pub enum Action {
+  Applied
+  Skipped
+  RolledBack
+}
+  derive Eq
+
+pub enum Reason {
+  NoDeopt
+  NoChange
+  BudgetExhausted
+  InvalidInput
+  InvalidTable
+  PreconditionFailed
+  MissingFact
+  ProofUnknown
+  ProofRefuted
+  MappingRejected
+  StaleVersion
+  PostVerificationFailed
+  DriverVerificationFailed
+}
+  derive Eq
+
+# How a graph/fact candidate is republished through the U13 OptGraph bridge.
+# Mappings must cover every graph edge and every optimized site exactly once;
+# reproved lists facts that remain valid after their site changed.
+pub type Publication(
+  mappings: List[Ir2Flatten.Mapping],
+  reproved: List[Int],
+  opt_reproved: List[Int],
+  small: Bool,
+  cold: Bool
+)
+  derive Eq
+
+pub fn empty_publication() -> Publication {
+  Publication([], [], [], False, False)
+}
+
+pub type PassOutput(
+  status: Status,
+  reason: Reason,
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  effects: Ir2Effects.EffectRow,
+  cost: Int,
+  publication: Publication
+)
+
+# Named pass interface. `gate` declares the optimization fact kinds the pass
+# relies on; the driver evaluates each declared kind with `opt_decide` before
+# invocation and skips the pass on MissingFact/Unknown/Refuted/PreconditionFailed/
+# InvalidTable. An empty gate is rejected rather than treated as ungated. A fixed
+# registry order is returned by `registry()`; later units add their named passes
+# there at stable positions.
+pub type Pass(name: String, rule_id: String, run: fn(PassInput) -> PassOutput fails {} uses {}, gate: List[Ir2Facts.OptFactKind])
+
+pub type Decision(
+  name: String,
+  action: Action,
+  status: Status,
+  reason: Reason,
+  cost: Int
+)
+  derive Eq
+
+pub type Counters(
+  visited: Int,
+  applied: Int,
+  skipped: Int,
+  rolled_back: Int,
+  rewrites: Int,
+  deopts: Int,
+  facts_updated: Int,
+  versions_updated: Int
+)
+  derive Eq
+
+pub type Budget(initial: Int, used: Int, remaining: Int)
+  derive Eq
+
+pub type Verification(pre: Bool, post: Bool, audit: Bool)
+  derive Eq
+
+pub type Result(
+  function: String,
+  status: Status,
+  reason: Reason,
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  effects: Ir2Effects.EffectRow,
+  decisions: List[Decision],
+  counters: Counters,
+  budget: Budget,
+  verification: Verification,
+  rolled_back: Int
+)
+
+fn zero_counters() -> Counters {
+  Counters(0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+fn empty_decisions() -> List[Decision] {
+  []
+}
+
+# ---- Structural comparison helpers (Ir2Cfg.BlockRow does not derive Eq). ----
+
+fn same_owner(a: Ir2Cfg.Owner, b: Ir2Cfg.Owner) -> Bool {
+  (a, b) match {
+    (Ir2Cfg.Attempt(x), Ir2Cfg.Attempt(y)) -> x == y
+    (Ir2Cfg.Escape(x, xs), Ir2Cfg.Escape(y, ys)) -> x == y && xs == ys
+    (Ir2Cfg.Loop(x), Ir2Cfg.Loop(y)) -> x == y
+    _ -> False
+  }
+}
+
+fn same_unwind(a: Ir2Cfg.UnwindEdge, b: Ir2Cfg.UnwindEdge) -> Bool {
+  a.dest == b.dest && a.unwind_args == b.unwind_args
+}
+
+fn same_term(a: Ir2Cfg.Terminator, b: Ir2Cfg.Terminator) -> Bool {
+  (a, b) match {
+    (Ir2Cfg.Invoke(ts1, n1, u1, c1), Ir2Cfg.Invoke(ts2, n2, u2, c2)) -> ts1 == ts2 && n1 == n2 && same_unwind(u1, u2) && c1 == c2
+    (Ir2Cfg.Return, Ir2Cfg.Return) -> True
+    (Ir2Cfg.Dispatch(o1, d1, n1, u1), Ir2Cfg.Dispatch(o2, d2, n2, u2)) -> same_owner(o1, o2) && d1 == d2 && n1 == n2 && same_unwind(u1, u2)
+    (Ir2Cfg.Cleanup(n1, r1, u1), Ir2Cfg.Cleanup(n2, r2, u2)) -> n1 == n2 && r1 == r2 && same_unwind(u1, u2)
+    (Ir2Cfg.Propagate, Ir2Cfg.Propagate) -> True
+    (Ir2Cfg.EffectCall(e1, o1, v1, a1, t1, n1, u1, c1), Ir2Cfg.EffectCall(e2, o2, v2, a2, t2, n2, u2, c2)) -> e1 == e2 && o1 == o2 && v1 == v2 && a1 == a2 && t1 == t2 && n1 == n2 && same_unwind(u1, u2) && c1 == c2
+    (Ir2Cfg.Use(e1, o1, v1, t1, n1, u1, c1), Ir2Cfg.Use(e2, o2, v2, t2, n2, u2, c2)) -> e1 == e2 && o1 == o2 && v1 == v2 && t1 == t2 && n1 == n2 && same_unwind(u1, u2) && c1 == c2
+    (Ir2Cfg.With(h1, b1, c1, u1), Ir2Cfg.With(h2, b2, c2, u2)) -> h1 == h2 && b1 == b2 && c1 == c2 && same_unwind(u1, u2)
+    (Ir2Cfg.Suspend(e1, o1, v1, a1, t1, n1, u1, c1), Ir2Cfg.Suspend(e2, o2, v2, a2, t2, n2, u2, c2)) -> e1 == e2 && o1 == o2 && v1 == v2 && a1 == a2 && t1 == t2 && n1 == n2 && same_unwind(u1, u2) && c1 == c2
+    (Ir2Cfg.Resume(c1, a1, t1, n1, u1, r1), Ir2Cfg.Resume(c2, a2, t2, n2, u2, r2)) -> c1 == c2 && a1 == a2 && t1 == t2 && n1 == n2 && same_unwind(u1, u2) && r1 == r2
+    (Ir2Cfg.DropContinuation(c1, u1), Ir2Cfg.DropContinuation(c2, u2)) -> c1 == c2 && same_unwind(u1, u2)
+    (Ir2Cfg.HandlerCleanup(h1, r1, u1), Ir2Cfg.HandlerCleanup(h2, r2, u2)) -> h1 == h2 && r1 == r2 && same_unwind(u1, u2)
+    (Ir2Cfg.FailControl(r1, u1), Ir2Cfg.FailControl(r2, u2)) -> r1 == r2 && same_unwind(u1, u2)
+    (Ir2Cfg.DefectControl(r1, u1), Ir2Cfg.DefectControl(r2, u2)) -> r1 == r2 && same_unwind(u1, u2)
+    _ -> False
+  }
+}
+
+fn same_block(a: Ir2Cfg.BlockRow, b: Ir2Cfg.BlockRow) -> Bool {
+  a.params == b.params && same_term(a.term, b.term)
+}
+
+# Structural equality of block lists, used by tests and rollback checks because
+# BlockRow intentionally has no Eq instance in Ir2Cfg.
+pub fn same_blocks(a: List[Ir2Cfg.BlockRow], b: List[Ir2Cfg.BlockRow]) -> Bool {
+  loop go(xs: a, ys: b) {
+    xs match {
+      [] -> ys match {
+        [] -> True
+        _ -> False
+      }
+      [x, ..xr] -> ys match {
+        [] -> False
+        [y, ..yr] -> same_block(x, y) && go(xr, yr)
+      }
+    }
+  }
+}
+
+pub fn same_result(a: Result, b: Result) -> Bool {
+  a.function == b.function && a.status == b.status && a.reason == b.reason && same_blocks(a.blocks, b.blocks)
+    && a.graph == b.graph && a.effects == b.effects && a.decisions == b.decisions
+    && a.counters == b.counters && a.budget == b.budget
+    && a.verification == b.verification && a.rolled_back == b.rolled_back
+}
+
+# ---- U13 OptGraph publication bridge (single canonical opt-carrying path) ----
+#
+# Rule ID: U20.PUBLISH.1
+# IR pattern: an `Ir2Flatten.OptGraph` (a flatten `Graph` paired with an
+#   `Ir2Facts.OptTable`) and a pass-produced `Publication` plus candidate
+#   `OptGraph` containing transformed blocks' fact sites.
+# Preconditions: the original `OptGraph` and candidate must pass
+#   `Ir2Flatten.opt_audit`; `Publication.mappings` must cover every graph edge
+#   and every optimized site exactly once with positive unique source and
+#   destination ids; reproved graph-fact ids and optimization-fact ids must be
+#   unique and exist; only `Ir2Facts.Proved` facts are relied on by the pass;
+#   generations and versions are below 2147483647 (no saturation).
+# Postconditions: on acceptance graph and optimization-table generations both
+#   advance through `Ir2Flatten.opt_project` / `Ir2Flatten.opt_publish`; changed
+#   sites strictly advance their versions, reverse dependencies and canonical
+#   provenance are rebuilt, and the returned `OptGraph` passes `opt_audit`.
+#   The legacy `Ir2Flatten.project` / `publish` / `publish_bracket` entry points
+#   are never used for opt-carrying graphs.
+# Preserves:
+#   - evaluation order: projection only relocates existing graph edges and fact
+#     sites; it never reorders evaluation, arguments or effects.
+#   - defects: any audit, mapping, proof, version or projection failure returns
+#     the original `OptGraph`, keeping defect positions and order.
+#   - effects: fact transfer is pure metadata movement; no effect, handler or
+#     cleanup operation is added, removed or reordered.
+#   - releases: existing release edges and release numbering are used unchanged;
+#     rejected candidates keep the old release edges and counts.
+#   - suspension: frame/site facts move or invalidate only with their sites;
+#     handed-in blocks and resume points are not altered by publication.
+#   - failures: stale, duplicate, missing or forged mapping/fact/version state
+#     keeps the original graph and preserves failure/cancellation/exit order.
+# Deopt conditions: non-audited input or candidate, missing/duplicate/extra
+#   mapping, non-positive or colliding ids, stale or maximum generation/version,
+#   unknown reproved id, or candidate mismatch with the projected result;
+#   `publish_opt` returns the original graph unchanged.
+# Budget: publication itself costs no pass budget; it is deterministic linear
+#   indexing in edges and facts. A caller with budget 0 never publishes a change.
+# Measures: `project_opt` returns `Option[OptGraph]` (`None` on rejection);
+#   `publish_opt` returns either the verified candidate or the original object;
+#   generation, site versions, fact versions and provenance are observable in
+#   the returned `OptGraph` fact table and `Ir2Flatten.opt_audit`.
+fn unique_ints(xs: List[Int]) -> Bool {
+  loop go(rest: xs, seen: []) {
+    rest match {
+      [] -> True
+      [x, ..tail] -> if List.any(seen, |y| y == x) { False } else { go(tail, [x, ..seen]) }
+    }
+  }
+}
+
+# A publication may explicitly reprove only existing, unique facts. Every
+# reproved optimization fact must still be Proved at its current version; an
+# Unknown/Refuted or stale dependent is rejected instead of silently revived.
+fn publication_valid(old: Ir2Flatten.OptGraph, plan: Publication) -> Bool {
+  Ir2Flatten.opt_audit(old)
+    && unique_ints(plan.reproved)
+    && List.all(plan.reproved, |id| List.any(old.graph.table.facts, |f| f.id == id))
+    && unique_ints(plan.opt_reproved)
+    && List.all(plan.opt_reproved, |id| List.any(old.facts.facts, |f| {
+      f.id == id && f.status == Ir2Facts.Proved
+    }))
+}
+
+pub fn project_opt(old: Ir2Flatten.OptGraph, plan: Publication) -> Option[Ir2Flatten.OptGraph] {
+  if !publication_valid(old, plan) {
+    None
+  } else {
+    Ir2Flatten.opt_project(old, plan.mappings, plan.reproved, plan.opt_reproved, plan.small, plan.cold)
+  }
+}
+
+pub fn publish_opt(old: Ir2Flatten.OptGraph, plan: Publication, candidate: Ir2Flatten.OptGraph) -> Ir2Flatten.OptGraph {
+  if publication_valid(old, plan)
+    && Ir2Flatten.opt_audit(candidate)
+    && project_opt(old, plan) == Some(candidate) {
+    candidate
+  } else {
+    old
+  }
+}
+
+# A deterministic publication that marks the edge/site whose op id equals
+# `site` as changed and identity-maps every other edge. It reproves only the
+# target optimization fact at `site` and the graph facts required by changed
+# edges; dependent graph/optimization facts are left to U13 tombstoning unless
+# a caller adds them explicitly with a valid, independently proved publication.
+pub fn site_publication(g: Ir2Flatten.OptGraph, site: Int) -> Publication {
+  ms = List.map(g.graph.edges, |e| {
+    Ir2Flatten.Mapping(e.ids, e.ids, e.ids.op.n == site)
+  })
+  required_keys = List.map(
+    List.filter(g.graph.edges, |e| e.ids.op.n == site && e.required),
+    |e| e.ids
+  )
+  reproved = List.filter_map(g.graph.table.facts, |f| {
+    if List.any(required_keys, |k| k == f.at) { Some(f.id) } else { None }
+  })
+  opt_reproved = List.filter_map(g.facts.facts, |f| {
+    if f.site == site && Ir2Facts.opt_usable(f) { Some(f.id) } else { None }
+  })
+  Publication(ms, reproved, opt_reproved, False, False)
+}
+
+# ---- Built-in rewrite rule: a proved non-suspending effect call ----
+#
+# Rule ID: U20.NON_SUSPEND.1
+# IR pattern: an `Ir2Cfg.BlockRow` terminator `Suspend(effect, operation,
+#   evidence, args, results, normal, unwind, completion)` in the input block
+#   list together with an optimization fact `FactEffect(NonSuspend)` at
+#   `PassInput.site`.
+# Preconditions: `Ir2Cfg.verify(blocks)` and `Ir2Flatten.opt_audit(graph)` hold;
+#   `site` is a positive id at most 2147483647; `Ir2Flatten.opt_decide` at the
+#   site for `FactEffect(NonSuspend)` is `Apply` (only Proved, current, audited
+#   facts are usable; Unknown/Refuted deopt); every `Suspend` terminator in the
+#   function body has the same `(EffectId, OperationId)` operation identity (a
+#   single `Suspend` is also its own single-operation scope; mixed or mismatched
+#   suspends deopt as PreconditionFailed); the effect row is known
+#   (`Ir2Effects.row_known`, including non-Unknown continuation), has no observed
+#   suspension bit, and has no observable finalizer/drop; the graph/table
+#   generations and the affected versions are below 2147483647; budget is at
+#   least 1.
+# Postconditions: every `Suspend` terminator in the candidate blocks is replaced
+#   by the identically-parameterised `EffectCall` terminator; the candidate
+#   blocks pass `Ir2Cfg.verify`; the candidate `OptGraph` is the exact
+#   `opt_project` / `opt_publish` result carrying generation + 1, a bumped site
+#   version and refreshed canonical fact provenance; post-verification and
+#   `opt_audit` succeed; on any failure the original blocks/graph/effects are
+#   returned unchanged.
+# Preserves:
+#   - evaluation order: arguments, normal destination, unwind edge and result
+#     values stay in the same left-to-right order; only the non-suspending
+#     terminator tag changes.
+#   - defects: the same completion/result and unwind edges are retained, so
+#     defects occur at the same operation and in the same order.
+#   - effects: the operation, handler/evidence, arguments and call count are
+#     unchanged; only a proved-absent suspension point is represented as a
+#     direct effect call.
+#   - releases: no cleanup, with/use, finalizer or drop edge is removed or
+#     reordered; the operation and unwind path still execute identically.
+#   - suspension: no suspension occurs because `FactEffect(NonSuspend)` is
+#     Proved and the effect row's suspension bits are zero; all other
+#     suspension points are untouched.
+#   - failures: normal, fail, defect, interrupt and unwind completions are
+#     preserved verbatim.
+# Deopt conditions: budget 0/invalid id/verification failure, Unknown or
+#   Refuted proof, missing fact, precondition false, unknown effect row,
+#   observable finalizer/drop, no matching Suspend block, mixed effect/operation
+#   suspends, stale/maximum version/generation, failed mapping/publication or
+#   post-verification; original IR and facts are returned unchanged.
+# Budget: one rewrite costs 1 from `Config.budget`; budget 0 means no rewrite.
+# Measures: `PassOutput.status` is Changed only on a verified candidate; the
+#   driver's `Result` exposes Changed/Unchanged, reason, applied/skipped
+#   decisions, counters, budget accounting, verification, rolled_back state and
+#   the updated graph/fact versions.
+fn nonsuspend_unchanged(input: PassInput, reason: Reason) -> PassOutput {
+  PassOutput(
+    status: Unchanged,
+    reason: reason,
+    blocks: input.blocks,
+    graph: input.graph,
+    effects: input.effects,
+    cost: 0,
+    publication: empty_publication()
+  )
+}
+
+fn decision_reason(d: Ir2Facts.OptDecision) -> Reason {
+  d match {
+    Ir2Facts.Apply -> NoDeopt
+    Ir2Facts.MissingFact -> MissingFact
+    Ir2Facts.ProofUnknown -> ProofUnknown
+    Ir2Facts.ProofRefuted -> ProofRefuted
+    Ir2Facts.PreconditionFailed -> PreconditionFailed
+    Ir2Facts.InvalidTable -> InvalidTable
+  }
+}
+
+fn shared_suspend_op(bs: List[Ir2Cfg.BlockRow]) -> Option[(Ir2Types.EffectId, Ir2Types.OperationId)] {
+  loop go(rest: bs, op: None, uniform: True) {
+    rest match {
+      [] -> if uniform { op } else { None }
+      [b, ..tail] -> b.term match {
+        Ir2Cfg.Suspend(e, o, _, _, _, _, _, _) -> op match {
+          None -> go(tail, Some((e, o)), True)
+          Some((pe, po)) -> if uniform && pe == e && po == o {
+            go(tail, op, True)
+          } else {
+            go(tail, op, False)
+          }
+        }
+        _ -> go(tail, op, uniform)
+      }
+    }
+  }
+}
+
+fn rewrite_matching_suspends(
+  bs: List[Ir2Cfg.BlockRow],
+  eff: Ir2Types.EffectId,
+  operation: Ir2Types.OperationId
+) -> (List[Ir2Cfg.BlockRow], Bool) {
+  loop go(rest: bs, acc: List.filter(bs, |_| False), changed: False) {
+    rest match {
+      [] -> (List.reverse(acc), changed)
+      [b, ..tail] -> b.term match {
+        Ir2Cfg.Suspend(e, o, ev, args, rs, n, u, c) where e == eff && o == operation -> {
+          next = Ir2Cfg.BlockRow(b.params, Ir2Cfg.EffectCall(e, o, ev, args, rs, n, u, c))
+          go(tail, [next, ..acc], True)
+        }
+        _ -> go(tail, [b, ..acc], changed)
+      }
+    }
+  }
+}
+
+# Rewrite a suspension terminator only when the function body has exactly one
+# operation identity across all Suspend terminators (a lone Suspend or several
+# Suspend rows for the same effect/operation pair). A body with mixed effect or
+# operation ids is rejected instead of turning every Suspend into an EffectCall
+# from one site's fact.
+fn rewrite_suspends(bs: List[Ir2Cfg.BlockRow]) -> Option[List[Ir2Cfg.BlockRow]] {
+  shared_suspend_op(bs) match {
+    None -> None
+    Some((eff, operation)) -> {
+      (next, changed) = rewrite_matching_suspends(bs, eff, operation)
+      if changed { Some(next) } else { None }
+    }
+  }
+}
+
+fn maximum_state(g: Ir2Flatten.OptGraph) -> Bool {
+  (g.graph.generation >= 2147483647
+    || g.facts.generation >= 2147483647
+    || List.any(g.graph.table.dep_ver, |v| v.number >= 2147483647)
+    || List.any(g.facts.site_ver, |v| v.number >= 2147483647)
+    || List.any(g.facts.facts, |f| f.version >= 2147483647))
+}
+
+fn nonsuspend_run(input: PassInput) -> PassOutput fails {} uses {} {
+  if input.config.budget <= 0 {
+    nonsuspend_unchanged(input, BudgetExhausted)
+  } else if input.site <= 0 || input.site > 2147483647 {
+    nonsuspend_unchanged(input, InvalidInput)
+  } else if !Ir2Cfg.verify(input.blocks) {
+    nonsuspend_unchanged(input, InvalidInput)
+  } else if !Ir2Flatten.opt_audit(input.graph) {
+    nonsuspend_unchanged(input, InvalidTable)
+  } else if (!Ir2Effects.row_known(input.effects)
+    || input.effects.suspension != 0
+    || Ir2Effects.observable_finalizer(input.effects)) {
+    nonsuspend_unchanged(input, PreconditionFailed)
+  } else {
+    d = Ir2Flatten.opt_decide(
+      input.graph,
+      input.site,
+      Ir2Facts.FactEffect(Ir2Facts.NonSuspend),
+      True
+    )
+    if d != Ir2Facts.Apply {
+      nonsuspend_unchanged(input, decision_reason(d))
+    } else {
+      rewrite_suspends(input.blocks) match {
+        None -> nonsuspend_unchanged(input, PreconditionFailed)
+        Some(bs) -> if maximum_state(input.graph) {
+          nonsuspend_unchanged(input, StaleVersion)
+        } else {
+          plan = site_publication(input.graph, input.site)
+          project_opt(input.graph, plan) match {
+            None -> nonsuspend_unchanged(input, MappingRejected)
+            Some(candidate) -> PassOutput(
+              status: Changed,
+              reason: NoDeopt,
+              blocks: bs,
+              graph: candidate,
+              effects: input.effects,
+              cost: 1,
+              publication: plan
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+fn nonsuspend_pass() -> Pass {
+  Pass("nonsuspend", "U20.NON_SUSPEND.1", nonsuspend_run, [Ir2Facts.FactEffect(Ir2Facts.NonSuspend)])
+}
+
+# Fixed pass order. Later units append their named passes at stable positions;
+# this list is the sole registry used by Ir2Opt.run.
+pub fn registry() -> List[Pass] {
+  [nonsuspend_pass()]
+}
+
+pub fn pass_order() -> List[String] {
+  List.map(registry(), |p| p.rule_id)
+}
+
+# ---- Pass driver ----
+#
+# Rule ID: U20.DRIVER.1
+# IR pattern: a `PassInput` containing a function name, `Ir2Cfg.BlockRow` list,
+#   `Ir2Flatten.OptGraph`, `Ir2Effects.EffectRow`, target site and budget, driven
+#   over the fixed `registry()` order (or an explicit test pass list).
+# Preconditions: `Ir2Cfg.verify(input.blocks)`, `Ir2Flatten.opt_audit(input.graph)`,
+#   positive site in 1..2147483647, and `Config.budget > 0` before any pass may
+#   run; every pass declares a non-empty fact gate and the driver checks each
+#   declared kind with `opt_decide` before invoking the pass (only Proved/current/
+#   audited facts pass); each pass produces a candidate whose blocks, effect row,
+#   fact audit and `opt_project` / `opt_publish` projection all verify. Budget is
+#   deterministic and monotone.
+# Postconditions: a changed result is the verified candidate blocks plus the
+#   published `OptGraph` (graph and optimization-table generations advanced,
+#   changed versions bumped, provenance/reverse deps rebuilt) and effect row;
+#   an unchanged result reuses the exact original blocks, graph and effect row;
+#   decisions record every visited pass as Applied, Skipped or RolledBack with
+#   its reason and cost; counters match the decision audit trail (applied and
+#   rewrites equal Applied decisions, skipped/rolled_back/deopts equal their
+#   actions, facts_updated equals Applied count, versions_updated within the
+#   site bounds), budget used equals the sum of Applied decision costs, and any
+#   whole-run rollback preserves earlier Applied audit entries while setting
+#   rolled_back to the RolledBack decision count. Post verification
+#   (`Ir2Cfg.verify` + `opt_audit`) is recorded; a changed or accepted result is
+#   checked before adoption, so no unreachable final-verification or NoChange
+#   decision branch remains. Any candidate failure rolls the whole run back to
+#   the original input.
+# Preserves:
+#   - evaluation order: passes only return candidate block/fact state and the
+#     driver accepts it only after `Ir2Cfg.verify`; no pass reorders evaluation.
+#   - defects: an invalid, Unknown/Refuted, stale, tampered or failed candidate
+#     returns the original blocks and facts, preserving defect locations/order.
+#   - effects: the effect row is carried unchanged unless a pass supplies a
+#     candidate row; rejected/changed-less runs retain the original effects.
+#   - releases: publication uses the U13 OptGraph projection and rollback keeps
+#     the original release edges and counts on every failure.
+#   - suspension: only a pass with a Proved fact and verified candidate may
+#     change suspension points; the driver itself never removes one.
+#   - failures: any pre-check, budget, mapping, audit or post-verification
+#     failure deopts/rolls back to the original input and preserves failure,
+#     cancellation, interrupt and exit order.
+# Deopt conditions: empty/invalid blocks, non-audited graph/table, invalid
+#   site, budget 0/negative/exhausted, missing/Unknown/Refuted fact, false
+#   precondition, duplicate/stale/missing mapping, projection or post
+#   verification failure; return original input unchanged.
+# Budget: `Config.budget` is the total rewrite budget; each accepted Changed
+#   pass charges its declared positive `cost`, unchanged/skipped and rolled-back
+#   candidates charge 0, and remaining budget never goes negative. Budget 0 or
+#   negative means no pass is invoked and the exact original input is returned.
+# Measures: `Result.function` is the input function name; `Result.status` is
+#   Changed/Unchanged; `reason` is the deopt reason (NoDeopt on change);
+#   `decisions` lists applied/skipped/rolled-back passes and reasons; `counters`
+#   reports visited/applied/skipped/rolled_back/rewrites/deopts/fact and version
+#   updates consistently with `decisions`; `budget` reports initial/used/remaining
+#   with used equal to applied decision costs; `verification` reports pre/post/
+#   audit checks; `rolled_back` equals the RolledBack decision count. `verified`
+#   recomputes IR/audit and rejects forged/inconsistent metadata.
+fn positive_budget(n: Int) -> Int {
+  if n > 0 { n } else { 0 }
+}
+
+fn gate_decision(input: PassInput, gate: List[Ir2Facts.OptFactKind]) -> Ir2Facts.OptDecision {
+  loop go(rest: gate) {
+    rest match {
+      [] -> Ir2Facts.Apply
+      [kind, ..tail] -> {
+        d = Ir2Flatten.opt_decide(input.graph, input.site, kind, True)
+        if d == Ir2Facts.Apply { go(tail) } else { d }
+      }
+    }
+  }
+}
+
+fn count_action(ds: List[Decision], action: Action) -> Int {
+  List.length(List.filter(ds, |d| d.action == action))
+}
+
+fn decision_cost(ds: List[Decision]) -> Int {
+  List.fold(ds, from: 0, f: |total, d| if d.action == Applied { total + d.cost } else { total })
+}
+
+fn rollback_result(input: PassInput, decisions: List[Decision], reason: Reason, versions_updated: Int) -> Result {
+  initial = positive_budget(input.config.budget)
+  cfg = Ir2Cfg.verify(input.blocks)
+  audit = Ir2Flatten.opt_audit(input.graph)
+  applied = count_action(decisions, Applied)
+  skipped = count_action(decisions, Skipped)
+  rolled = count_action(decisions, RolledBack)
+  used = decision_cost(decisions)
+  Result(
+    function: input.function,
+    status: Unchanged,
+    reason: reason,
+    blocks: input.blocks,
+    graph: input.graph,
+    effects: input.effects,
+    decisions: decisions,
+    counters: Counters(List.length(decisions), applied, skipped, rolled, applied, skipped + rolled, applied, versions_updated),
+    budget: Budget(initial, used, initial - used),
+    verification: Verification(cfg && audit, cfg && audit, audit),
+    rolled_back: rolled
+  )
+}
+
+fn decision_ok(d: Decision) -> Bool {
+  if d.cost < 0 {
+    False
+  } else if d.action == Applied {
+    d.status == Changed && d.reason == NoDeopt && d.cost > 0
+  } else if d.action == Skipped {
+    d.status == Unchanged && d.reason != NoDeopt && d.cost == 0
+  } else {
+    d.status == Unchanged && d.reason != NoDeopt && d.reason != NoChange && d.cost == 0
+  }
+}
+
+pub fn run(input: PassInput, passes: List[Pass]) -> Result {
+  initial = positive_budget(input.config.budget)
+  cfg = Ir2Cfg.verify(input.blocks)
+  audit = Ir2Flatten.opt_audit(input.graph)
+  site_ok = input.site > 0 && input.site <= 2147483647
+  pre_ok = cfg && audit && site_ok
+  if !pre_ok {
+    why = if !cfg || !site_ok {
+      InvalidInput
+    } else {
+      InvalidTable
+    }
+    Result(
+      function: input.function,
+      status: Unchanged,
+      reason: why,
+      blocks: input.blocks,
+      graph: input.graph,
+      effects: input.effects,
+      decisions: empty_decisions(),
+      counters: zero_counters(),
+      budget: Budget(initial, 0, initial),
+      verification: Verification(False, cfg && audit, audit),
+      rolled_back: 0
+    )
+  } else {
+    loop go(
+      rest: passes,
+      current: input,
+      decisions: empty_decisions(),
+      visited: 0,
+      applied: 0,
+      skipped: 0,
+      rolled_back: 0,
+      rewrites: 0,
+      deopts: 0,
+      facts_updated: 0,
+      versions_updated: 0,
+      used: 0,
+      remaining: initial,
+      reason: NoChange,
+      changed: False
+    ) {
+      rest match {
+        [] -> {
+          final_reason = if changed {
+            NoDeopt
+          } else if visited == 0 {
+            NoChange
+          } else {
+            reason
+          }
+          Result(
+            function: input.function,
+            status: if changed { Changed } else { Unchanged },
+            reason: final_reason,
+            blocks: current.blocks,
+            graph: current.graph,
+            effects: current.effects,
+            decisions: decisions,
+            counters: Counters(visited, applied, skipped, rolled_back, rewrites, deopts, facts_updated, versions_updated),
+            budget: Budget(initial, used, remaining),
+            verification: Verification(True, Ir2Cfg.verify(current.blocks) && Ir2Flatten.opt_audit(current.graph), Ir2Flatten.opt_audit(current.graph)),
+            rolled_back: 0
+          )
+        }
+        [pass, ..tail] -> {
+          if remaining <= 0 {
+            d = Decision(pass.name, Skipped, Unchanged, BudgetExhausted, 0)
+            go(
+              tail, current, List.append(decisions, [d]),
+              visited + 1, applied, skipped + 1, rolled_back, rewrites,
+              deopts + 1, facts_updated, versions_updated, used, 0,
+              BudgetExhausted, changed
+            )
+          } else if List.is_empty(pass.gate) {
+            why = PreconditionFailed
+            d = Decision(pass.name, Skipped, Unchanged, why, 0)
+            go(
+              tail, current, List.append(decisions, [d]),
+              visited + 1, applied, skipped + 1, rolled_back, rewrites,
+              deopts + 1, facts_updated, versions_updated, used, remaining,
+              why, changed
+            )
+          } else {
+            gate = gate_decision(current, pass.gate)
+            if gate != Ir2Facts.Apply {
+              why = decision_reason(gate)
+              d = Decision(pass.name, Skipped, Unchanged, why, 0)
+              go(
+                tail, current, List.append(decisions, [d]),
+                visited + 1, applied, skipped + 1, rolled_back, rewrites,
+                deopts + 1, facts_updated, versions_updated, used, remaining,
+                why, changed
+              )
+            } else {
+              run_pass = pass.run
+              out = run_pass(current)
+              if out.status == Unchanged {
+                why = if out.reason == NoDeopt { NoChange } else { out.reason }
+                d = Decision(pass.name, Skipped, Unchanged, why, 0)
+                go(
+                  tail, current, List.append(decisions, [d]),
+                  visited + 1, applied, skipped + 1, rolled_back, rewrites,
+                  deopts + 1, facts_updated, versions_updated, used, remaining,
+                  why, changed
+                )
+              } else if out.cost <= 0 {
+                d = Decision(pass.name, RolledBack, Unchanged, PostVerificationFailed, 0)
+                rollback_result(input, List.append(decisions, [d]), PostVerificationFailed, versions_updated)
+              } else if out.cost > remaining {
+                d = Decision(pass.name, Skipped, Unchanged, BudgetExhausted, 0)
+                go(
+                  tail, current, List.append(decisions, [d]),
+                  visited + 1, applied, skipped + 1, rolled_back, rewrites,
+                  deopts + 1, facts_updated, versions_updated, used, remaining,
+                  BudgetExhausted, changed
+                )
+              } else {
+                cfg_ok = Ir2Cfg.verify(out.blocks)
+                audit_ok = Ir2Flatten.opt_audit(out.graph)
+                effect_ok = Ir2Effects.row_known(out.effects)
+                if !cfg_ok || !audit_ok || !effect_ok {
+                  d = Decision(pass.name, RolledBack, Unchanged, PostVerificationFailed, 0)
+                  rollback_result(input, List.append(decisions, [d]), PostVerificationFailed, versions_updated)
+                } else {
+                  project_opt(current.graph, out.publication) match {
+                    None -> {
+                      d = Decision(pass.name, RolledBack, Unchanged, MappingRejected, 0)
+                      rollback_result(input, List.append(decisions, [d]), MappingRejected, versions_updated)
+                    }
+                    Some(expected) -> {
+                      published = publish_opt(current.graph, out.publication, out.graph)
+                      if expected != out.graph || published != out.graph {
+                        d = Decision(pass.name, RolledBack, Unchanged, PostVerificationFailed, 0)
+                        rollback_result(input, List.append(decisions, [d]), PostVerificationFailed, versions_updated)
+                      } else {
+                        next = PassInput(
+                          function: current.function,
+                          blocks: out.blocks,
+                          graph: published,
+                          effects: out.effects,
+                          site: current.site,
+                          config: current.config
+                        )
+                        d = Decision(pass.name, Applied, Changed, NoDeopt, out.cost)
+                        site_changes = List.length(List.filter(current.graph.facts.site_ver, |v| {
+                          Ir2Facts.opt_site_version(next.graph.facts, v.site) != Some(v.number)
+                        }))
+                        fact_change = if next.graph.facts != current.graph.facts { 1 } else { 0 }
+                        go(
+                          tail, next, List.append(decisions, [d]),
+                          visited + 1, applied + 1, skipped, rolled_back, rewrites + 1,
+                          deopts, facts_updated + fact_change, versions_updated + site_changes,
+                          used + out.cost, remaining - out.cost,
+                          NoDeopt, True
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+# Convenience entry point over the fixed registry order.
+pub fn optimize(input: PassInput) -> Result {
+  run(input, registry())
+}
+
+# Public wrapper to reuse the original input after an external (driver) check
+# fails. Returns the exact original blocks, graph and effect row.
+pub fn rollback_input(input: PassInput, reason: Reason) -> Result {
+  initial = positive_budget(input.config.budget)
+  cfg = Ir2Cfg.verify(input.blocks)
+  audit = Ir2Flatten.opt_audit(input.graph)
+  d = Decision("driver-verify", RolledBack, Unchanged, reason, 0)
+  Result(
+    function: input.function,
+    status: Unchanged,
+    reason: reason,
+    blocks: input.blocks,
+    graph: input.graph,
+    effects: input.effects,
+    decisions: [d],
+    counters: Counters(1, 0, 0, 1, 0, 1, 0, 0),
+    budget: Budget(initial, 0, initial),
+    verification: Verification(cfg && audit, cfg && audit, audit),
+    rolled_back: 1
+  )
+}
+
+# Whether the returned result carries verified blocks and audited facts with
+# internally consistent status, reason, decisions, counters, budget and
+# verification metadata. A forged Result that changes any of those fields is
+# rejected instead of being trusted from its self-attested flags.
+pub fn verified(r: Result) -> Bool {
+  cfg = Ir2Cfg.verify(r.blocks)
+  audit = Ir2Flatten.opt_audit(r.graph)
+  post_expected = cfg && audit
+  if (!cfg || !audit || !r.verification.audit || !r.verification.post
+    || r.verification.post != post_expected || r.function == "") {
+    False
+  } else if !List.all(r.decisions, decision_ok) {
+    False
+  } else {
+    decisions = r.decisions
+    applied = count_action(decisions, Applied)
+    skipped = count_action(decisions, Skipped)
+    rolled = count_action(decisions, RolledBack)
+    visited = List.length(decisions)
+    used = decision_cost(decisions)
+    counters_ok = (r.counters.visited == visited
+      && r.counters.applied == applied
+      && r.counters.skipped == skipped
+      && r.counters.rolled_back == rolled
+      && r.counters.rewrites == applied
+      && r.counters.deopts == skipped + rolled
+      && r.counters.facts_updated == applied
+      && r.counters.versions_updated >= 0
+      && r.counters.versions_updated <= applied * List.length(r.graph.facts.site_ver))
+    budget_ok = (r.budget.initial >= 0 && r.budget.used == used
+      && r.budget.remaining == r.budget.initial - used
+      && r.budget.used >= 0 && r.budget.remaining >= 0)
+    pre_ok = (r.verification.pre
+      || (r.status == Unchanged && (r.reason == InvalidInput || r.reason == InvalidTable)))
+    status_ok = if r.status == Changed {
+      r.reason == NoDeopt && r.rolled_back == 0 && rolled == 0 && applied > 0 && r.verification.pre
+    } else if r.reason == NoDeopt {
+      False
+    } else if visited == 0 {
+      r.rolled_back == 0 && applied == 0 && skipped == 0 && rolled == 0
+        && (r.reason == NoChange || r.reason == InvalidInput || r.reason == InvalidTable)
+    } else {
+      List.get(decisions, visited - 1) match {
+        Some(last) -> if rolled > 0 {
+          (r.rolled_back == rolled && last.action == RolledBack && last.reason == r.reason)
+        } else {
+          (r.rolled_back == 0 && applied == 0 && last.action == Skipped && last.reason == r.reason)
+        }
+        None -> False
+      }
+    }
+    counters_ok && budget_ok && pre_ok && status_ok
+  }
+}
+
+# ---- Tests ----
+
+fn u20_keys(site: Int) -> Ir2Flatten.Keys {
+  Ir2Flatten.Keys(
+    Ir2Flatten.BindId(1),
+    Ir2Flatten.RegionId(9),
+    Ir2Flatten.BlockId(11),
+    Ir2Flatten.LoweredOpId(site)
+  )
+}
+
+fn u20_edge(site: Int) -> Ir2Flatten.Edge {
+  k = u20_keys(site)
+  Ir2Flatten.Edge(1, k, True, Ir2RcFrame.Normal, Ir2Flatten.BlockId(81), [1], 99, "release", 1, 1, True)
+}
+
+fn u20_graph(site: Int, status: Ir2Facts.ProofStatus, version: Int) -> Ir2Flatten.OptGraph {
+  k = u20_keys(site)
+  es = [u20_edge(site)]
+  v = Ir2Flatten.Version(k, 4)
+  fs = [Ir2Flatten.Fact(11, k, [v], [], True)]
+  g = Ir2Flatten.Graph(None, 1, es, Ir2Flatten.indexed(es, fs, [], [v]), Some(Ir2Flatten.rebuild(1, Ir2Flatten.cfg(es, None))))
+  of = Ir2Facts.opt_fact(1, site, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), [], [], version, status)
+  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create([of]))
+}
+
+fn u20_pair_graph() -> Ir2Flatten.OptGraph {
+  k1 = Ir2Flatten.Keys(Ir2Flatten.BindId(1), Ir2Flatten.RegionId(9), Ir2Flatten.BlockId(11), Ir2Flatten.LoweredOpId(21))
+  k2 = Ir2Flatten.Keys(Ir2Flatten.BindId(2), Ir2Flatten.RegionId(9), Ir2Flatten.BlockId(12), Ir2Flatten.LoweredOpId(22))
+  e1 = Ir2Flatten.Edge(1, k1, True, Ir2RcFrame.Normal, Ir2Flatten.BlockId(12), [1], 99, "release", 1, 1, True)
+  e2 = Ir2Flatten.Edge(2, k2, False, Ir2RcFrame.Normal, Ir2Flatten.BlockId(12), [2], 99, "release", 1, 2, False)
+  v1 = Ir2Flatten.Version(k1, 4)
+  v2 = Ir2Flatten.Version(k2, 4)
+  fg1 = Ir2Flatten.Fact(11, k1, [v1], [], True)
+  fg2 = Ir2Flatten.Fact(12, k2, [v2, v1], [11], True)
+  es = [e1, e2]
+  g = Ir2Flatten.Graph(None, 1, es, Ir2Flatten.indexed(es, [fg1, fg2], [], [v1, v2]), Some(Ir2Flatten.rebuild(1, Ir2Flatten.cfg(es, None))))
+  of1 = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), [], [], 4, Ir2Facts.Proved)
+  of2 = Ir2Facts.opt_fact(2, 22, Ir2Facts.FactEffect(Ir2Facts.Pure), [1], [Ir2Facts.SiteVersion(21, 4)], 4, Ir2Facts.Proved)
+  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create([of1, of2]))
+}
+
+fn u20_two_suspend_blocks(second_e: Int, second_o: Int) -> List[Ir2Cfg.BlockRow] {
+  e1 = Ir2Types.EffectId(2)
+  o1 = Ir2Types.OperationId(7)
+  e2 = Ir2Types.EffectId(second_e)
+  o2 = Ir2Types.OperationId(second_o)
+  rt = Ir2Types.Con("Int.Int", [])
+  res1 = Ir2Cfg.EffectResult(e1, o1, None, [Ir2Cfg.Number(9)], rt)
+  ts1 = [Ir2Cfg.OperationTy(e1, o1, rt)]
+  res2 = Ir2Cfg.EffectResult(e2, o2, None, [Ir2Cfg.Number(9)], rt)
+  ts2 = [Ir2Cfg.OperationTy(e2, o2, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Suspend(e1, o1, None, [Ir2Cfg.Number(9)], ts1, Some(1), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([res1]))),
+    Ir2Cfg.BlockRow(ts1, Ir2Cfg.Suspend(e2, o2, None, [Ir2Cfg.Number(9)], ts2, Some(2), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([res2]))),
+    Ir2Cfg.BlockRow(ts2, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u20_suspend_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = Ir2Types.EffectId(2)
+  o = Ir2Types.OperationId(7)
+  rt = Ir2Types.Con("Int.Int", [])
+  res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Suspend(e, o, None, [Ir2Cfg.Number(9)], ts, Some(1), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u20_plain_blocks() -> List[Ir2Cfg.BlockRow] {
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u20_input_with(
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  effects: Ir2Effects.EffectRow,
+  site: Int,
+  budget: Int
+) -> PassInput {
+  PassInput("Main.f", blocks, graph, effects, site, Config(budget))
+}
+
+fn u20_input(site: Int, status: Ir2Facts.ProofStatus, version: Int, budget: Int) -> PassInput {
+  u20_input_with(
+    u20_suspend_blocks(),
+    u20_graph(site, status, version),
+    Ir2Effects.quiet_row(),
+    site,
+    budget
+  )
+}
+
+fn u20_first_effect_call(bs: List[Ir2Cfg.BlockRow]) -> Bool {
+  List.get(bs, 0) match {
+    Some(Ir2Cfg.BlockRow(_, Ir2Cfg.EffectCall(_, _, _, _, _, _, _, _))) -> True
+    _ -> False
+  }
+}
+
+fn u20_count_suspends(bs: List[Ir2Cfg.BlockRow]) -> Int {
+  loop go(rest: bs, count: 0) {
+    rest match {
+      [] -> count
+      [b, ..tail] -> b.term match {
+        Ir2Cfg.Suspend(_, _, _, _, _, _, _, _) -> go(tail, count + 1)
+        _ -> go(tail, count)
+      }
+    }
+  }
+}
+
+fn u20_count_effect_calls(bs: List[Ir2Cfg.BlockRow]) -> Int {
+  loop go(rest: bs, count: 0) {
+    rest match {
+      [] -> count
+      [b, ..tail] -> b.term match {
+        Ir2Cfg.EffectCall(_, _, _, _, _, _, _, _) -> go(tail, count + 1)
+        _ -> go(tail, count)
+      }
+    }
+  }
+}
+
+fn u20_first_suspend(bs: List[Ir2Cfg.BlockRow]) -> Bool {
+  List.get(bs, 0) match {
+    Some(Ir2Cfg.BlockRow(_, Ir2Cfg.Suspend(_, _, _, _, _, _, _, _))) -> True
+    _ -> False
+  }
+}
+
+fn u20_unchanged_exact(r: Result, input: PassInput) -> Bool {
+  r.status == Unchanged && same_blocks(r.blocks, input.blocks)
+    && r.graph == input.graph && r.effects == input.effects
+    && r.counters.applied == 0 && r.counters.rewrites == 0
+}
+
+fn u20_rewrite_or_same(bs: List[Ir2Cfg.BlockRow]) -> List[Ir2Cfg.BlockRow] {
+  rewrite_suspends(bs) match {
+    Some(next) -> next
+    None -> bs
+  }
+}
+
+fn u20_changed_with(input: PassInput, plan: Publication, cost: Int) -> PassOutput {
+  bs = u20_rewrite_or_same(input.blocks)
+  candidate = project_opt(input.graph, plan) match {
+    Some(c) -> c
+    None -> input.graph
+  }
+  PassOutput(Changed, NoDeopt, bs, candidate, input.effects, cost, plan)
+}
+
+fn u20_reversed_pass(input: PassInput) -> PassOutput fails {} uses {} {
+  plan = site_publication(input.graph, input.site)
+  rev = Publication(
+    mappings: List.reverse(plan.mappings),
+    reproved: plan.reproved,
+    opt_reproved: plan.opt_reproved,
+    small: plan.small,
+    cold: plan.cold
+  )
+  u20_changed_with(input, rev, 1)
+}
+
+fn u20_cost_two_pass(input: PassInput) -> PassOutput fails {} uses {} {
+  plan = site_publication(input.graph, input.site)
+  u20_changed_with(input, plan, 2)
+}
+
+fn u20_bad_blocks_pass(input: PassInput) -> PassOutput fails {} uses {} {
+  PassOutput(Changed, NoDeopt, [], input.graph, input.effects, 1, empty_publication())
+}
+
+fn u20_stale_candidate_pass(input: PassInput) -> PassOutput fails {} uses {} {
+  plan = site_publication(input.graph, input.site)
+  bs = u20_rewrite_or_same(input.blocks)
+  # The candidate graph was not republished: it is the old generation.
+  PassOutput(Changed, NoDeopt, bs, input.graph, input.effects, 1, plan)
+}
+
+fn u20_duplicate_mapping_pass(input: PassInput) -> PassOutput fails {} uses {} {
+  plan = site_publication(input.graph, input.site)
+  bs = u20_rewrite_or_same(input.blocks)
+  candidate = project_opt(input.graph, plan) match {
+    Some(c) -> c
+    None -> input.graph
+  }
+  extra = List.map(plan.mappings, |m| m)
+  dup = Publication(
+    mappings: List.append(extra, extra),
+    reproved: plan.reproved,
+    opt_reproved: plan.opt_reproved,
+    small: plan.small,
+    cold: plan.cold
+  )
+  PassOutput(Changed, NoDeopt, bs, candidate, input.effects, 1, dup)
+}
+
+fn u20_stale_mapping_pass(input: PassInput) -> PassOutput fails {} uses {} {
+  plan = site_publication(input.graph, input.site)
+  bs = u20_rewrite_or_same(input.blocks)
+  candidate = project_opt(input.graph, plan) match {
+    Some(c) -> c
+    None -> input.graph
+  }
+  stale = Publication(
+    mappings: List.map(plan.mappings, |m| Ir2Flatten.Mapping(m.src, m.dst, False)),
+    reproved: plan.reproved,
+    opt_reproved: plan.opt_reproved,
+    small: plan.small,
+    cold: plan.cold
+  )
+  PassOutput(Changed, NoDeopt, bs, candidate, input.effects, 1, stale)
+}
+
+fn u20_nochange_pass(input: PassInput) -> PassOutput fails {} uses {} {
+  PassOutput(Unchanged, NoDeopt, input.blocks, input.graph, input.effects, 0, empty_publication())
+}
+
+fn u20_forgetful_pass(input: PassInput) -> PassOutput fails {} uses {} {
+  plan = site_publication(input.graph, input.site)
+  u20_changed_with(input, plan, 1)
+}
+
+fn u20_test_pass(name: String, rule: String, run: fn(PassInput) -> PassOutput fails {} uses {}) -> Pass {
+  Pass(name, rule, run, [Ir2Facts.FactEffect(Ir2Facts.NonSuspend)])
+}
+
+fn u20_test_pass_gate(
+  name: String,
+  rule: String,
+  run: fn(PassInput) -> PassOutput fails {} uses {},
+  gate: List[Ir2Facts.OptFactKind]
+) -> Pass {
+  Pass(name, rule, run, gate)
+}
+
+@test
+fn u20_normal_rewrite_updates_facts_and_verifies() {
+  input = u20_input(21, Ir2Facts.Proved, 4, 4)
+  assert Ir2Cfg.verify(input.blocks)
+  assert Ir2Flatten.opt_audit(input.graph)
+  assert u20_first_suspend(input.blocks)
+  r = optimize(input)
+  assert r.function == "Main.f"
+  assert r.status == Changed && r.reason == NoDeopt
+  assert verified(r)
+  assert r.verification == Verification(True, True, True)
+  assert r.counters == Counters(1, 1, 0, 0, 1, 0, 1, 1)
+  assert r.budget == Budget(4, 1, 3)
+  assert r.decisions == [Decision("nonsuspend", Applied, Changed, NoDeopt, 1)]
+  assert r.rolled_back == 0
+  assert Ir2Cfg.verify(r.blocks) && Ir2Flatten.opt_audit(r.graph)
+  assert u20_first_effect_call(r.blocks)
+  assert !same_blocks(r.blocks, input.blocks)
+  assert Ir2Cfg.run(r.blocks) == Ir2Cfg.run(input.blocks)
+  assert r.graph.graph.generation == 2 && r.graph.facts.generation == 1
+  assert Ir2Facts.opt_version(r.graph.facts, 21) == 5
+  assert List.map(r.graph.facts.facts, |f| (f.id, f.site, f.version, f.status)) == [(1, 21, 5, Ir2Facts.Proved)]
+  assert Ir2Flatten.opt_accept(r.graph, 21, Ir2Facts.FactEffect(Ir2Facts.NonSuspend))
+  plan = site_publication(input.graph, 21)
+  assert project_opt(input.graph, plan) == Some(r.graph)
+  assert publish_opt(input.graph, plan, r.graph) == r.graph
+  assert pass_order() == ["U20.NON_SUSPEND.1"]
+}
+
+@test
+fn u20_empty_precondition_and_budget_zero_unchanged_exact() {
+  # Empty input blocks.
+  empty = u20_input_with([], u20_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 21, 4)
+  re = optimize(empty)
+  assert u20_unchanged_exact(re, empty) && re.reason == InvalidInput
+  assert !re.verification.pre && !re.verification.post
+
+  # Budget 0 and negative budget never invoke the pass.
+  z = u20_input(21, Ir2Facts.Proved, 4, 0)
+  rz = optimize(z)
+  assert u20_unchanged_exact(rz, z) && rz.reason == BudgetExhausted
+  assert rz.budget == Budget(0, 0, 0)
+  assert rz.decisions == [Decision("nonsuspend", Skipped, Unchanged, BudgetExhausted, 0)]
+  assert rz.verification == Verification(True, True, True)
+  neg = u20_input(21, Ir2Facts.Proved, 4, -3)
+  rn = optimize(neg)
+  assert u20_unchanged_exact(rn, neg) && rn.reason == BudgetExhausted
+  assert rn.budget == Budget(0, 0, 0)
+
+  # Precondition false: no Suspend block, or unknown/finalizer effect row.
+  plain = u20_input_with(u20_plain_blocks(), u20_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 21, 4)
+  rp = optimize(plain)
+  assert u20_unchanged_exact(rp, plain) && rp.reason == PreconditionFailed
+  unknown_row = Ir2Effects.EffectRow(unknown: True, ..Ir2Effects.quiet_row())
+  urow = u20_input_with(u20_suspend_blocks(), u20_graph(21, Ir2Facts.Proved, 4), unknown_row, 21, 4)
+  ru = optimize(urow)
+  assert u20_unchanged_exact(ru, urow) && ru.reason == PreconditionFailed
+  fin_row = Ir2Effects.EffectRow(finalizer: True, ..Ir2Effects.quiet_row())
+  frow = u20_input_with(u20_suspend_blocks(), u20_graph(21, Ir2Facts.Proved, 4), fin_row, 21, 4)
+  rf = optimize(frow)
+  assert u20_unchanged_exact(rf, frow) && rf.reason == PreconditionFailed
+  susp_row = Ir2Effects.EffectRow(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, ..Ir2Effects.quiet_row())
+  srow = u20_input_with(u20_suspend_blocks(), u20_graph(21, Ir2Facts.Proved, 4), susp_row, 21, 4)
+  rs = optimize(srow)
+  assert u20_unchanged_exact(rs, srow) && rs.reason == PreconditionFailed
+  drop_row = Ir2Effects.EffectRow(drop_observable: True, ..Ir2Effects.quiet_row())
+  drow = u20_input_with(u20_suspend_blocks(), u20_graph(21, Ir2Facts.Proved, 4), drop_row, 21, 4)
+  rd = optimize(drow)
+  assert u20_unchanged_exact(rd, drow) && rd.reason == PreconditionFailed && verified(rd)
+  cont_row = Ir2Effects.EffectRow(continuation: ContinuationShape.Unknown, ..Ir2Effects.quiet_row())
+  crow = u20_input_with(u20_suspend_blocks(), u20_graph(21, Ir2Facts.Proved, 4), cont_row, 21, 4)
+  rc = optimize(crow)
+  assert u20_unchanged_exact(rc, crow) && rc.reason == PreconditionFailed && verified(rc)
+}
+
+@test
+fn u20_unknown_refuted_and_missing_facts_deopt() {
+  unk = u20_input(21, Ir2Facts.Unknown, 4, 4)
+  ru = optimize(unk)
+  assert u20_unchanged_exact(ru, unk) && ru.reason == ProofUnknown
+  ref = u20_input(21, Ir2Facts.Refuted, 4, 4)
+  rr = optimize(ref)
+  assert u20_unchanged_exact(rr, ref) && rr.reason == ProofRefuted
+  # Missing fact: valid graph and audited empty optimization fact table.
+  g = u20_graph(21, Ir2Facts.Proved, 4)
+  empty = u20_input_with(
+    u20_suspend_blocks(),
+    Ir2Flatten.OptGraph(g.graph, Ir2Facts.opt_empty()),
+    Ir2Effects.quiet_row(),
+    21,
+    4
+  )
+  rm = optimize(empty)
+  assert u20_unchanged_exact(rm, empty) && rm.reason == MissingFact
+  # Wrong fact kind is also a missing fact for this rule.
+  wrong_fact = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.Pure), [], [], 0, Ir2Facts.Proved)
+  wrong = u20_input_with(
+    u20_suspend_blocks(),
+    Ir2Flatten.OptGraph(g.graph, Ir2Facts.opt_create([wrong_fact])),
+    Ir2Effects.quiet_row(),
+    21,
+    4
+  )
+  rw = optimize(wrong)
+  assert u20_unchanged_exact(rw, wrong) && rw.reason == MissingFact
+}
+
+@test
+fn u20_verification_failure_rolls_back() {
+  input = u20_input(21, Ir2Facts.Proved, 4, 4)
+
+  # A candidate with invalid blocks fails post Ir2Cfg.verify and rolls back.
+  bad = u20_test_pass("bad-blocks", "TEST.BAD_BLOCKS", u20_bad_blocks_pass)
+  rb = run(input, [bad])
+  assert u20_unchanged_exact(rb, input) && rb.reason == PostVerificationFailed
+  assert rb.counters.rolled_back == 1 && rb.rolled_back == 1
+  assert rb.budget == Budget(4, 0, 4)
+  assert rb.decisions == [Decision("bad-blocks", RolledBack, Unchanged, PostVerificationFailed, 0)]
+
+  # A stale candidate (old graph generation) is rejected after verify/audit.
+  stale = u20_test_pass("stale-candidate", "TEST.STALE_CANDIDATE", u20_stale_candidate_pass)
+  rsc = run(input, [stale])
+  assert u20_unchanged_exact(rsc, input) && rsc.reason == PostVerificationFailed
+  assert rsc.counters.rolled_back == 1
+
+  # A later failure rolls the whole optimization run back to the original input.
+  good = u20_test_pass("nonsuspend", "U20.NON_SUSPEND.1", nonsuspend_run)
+  r2 = run(input, [good, bad])
+  assert r2.status == Unchanged && r2.reason == PostVerificationFailed
+  assert same_blocks(r2.blocks, input.blocks) && r2.graph == input.graph && r2.effects == input.effects
+  assert r2.counters.applied == 1 && r2.counters.rewrites == 1
+  assert verified(r2)
+  assert r2.budget == Budget(4, 1, 3)
+  assert r2.counters == Counters(2, 1, 0, 1, 1, 1, 1, 1)
+  assert r2.rolled_back == 1
+  assert List.map(r2.decisions, |d| (d.name, d.action, d.reason)) == [
+    ("nonsuspend", Applied, NoDeopt),
+    ("bad-blocks", RolledBack, PostVerificationFailed),
+  ]
+
+  # Test-only hook through the public custom-pass runner keeps production registry clean.
+  assert List.map(registry(), |p| p.rule_id) == ["U20.NON_SUSPEND.1"]
+}
+
+@test
+fn u20_tamper_duplicate_and_stale_mappings_rejected() {
+  input = u20_input(21, Ir2Facts.Proved, 4, 4)
+
+  # Tampered input OptTable provenance.
+  base_fact = List.get(input.graph.facts.facts, 0) match {
+    Some(f) -> f
+    None -> panic("missing opt fact")
+  }
+  forged_fact = Ir2Facts.OptFact(provenance: "forge", ..base_fact)
+  forged = Ir2Flatten.OptGraph(input.graph.graph, Ir2Facts.OptTable(facts: [forged_fact], ..input.graph.facts))
+  fi = u20_input_with(input.blocks, forged, input.effects, 21, 4)
+  rf = optimize(fi)
+  assert u20_unchanged_exact(rf, fi) && rf.reason == InvalidTable
+
+  # Duplicate fact/site in the input table.
+  dup_table = Ir2Facts.opt_create([base_fact, base_fact])
+  di = u20_input_with(
+    input.blocks,
+    Ir2Flatten.OptGraph(input.graph.graph, dup_table),
+    input.effects,
+    21,
+    4
+  )
+  rd = optimize(di)
+  assert u20_unchanged_exact(rd, di) && rd.reason == InvalidTable
+
+  # Duplicate mapping in publication is rejected.
+  dup_pass = u20_test_pass("dup-map", "TEST.DUP_MAP", u20_duplicate_mapping_pass)
+  rm = run(input, [dup_pass])
+  assert u20_unchanged_exact(rm, input) && rm.reason == MappingRejected
+  assert rm.counters.rolled_back == 1
+
+  # Stale mapping (changed flag cleared) does not reproduce the candidate.
+  stale_pass = u20_test_pass("stale-map", "TEST.STALE_MAP", u20_stale_mapping_pass)
+  rs = run(input, [stale_pass])
+  assert u20_unchanged_exact(rs, input) && rs.reason == PostVerificationFailed
+  assert rs.counters.rolled_back == 1
+
+  # Tampered candidate graph fact provenance fails opt_audit.
+  good = optimize(input)
+  bad_fact = List.get(good.graph.facts.facts, 0) match {
+    Some(f) -> f
+    None -> panic("missing rewritten fact")
+  }
+  bad_opt_table = Ir2Facts.OptTable(facts: [Ir2Facts.OptFact(provenance: "forge", ..bad_fact)], ..good.graph.facts)
+  tampered_candidate = Ir2Flatten.OptGraph(good.graph.graph, bad_opt_table)
+  plan = site_publication(input.graph, 21)
+  assert Ir2Flatten.opt_publish(input.graph, plan.mappings, plan.reproved, plan.opt_reproved, plan.small, plan.cold, tampered_candidate) == input.graph
+  assert !Ir2Flatten.opt_audit(tampered_candidate)
+}
+
+@test
+fn u20_determinism_repeated_runs_and_order() {
+  input = u20_input(21, Ir2Facts.Proved, 4, 4)
+  r1 = optimize(input)
+  r2 = optimize(input)
+  assert same_result(r1, r2)
+
+  # Reversing independent mappings yields the same canonical publication/result.
+  normal = u20_test_pass("nonsuspend", "U20.NON_SUSPEND.1", nonsuspend_run)
+  reversed = u20_test_pass("nonsuspend", "TEST.REVERSED", u20_reversed_pass)
+  rn = run(input, [normal])
+  rr = run(input, [reversed])
+  assert rn.status == Changed && rr.status == Changed
+  assert rn.graph == rr.graph
+  assert same_blocks(rn.blocks, rr.blocks)
+  assert rn.counters == rr.counters && rn.budget == rr.budget
+  assert rn.decisions == rr.decisions
+  assert site_publication(input.graph, 21) == site_publication(input.graph, 21)
+  assert project_opt(input.graph, site_publication(input.graph, 21)) == Some(rn.graph)
+}
+
+@test
+fn u20_boundary_budget_ids_and_versions() {
+  # Minimum successful budget is 1.
+  one = u20_input(21, Ir2Facts.Proved, 4, 1)
+  r1 = optimize(one)
+  assert r1.status == Changed && r1.budget == Budget(1, 1, 0)
+  assert r1.verification == Verification(True, True, True)
+
+  # A pass whose cost exceeds remaining budget is skipped, never half-applied.
+  input = u20_input(21, Ir2Facts.Proved, 4, 1)
+  costly = u20_test_pass("costly", "TEST.COST_TWO", u20_cost_two_pass)
+  rc = run(input, [costly])
+  assert u20_unchanged_exact(rc, input) && rc.reason == BudgetExhausted
+  assert rc.budget == Budget(1, 0, 1)
+  assert rc.decisions == [Decision("costly", Skipped, Unchanged, BudgetExhausted, 0)]
+
+  # Invalid site ids.
+  zsite = u20_input_with(u20_suspend_blocks(), u20_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 0, 4)
+  rz = optimize(zsite)
+  assert u20_unchanged_exact(rz, zsite) && rz.reason == InvalidInput
+  nsite = u20_input_with(u20_suspend_blocks(), u20_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), -7, 4)
+  rn = optimize(nsite)
+  assert u20_unchanged_exact(rn, nsite) && rn.reason == InvalidInput
+
+  # Maximum site id still works when versions have room to advance.
+  high = 2147483647
+  hi = u20_input(high, Ir2Facts.Proved, 0, 4)
+  rhi = optimize(hi)
+  assert rhi.status == Changed && verified(rhi)
+  assert Ir2Facts.opt_version(rhi.graph.facts, high) == 1
+  assert Ir2Cfg.verify(rhi.blocks) && Ir2Flatten.opt_audit(rhi.graph)
+
+  # Maximum version cannot advance: deopt without saturation.
+  maxv = 2147483647
+  mi = u20_input(21, Ir2Facts.Proved, maxv, 4)
+  rm = optimize(mi)
+  assert u20_unchanged_exact(rm, mi) && rm.reason == StaleVersion
+  assert rm.budget == Budget(4, 0, 4)
+
+  # Maximum graph generation cannot advance either.
+  k = u20_keys(21)
+  es = [u20_edge(21)]
+  v = Ir2Flatten.Version(k, 4)
+  mg = Ir2Flatten.Graph(
+    None,
+    maxv,
+    es,
+    Ir2Flatten.indexed(es, [Ir2Flatten.Fact(11, k, [v], [], True)], [], [v]),
+    Some(Ir2Flatten.rebuild(maxv, Ir2Flatten.cfg(es, None)))
+  )
+  off = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), [], [], 4, Ir2Facts.Proved)
+  mopt = Ir2Flatten.OptGraph(mg, Ir2Facts.opt_create([off]))
+  gi = u20_input_with(u20_suspend_blocks(), mopt, Ir2Effects.quiet_row(), 21, 4)
+  rg = optimize(gi)
+  assert u20_unchanged_exact(rg, gi) && rg.reason == StaleVersion
+
+  # Site above the maximum (Int wraps at 2147483647 to the negative bound) is
+  # rejected and its reason is preserved.
+  osite = u20_input_with(u20_suspend_blocks(), u20_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 2147483647 + 1, 4)
+  ro = optimize(osite)
+  assert u20_unchanged_exact(ro, osite) && ro.reason == InvalidInput && verified(ro)
+
+  # Maximum optimization-table generation deopts without saturation.
+  base_g = u20_graph(21, Ir2Facts.Proved, 4)
+  base_of = List.get(base_g.facts.facts, 0) match {
+    Some(f) -> f
+    None -> panic("missing opt fact")
+  }
+  max_opt_table = Ir2Facts.opt_table([base_of], [], [Ir2Facts.SiteVersion(21, 4)], maxv)
+  mo = u20_input_with(u20_suspend_blocks(), Ir2Flatten.OptGraph(base_g.graph, max_opt_table), Ir2Effects.quiet_row(), 21, 4)
+  rmo = optimize(mo)
+  assert u20_unchanged_exact(rmo, mo) && rmo.reason == StaleVersion
+}
+
+@test
+fn u20_refuse_for_driver_verification_rolls_back() {
+  input = u20_input(21, Ir2Facts.Proved, 4, 4)
+  r = rollback_input(input, DriverVerificationFailed)
+  assert u20_unchanged_exact(r, input) && r.reason == DriverVerificationFailed
+  assert r.rolled_back == 1 && r.counters.rolled_back == 1
+  assert r.budget == Budget(4, 0, 4)
+  assert r.verification == Verification(True, True, True)
+  assert verified(r)
+}
+
+@test
+fn u20_multi_operation_suspends_deopt() {
+  # Two Suspend rows with the same operation are one proven scope and both rewrite.
+  same = u20_two_suspend_blocks(2, 7)
+  assert Ir2Cfg.verify(same)
+  input_same = u20_input_with(same, u20_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 21, 4)
+  rs = optimize(input_same)
+  assert rs.status == Changed && verified(rs)
+  assert u20_count_suspends(rs.blocks) == 0 && u20_count_effect_calls(rs.blocks) == 2
+
+  # A second operation id is outside the proved scope: deopt unchanged.
+  multi_op = u20_two_suspend_blocks(2, 8)
+  assert Ir2Cfg.verify(multi_op)
+  input_op = u20_input_with(multi_op, u20_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 21, 4)
+  rop = optimize(input_op)
+  assert u20_unchanged_exact(rop, input_op) && rop.reason == PreconditionFailed && verified(rop)
+  assert u20_count_suspends(rop.blocks) == 2 && u20_count_effect_calls(rop.blocks) == 0
+
+  # Same operation id under a different effect id is also a mismatched scope.
+  multi_e = u20_two_suspend_blocks(3, 7)
+  assert Ir2Cfg.verify(multi_e)
+  input_e = u20_input_with(multi_e, u20_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 21, 4)
+  re = optimize(input_e)
+  assert u20_unchanged_exact(re, input_e) && re.reason == PreconditionFailed && verified(re)
+  assert u20_count_suspends(re.blocks) == 2 && u20_count_effect_calls(re.blocks) == 0
+}
+
+@test
+fn u20_publication_tombstones_dependents_unless_valid_reproof() {
+  g = u20_pair_graph()
+  assert Ir2Flatten.opt_audit(g)
+  plan = site_publication(g, 21)
+  assert plan.reproved == [11]
+  assert plan.opt_reproved == [1]
+  assert publication_valid(g, plan)
+  candidate = project_opt(g, plan) match {
+    Some(c) -> c
+    None -> panic("pair graph projection failed")
+  }
+  assert Ir2Flatten.opt_audit(candidate)
+  # The dependent graph fact at site 22 and optimization fact id 2 tombstone.
+  assert candidate.graph.table.tombs == [12]
+  assert List.map(candidate.facts.facts, |f| f.id) == [1]
+  assert List.length(candidate.facts.dead) == 1
+  assert List.map(candidate.facts.dead, |d| (d.id, d.site, d.reason)) == [(2, 22, "projected")]
+  assert Ir2Facts.opt_version(candidate.facts, 21) == 5
+  assert !Ir2Facts.opt_has_fact(candidate.facts, 22)
+  assert !Ir2Flatten.opt_accept(candidate, 22, Ir2Facts.FactEffect(Ir2Facts.Pure))
+
+  # The real pass uses the same narrow publication and invalidates the dependent.
+  input = u20_input_with(u20_suspend_blocks(), g, Ir2Effects.quiet_row(), 21, 4)
+  r = optimize(input)
+  assert r.status == Changed && verified(r)
+  assert List.map(r.graph.facts.facts, |f| f.id) == [1]
+  assert List.length(r.graph.facts.dead) == 1
+  assert !Ir2Facts.opt_has_fact(r.graph.facts, 22)
+  assert r.graph.graph.table.tombs == [12]
+
+  # An explicit, valid reproof keeps the dependent fact alive with fresh deps.
+  explicit = Publication(plan.mappings, [11, 12], [1, 2], False, False)
+  kept = project_opt(g, explicit) match {
+    Some(c) -> c
+    None -> panic("explicit valid reproof failed")
+  }
+  assert Ir2Flatten.opt_audit(kept)
+  assert List.map(kept.facts.facts, |f| (f.id, f.site, f.version)) == [(1, 21, 5), (2, 22, 4)]
+  assert List.map(kept.facts.facts, |f| f.dep_versions) == [[], [Ir2Facts.SiteVersion(21, 5)]]
+  assert List.length(kept.facts.dead) == 0 && Ir2Facts.opt_has_fact(kept.facts, 22)
+  assert kept.graph.table.tombs == []
+
+  # Explicit reproof must name existing, Proved facts; invalid or non-Proved
+  # dependents are rejected rather than silently revived.
+  missing = Publication(plan.mappings, [11, 12], [1, 2, 99], False, False)
+  assert project_opt(g, missing) == None
+  f1 = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), [], [], 4, Ir2Facts.Proved)
+  fu = Ir2Facts.opt_fact(2, 22, Ir2Facts.FactEffect(Ir2Facts.Pure), [1], [Ir2Facts.SiteVersion(21, 4)], 4, Ir2Facts.Unknown)
+  gu = Ir2Flatten.OptGraph(g.graph, Ir2Facts.opt_create([f1, fu]))
+  assert Ir2Flatten.opt_audit(gu)
+  bad_reproof = Publication(plan.mappings, [11, 12], [1, 2], False, False)
+  assert project_opt(gu, bad_reproof) == None
+}
+
+@test
+fn u20_pass_gate_enforced_for_custom_and_public_paths() {
+  unknown = u20_input(21, Ir2Facts.Unknown, 4, 4)
+  forgetful = u20_test_pass("forgetful", "TEST.FORGETFUL", u20_forgetful_pass)
+  ru = run(unknown, [forgetful])
+  assert u20_unchanged_exact(ru, unknown) && ru.reason == ProofUnknown && verified(ru)
+  assert ru.counters.skipped == 1 && ru.counters.deopts == 1
+  assert ru.decisions == [Decision("forgetful", Skipped, Unchanged, ProofUnknown, 0)]
+
+  # A custom pass cannot bypass the gate by declaring an empty fact requirement.
+  proved = u20_input(21, Ir2Facts.Proved, 4, 4)
+  ungated = u20_test_pass_gate("ungated", "TEST.UNGATED", u20_forgetful_pass, [])
+  r0 = run(proved, [ungated])
+  assert u20_unchanged_exact(r0, proved) && r0.reason == PreconditionFailed && verified(r0)
+  assert r0.decisions == [Decision("ungated", Skipped, Unchanged, PreconditionFailed, 0)]
+
+  # The public registry declares its gate on every pass and cannot bypass it.
+  assert List.all(registry(), |p| !List.is_empty(p.gate))
+  assert List.map(registry(), |p| p.gate) == [[Ir2Facts.FactEffect(Ir2Facts.NonSuspend)]]
+  rp = run(proved, [forgetful])
+  assert rp.status == Changed && verified(rp)
+}
+
+@test
+fn u20_verified_rejects_forged_metadata() {
+  input = u20_input(21, Ir2Facts.Proved, 4, 4)
+  good = optimize(input)
+  assert verified(good)
+  assert !verified(Result(status: Unchanged, ..good))
+  assert !verified(Result(reason: PreconditionFailed, ..good))
+  assert !verified(Result(function: "", ..good))
+  assert !verified(Result(counters: Counters(1, 0, 0, 0, 0, 0, 0, 0), ..good))
+  assert !verified(Result(counters: Counters(1, 1, 0, 0, 1, 0, 1, 2), ..good))
+  assert !verified(Result(budget: Budget(4, 0, 4), ..good))
+  assert !verified(Result(budget: Budget(4, 1, 9), ..good))
+  assert !verified(Result(decisions: [], ..good))
+  assert !verified(Result(decisions: [Decision("nonsuspend", Skipped, Unchanged, NoDeopt, 0)], ..good))
+  assert !verified(Result(verification: Verification(True, False, True), ..good))
+  assert !verified(Result(verification: Verification(True, True, False), ..good))
+  assert !verified(Result(rolled_back: 1, ..good))
+
+  rb = rollback_input(input, DriverVerificationFailed)
+  assert verified(rb)
+  assert !verified(Result(reason: ProofUnknown, ..rb))
+  assert !verified(Result(rolled_back: 2, ..rb))
+  assert !verified(Result(counters: Counters(1, 0, 0, 1, 0, 1, 1, 0), ..rb))
+
+  # Empty pass list and a pass that reports Unchanged/NoDeopt both yield NoChange.
+  empty_run = run(input, [])
+  assert empty_run.status == Unchanged && empty_run.reason == NoChange && verified(empty_run)
+  assert empty_run.decisions == [] && empty_run.counters == Counters(0, 0, 0, 0, 0, 0, 0, 0)
+  assert empty_run.budget == Budget(4, 0, 4)
+  noop = u20_test_pass("noop", "TEST.NOCHANGE", u20_nochange_pass)
+  rn = run(input, [noop])
+  assert rn.status == Unchanged && rn.reason == NoChange && verified(rn)
+  assert rn.decisions == [Decision("noop", Skipped, Unchanged, NoChange, 0)]
+  assert rn.counters == Counters(1, 0, 1, 0, 0, 1, 0, 0)
+}

@@ -22,16 +22,18 @@ import Ir2CoreLower
 import Ir2Cfg
 import Ir2Facts
 import Ir2Effects
+import Ir2Effects.{ContinuationShape}
 import Ir2Handlers
 import Ir2RcFrame
 import Ir2Flatten
+import Ir2Opt
 import Ir2Flatten.{Keys, BindId, RegionId, BlockId, LoweredOpId, Edge, Mapping, Graph}
 import Ir2Facts.{AdoptionPoint, Request, Proof, Version, Table, FuncFactCounters}
 
 pub type Evidence(source: Core.Program, meta: IrMeta.ProgramMeta, request: Request, proofs: List[Proof], claim: Option[IrFacts.DenseClaim])
 pub type Options(emit_facts: Bool, remarks: Bool, budget: Int)
 ## What is known of a function, for every exit.
-pub type Function(params: List[Int], expr: Ir2CoreLower.Expr, ids: List[Int], remaining: Int, facts: Table, phase: Ir2Types.Phase, log: List[IrMeta.OptRemark])
+pub type Function(name: String, params: List[Int], expr: Ir2CoreLower.Expr, ids: List[Int], remaining: Int, facts: Table, phase: Ir2Types.Phase, log: List[IrMeta.OptRemark])
 type Value(function: Function, code: Ir2CoreLower.Code, funcs: Ir2Types.FuncTable)
 ## A function after the second stage. `graph` has the ways out of its blocks with the evidence for
 ## its fast path, and `maps` the ids that they get when an exit publishes it. Its types do not change any
@@ -45,7 +47,7 @@ pub fn differential(old: Observation, new: Observation) -> Bool {
 }
 
 pub fn invariant(a: Function, b: Function) -> Bool {
-  a.expr == b.expr && a.ids == b.ids && a.remaining == b.remaining && a.facts.counters == b.facts.counters && List.map(a.facts.facts, |f| f.site) == List.map(b.facts.facts, |f| f.site) && a.phase == b.phase
+  a.name == b.name && a.expr == b.expr && a.ids == b.ids && a.remaining == b.remaining && a.facts.counters == b.facts.counters && List.map(a.facts.facts, |f| f.site) == List.map(b.facts.facts, |f| f.site) && a.phase == b.phase
 }
 
 fn empty() -> Table {
@@ -340,10 +342,246 @@ fn finish(f: Core.CoreFn, o: Options, evidence: Option[Evidence], point: fn(Requ
     log = if o.remarks { Option.or(Option.map(evidence, |e| IrMeta.plan_remarks(e.meta)), []) } else { [] }
     value_table(f, x) match {
       Some(ft) where Ir2Facts.audit(facts) -> {
-        r = Function(f.params, x, List.range(1, count + 1), o.budget - count, facts, ft.phase, log)
+        r = Function(f.name, f.params, x, List.range(1, count + 1), o.budget - count, facts, ft.phase, log)
         Some(Value(r, c, ft))
       }
       _ -> None
     }
   }
+}
+
+
+# ---- U20 optimization coexistence and verification entry point ----
+#
+# Rule ID: U20.DRIVER.INTEGRATION.1
+# IR pattern: a driver `Function` paired with U20 `Ir2Cfg.BlockRow` IR, an
+#   `Ir2Flatten.OptGraph` carrying `OptTable` facts, and an `Ir2Effects.EffectRow`.
+# Preconditions: existing `Function`, `Staged`, `Options` and exit stages are
+#   unchanged; driver integration only accepts results whose blocks pass
+#   `Ir2Cfg.verify`, whose OptGraph passes `Ir2Flatten.opt_audit`, whose
+#   `Ir2Opt.Result` post-verification/audit holds, and whose legacy fast-path
+#   facts pass the existing exit-specific `verify(facts, point)` entry point.
+# Postconditions: `opt_run` returns an `OptFunction` whose blocks/graph/effects
+#   match its `Ir2Opt.Result`, whose outcome carries the real `Function.name`,
+#   and whose legacy facts verify through `point`; `opt_verify` performs the
+#   complete driver-side verification (cfg, opt audit, verified metadata,
+#   function name match, result/IR consistency, legacy fact verification). An
+#   unchanged optimizer deopt keeps its actual reason (for example InvalidInput,
+#   ProofUnknown, StaleVersion, PreconditionFailed) instead of being masked; any
+#   rejected Changed candidate or driver verification failure rolls back to the
+#   exact original blocks/graph/effects through `Ir2Opt.rollback_input` with
+#   `DriverVerificationFailed`.
+# Preserves:
+#   - evaluation order: existing driver stages are untouched; optimized results
+#     only adopt verified pass candidates.
+#   - defects: failed driver verification returns original blocks/facts,
+#     preserving defect positions and order.
+#   - effects: effect row comes from the verified result and is unchanged on
+#     rollback.
+#   - releases: OptGraph publication uses the U13 bridge and rollback retains
+#     original release edges/counts.
+#   - suspension: no driver-side rewrite changes suspension; passes obey facts.
+#   - failures: failed checks preserve failure, cancellation, interrupt and exit
+#     order by keeping the original IR/facts.
+# Deopt conditions: invalid blocks, non-audited OptGraph, failed Ir2Opt
+#   verification, result/IR mismatch, or failed legacy `verify(facts, point)`;
+#   return the original input with DriverVerificationFailed.
+# Budget: delegated to `Ir2Opt` (`Config.budget`); budget 0 returns original.
+# Measures: `OptFunction` exposes changed/unchanged outcome, decisions, counters,
+#   budget accounting, verification/audit state and updated OptGraph; `opt_verify`
+#   returns the driver verification verdict; `verify`/exit behavior is unchanged.
+pub type OptFunction(
+  function: Function,
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  effects: Ir2Effects.EffectRow,
+  outcome: Ir2Opt.Result
+)
+
+pub fn verify_opt_result(
+  f: Function,
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  effects: Ir2Effects.EffectRow,
+  outcome: Ir2Opt.Result,
+  point: fn(Request) -> Option[AdoptionPoint]
+) -> Bool {
+  Ir2Cfg.verify(blocks)
+    && Ir2Flatten.opt_audit(graph)
+    && Ir2Opt.verified(outcome)
+    && outcome.function == f.name
+    && outcome.graph == graph
+    && outcome.effects == effects
+    && Ir2Opt.same_blocks(outcome.blocks, blocks)
+    && verify(f.facts, point)
+}
+
+pub fn opt_verify(x: OptFunction, point: fn(Request) -> Option[AdoptionPoint]) -> Bool {
+  verify_opt_result(x.function, x.blocks, x.graph, x.effects, x.outcome, point)
+}
+
+pub fn opt_run(f: Function, blocks: List[Ir2Cfg.BlockRow], graph: Ir2Flatten.OptGraph, effects: Ir2Effects.EffectRow, site: Int, config: Ir2Opt.Config, point: fn(Request) -> Option[AdoptionPoint]) -> OptFunction {
+  input = Ir2Opt.PassInput(
+    function: f.name,
+    blocks: blocks,
+    graph: graph,
+    effects: effects,
+    site: site,
+    config: config
+  )
+  out = Ir2Opt.optimize(input)
+  ir_ok = Ir2Cfg.verify(out.blocks)
+    && Ir2Flatten.opt_audit(out.graph)
+    && Ir2Opt.verified(out)
+  legacy_ok = verify(f.facts, point)
+  exact_input = Ir2Opt.same_blocks(out.blocks, input.blocks)
+    && out.graph == input.graph
+    && out.effects == input.effects
+  if ir_ok && legacy_ok {
+    OptFunction(f, out.blocks, out.graph, out.effects, out)
+  } else if legacy_ok && out.status == Ir2Opt.Unchanged && exact_input
+    && out.reason != Ir2Opt.NoDeopt && out.reason != Ir2Opt.NoChange {
+    # Preserve the optimizer's actual deopt/rollback reason instead of masking it
+    # with a driver-side failure, while still returning the exact original state.
+    fallback = Ir2Opt.rollback_input(input, out.reason)
+    OptFunction(f, input.blocks, input.graph, input.effects, fallback)
+  } else {
+    fallback = Ir2Opt.rollback_input(input, Ir2Opt.DriverVerificationFailed)
+    OptFunction(f, input.blocks, input.graph, input.effects, fallback)
+  }
+}
+
+fn d_u20_keys() -> Ir2Flatten.Keys {
+  Ir2Flatten.Keys(Ir2Flatten.BindId(1), Ir2Flatten.RegionId(9), Ir2Flatten.BlockId(11), Ir2Flatten.LoweredOpId(21))
+}
+
+fn d_u20_optgraph() -> Ir2Flatten.OptGraph {
+  k = d_u20_keys()
+  e = Ir2Flatten.Edge(1, k, True, Ir2RcFrame.Normal, Ir2Flatten.BlockId(81), [1], 99, "release", 1, 1, True)
+  v = Ir2Flatten.Version(k, 4)
+  g = Ir2Flatten.Graph(
+    None,
+    1,
+    [e],
+    Ir2Flatten.indexed([e], [Ir2Flatten.Fact(11, k, [v], [], True)], [], [v]),
+    Some(Ir2Flatten.rebuild(1, Ir2Flatten.cfg([e], None)))
+  )
+  of = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), [], [], 4, Ir2Facts.Proved)
+  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create([of]))
+}
+
+fn d_u20_blocks() -> List[Ir2Cfg.BlockRow] {
+  eid = Ir2Types.EffectId(2)
+  oid = Ir2Types.OperationId(7)
+  rt = Ir2Types.Con("Int.Int", [])
+  res = Ir2Cfg.EffectResult(eid, oid, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(eid, oid, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Suspend(eid, oid, None, [Ir2Cfg.Number(9)], ts, Some(1), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn d_u20_function(name: String, facts: Table) -> Function {
+  Function(name, [], Ir2CoreLower.Literal(0), [1], 64, facts, Ir2Types.Building, [])
+}
+
+fn d_u20_none(q: Request) -> Option[AdoptionPoint] {
+  None
+}
+
+@test
+fn u20_driver_opt_run_verifies_and_rolls_back() {
+  f = d_u20_function("Main.driver", empty())
+  blocks = d_u20_blocks()
+  g = d_u20_optgraph()
+  effects = Ir2Effects.quiet_row()
+  x = opt_run(f, blocks, g, effects, 21, Ir2Opt.Config(4), d_u20_none)
+  assert x.outcome.status == Ir2Opt.Changed
+  assert x.outcome.function == "Main.driver" && x.function.name == "Main.driver"
+  assert opt_verify(x, d_u20_none)
+  assert Ir2Cfg.verify(x.blocks) && Ir2Flatten.opt_audit(x.graph)
+  assert Ir2Facts.opt_version(x.graph.facts, 21) == 5
+  assert verify_opt_result(x.function, x.blocks, x.graph, x.effects, x.outcome, d_u20_none)
+
+  # Budget zero keeps exact original objects and still verifies.
+  z = opt_run(f, blocks, g, effects, 21, Ir2Opt.Config(0), d_u20_none)
+  assert z.outcome.status == Ir2Opt.Unchanged && z.outcome.reason == Ir2Opt.BudgetExhausted
+  assert Ir2Opt.same_blocks(z.blocks, blocks) && z.graph == g && z.effects == effects
+  assert opt_verify(z, d_u20_none)
+
+  # Driver-side verification failure (invalid legacy facts) rolls back all changes.
+  bad_facts = Table(counters: FuncFactCounters(1, 0, 0, 0), ..empty())
+  assert !Ir2Facts.audit(bad_facts)
+  bf = d_u20_function("Main.driver", bad_facts)
+  rb = opt_run(bf, blocks, g, effects, 21, Ir2Opt.Config(4), d_u20_none)
+  assert rb.outcome.status == Ir2Opt.Unchanged
+  assert rb.outcome.reason == Ir2Opt.DriverVerificationFailed
+  assert Ir2Opt.same_blocks(rb.blocks, blocks) && rb.graph == g && rb.effects == effects
+  assert rb.outcome.rolled_back == 1 && rb.outcome.budget == Ir2Opt.Budget(4, 0, 4)
+  assert !opt_verify(rb, d_u20_none)
+}
+
+fn d_u20_maxgen_optgraph() -> Ir2Flatten.OptGraph {
+  k = d_u20_keys()
+  e = Ir2Flatten.Edge(1, k, True, Ir2RcFrame.Normal, Ir2Flatten.BlockId(81), [1], 99, "release", 1, 1, True)
+  v = Ir2Flatten.Version(k, 4)
+  maxv = 2147483647
+  g = Ir2Flatten.Graph(
+    None,
+    maxv,
+    [e],
+    Ir2Flatten.indexed([e], [Ir2Flatten.Fact(11, k, [v], [], True)], [], [v]),
+    Some(Ir2Flatten.rebuild(maxv, Ir2Flatten.cfg([e], None)))
+  )
+  of = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), [], [], 4, Ir2Facts.Proved)
+  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create([of]))
+}
+
+@test
+fn u20_driver_preserves_reason_and_boundaries() {
+  f = d_u20_function("Main.boundary", empty())
+  blocks = d_u20_blocks()
+  g = d_u20_optgraph()
+  effects = Ir2Effects.quiet_row()
+
+  # Site overflow is InvalidInput, not masked as DriverVerificationFailed.
+  x1 = opt_run(f, blocks, g, effects, 2147483647 + 1, Ir2Opt.Config(4), d_u20_none)
+  assert x1.outcome.status == Ir2Opt.Unchanged && x1.outcome.reason == Ir2Opt.InvalidInput
+  assert x1.outcome.function == "Main.boundary"
+  assert Ir2Opt.same_blocks(x1.blocks, blocks) && x1.graph == g && x1.effects == effects
+  assert opt_verify(x1, d_u20_none)
+
+  # Maximum graph generation deopts with StaleVersion.
+  xg = opt_run(f, blocks, d_u20_maxgen_optgraph(), effects, 21, Ir2Opt.Config(4), d_u20_none)
+  assert xg.outcome.status == Ir2Opt.Unchanged && xg.outcome.reason == Ir2Opt.StaleVersion
+  assert Ir2Opt.same_blocks(xg.blocks, blocks) && xg.graph == d_u20_maxgen_optgraph()
+  assert opt_verify(xg, d_u20_none)
+
+  # Observable drop and Unknown continuation rows are PreconditionFailed.
+  drop_row = Ir2Effects.EffectRow(drop_observable: True, ..Ir2Effects.quiet_row())
+  xd = opt_run(f, blocks, g, drop_row, 21, Ir2Opt.Config(4), d_u20_none)
+  assert xd.outcome.status == Ir2Opt.Unchanged && xd.outcome.reason == Ir2Opt.PreconditionFailed
+  assert xd.effects == drop_row && opt_verify(xd, d_u20_none)
+  cont_row = Ir2Effects.EffectRow(continuation: ContinuationShape.Unknown, ..Ir2Effects.quiet_row())
+  xc = opt_run(f, blocks, g, cont_row, 21, Ir2Opt.Config(4), d_u20_none)
+  assert xc.outcome.status == Ir2Opt.Unchanged && xc.outcome.reason == Ir2Opt.PreconditionFailed
+  assert xc.effects == cont_row && opt_verify(xc, d_u20_none)
+
+  # Unknown proof fact deopts with ProofUnknown instead of being rewritten.
+  unk = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), [], [], 4, Ir2Facts.Unknown)
+  ug = Ir2Flatten.OptGraph(g.graph, Ir2Facts.opt_create([unk]))
+  xu = opt_run(f, blocks, ug, effects, 21, Ir2Opt.Config(4), d_u20_none)
+  assert xu.outcome.status == Ir2Opt.Unchanged && xu.outcome.reason == Ir2Opt.ProofUnknown
+  assert opt_verify(xu, d_u20_none)
+
+  # Forged self-attested metadata or wrong function name fails driver verify.
+  ok = opt_run(f, blocks, g, effects, 21, Ir2Opt.Config(4), d_u20_none)
+  forged_counters = OptFunction(f, ok.blocks, ok.graph, ok.effects, Ir2Opt.Result(counters: Ir2Opt.Counters(1, 0, 0, 0, 0, 0, 0, 0), ..ok.outcome))
+  assert !Ir2Opt.verified(forged_counters.outcome) && !opt_verify(forged_counters, d_u20_none)
+  forged_name = OptFunction(f, ok.blocks, ok.graph, ok.effects, Ir2Opt.Result(function: "Other.f", ..ok.outcome))
+  assert !verify_opt_result(f, forged_name.blocks, forged_name.graph, forged_name.effects, forged_name.outcome, d_u20_none)
+  assert !opt_verify(forged_name, d_u20_none)
 }
