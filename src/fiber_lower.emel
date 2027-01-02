@@ -1,0 +1,324 @@
+# Selective lowering of suspending calls to stackless continuations. It runs
+# after specialization and before ordinary optimization and backend selection.
+# The scheduler itself and direct callees keep the ordinary calling convention.
+import CollectFacts
+import Core.{
+  Again,
+  Any,
+  Apply,
+  Branch,
+  CallFn,
+  Case,
+  Closure,
+  Core,
+  CoreFn,
+  FnValue,
+  Let,
+  Local,
+  Num,
+  Program,
+  Raise,
+  Repeat,
+  Rescue,
+  RescueDefect,
+  Select,
+  Seq,
+  Str,
+}
+import Table.{Table}
+
+type Context(entries: Table[String, Bool], functions: Table[String, CoreFn], loops: Table[Int, Int])
+type Term(expr: Core, suspends: Bool)
+type Binding(id: Int, rhs: Term)
+
+fn request(name: String) -> Option[String] {
+  name match {
+    "Std.Background.enter"  -> Some("enter")
+    "Std.Background.leave"  -> Some("finish")
+    "Std.Background.submit" -> Some("launch")
+    "Std.Generator.enter"   -> Some("enter")
+    "Std.Generator.leave"   -> Some("finish")
+    "Std.Generator.send"    -> Some("send")
+    "Std.Generator.pull"    -> Some("pull")
+    "Std.Task.enter"        -> Some("enter")
+    "Std.Task.leave"        -> Some("finish")
+    "Std.Task.submit"       -> Some("launch")
+    "Std.Task.receive"      -> Some("await_result")
+    "Std.Task.first"        -> Some("await_first")
+    "Std.Task.choose_first" -> Some("race_mode")
+    "Std.Scheduler.park"    -> Some("wait_signal")
+    "Std.Clock.wait_ms"     -> Some("sleep_ms")
+    _                       -> None
+  }
+}
+
+fn direct(name: String, args: List[Core]) -> Core {
+  CallFn("Std.Scheduler.#{name}", [], args, False)
+}
+
+fn fiber(name: String) -> String { "$fiber.#{name}" }
+
+fn completed(t: Term) -> Core {
+  if t.suspends { t.expr } else { direct("returned", [t.expr]) }
+}
+
+# A continuation can be resumed outside the dynamic extent of its old caller.
+# Turn host exceptions into scheduler outcomes at every such boundary.
+fn protect(body: Core, id: Int) -> Core {
+  caught = Rescue(body, id, [Case(Any, None, direct("rejected", [Local(id)]))])
+  RescueDefect(caught, id + 1, direct("broken", [Local(id + 1)]))
+}
+
+fn thunk(id: Int, params: List[Int], body: Core) -> Core {
+  Closure(id, params, protect(body, id + 1), False)
+}
+
+fn then(b: Binding, body: Term, next: Int) -> (Term, Int) {
+  if b.rhs.suspends {
+    after = thunk(next, [b.id], completed(body))
+    (Term(direct("bind", [b.rhs.expr, after]), True), next + 3)
+  } else {
+    (Term(Let(b.id, b.rhs.expr, body.expr), body.suspends), next)
+  }
+}
+
+fn applied(c: Context, e: Core) -> Term {
+  e match {
+    CallFn(name, _, args, _) -> request(name) match {
+      Some(op)                                   -> Term(direct(op, args), True)
+      None where Table.contains(c.entries, name) -> Term(CallFn(fiber(name), [], args, False), True)
+      _                                          -> Term(e, False)
+    }
+    Apply(f, args, _) -> Term(Apply(f, args, False), True)
+    Again(label, args) -> {
+      own = Table.at(c.loops, label) |> Option.or(label)
+      Term(Apply(Local(own), args, False), True)
+    }
+    Raise(value)      -> Term(direct("rejected", [value]), True)
+    _                 -> Term(e, False)
+  }
+}
+
+# Sequence every argument from left to right. In particular a suspended second
+# argument must never cause the first argument to be evaluated again.
+fn operands(c: Context, e: Core, next: Int) -> (Term, Int) {
+  (call, (rev, next)) = Core.map_parts(e, ([], next), |part, st| {
+    (rev, n) = st
+    (x, n) = lower_expr(c, part, n)
+    simple = x.expr match {
+      Local(_) -> True
+      Num(_)   -> True
+      Str(_)   -> True
+      _        -> False
+    }
+    if simple && !x.suspends {
+      (x.expr, (rev, n))
+    } else {
+      (Local(n), ([Binding(n, x), ..rev], n + 1))
+    }
+  })
+  List.fold(rev, from: (applied(c, call), next), f: |(body, n), b| then(b, body, n))
+}
+
+fn cases_of(c: Context, id: Int, cases: List[Case], next: Int, errors: Bool) -> (List[Case], Int) {
+  cases match {
+    [] -> ([], next)
+    [arm, ..rest] -> {
+      (body, n) = lower_expr(c, arm.body, next)
+      (more, n) = cases_of(c, id, rest, n, errors)
+      arm.guard match {
+        None -> ([Case(arm.pattern, None, completed(body)), ..more], n)
+        Some(test) -> {
+          (guard, n) = lower_expr(c, test, n)
+          if !guard.suspends {
+            ([Case(arm.pattern, Some(guard.expr), completed(body)), ..more], n)
+          } else {
+            # The rest of the match has two incoming edges: a mismatching
+            # pattern or a false suspended guard. Share its code in a thunk.
+            rest = if errors {
+              if List.is_empty(more) {
+                direct("rejected", [Local(id)])
+              } else {
+                Rescue(Raise(Local(id)), n + 5, more)
+              }
+            } else {
+              Select(id, more)
+            }
+            fallback = thunk(n, [], rest)
+            retry = Apply(Local(n + 3), [], False)
+            branch = Branch(Local(n + 4), completed(body), retry)
+            (answer, n2) = then(Binding(n + 4, guard), Term(branch, True), n + 6)
+            inner = [Case(arm.pattern, None, answer.expr), Case(Any, None, retry)]
+            select = if errors {
+              Rescue(Raise(Local(id)), n2, inner)
+            } else {
+              Select(id, inner)
+            }
+            ([Case(Any, None, Let(n + 3, fallback, select))], n2 + 1)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn function_value(c: Context, name: String, next: Int) -> (Term, Int) {
+  arity = Table.get(c.functions, name) |> Option.map(|f| List.length(f.params)) |> Option.or(0)
+  params = List.range(next, next + arity)
+  can_fail = Table.get(c.functions, name) |> Option.map(|f| f.can_fail) |> Option.or(False)
+  call = applied(c, CallFn(name, [], List.map(params, Local), can_fail))
+  (Term(thunk(next + arity, params, completed(call)), False), next + arity + 3)
+}
+
+fn lower_expr(c: Context, e: Core, next: Int) -> (Term, Int) {
+  e match {
+    Let(id, rhs, body) -> {
+      (value, n) = lower_expr(c, rhs, next)
+      (after, n) = lower_expr(c, body, n)
+      then(Binding(id, value), after, n)
+    }
+    Seq(rhs, body)   -> lower_expr(c, Let(next, rhs, body), next + 1)
+    Branch(cond, yes, no) -> {
+      (test, n) = lower_expr(c, cond, next)
+      (a, n) = lower_expr(c, yes, n)
+      (b, n) = lower_expr(c, no, n)
+      suspended = a.suspends || b.suspends
+      branch = if suspended {
+        Branch(Local(n), completed(a), completed(b))
+      } else {
+        Branch(Local(n), a.expr, b.expr)
+      }
+      then(Binding(n, test), Term(branch, suspended), n + 1)
+    }
+    Select(id, arms) -> {
+      (cases, n) = cases_of(c, id, arms, next, False)
+      (Term(Select(id, cases), True), n)
+    }
+    Closure(own, params, body, _) -> {
+      (inner, n) = lower_expr(c, body, next)
+      (Term(Closure(own, params, protect(completed(inner), n), False), False), n + 2)
+    }
+    FnValue(name, _) -> function_value(c, name, next)
+    Repeat(label, inits, body) -> {
+      nested = Context(loops: Table.set(c.loops, label, next), ..c)
+      (inner, n) = lower_expr(nested, body, next + 1)
+      params = List.map(inits, |(id, _)| id)
+      loop_fn = Closure(next, params, protect(completed(inner), n), False)
+      args = List.map(inits, |(_, x)| x)
+      use_id = n + 2
+      (call, n) = operands(c, Apply(Local(use_id), args, False), n + 3)
+      (Term(Let(use_id, loop_fn, call.expr), True), n)
+    }
+    Rescue(body, id, arms) -> {
+      (value, n) = lower_expr(c, body, next)
+      # Error tags include the defining error type. A data Select would
+      # compare only the low constructor bits and could bind a different payload.
+      (cases, n) = cases_of(c, id, arms, n, True)
+      again = Rescue(Raise(Local(n + 5)), id, cases)
+      action = thunk(n + 2, [n + 5], again)
+      (Term(direct("escape_error", [protect(completed(value), n), action]), True), n + 6)
+    }
+    RescueDefect(body, id, recovery) -> {
+      (value, n) = lower_expr(c, body, next)
+      # Finally has an ordinary release followed by a rethrow. Schedule the
+      # release even when the cancellation bypasses user defect handlers.
+      (op, handler_body) = recovery match {
+        Let(_, release, CallFn("Prelude.panic", _, [Local(same)], _)) where same == id -> (
+          "unwind",
+          release,
+        )
+        _ -> ("escape_defect", recovery)
+      }
+      (caught, n) = lower_expr(c, handler_body, n)
+      action = thunk(n + 2, [id], completed(caught))
+      (Term(direct(op, [protect(completed(value), n), action]), True), n + 5)
+    }
+    _                -> operands(c, e, next)
+  }
+}
+
+fn needs_runtime(f: CoreFn) -> Bool {
+  !Core.all_in(
+    f.body,
+    |e| e match {
+      CallFn(name, _, _, _) -> name == "Std.Clock.wait_ms" || Option.is_none(request(name))
+      _                     -> True
+    },
+  )
+}
+
+fn marked(body: Core, entries: Table[String, Bool]) -> Bool {
+  !Core.all_in(
+    body,
+    |e| e match {
+      CallFn(name, _, _, _) -> Option.is_none(request(name)) && !Table.contains(entries, name)
+      Apply(..)             -> False
+      Closure(..)           -> False
+      FnValue(..)           -> False
+      _                     -> True
+    },
+  )
+}
+
+fn reachable(functions: List[CoreFn]) -> Table[String, Bool] {
+  loop go(entries: Table.empty()) {
+    (next, changed) = List.fold(functions, from: (entries, False), f: |(set, changed), f| {
+      if Table.contains(set, f.name) || String.starts_with(f.name, "Std.Scheduler.") {
+        (set, changed)
+      } else if marked(f.body, set) {
+        (Table.insert(set, f.name, True), True)
+      } else {
+        (set, changed)
+      }
+    })
+    if changed { go(next) } else { next }
+  }
+}
+
+fn start_id(f: CoreFn) -> Int {
+  Core.highest_id(f.body, List.fold(f.params, from: 0, f: Int.max)) + 1
+}
+
+fn wrapper(f: CoreFn) -> CoreFn {
+  n = start_id(f)
+  run = CallFn(fiber(f.name), [], List.map(f.params, Local), False)
+  entry = direct("drive", [Closure(n, [], run, False)])
+  out = Local(n + 1)
+  result = direct("extract", [out])
+  rejected = if f.can_fail {
+    Raise(result)
+  } else {
+    CallFn("Prelude.panic", [], [Str("unhandled task failure")], False)
+  }
+  body = Let(n + 1, entry, Branch(direct("is_error", [out]), rejected, result))
+  CoreFn(body:, ..f)
+}
+
+pub fn lower(p: Program, root: String) -> Program {
+  if !Table.contains(p.functions, "Std.Scheduler.drive") {
+    p
+  } else {
+    lower_tasks(p, root)
+  }
+}
+
+fn lower_tasks(p: Program, root: String) -> Program {
+  needed = CollectFacts.needed(p, [root])
+  if !List.any(needed.functions, needs_runtime) {
+    p
+  } else {
+    c = Context(reachable(needed.functions), p.functions, Table.empty())
+    functions = List.fold(needed.functions, from: p.functions, f: |functions, f| {
+      if Table.contains(c.entries, f.name) {
+        (term, n) = lower_expr(c, f.body, start_id(f))
+        body = protect(completed(term), n)
+        copy = CoreFn(name: fiber(f.name), body:, can_fail: False, ..f)
+        more = Table.insert(functions, copy.name, copy)
+        if f.name == root { Table.insert(more, root, wrapper(f)) } else { more }
+      } else {
+        functions
+      }
+    })
+    Program(functions:, ..p)
+  }
+}

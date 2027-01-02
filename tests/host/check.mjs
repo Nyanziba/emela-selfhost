@@ -81,6 +81,10 @@ try {
     run(compiler, ["build", "tests/host/markup.emelx", "--lib", lib, "--target", target, "--out-dir", dir]);
     const [markup, ...markupArgs] = program(dir, target);
     run(markup, markupArgs);
+    for (const name of ["tasks", "generator"]) {
+      run(compiler, ["build", "tests/host/" + name + ".emel", "--lib", lib, "--target", target, "--out-dir", dir]);
+      run(markup, markupArgs);
+    }
     const foreign = ["build", "tests/host/external.emel", "--lib", lib, "--target", target, "--out-dir", dir];
     if (target === "js") {
       run(compiler, foreign);

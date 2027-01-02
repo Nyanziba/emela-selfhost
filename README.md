@@ -248,7 +248,7 @@ from the compiler's command-line entry point.
   specializing, generating code or requiring a main function. It returns only the
   project's own documents and syntax trees. `emelac check` uses this entry point.
 - `Driver.analyze` additionally retains resolved result and parameter types, propagated error
-  tags and effects, and the owner, binding slot and inferred type at each local reference.
+  tags and effects, and the owner, binding slot and inferred type at local declarations and references.
   A handler that consumes an error removes that error from the caller's inferred set.
 - `Pome.discover` accepts readers for directories, manifests and module lists so tools can
   inspect a previous revision with the same module visibility as a filesystem project.
@@ -261,6 +261,23 @@ Run `node tests/host/check.mjs build/stage2` after the bootstrap. It checks an i
 change, a library without a main function, streaming input while the pipe is still open,
 and the generated test protocol on the machine, JS, C and Wasm targets. It needs Node.js,
 a C compiler and Wasmtime.
+
+### Tasks and generators
+
+Programs that need to suspend use an Emela scheduler on all four backends.
+`FiberLower` transforms calls that may wait into continuations after specialization.
+The entry point runs the ready queue in `Std.Scheduler`. Ordinary programs retain the
+direct calling convention. This is single-threaded cooperative execution.
+
+`Std.Task` implements groups, background tasks, join, both, all, map, race and timeout.
+`Std.Queue` hands a value to the first waiting receiver and `Std.Semaphore` hands out
+counted permits in order. `Std.Generator` starts on the first `next` and resumes a
+suspended `yield` with the next input. Releases run on interruption, including when a
+producer is closed. The host tests exercise these cases on each backend.
+
+This preview does not yet enforce every capability lifetime statically. Host calls
+such as `SystemCommand` and `SystemHttp` still block the calling thread. Timer waits,
+joins and the channel operations above can yield to other tasks.
 
 ### Host modules
 

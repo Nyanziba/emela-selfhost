@@ -1,0 +1,460 @@
+# The single-threaded task scheduler shared by all targets. FiberLower
+# supplies the erased payloads and continuations after type checking. No job
+# crosses an OS thread or refers to a suspended host stack.
+import Std.Clock
+import Std.State.{State}
+
+pub opaque type Value()
+pub opaque type Ticket(cell: State[Option[Step]])
+pub opaque type Group(cell: State[Summary])
+pub opaque type Signal(state: State[Int])
+type Summary(
+  background: Bool,
+  racing: Bool,
+  closing: Bool,
+  active: Int,
+  first: Option[Step],
+  failure: Option[Step],
+)
+pub enum Step {
+  Returned(Value)
+  Rejected(Value)
+  Broken(String)
+  Interrupted
+  Pending(Request, fn(Step) -> Step)
+}
+
+enum Request {
+  Start(fn() -> Step)
+  Enter(Group)
+  Launch(Group, Ticket, fn() -> Step)
+  Finish(Group)
+  Await(Ticket)
+  First(Group)
+  Timer(Int64)
+  Park(Signal)
+  Produce(Channel, fn() -> Step)
+  Exchange(Channel, Reply)
+}
+
+type Parent(group: Group, ticket: Ticket, producer: Bool)
+type Job(parent: Option[Parent], scopes: List[Group], step: Step, stopping: Bool)
+
+pub fn signal() -> Signal { Signal(State.open(0)) }
+pub fn notify(signal: Signal) { State.set(signal.state, 1) }
+pub fn signalled(signal: Signal) -> Bool { State.get(signal.state) == 1 }
+pub fn waiting(signal: Signal) -> Bool { State.get(signal.state) == 0 }
+
+fn abandon(action: Request) {
+  action match {
+    Park(signal) where waiting(signal)     -> State.set(signal.state, -1)
+    Exchange(_, r) where waiting(r.signal) -> State.set(r.signal.state, -1)
+    _                                      -> ()
+  }
+}
+pub fn park(signal: Signal) { panic("park outside a scheduler") }
+
+pub fn ticket() -> Ticket { Ticket(State.open(None)) }
+
+pub fn group(background: Bool, racing: Bool) -> Group {
+  Group(State.open(Summary(background, racing, False, 0, None, None)))
+}
+
+pub fn returned(value: Value) -> Step { Returned(value) }
+pub fn rejected(problem: Value) -> Step { Rejected(problem) }
+pub fn broken(message: String) -> Step { Broken(message) }
+
+fn unit() -> Step { Returned(Value()) }
+fn request(action: Request) -> Step { Pending(action, |s| s) }
+
+# An ordinary call resumes immediately. Only an actual suspension stores a continuation.
+pub fn bind(step: Step, next: fn(Value) -> Step fails {} uses {}) -> Step {
+  step match {
+    Returned(value)         -> next(value)
+    Pending(action, resume) -> Pending(action, |s| bind(resume(s), next))
+    _                       -> step
+  }
+}
+
+pub fn escape_error(step: Step, next: fn(Value) -> Step fails {} uses {}) -> Step {
+  step match {
+    Rejected(problem)       -> next(problem)
+    Pending(action, resume) -> Pending(action, |s| escape_error(resume(s), next))
+    _                       -> step
+  }
+}
+
+pub fn escape_defect(step: Step, next: fn(String) -> Step fails {} uses {}) -> Step {
+  step match {
+    Broken(message)         -> next(message)
+    Pending(action, resume) -> Pending(action, |s| escape_defect(resume(s), next))
+    _                       -> step
+  }
+}
+
+# An interruption unwinds releases, but it is not a defect and does not
+# enter a user handler or turn into a Failure returned by Exit.attempt.
+pub fn unwind(step: Step, release: fn(Value) -> Step fails {} uses {}) -> Step {
+  step match {
+    Interrupted             -> bind(release(Value()), |_| Interrupted)
+    Broken(_)               -> bind(release(Value()), |_| step)
+    Pending(action, resume) -> Pending(action, |s| unwind(resume(s), release))
+    _                       -> step
+  }
+}
+
+pub fn enter(group: Group) -> Step { request(Enter(group)) }
+
+pub fn launch(group: Group, ticket: Ticket, work: fn() -> Step fails {} uses {}) -> Step {
+  request(Launch(group, ticket, work))
+}
+
+pub fn finish(group: Group) -> Step {
+  summary = State.get(group.cell)
+  State.set(group.cell, Summary(closing: True, ..summary))
+  request(Finish(group))
+}
+
+pub fn await_result(ticket: Ticket) -> Step { request(Await(ticket)) }
+pub fn await_first(group: Group) -> Step { request(First(group)) }
+pub fn wait_signal(signal: Signal) -> Step { request(Park(signal)) }
+
+pub fn sleep_ms(ms: Int) -> Step {
+  if ms <= 0 { unit() } else { request(Timer(Clock.wall_millis() + Int64.from_int(ms))) }
+}
+
+pub fn is_error(step: Step) -> Bool {
+  step match {
+    Rejected(_) -> True
+    _           -> False
+  }
+}
+
+pub fn extract(step: Step) -> Value {
+  step match {
+    Returned(value)   -> value
+    Rejected(problem) -> problem
+    Broken(message)   -> panic(message)
+    Interrupted       -> panic("interrupted task reached the root")
+    Pending(..)       -> panic("unfinished task")
+  }
+}
+
+fn stopped(parent: Option[Parent]) -> Bool {
+  parent match {
+    None -> False
+    Some(parent) -> {
+      state = State.get(parent.group.cell)
+      !state.background && state.closing
+    }
+  }
+}
+
+fn first_failure(groups: List[Group]) -> Option[(Group, Step)] {
+  groups match {
+    [] -> None
+    [group, ..rest] -> State.get(group.cell).failure match {
+      Some(reason) -> Some((group, reason))
+      None         -> first_failure(rest)
+    }
+  }
+}
+
+fn deliver(group: Group, failure: Step) -> Step {
+  state = State.get(group.cell)
+  State.set(group.cell, Summary(failure: None, ..state))
+  failure
+}
+
+fn ended(parent: Parent, result: Step, cancelled: Bool) {
+  State.set(parent.ticket.cell, Some(result))
+  group = parent.group
+  state = State.get(group.cell)
+  first = if state.racing && Option.is_none(state.first) { Some(result) } else { state.first }
+  problem = result match {
+    Returned(_) -> False
+    _           -> True
+  }
+  failed = !parent.producer
+    && !cancelled
+    && problem
+    && !state.closing
+    && !state.background
+    && !state.racing
+  next = Summary(
+    active: state.active - 1,
+    first: first,
+    closing: state.closing || state.racing || failed,
+    failure: if failed { Some(result) } else { state.failure },
+    ..state,
+  )
+  State.set(group.cell, next)
+}
+
+# Readiness is a pure observation of the scheduling state. Inspecting a wait must
+# never consume its value or change the order of parked siblings.
+fn ready(job: Job, now: Int64) -> Bool {
+  job.step match {
+    Pending(Finish(group), _) -> (
+      State.get(group.cell).active == 0 || (!job.stopping && stopped(job.parent))
+    )
+    Pending(action, _) -> {
+      if (!job.stopping && stopped(job.parent)) || Option.is_some(first_failure(job.scopes)) {
+        True
+      } else {
+        action match {
+          Timer(deadline)             -> deadline <= now
+          Await(ticket)               -> Option.is_some(State.get(ticket.cell))
+          First(group)                -> Option.is_some(State.get(group.cell).first)
+          Park(signal)                -> signalled(signal)
+          Exchange(channel, response) -> Option.is_some(exchanged(channel, response))
+          _                           -> True
+        }
+      }
+    }
+    _ -> True
+  }
+}
+
+fn blocked(queue: List[Job]) {
+  deadline = List.fold(queue, from: None, f: |limit, job| {
+    job.step match {
+      Pending(Timer(deadline), _) -> limit match {
+        Some(earlier) where earlier < deadline -> limit
+        _                                      -> Some(deadline)
+      }
+      _ -> limit
+    }
+  })
+  deadline match {
+    Some(d) -> {
+      ms = d - Clock.wall_millis()
+      if ms > 0 { Clock.wait_ms(if ms > 1000 { 1000 } else { Int64.to_int(ms) }) }
+    }
+    None -> panic("deadlock: all tasks are waiting")
+  }
+}
+
+fn pick(queue: List[Job]) -> (Job, List[Job]) {
+  loop scan(before: [], rest: queue, now: Clock.wall_millis()) {
+    rest match {
+      [] -> {
+        blocked(queue)
+        scan([], queue, Clock.wall_millis())
+      }
+      [job, ..more] -> {
+        if ready(job, now) {
+          (job, List.append(List.reverse(before), more))
+        } else {
+          scan([job, ..before], more, now)
+        }
+      }
+    }
+  }
+}
+
+fn fresh_job(parent: Option[Parent], work: fn() -> Step fails {} uses {}) -> Job {
+  Job(parent, [], request(Start(work)), False)
+}
+
+fn answer(action: Request) -> Step {
+  action match {
+    Start(work)   -> work()
+    Exchange(channel, response) -> exchanged(channel, response)
+      |> Option.or(Broken("generator has no result"))
+    Finish(group) -> State.get(group.cell).failure match {
+      None          -> unit()
+      Some(failure) -> deliver(group, failure)
+    }
+    Await(ticket) -> State.get(ticket.cell) |> Option.or(Broken("task has no result"))
+    First(group)  -> State.get(group.cell).first |> Option.or(Broken("group has no result"))
+    _             -> unit()
+  }
+}
+
+# Perform immediate operations as a single turn. New tasks go to the back of
+# the queue and cannot run until the current task actually waits or ends.
+fn answered(action: Request) -> Bool {
+  action match {
+    Park(signal)          -> signalled(signal)
+    Exchange(_, response) -> signalled(response.signal)
+    _                     -> False
+  }
+}
+
+fn stop_group(group: Group) {
+  state = State.get(group.cell)
+  State.set(group.cell, Summary(background: False, closing: True, ..state))
+}
+
+fn advance(original: Job, queue: List[Job]) -> (Job, List[Job]) {
+  loop go(job: original, others: queue) {
+    job.step match {
+      Pending(action, resume) -> {
+        closing = action match {
+          Finish(group) -> {
+            if job.stopping || stopped(job.parent) { stop_group(group) }
+            True
+          }
+          _ -> False
+        }
+        if !job.stopping && stopped(job.parent) && !answered(action) {
+          abandon(action)
+          step = if closing {
+            Pending(
+              action,
+              |s| s match {
+                Broken(_) -> resume(s)
+                _         -> resume(Interrupted)
+              },
+            )
+          } else {
+            resume(Interrupted)
+          }
+          go(Job(stopping: True, step: step, ..job), others)
+        } else {
+          failure = if closing || answered(action) { None } else { first_failure(job.scopes) }
+          failure match {
+            Some((group, cause)) -> {
+              abandon(action)
+              go(Job(step: resume(deliver(group, cause)), ..job), others)
+            }
+            None -> action match {
+              Enter(group) -> go(
+                Job(scopes: [group, ..job.scopes], step: resume(unit()), ..job),
+                others,
+              )
+              Produce(channel, work) -> {
+                group = channel.group
+                state = State.get(group.cell)
+                State.set(group.cell, Summary(active: state.active + 1, ..state))
+                child = fresh_job(Some(Parent(group, channel.producer, True)), work)
+                go(Job(step: resume(unit()), ..job), List.append(others, [child]))
+              }
+              Launch(group, ticket, work) -> {
+                state = State.get(group.cell)
+                if state.closing {
+                  go(Job(step: resume(Broken("tasks were used after they closed")), ..job), others)
+                } else {
+                  State.set(group.cell, Summary(active: state.active + 1, ..state))
+                  child = fresh_job(Some(Parent(group, ticket, False)), work)
+                  go(Job(step: resume(unit()), ..job), List.append(others, [child]))
+                }
+              }
+              _ -> {
+                if ready(job, Clock.wall_millis()) {
+                  scopes = if closing { List.drop(job.scopes, 1) } else { job.scopes }
+                  go(Job(scopes: scopes, step: resume(answer(action)), ..job), others)
+                } else {
+                  (job, others)
+                }
+              }
+            }
+          }
+        }
+      }
+      _ -> (job, others)
+    }
+  }
+}
+
+pub fn drive(work: fn() -> Step fails {} uses {}) -> Step {
+  loop go(queue: [fresh_job(None, work)]) {
+    (selected, rest) = pick(queue)
+    (job, more) = advance(selected, rest)
+    job.step match {
+      Pending(..) -> go(List.append(more, [job]))
+      result -> job.parent match {
+        None -> result
+        Some(parent) -> {
+          ended(parent, result, job.stopping)
+          go(more)
+        }
+      }
+    }
+  }
+}
+
+pub fn race_mode(group: Group) -> Step {
+  State.set(group.cell, Summary(racing: True, ..State.get(group.cell)))
+  unit()
+}
+
+# A read reserves one output. A write is resumed only after the following
+# input is available. Replies stay in individual cells so simultaneous readers
+# and writers cannot exchange each other's values.
+type Reply(signal: Signal, cell: State[Option[Step]])
+type PendingInput(input: Value, reply: Reply)
+type PendingOutput(output: Value, reply: Reply)
+type Stream(
+  started: Bool,
+  inputs: List[PendingInput],
+  outputs: List[PendingOutput],
+  previous: Option[Reply],
+)
+pub opaque type Channel(group: Group, producer: Ticket, stream: State[Stream])
+
+pub fn channel(group: Group) -> Channel {
+  Channel(group, ticket(), State.open(Stream(False, [], [], None)))
+}
+
+fn reply() -> Reply { Reply(signal(), State.open(None)) }
+
+fn respond(to: Reply, value: Value) {
+  State.set(to.cell, Some(Returned(value)))
+  notify(to.signal)
+}
+
+fn pump(stream: Stream) -> Stream {
+  loop pair(xs: stream.inputs, ys: stream.outputs, previous: stream.previous) {
+    (xs, previous, ys) match {
+      ([x, ..more], _, _) where !waiting(x.reply.signal) -> pair(more, ys, previous)
+      (_, Some(last), _) where !waiting(last.signal)     -> pair(xs, ys, None)
+      ([x, ..], Some(last), _) -> {
+        respond(last, x.input)
+        pair(xs, ys, None)
+      }
+      (_, _, [y, ..more]) where !waiting(y.reply.signal) -> pair(xs, more, previous)
+      ([x, ..inputs], None, [y, ..outputs]) -> {
+        respond(x.reply, y.output)
+        pair(inputs, outputs, Some(y.reply))
+      }
+      _                                                  -> Stream(True, xs, ys, previous)
+    }
+  }
+}
+
+pub fn send(channel: Channel, value: Value) -> Step {
+  response = reply()
+  state = State.get(channel.stream)
+  outputs = List.append(state.outputs, [PendingOutput(value, response)])
+  State.set(channel.stream, pump(Stream(outputs:, ..state)))
+  request(Exchange(channel, response))
+}
+
+pub fn pull(channel: Channel, input: Value, work: fn() -> Step fails {} uses {}) -> Step {
+  response = reply()
+  state = State.get(channel.stream)
+  inputs = List.append(state.inputs, [PendingInput(input, response)])
+  if Option.is_none(State.get(channel.producer.cell)) {
+    State.set(channel.stream, pump(Stream(inputs:, ..state)))
+  }
+  if state.started {
+    request(Exchange(channel, response))
+  } else {
+    Pending(
+      Produce(channel, work),
+      |start| start match {
+        Returned(_) -> request(Exchange(channel, response))
+        _           -> start
+      },
+    )
+  }
+}
+
+fn exchanged(channel: Channel, response: Reply) -> Option[Step] {
+  State.get(response.cell) match {
+    None -> State.get(channel.producer.cell)
+    some -> some
+  }
+}
