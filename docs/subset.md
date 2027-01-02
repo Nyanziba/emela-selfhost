@@ -92,12 +92,19 @@ to cover every value.
 `Bool`, `Eq`, `Float`, `Int`, `Int64`, `List`, `Option`, `Ord`, `Prelude`, `Result`, `Show`,
 `String`, `UInt`, `UInt64`, `UInt8`, `Std.Array`, `Std.Bytes`, `Std.Cause`, `Std.Console`,
 `Std.Duration`, `Std.Dynamic`, `Std.Dynamic.Number`, `Std.Dynamic.Presence`, `Std.Exit`, `Std.Fs`,
-`Std.Instant`, `Std.Json`, `Std.Map`, `Std.Path`, `Std.Process`, `Std.Set` and `Std.Shape`, in `lib/`.
+`Std.Instant`, `Std.Json`, `Std.Map`, `Std.Path`, `Std.Process`, `Std.Set`, `Std.Shape`, `Std.Clock`,
+`Std.Env`, `Std.FileSystem` and `Std.State`, in `lib/`.
 A module of `Std` is in a program only if something imports it.
 
-Those of `Std` but `Std.Fs` are modules of the official library, with the public names that they have
-in 0.29.2, except for `Cause.raise`, the standard input, and the handlers for tests (`TestConsole`,
-`TestStdout`, ..). `Duration`, `Dynamic` with `Number` and `Presence`, `Instant`, `Json`, `Path`, `Set`
+`Std.State` supports named cells, `get`, `set` and `update`, and unnamed state through
+`st <- State[T]`. An alias resolves when its operation is called, while a named item keeps its
+own cell. `Std.FileSystem` supplies `SystemFileSystem` with `Process`, and `TestFileSystem` uses
+only `State[TestFiles]`. `Std.Clock` provides `SystemClock` (synchronous wait) and `TestClock`
+using `State[Instant]`. The test handlers do not use host storage or the wall clock. WASI
+modules use the preview 1 `clock_time_get` and `poll_oneoff` imports.
+
+Library coverage varies by module. In particular, `Cause.raise` and test handlers such as
+`TestConsole` and `TestStdout` are not provided. `Duration`, `Dynamic` with `Number` and `Presence`, `Instant`, `Json`, `Path`, `Set`
 and `Shape` are the official files (Apache License 2.0, `lib/APACHE-LICENSE.txt`). The compiler makes
 the body of `Exit.attempt` (`src/attempt.emel`).
 
@@ -159,7 +166,7 @@ A dependency may have declarations that this compiler cannot build: `suspend fn`
 and the error comes only where the program reaches one:
 
 ```
-error: Main:3:13: `Dep.now` cannot be used: Dep:6:23: there is no module `Std.Clock`
+error: Main:3:13: `Dep.fetch` cannot be used: Dep:6:23: there is no module `Std.Http`
 ```
 
 ## Left out

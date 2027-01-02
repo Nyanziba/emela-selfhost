@@ -51,6 +51,7 @@ type Context(
   module: Module,
   functions: Table[String, Function],
   required: Table[String, List[String]],
+  state_origins: Table[String, List[String]],
 )
 
 fn contains(names: List[String], name: String) -> Bool {
@@ -58,31 +59,77 @@ fn contains(names: List[String], name: String) -> Bool {
 }
 
 fn open_name(m: Module, p: Provider) -> String {
-  "#{Scope.module_of(qualify(m, p.name))}.#{factory(p.name.name)}"
+  "#{Scope.module_of(qualify(m, p.name))}.#{factory(Scope.last_segment(p.name.name))}"
 }
 
-fn user_alias(w: World, m: Module, s: Statement) -> Statement {
-  s match {
-    Alias(name:, effect_name:, at:) where is_interface(w, m, effect_name) -> {
-      Bind(Binder(name, at), None, Expr(CapabilityOf(effect_name, []), at))
+# An effect alias is not a value. Its operation resolves the innermost
+# provider at the use site. Shadowing it with a value stops the substitution.
+type Binding(name: String, capability: Option[Syntax.Node])
+
+fn bind(names: List[String], before: List[Binding]) -> List[Binding] {
+  List.append(List.map(names, |name| Binding(name, None)), before)
+}
+
+fn prepare_block(w: World, m: Module, xs: List[Statement], outer: List[Binding]) -> List[Statement]
+  fails CompileError {
+  (rev, _) = List.fold(xs, from: ([], outer), f: |(rev, locals), s| {
+    s match {
+      Alias(name:, effect_name:, ..) where is_interface(w, m, effect_name) -> {
+        item = Binding(name, Some(CapabilityOf(effect_name, [])))
+        (rev, [item, ..locals])
+      }
+      Bind(Binder(name, at), None, Expr(CapabilityOf(n, args), _)) -> {
+        if qualify(m, n) != "Std.State.State" || List.length(args) != 1 {
+          fail CompileError(at, "a parameterized alias requires State[T]")
+        }
+        (rev, [Binding(name, Some(CapabilityOf(n, args))), ..locals])
+      }
+      other -> {
+        next = bind(Transform.after(other), locals)
+        entry = other match {
+          Bind(p, ty, v) -> Bind(p, ty, prepare(w, m, v, locals))
+          Do(v)          -> Do(prepare(w, m, v, locals))
+          Syntax.LocalFn(f) -> {
+            inner = bind(Transform.parameters(f), next)
+            body = Option.map(f.body, |b| prepare(w, m, b, inner))
+            Syntax.LocalFn(Function(body:, ..f))
+          }
+          Alias(..)      -> other
+        }
+        ([entry, ..rev], next)
+      }
     }
-    _ -> s
-  }
+  })
+  List.reverse(rev)
 }
 
 ## Resolve lexical shadowing before constructing the graph. The synthetic
 ## qualifier disappears when hidden arguments are inserted.
-fn prepare(w: World, m: Module, e: Expr, locals: List[String]) -> Expr fails CompileError {
+fn prepare(w: World, m: Module, e: Expr, locals: List[Binding]) -> Expr fails CompileError {
   e.node match {
-    Variable(Name("", n)) where contains(locals, n) -> Expr(Variable(Name("$local", n)), e.at)
+    Variable(Name("", n)) -> List.find(locals, |l| l.name == n) match {
+      Some(Binding(_, Some(node))) -> Expr(node, e.at)
+      Some(_)                      -> Expr(Variable(Name("$local", n)), e.at)
+      None                         -> e
+    }
+    Block(xs)   -> Expr(Block(prepare_block(w, m, xs, locals)), e.at)
     With(ns, b) -> prepare(w, m, Expr(WithItems(Providers.simple(ns, e.at), b), e.at), locals)
     WithItems(items, b) -> {
-      (before, ps) = Providers.flatten(w, m, items)
+      expanded = List.flat_map(items, |p| {
+        if qualify(m, p.name) == "Std.Process.Process"
+          && Table.contains(w.handlers, "Std.FileSystem.SystemFileSystem") {
+          fs = local(m, "Std.FileSystem.SystemFileSystem")
+          [p, Provider("", None, fs, [], p.at)]
+        } else {
+          [p]
+        }
+      })
+      (before, ps) = Providers.flatten(w, m, expanded)
       providers = List.map(ps, |p| {
         args = List.map(p.arguments, |a| Arg(a.label, prepare(w, m, a.value, locals)))
         Provider(arguments: args, ..p)
       })
-      inner = List.append(List.map(ps, |p| p.alias), locals)
+      inner = bind(List.map(ps, |p| p.alias), locals)
       body = Expr(WithItems(providers, prepare(w, m, b, inner)), e.at)
       if List.is_empty(before) {
         body
@@ -94,13 +141,7 @@ fn prepare(w: World, m: Module, e: Expr, locals: List[String]) -> Expr fails Com
         }
       }
     }
-    _ -> {
-      seen = Transform.children(e, |child, bound| prepare(w, m, child, List.append(bound, locals)))
-      seen.node match {
-        Block(xs) -> Expr(Block(List.map(xs, |s| user_alias(w, m, s))), e.at)
-        _         -> seen
-      }
-    }
+    _           -> Transform.children(e, |child, bound| prepare(w, m, child, bind(bound, locals)))
   }
 }
 
@@ -110,7 +151,7 @@ fn prepare_module(w: World, m: Module) -> Module fails Problem {
     decls = List.map(first.decls, |d| {
       d match {
         FunctionDecl(f) -> {
-          body = Option.map(f.body, |e| prepare(w, m, e, Transform.parameters(f)))
+          body = Option.map(f.body, |e| prepare(w, m, e, bind(Transform.parameters(f), [])))
           FunctionDecl(Function(body:, ..f))
         }
         _ -> d
@@ -124,6 +165,16 @@ fn prepare_module(w: World, m: Module) -> Module fails Problem {
 
 fn declared(w: World, m: Module, f: Function) -> List[String] {
   List.filter_map(f.uses, |n| if is_interface(w, m, n) { Some(qualify(m, n)) } else { None })
+}
+
+fn supplies(c: Context, p: Provider) -> Option[String] {
+  if p.alias != "" {
+    None
+  } else if qualify(c.module, p.name) == "Std.State.State" {
+    Some("Std.State.State")
+  } else {
+    provided_key(c.world, c.module, p)
+  }
 }
 
 fn scan(c: Context, caller: String, e: Expr, handled: List[String]) -> List[Need] {
@@ -145,10 +196,17 @@ fn scan(c: Context, caller: String, e: Expr, handled: List[String]) -> List[Need
         []
       }
     }
+    CapabilityOf(n, [_]) where qualify(m, n) == "Std.State.State" -> {
+      if contains(handled, "Std.State.State") {
+        []
+      } else {
+        [Need(caller, m.name, e.at, Direct("Std.State.State"), [])]
+      }
+    }
     CapabilityOf(n, _) -> require(n, e.at)
     WithItems(ps, b) -> {
       keys = List.filter_map(ps, |p| {
-        if p.alias == "" { provided_key(c.world, m, p) } else { None }
+        supplies(c, p)
       })
       inner = List.append(keys, handled)
       opens = List.flat_map(ps, |p| {
@@ -214,7 +272,7 @@ fn ordered(c: Context, ps: List[Provider], at: Int) -> List[Provider] fails Comp
       [] -> List.reverse(rev)
       _ -> {
         pending = List.filter_map(rest, |p| {
-          if p.alias == "" { provided_key(c.world, c.module, p) } else { None }
+          supplies(c, p)
         })
         next = List.find(List.enumerate(rest), |(_, p)| {
           !List.any(required(c, open_name(c.module, p)), |n| contains(pending, n))
@@ -240,7 +298,12 @@ fn bind_capability(c: Context, p: Provider, body: Expr) -> Expr fails CompileErr
   m = c.module
   at = p.at
   key = qualify(m, p.name)
-  if is_interface(c.world, m, p.name) {
+  if key == "Std.State.State" {
+    name = if p.alias == "" { slot(key) } else { p.alias }
+    target = Expr(Variable(local(m, "Std.State.open")), at)
+    value = Expr(Call(target, p.arguments), at)
+    Expr(Block([Bind(Binder(name, at), None, value), Do(body)]), at)
+  } else if is_interface(c.world, m, p.name) {
     if p.alias == "" || !List.is_empty(p.arguments) {
       fail CompileError(at, "expected a named effect capability")
     }
@@ -314,6 +377,12 @@ fn provide_items(c: Context, ps: List[Provider], b: Expr, at: Int) -> Expr fails
 fn lower(c: Context, e: Expr) -> Expr fails CompileError {
   e.node match {
     WithItems(items, b)         -> provide_items(c, items, b, e.at)
+    CapabilityOf(n, [ty]) where qualify(c.module, n) == "Std.State.State" -> {
+      value = variable(slot("Std.State.State"), e.at)
+      annotation = Named(n, [ty], e.at)
+      bind = Bind(Binder("$state", e.at), Some(annotation), value)
+      Expr(Block([bind, Do(variable("$state", e.at))]), e.at)
+    }
     CapabilityOf(n, []) where is_interface(c.world, c.module, n) -> variable(
       slot(qualify(c.module, n)),
       e.at,
@@ -329,6 +398,40 @@ fn lower(c: Context, e: Expr) -> Expr fails CompileError {
   }
 }
 
+fn rebase(src: Module, dst: Module, ty: Syntax.TypeExpr) -> Syntax.TypeExpr {
+  ty match {
+    Named(n, args, at) -> {
+      own = List.any(src.decls, |d| contains(Syntax.given(d).names, n.name))
+      q = qualify(src, n)
+      dest = if own || Scope.module_of(q) != src.name { local(dst, q) } else { n }
+      Named(dest, List.map(args, |a| rebase(src, dst, a)), at)
+    }
+    Syntax.TupleOf(ts) -> Syntax.TupleOf(List.map(ts, |a| rebase(src, dst, a)))
+    other              -> other
+  }
+}
+
+fn state_argument(c: Context, f: Function) -> Syntax.TypeExpr fails CompileError {
+  key = "#{c.module.name}.#{f.name}"
+  sources = Table.get(c.state_origins, key) |> Option.or([])
+  all = List.flat_map(sources, |origin| {
+    (Table.get(c.functions, origin), Table.get(c.world.modules, Scope.module_of(origin))) match {
+      (Some(Function(body: Some(body), ..)), Some(m)) -> {
+        List.filter_map(Syntax.walk(body, True), |x| {
+          x.node match {
+            CapabilityOf(n, [ty]) where qualify(m, n) == "Std.State.State" -> Some(
+              rebase(m, c.module, ty),
+            )
+            _ -> None
+          }
+        })
+      }
+      _ -> []
+    }
+  })
+  List.head(all) |> Option.or_fail(CompileError(f.at, "cannot infer the State argument"))
+}
+
 fn lower_function(c: Context, f: Function) -> Function fails CompileError {
   m = c.module
   keys = required(c, "#{m.name}.#{f.name}")
@@ -340,7 +443,8 @@ fn lower_function(c: Context, f: Function) -> Function fails CompileError {
     if f.is_pure || (f.has_uses && !contains(explicit, key)) {
       fail CompileError(f.at, "the uses clause is missing #{key}")
     }
-    ty = Named(local(m, actual(c.world, key)), [], f.at)
+    args = if key == "Std.State.State" { [state_argument(c, f)] } else { [] }
+    ty = Named(local(m, actual(c.world, key)), args, f.at)
     Param(slot(key), ty)
   })
   ordinary = List.filter(f.uses, |n| !is_interface(c.world, m, n))
@@ -364,7 +468,10 @@ fn lower_module(c: Context) -> Module fails Problem {
 
 pub fn expand(modules: List[Module]) -> Expanded fails Problem {
   w = Providers.world(modules)
-  if Table.is_empty(w.interfaces) && Table.is_empty(w.handlers) && Table.is_empty(w.layers) {
+  if Table.is_empty(w.interfaces)
+    && Table.is_empty(w.handlers)
+    && Table.is_empty(w.layers)
+    && !Table.contains(w.modules, "Std.State") {
     Expanded(modules, Table.empty())
   } else {
     prepared = List.map(modules, |m| prepare_module(w, m))
@@ -376,7 +483,10 @@ pub fn expand(modules: List[Module]) -> Expanded fails Problem {
         }
       })
     })
-    needs = List.flat_map(prepared, |m| dependencies(Context(w, m, functions, Table.empty())))
+    needs = List.flat_map(
+      prepared,
+      |m| dependencies(Context(w, m, functions, Table.empty(), Table.empty())),
+    )
     known = Capabilities.solve(needs) escape {
       Missing(module:, at:, capability:) -> fail Problem(
         module,
@@ -384,7 +494,23 @@ pub fn expand(modules: List[Module]) -> Expanded fails Problem {
         "unhandled effect #{capability}",
       )
     }
-    result = List.map(prepared, |m| lower_module(Context(w, m, functions, known)))
+    # Keep the declaration that supplied the argument to State[T]. It gives
+    # a concrete type to every hidden parameter along a transitive use.
+    origins = List.filter_map(needs, |edge| {
+      edge.source match {
+        Direct("Std.State.State") -> Some(Need(source: Direct(edge.caller), ..edge))
+        Reference(_) where !contains(edge.handled, "Std.State.State") -> Some(edge)
+        _                         -> None
+      }
+    })
+    types = Capabilities.solve(origins) escape {
+      Missing(module:, at:, capability:) -> fail Problem(
+        module,
+        at,
+        "unhandled state in #{capability}",
+      )
+    }
+    result = List.map(prepared, |m| lower_module(Context(w, m, functions, known, types)))
     Expanded(result, known)
   }
 }

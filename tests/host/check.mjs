@@ -85,10 +85,17 @@ try {
       assert.equal(result.stdout, "ok\n");
     }
     for (const file of ["tests/programs/user_effects.emel", "tests/programs/rejoin.emel",
-      "tests/host/release.emel"]) {
+      "tests/programs/state.emel", "tests/programs/file_effects.emel",
+      "tests/host/clock.emel", "tests/host/release.emel"]) {
       run(compiler, ["build", file, "--lib", lib, "--target", target, "--out-dir", dir]);
       const [programPath, ...options] = program(dir, target);
+      const startedAt = Date.now();
       const result = run(programPath, options);
+      if (file.endsWith("clock.emel")) {
+        const [epoch, elapsed] = result.stderr.trim().split("\n").map(Number);
+        assert.ok(epoch >= startedAt - 1000 && epoch <= Date.now() + 1000, result.stderr);
+        assert.ok(elapsed >= 20 && elapsed <= Date.now() - startedAt + 1000, result.stderr);
+      }
       if (file.endsWith("release.emel")) {
         assert.equal(result.stdout, [
           "open outer", "ready one", "open inner", "ready two", "close inner", "caught",

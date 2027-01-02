@@ -282,7 +282,9 @@ code needs), `Pome` (`Pome.toml` manifest & module tree loader), `Target`, and `
 | JavaScript | `JsCodegen`, `JsBody`, `JsMatch`, `JsPrims`, `JsUses` (how locals are used), `JsMachine` (deep recursion), `JsCode`, `JsOutput`, `JsRuntime` |
 | C | `CCodegen`, `CModule`, `CFunction`, `CBody`, `CMatch`, `CPrims`, `CFrame` (what the collector sees), `CCode`, `CRuntime`, `COutput` (starts the C compiler) |
 
-Smaller parts of the front: `Derive` makes the `impl`s of `derive Encode` and the like, `LeftOut` takes
+`Effects` passes user capabilities through the call graph. `Providers` builds the records and
+factories for handlers. `Transform` shares lexical-name traversal across these passes.
+`Derive` makes the `impl`s of `derive Encode` and the like, `LeftOut` takes
 out of a dependency what cannot be built, `Attempt` makes the body of `Exit.attempt`, and `WideCalls`
 packs the arguments of a call that has more than there are registers.
 
