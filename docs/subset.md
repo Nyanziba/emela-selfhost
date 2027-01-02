@@ -181,7 +181,8 @@ work. A live interval keeps it running. Uncaught exceptions and unhandled reject
 streams, prints the diagnostic after all queued writes, and exits with 101. This preserves
 output that the official 0.30.0 launcher can truncate on a slow pipe. As there, microtasks and
 `nextTick` callbacks that the host had queued before the defect run first, and a
-`process.exit(code)` in one of them, or an `exit` listener, chooses another code.
+`process.exit(code)` in one of them, or an `exit` listener, chooses another code. If the host ends
+the program while output is still queued, the diagnostic comes at that moment.
 
 The boundary accepts the numeric primitives, Bool, String, Bytes, unit, host objects,
 functions, and arrays of boundary values other than functions. Convert Option and records

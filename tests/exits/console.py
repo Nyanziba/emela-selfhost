@@ -100,6 +100,7 @@ pub fn main() {
     assert (p.returncode, p.stderr) == (101, b'defect: stop\nmicro\n'), p
     for mode, status, action in [
         ('end', 101, 'process.stdout.end(); setInterval(() => {}, 100);'),
+        ('mute', 101, 'process.stdout.write = () => true; setInterval(() => {}, 100);'),
         ('terminal', 101, 'process.stdout.end(); setInterval(() => {}, 100);'),
         ('promise', 3, 'Promise.resolve().then(() => process.exit(3));'),
         ('tick', 3, 'process.nextTick(() => process.exit(3));'),
@@ -111,9 +112,14 @@ pub fn main() {
         ('remove', 3, 'queueMicrotask(() => { process.removeAllListeners("exit"); process.exit(3); });'),
         ('add', 8, 'process.nextTick(() => { process.prependListener("exit", () => process.exit(8)); process.exit(3); });'),
         ('throw', 101, 'process.on("exit", () => { throw Error("late"); }); queueMicrotask(() => process.exit(3));'),
-        ('unasked', 3, 'const exit = process.exit; queueMicrotask(() => exit(3));'),
+        ('unasked', 3, 'const exit = process.exit; queueMicrotask(() => { process.removeAllListeners("exit"); exit(3); });'),
+        ('saved', 101, 'const exit = process.exit; setTimeout(() => exit(3), 1);'),
+        ('fixed', 101, 'Object.defineProperty(process, "exit", { writable: false }); setInterval(() => {}, 100);'),
+        ('own', 7, 'const exit = process.exit; process.exit = () => exit(7);'),
+        ('first', 7, 'queueMicrotask(() => process.prependListener("exit", () => { process.exitCode = 7; }));'),
+        ('refuse', 101, 'process.on("newListener", () => { throw Error("late"); });'),
     ]:
-        log = 'console.log("x".repeat(320000));' if mode in ('end', 'timer', 'code', 'argument', 'later') else ''
+        log = 'console.log("x".repeat(320000));' if mode in ('end', 'mute', 'timer', 'code', 'argument', 'later', 'unasked', 'saved') else ''
         (root / 'timer.mjs').write_text('export function start() {' + log + action + '}')
         sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out],
                check=True, timeout=30)
@@ -129,7 +135,7 @@ pub fn main() {
             continue
         with sp.Popen(['node', out], stdout=sp.PIPE, stderr=sp.PIPE) as p:
             try:
-                if mode == 'end':
+                if mode in ('end', 'mute'):
                     assert p.stdout.read(1000) == b'x' * 1000
                     p.stdout.close()
                 p.wait(timeout=3)
