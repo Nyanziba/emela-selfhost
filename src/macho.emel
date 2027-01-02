@@ -1,17 +1,12 @@
 # The executable file: Mach-O for arm64 with an ad-hoc code signature.
 
-import Assembler.{Image, bytes_of, little, round_up, zeros}
+import Assembler.{CODE_AT, Image, SEGMENT, bytes_of, round_up, zeros}
 import Digest.{big}
 import Std.Bytes.{Bytes}
-
-## The load commands are before the code, which starts at this offset in the file.
-const CODE_AT = 0x1000
+import WasmCode.{uleb}
 
 ## The size of the pages that the signature has a digest of.
 const PAGE = 4096
-
-## The segments are aligned to this.
-const SEGMENT = 0x4000
 
 const COMMANDS = 10
 const COMMANDS_SIZE = 632
@@ -22,11 +17,23 @@ pub fn executable(image: Image, entry: Int, identifier: String) -> Bytes {
   texts_size = Bytes.size(image.texts)
   text_size = round_up(CODE_AT + code_size + texts_size, SEGMENT)
   name = Bytes.encode_utf8(identifier)
-  pages = text_size / PAGE
+  objects_size = Bytes.size(image.objects)
+  data_size = round_up(objects_size, SEGMENT)
+  rebases = rebase_info(image.pointers)
+  signed = text_size + data_size + round_up(Bytes.size(rebases), 16)
+  pages = round_up(signed, PAGE) / PAGE
   directory_size = 88 + Bytes.size(name) + 1 + pages * 32
   signature_size = round_up(20 + directory_size, 16)
-  header = words(header_words())
-  commands = load_commands(code_size, texts_size, text_size, signature_size, entry)
+  header = words(header_words(objects_size > 0))
+  commands = load_commands(
+    code_size,
+    texts_size,
+    text_size,
+    objects_size,
+    Bytes.size(rebases),
+    signature_size,
+    entry,
+  )
   before = Bytes.concat([header, commands])
   text = Bytes.concat(
     [
@@ -35,20 +42,26 @@ pub fn executable(image: Image, entry: Int, identifier: String) -> Bytes {
       image.code,
       image.texts,
       zeros(text_size - CODE_AT - code_size - texts_size),
+      image.objects,
+      zeros(data_size - objects_size),
+      rebases,
+      zeros(signed - text_size - data_size - Bytes.size(rebases)),
     ],
   )
   digests = loop go(i: 0, acc: []) {
     if i == pages {
       List.reverse(acc)
     } else {
-      go(i + 1, [Digest.digest_bytes(text, i * PAGE, (i + 1) * PAGE), ..acc])
+      go(i + 1, [Digest.digest_bytes(text, i * PAGE, Int.min(signed, (i + 1) * PAGE)), ..acc])
     }
   }
-  signature = Bytes.concat([signature_header(directory_size, name, pages, text_size), ..digests])
+  signature = Bytes.concat(
+    [signature_header(directory_size, name, pages, signed, text_size), ..digests],
+  )
   Bytes.concat([text, signature, zeros(signature_size - Bytes.size(signature))])
 }
 
-fn header_words() -> List[Int] {
+fn header_words(has_objects: Bool) -> List[Int] {
   [
     # MH_MAGIC_64
     Int.bit_or(Int.shift_left(0xFEED, 16), 0xFACF),
@@ -57,8 +70,8 @@ fn header_words() -> List[Int] {
     0,
     # MH_EXECUTE
     2,
-    COMMANDS,
-    COMMANDS_SIZE,
+    if has_objects { COMMANDS + 2 } else { COMMANDS },
+    if has_objects { COMMANDS_SIZE + 152 + 48 } else { COMMANDS_SIZE },
     # NOUNDEFS, DYLDLINK, TWOLEVEL, PIE
     0x00200085,
     0,
@@ -85,6 +98,7 @@ fn segment(
   memory_size: Int,
   file_size: Int,
   protection: Int,
+  flags: Int,
   sections: List[Bytes],
 ) -> Bytes {
   count = List.length(sections)
@@ -92,17 +106,17 @@ fn segment(
     [
       words([0x19, 72 + 80 * count]),
       name_in(name, 16),
-      words([at, 1, memory_size, 0, at, 0, file_size, 0, protection, protection, count, 0]),
+      words([at, 1, memory_size, 0, at, 0, file_size, 0, protection, protection, count, flags]),
       ..sections,
     ],
   )
 }
 
-fn section(name: String, at: Int, size: Int, alignment: Int, flags: Int) -> Bytes {
+fn section(segment: String, name: String, at: Int, size: Int, alignment: Int, flags: Int) -> Bytes {
   Bytes.concat(
     [
       name_in(name, 16),
-      name_in("__TEXT", 16),
+      name_in(segment, 16),
       words([at, 1, size, 0, at, alignment, 0, 0, flags, 0, 0, 0]),
     ],
   )
@@ -112,19 +126,38 @@ fn load_commands(
   code_size: Int,
   texts_size: Int,
   text_size: Int,
+  objects_size: Int,
+  rebases: Int,
   signature_size: Int,
   entry: Int,
 ) -> Bytes {
   # Bit 31 with S_ATTR_SOME_INSTRUCTIONS: the section is only instructions.
   instructions = Int.bit_or(Int.shift_left(0x8000, 16), 0x0400)
-  code = section("__text", CODE_AT, code_size, 2, instructions)
-  texts = section("__const", CODE_AT + code_size, texts_size, 3, 0)
+  code = section("__TEXT", "__text", CODE_AT, code_size, 2, instructions)
+  texts = section("__TEXT", "__const", CODE_AT + code_size, texts_size, 3, 0)
+  data_size = round_up(objects_size, SEGMENT)
+  link = text_size + data_size
+  signature = link + round_up(rebases, 16)
+  link_size = signature - link + signature_size
+  (data, info) = if objects_size == 0 {
+    (Bytes.empty(), Bytes.empty())
+  } else {
+    # SG_READ_ONLY: dyld takes away write access after it has moved the addresses.
+    objects = section("__DATA_CONST", "__const", text_size, objects_size, 3, 0)
+    data = segment("__DATA_CONST", text_size, data_size, data_size, 3, 0x10, [objects])
+    # LC_DYLD_INFO_ONLY, with just the rebase opcodes.
+    cmd = Int.bit_or(Int.shift_left(0x8000, 16), 0x22)
+    info = words([cmd, 48, if rebases == 0 { 0 } else { link }, rebases, 0, 0, 0, 0, 0, 0, 0, 0])
+    (data, info)
+  }
   Bytes.concat(
     [
       # The first 4 GiB, without access.
       Bytes.concat([words([0x19, 72]), name_in("__PAGEZERO", 28), words([1]), zeros(32)]),
-      segment("__TEXT", 0, text_size, text_size, 5, [code, texts]),
-      segment("__LINKEDIT", text_size, round_up(signature_size, SEGMENT), signature_size, 1, []),
+      segment("__TEXT", 0, text_size, text_size, 5, 0, [code, texts]),
+      data,
+      segment("__LINKEDIT", link, round_up(link_size, SEGMENT), link_size, 1, 0, []),
+      info,
       # LC_LOAD_DYLINKER
       Bytes.concat([words([0x0E, 32, 12]), name_in("/usr/lib/dyld", 20)]),
       # LC_LOAD_DYLIB: the system does not start a program without libSystem.
@@ -139,19 +172,42 @@ fn load_commands(
       # LC_MAIN
       words([Int.bit_or(Int.shift_left(0x8000, 16), 0x28), 24, CODE_AT + entry, 0, 0, 0]),
       # LC_SYMTAB and LC_DYSYMTAB, empty
-      words([0x02, 24, text_size, 0, text_size, 0]),
+      words([0x02, 24, link + rebases, 0, link + rebases, 0]),
       Bytes.concat([words([0x0B, 80]), zeros(72)]),
       # LC_CODE_SIGNATURE
-      words([0x1D, 16, text_size, signature_size]),
+      words([0x1D, 16, signature, signature_size]),
     ],
   )
+}
+
+## Pointers in segment 2. From each one, skip the bytes up to the next.
+fn rebase_info(pointers: List[Int]) -> Bytes {
+  pointers match {
+    [] -> Bytes.empty()
+    [first, ..more] -> {
+      chunks = loop go(at: first, rest: more, acc: [[0x11, 0x22, ..uleb(first)]]) {
+        rest match {
+          []             -> List.reverse([[0x51, 0], ..acc])
+          [next, ..rest] -> go(next, rest, [[0x70, ..uleb(next - at - 8)], ..acc])
+        }
+      }
+      info = Bytes.of_byte_chunks(chunks)
+      Bytes.append(info, zeros(round_up(Bytes.size(info), 8) - Bytes.size(info)))
+    }
+  }
 }
 
 # ---- Signature ----
 
 ## The start of the signature, up to the digests: a super blob with one code directory. Its numbers
 ## have the highest byte first.
-fn signature_header(directory_size: Int, name: Bytes, pages: Int, text_size: Int) -> Bytes {
+fn signature_header(
+  directory_size: Int,
+  name: Bytes,
+  pages: Int,
+  signed: Int,
+  text_size: Int,
+) -> Bytes {
   magic = |low| Int.bit_or(Int.shift_left(0xFADE, 16), low)
   first = [
     magic(0x0CC0),
@@ -169,7 +225,7 @@ fn signature_header(directory_size: Int, name: Bytes, pages: Int, text_size: Int
     88,
     0,
     pages,
-    text_size,
+    signed,
     # Digests of 32 bytes, SHA-256, pages of 2^12 bytes
     0x2002000C,
     0,
@@ -187,4 +243,18 @@ fn signature_header(directory_size: Int, name: Bytes, pages: Int, text_size: Int
     1,
   ]
   Bytes.concat([bytes_of(List.flat_map(first, big)), name, zeros(1)])
+}
+
+@test
+fn the_loader_moves_only_the_addresses_in_the_objects() {
+  file = executable(Image(zeros(8), zeros(8), zeros(320), [136, 144, 304], []), 0, "main")
+  assert Bytes.slice(file, 16, 24) == words([12, 832])
+  assert Bytes.slice(file, 344, 360) == name_in("__DATA_CONST", 16)
+  assert Bytes.slice(file, 392, 408) == words([3, 3, 1, 0x10])
+  assert Bytes.slice(file, 408, 424) == name_in("__const", 16)
+  assert Bytes.slice(file, 560, 576) == Bytes.hex("22000080300000000080000010000000")
+  assert Bytes.slice(file, 0x8000, 0x800B) == Bytes.hex("1122880170007098015100")
+  assert Bytes.slice(file, 856, 860) == words([0x8010])
+  plain = executable(Image(zeros(8), zeros(8), Bytes.empty(), [], []), 0, "main")
+  assert Bytes.slice(plain, 16, 24) == words([10, 632])
 }

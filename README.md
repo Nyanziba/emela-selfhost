@@ -102,10 +102,14 @@ Options:
 - `--opt-profile NAME` selects `speed`, `balanced`, `size`, `low-memory`, or `dev`. The default is
   `balanced` on every target (`size` is available explicitly). `dev` skips optional optimizations. All profiles use
   the same calling conventions and representation of values.
+- `--symbols FILE.symbols` writes a line for each routine: where it starts, in bytes from the start of the
+  code (the address 0x100001000), and its name. Profilers need it, because the executable has no names. It
+  needs a target of machine code: `native`, `js` and `wasm` have no such places. What is there already has
+  to be a file of symbols, not a link to a file, and it is written last, when the output is there.
 - `--opt-remarks FILE.jsonl` records optimization decisions and suggestions, one JSON object per
   line. When a callback loop would exceed its budget, `evidence` gives the requested growth and
   the limit. The name has to end in `.jsonl`. What is there already has to be a file of remarks, not a
-  link. They are written last, when the output is there.
+  link to a file. They are written last, when the output is there.
 
 ## Dependencies
 
@@ -135,8 +139,10 @@ them has to find it out again from calls and lists:
 | `Array.fold`, `map`, `each`, `find_index` with a callback that is written in the call | a loop with the callback in it |
 | Supported list and array operations followed by a single traversal | a loop that avoids the intermediate collection when evaluation order permits it |
 | `Array.map`, `Array.repeat`, `Array.set` | one array, without a list of its elements |
-| `Array.append` and two-element `Array.concat([a, b])` on raw-word elements | one bulk array allocation and copy (`$ir.array_append`) with length-overflow check |
-| `String.append`, `Bytes.append`, `String.concat([..])` and `"#{..}"` in one another | one join of all the pieces |
+| `Array.append` and two-element `Array.concat([a, b])` on raw-word elements | checked bulk append, reusing private capacity on machine code targets |
+| `String.append`, `Bytes.append`, `String.concat([..])` and `"#{..}"` in one another | one join of all the pieces, which grows in place for private loop accumulators on machine code targets |
+| `List.append(xs, [x])` as the only use of an initially empty accumulator until return | prepend each item and reverse once |
+| `String.split`, `contains`, `starts_with`, UTF-8 validation | byte search, comparison and ASCII scanning in blocks of 16 bytes on machine code targets |
 | `Math.Root.sqrt` (from `x/math`, matching its exact contract) | hardware / target `sqrt` (`fsqrt`, `sqrtsd`, `Math.sqrt`, `f64.sqrt`) |
 | `/`, `%`, and shifts by a number | the operation without its check |
 
@@ -164,6 +170,12 @@ function. Array ownership is computed on the resulting program.
 a uniquely owned array. A shared array is copied. The shared mark sticks, so a later update can still
 copy after the other owner has gone away. This analysis also runs on `dev`. The specification lets JS
 copy on every update. The generated JS writes in place like the other targets.
+
+On AArch64 and x86-64 a growing object has a capacity word before its header. The collector
+copies only the logical contents and clears the capacity flag. The next append can allocate
+again. A length read counts as an observable use for arrays that may grow. For strings and
+bytes, `IrConcatGrowth` checks the initial value and every back edge of a loop. If an old
+value could escape between iterations, the loop keeps its ordinary join.
 
 ## Backends
 
@@ -201,6 +213,8 @@ bin/c-conformance build/stage2           # the programs of tests/programs by way
 bin/c-runtime-test build/stage2          # the C code that every such program has
 bin/machine-conformance build/stage2     # the programs of tests/programs made again from their assembly
 bin/install-check build/stage2           # install.sh, emelac update, and the library that an installed compiler finds
+bin/check-growth build/stage2            # retired instructions on macOS or Linux with perf
+bin/check-growth build/stage2 --page-faults  # Linux without perf access
 ```
 
 GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) bootstraps from
