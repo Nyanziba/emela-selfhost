@@ -1,0 +1,2116 @@
+# Ir2Cleanup (U32): cleanup / release specialization for `with` scopes.
+#
+# This module enumerates with-scope normal/failure/defect/interrupt/break/return
+# paths, specializes pure/total releases only when omission is provably safe,
+# preserves failure-record merge order and release order/count/defects, removes
+# unreachable cleanup blocks, shares identical cleanup paths only when safe
+# (otherwise keeps cloned copies), requires validated SetupExit/LinearClosure and
+# ownership/refcount balance facts (unverified ownership deopts), and exposes an
+# Ir2Opt.Pass adapter with U20 publication and rollback.
+
+import Ir2Cfg
+import Ir2Effects
+import Ir2Effects.{ContinuationShape}
+import Ir2Facts
+import Ir2Flatten
+import Ir2Handlers
+import Ir2Handlers.{LinearClosure}
+import Ir2Opt
+import Ir2RcFrame
+import Ir2Types
+
+# ---- With-scope path enumeration ----
+#
+# Rule ID: U32.CLEAN.PATHS.1
+# IR pattern: a verified `Ir2Cfg.BlockRow` list with a `With(handler, body,
+#   cleanup, unwind)` terminator at `with_index` and all blocks reachable from
+#   `body` through normal, unwind, dispatch and cleanup-control edges.
+# Preconditions: `Ir2Cfg.verify(blocks)`; valid `with_index` whose terminator is
+#   `With`; traversal bounded by a deterministic fuel of 8 * block count.
+# Postconditions: returns a deterministic ordered list of `ScopePath` entries,
+#   one per reachable completion outcome, classified into the six categories
+#   `Normal`, `Failure`, `Defect`, `Interrupt`, `Break`, `Return`.  Each path
+#   carries the cleanup `CleanupStep` chain (name and optional failure record in
+#   execution/merge order) when the path reaches the with cleanup pad; normal
+#   and return paths that bypass the exceptional cleanup pad have an empty
+#   chain. A `Return` terminator appends exactly one `Return` path (never a
+#   duplicate `Normal` path as well), and a `With` entry unwinding on a
+#   non-Normal completion follows its unwind edge without traversing its body.
+#   `classify_completion` maps every `Completion` conservatively
+#   (ReleaseCutOff -> Failure, LaunchUnwind -> Defect).
+# Preserves:
+#   - evaluation order: only reads the CFG and never reorders edges/values.
+#   - defects: Defect completions are classified as Defect paths, not dropped.
+#   - effects: no effect operation is executed, added or removed.
+#   - releases: cleanup chains are reported in exact execution order without
+#     modifying any cleanup block.
+#   - suspension: Suspend terminators are traversed but not altered.
+#   - failures: Failure/cutoff/break/interrupt paths and their unwind edges are
+#     enumerated separately and never merged into Normal.
+# Deopt conditions: invalid/unsupported input returns an empty path list.
+# Budget: bounded by 8 * block count traversal steps; consumes no rewrite
+#   budget.
+# Measures: `ScopePath.kind`, `end_block` and `cleanup_chain` are directly
+#   observable.
+
+pub enum CleanupPath {
+  Normal
+  Failure
+  Defect
+  Interrupt
+  Break
+  Return
+}
+  derive Eq
+
+pub type CleanupStep(
+  block: Int,
+  name: String,
+  record: Option[Ir2Cfg.FailureRecord]
+)
+  derive Eq
+
+pub type ScopePath(
+  kind: CleanupPath,
+  end_block: Int,
+  cleanup_chain: List[CleanupStep]
+)
+  derive Eq
+
+pub fn path_kind_of_completion(c: Ir2Cfg.Completion) -> Option[CleanupPath] {
+  c match {
+    Ir2Cfg.Normal(_) -> Some(CleanupPath.Normal)
+    Ir2Cfg.Fail(_, _) -> Some(CleanupPath.Failure)
+    Ir2Cfg.Defect(_, _) -> Some(CleanupPath.Defect)
+    Ir2Cfg.Interrupt(_, _) -> Some(CleanupPath.Interrupt)
+    Ir2Cfg.Break(_) -> Some(CleanupPath.Break)
+    Ir2Cfg.ReleaseCutOff(_, _, _, _) -> Some(CleanupPath.Failure)
+    Ir2Cfg.LaunchUnwind(_) -> Some(CleanupPath.Defect)
+  }
+}
+
+fn kind_code(k: CleanupPath) -> Int {
+  k match {
+    CleanupPath.Normal -> 1
+    CleanupPath.Failure -> 2
+    CleanupPath.Defect -> 3
+    CleanupPath.Interrupt -> 4
+    CleanupPath.Break -> 5
+    CleanupPath.Return -> 6
+  }
+}
+
+pub fn cleanup_chain(blocks: List[Ir2Cfg.BlockRow], start: Int) -> List[CleanupStep] {
+  loop go(idx: start, fuel: List.length(blocks) + 1, acc: []) {
+    if fuel <= 0 {
+      List.reverse(acc)
+    } else if idx < 0 || idx >= List.length(blocks) {
+      List.reverse(acc)
+    } else {
+      List.get(blocks, idx) match {
+        None -> List.reverse(acc)
+        Some(b) -> b.term match {
+          Ir2Cfg.Cleanup(name, record, u) -> {
+            step = CleanupStep(idx, name, record)
+            go(u.dest, fuel - 1, [step, ..acc])
+          }
+          _ -> List.reverse(acc)
+        }
+      }
+    }
+  }
+}
+
+fn seen_path(seen: List[(Int, Int)], idx: Int, kc: Int) -> Bool {
+  List.any(seen, |pair| pair match {
+    (i, k) -> i == idx && k == kc
+  })
+}
+
+fn path_add(
+  acc: List[ScopePath],
+  kind: CleanupPath,
+  end_block: Int,
+  chain: List[CleanupStep]
+) -> List[ScopePath] {
+  [ScopePath(kind, end_block, chain), ..acc]
+}
+
+fn walk_scope(
+  blocks: List[Ir2Cfg.BlockRow],
+  cleanup_at: Int,
+  idx: Int,
+  kind: CleanupPath,
+  fuel: Int,
+  seen: List[(Int, Int)],
+  acc: List[ScopePath]
+) -> List[ScopePath] {
+  if fuel <= 0 || idx < 0 || idx >= List.length(blocks) {
+    acc
+  } else if seen_path(seen, idx, kind_code(kind)) {
+    acc
+  } else if idx == cleanup_at {
+    path_add(acc, kind, idx, cleanup_chain(blocks, idx))
+  } else {
+    seen2 = [(idx, kind_code(kind)), ..seen]
+    List.get(blocks, idx) match {
+      None -> acc
+      Some(b) -> b.term match {
+        Ir2Cfg.Return -> path_add(acc, CleanupPath.Return, idx, [])
+        Ir2Cfg.Propagate -> path_add(acc, kind, idx, [])
+        Ir2Cfg.Invoke(_, n, u, c) -> walk_completion(blocks, cleanup_at, kind, n, u, c, fuel - 1, seen2, acc)
+        Ir2Cfg.EffectCall(_, _, _, _, _, n, u, c) -> walk_completion(blocks, cleanup_at, kind, n, u, c, fuel - 1, seen2, acc)
+        Ir2Cfg.Use(_, _, _, _, n, u, c) -> walk_completion(blocks, cleanup_at, kind, n, u, c, fuel - 1, seen2, acc)
+        Ir2Cfg.Suspend(_, _, _, _, _, n, u, c) -> walk_completion(blocks, cleanup_at, kind, n, u, c, fuel - 1, seen2, acc)
+        Ir2Cfg.Resume(_, _, _, n, u, c) -> walk_completion(blocks, cleanup_at, kind, n, u, c, fuel - 1, seen2, acc)
+        Ir2Cfg.Dispatch(_, _, n, u) -> {
+          first = walk_scope(blocks, cleanup_at, n, kind, fuel - 1, seen2, acc)
+          walk_scope(blocks, cleanup_at, u.dest, kind, fuel - 1, seen2, first)
+        }
+        Ir2Cfg.Cleanup(_, _, u) -> walk_scope(blocks, cleanup_at, u.dest, kind, fuel - 1, seen2, acc)
+        Ir2Cfg.HandlerCleanup(_, _, u) -> walk_scope(blocks, cleanup_at, u.dest, kind, fuel - 1, seen2, acc)
+        Ir2Cfg.With(_, body, _, u) -> {
+          # Normal entry executes the body; any non-normal completion unwinds
+          # directly to the unwind edge without executing the body.
+          if kind == CleanupPath.Normal {
+            walk_scope(blocks, cleanup_at, body, kind, fuel - 1, seen2, acc)
+          } else {
+            walk_scope(blocks, cleanup_at, u.dest, kind, fuel - 1, seen2, acc)
+          }
+        }
+        Ir2Cfg.DropContinuation(_, u) -> walk_scope(blocks, cleanup_at, u.dest, kind, fuel - 1, seen2, acc)
+        Ir2Cfg.FailControl(_, u) -> walk_scope(blocks, cleanup_at, u.dest, CleanupPath.Failure, fuel - 1, seen2, acc)
+        Ir2Cfg.DefectControl(_, u) -> walk_scope(blocks, cleanup_at, u.dest, CleanupPath.Defect, fuel - 1, seen2, acc)
+      }
+    }
+  }
+}
+
+fn walk_completion(
+  blocks: List[Ir2Cfg.BlockRow],
+  cleanup_at: Int,
+  incoming: CleanupPath,
+  n: Option[Int],
+  u: Ir2Cfg.UnwindEdge,
+  c: Ir2Cfg.Completion,
+  fuel: Int,
+  seen: List[(Int, Int)],
+  acc: List[ScopePath]
+) -> List[ScopePath] {
+  c match {
+    Ir2Cfg.Normal(_) -> n match {
+      Some(dest) -> walk_scope(blocks, cleanup_at, dest, CleanupPath.Normal, fuel, seen, acc)
+      None -> acc
+    }
+    _ -> path_kind_of_completion(c) match {
+      None -> acc
+      Some(k) -> if u.dest == cleanup_at {
+        path_add(acc, k, cleanup_at, cleanup_chain(blocks, cleanup_at))
+      } else {
+        walk_scope(blocks, cleanup_at, u.dest, k, fuel, seen, acc)
+      }
+    }
+  }
+}
+
+pub fn enumerate_paths(blocks: List[Ir2Cfg.BlockRow], with_index: Int) -> List[ScopePath] {
+  if !Ir2Cfg.verify(blocks) || with_index < 0 || with_index >= List.length(blocks) {
+    []
+  } else {
+    List.get(blocks, with_index) match {
+      Some(b) -> b.term match {
+        Ir2Cfg.With(_, body, cleanup, u) -> {
+          fuel = List.length(blocks) * 8 + 8
+          first = walk_scope(blocks, cleanup, body, CleanupPath.Normal, fuel, [], [])
+          if u.dest == cleanup {
+            List.reverse(first)
+          } else {
+            List.reverse(walk_scope(blocks, cleanup, u.dest, CleanupPath.Failure, fuel, [], first))
+          }
+        }
+        _ -> []
+      }
+      None -> []
+    }
+  }
+}
+
+pub fn path_kinds(paths: List[ScopePath]) -> List[CleanupPath] {
+  List.filter_map(paths, |p| Some(p.kind))
+}
+
+# ---- Release omission ----
+#
+# Rule ID: U32.CLEAN.OMIT.1
+# IR pattern: a `Cleanup(name, record, unwind)` block at a `CleanupFact.index`
+#   on a with-scope cleanup path, with an `EffectRow` and resource flag in the
+#   supplied `CleanupFact`.
+# Preconditions: verified input blocks; canonical unique in-range facts; the
+#   release terminator is `Cleanup(name, None, u)`; `EffectRow` passes
+#   `Ir2Effects.dce_row` (row_known, no Unknown continuation, not finalizer,
+#   not drop_observable, zero effects/suspension, normal exit), has empty
+#   `reads` and `writes`, and uses `ContinuationShape.Unused`; `!resource`,
+#   no interrupt point, no allocation, and every block in the cleanup chain is
+#   a record-free `Cleanup` ending at `Propagate` with no effect/defect/failure
+#   terminator; the bypass destination is an existing verified pad (a
+#   `Cleanup` pad when the block is a `With.cleanup` target), both release and
+#   destination have empty params and empty unwind arguments.
+# Postconditions: when all preconditions hold, every destination referring to
+#   the release block is redirected to its unwind destination, the release
+#   block becomes unreachable and is removed by U32.CLEAN.UNREACH.1; otherwise
+#   the release block and all edges remain unchanged and the OmitReason records
+#   the blocking category.
+# Preserves:
+#   - evaluation order: a pure/total no-record cleanup has no value/effect and
+#     the same destination receives the same completion; non-pure releases stay.
+#   - defects: defects inside release paths or MAY_DEFECT rows reject omission.
+#   - effects: any effect row/block effect terminator, state read/write list or
+#     non-Unused continuation shape rejects omission.
+#   - releases: finalizer/drop/resource flags and release order/count reject
+#     omission; only pure total no-record releases may be removed.
+#   - suspension: suspension/interrupt point rejects omission.
+#   - failures: release with a failure record (merge order) or FailControl is
+#     never omitted; non-normal completions flow through unchanged.
+# Deopt conditions: any failed precondition keeps the original release block;
+#   verifier failure after rewrite rolls the whole pass back unchanged.
+# Budget: one accepted synthesis (pass change) costs 1; per-release check is
+#   linear in the cleanup chain and costs 0.
+# Measures: `ReleaseDecision(block, reason, omitted)` and
+#   `CleanupPlan.releases` expose the exact decision category.
+
+pub type CleanupFact(
+  index: Int,
+  row: Ir2Effects.EffectRow,
+  resource: Bool
+)
+  derive Eq
+
+pub enum OmitReason {
+  Omittable
+  NotRelease
+  NotCleanupTerm
+  HasRecordMerge
+  UnknownRow
+  HasFinalizer
+  HasObservableDrop
+  HasResource
+  HasEffect
+  HasDefect
+  HasReads
+  HasWrites
+  HasContinuation
+  NotTotal
+  UnsafeBypass
+}
+  derive Eq
+
+fn fact_at(facts: List[CleanupFact], index: Int) -> Option[CleanupFact] {
+  facts match {
+    [] -> None
+    [f, ..rest] -> if f.index == index { Some(f) } else { fact_at(rest, index) }
+  }
+}
+
+fn facts_unique(facts: List[CleanupFact]) -> Bool {
+  loop go(rest: facts, seen: []) {
+    rest match {
+      [] -> True
+      [f, ..tail] -> if List.any(seen, |x| x == f.index) { False } else { go(tail, [f.index, ..seen]) }
+    }
+  }
+}
+
+fn facts_valid(facts: List[CleanupFact], count: Int) -> Bool {
+  List.all(facts, |f| f.index > 0 && f.index < count) && facts_unique(facts)
+}
+
+fn path_pure_reason(
+  blocks: List[Ir2Cfg.BlockRow],
+  idx: Int,
+  fuel: Int
+) -> OmitReason {
+  if fuel <= 0 || idx < 0 || idx >= List.length(blocks) {
+    UnsafeBypass
+  } else {
+    List.get(blocks, idx) match {
+      None -> UnsafeBypass
+      Some(b) -> b.term match {
+        Ir2Cfg.Cleanup(_, record, u) -> record match {
+          Some(_) -> HasRecordMerge
+          None -> if u.unwind_args != [] || b.params != [] {
+            UnsafeBypass
+          } else {
+            path_pure_reason(blocks, u.dest, fuel - 1)
+          }
+        }
+        Ir2Cfg.Propagate -> Omittable
+        Ir2Cfg.DefectControl(_, _) -> HasDefect
+        Ir2Cfg.FailControl(_, _) -> NotTotal
+        Ir2Cfg.HandlerCleanup(_, record, _) -> record match {
+          Some(_) -> HasRecordMerge
+          None -> UnsafeBypass
+        }
+        Ir2Cfg.EffectCall(_, _, _, _, _, _, _, _) -> HasEffect
+        Ir2Cfg.Suspend(_, _, _, _, _, _, _, _) -> HasEffect
+        Ir2Cfg.Resume(_, _, _, _, _, _) -> HasEffect
+        Ir2Cfg.DropContinuation(_, _) -> HasEffect
+        Ir2Cfg.Invoke(_, _, _, _) -> HasEffect
+        Ir2Cfg.With(_, _, _, _) -> HasEffect
+        Ir2Cfg.Use(_, _, _, _, _, _, _) -> HasEffect
+        Ir2Cfg.Dispatch(_, _, _, _) -> UnsafeBypass
+        Ir2Cfg.Return -> NotTotal
+      }
+    }
+  }
+}
+
+pub fn omit_reason(
+  blocks: List[Ir2Cfg.BlockRow],
+  idx: Int,
+  fact: CleanupFact
+) -> OmitReason {
+  if idx < 0 || idx >= List.length(blocks) {
+    NotCleanupTerm
+  } else {
+    List.get(blocks, idx) match {
+      Some(b) -> b.term match {
+        Ir2Cfg.Cleanup(_, record, _) -> {
+          if record != None {
+            HasRecordMerge
+          } else {
+            row = fact.row
+            if !Ir2Effects.row_known(row) {
+              UnknownRow
+            } else if row.finalizer {
+              HasFinalizer
+            } else if row.drop_observable {
+              HasObservableDrop
+            } else if fact.resource {
+              HasResource
+            } else if Ir2Effects.has(row.effects, Ir2Effects.MAY_DEFECT) {
+              HasDefect
+            } else if row.effects != 0 {
+              HasEffect
+            } else if row.reads != [] {
+              HasReads
+            } else if row.writes != [] {
+              HasWrites
+            } else if row.continuation != ContinuationShape.Unused {
+              HasContinuation
+            } else if (row.exits != Ir2Effects.NORMAL || row.suspension != 0
+              || row.interrupt_point || row.allocates || row.fresh || row.o1) {
+              NotTotal
+            } else if !Ir2Effects.dce_row(row) {
+              NotTotal
+            } else {
+              path_pure_reason(blocks, idx, List.length(blocks) + 1)
+            }
+          }
+        }
+        _ -> NotCleanupTerm
+      }
+      None -> NotCleanupTerm
+    }
+  }
+}
+
+pub fn omittable_release(
+  blocks: List[Ir2Cfg.BlockRow],
+  idx: Int,
+  fact: CleanupFact
+) -> Bool {
+  omit_reason(blocks, idx, fact) == Omittable
+}
+
+fn map_dest(d: Int, from: Int, to: Int) -> Int {
+  if d == from { to } else { d }
+}
+
+fn map_opt_dest(d: Option[Int], from: Int, to: Int) -> Option[Int] {
+  Option.map(d, |x| map_dest(x, from, to))
+}
+
+fn map_unwind(u: Ir2Cfg.UnwindEdge, from: Int, to: Int) -> Ir2Cfg.UnwindEdge {
+  Ir2Cfg.UnwindEdge(map_dest(u.dest, from, to), u.unwind_args)
+}
+
+fn redirect_term(t: Ir2Cfg.Terminator, from: Int, to: Int) -> Ir2Cfg.Terminator {
+  t match {
+    Ir2Cfg.Invoke(ts, n, u, c) -> Ir2Cfg.Invoke(ts, map_opt_dest(n, from, to), map_unwind(u, from, to), c)
+    Ir2Cfg.Return -> t
+    Ir2Cfg.Dispatch(o, d, n, u) -> Ir2Cfg.Dispatch(o, d, map_dest(n, from, to), map_unwind(u, from, to))
+    Ir2Cfg.Cleanup(n, r, u) -> Ir2Cfg.Cleanup(n, r, map_unwind(u, from, to))
+    Ir2Cfg.Propagate -> t
+    Ir2Cfg.EffectCall(e, o, ev, args, rs, n, u, c) -> {
+      Ir2Cfg.EffectCall(e, o, ev, args, rs, map_opt_dest(n, from, to), map_unwind(u, from, to), c)
+    }
+    Ir2Cfg.Use(e, o, ev, rs, n, u, c) -> {
+      Ir2Cfg.Use(e, o, ev, rs, map_opt_dest(n, from, to), map_unwind(u, from, to), c)
+    }
+    Ir2Cfg.With(h, body, cleanup, u) -> {
+      Ir2Cfg.With(h, map_dest(body, from, to), map_dest(cleanup, from, to), map_unwind(u, from, to))
+    }
+    Ir2Cfg.Suspend(e, o, ev, args, rs, n, u, c) -> {
+      Ir2Cfg.Suspend(e, o, ev, args, rs, map_opt_dest(n, from, to), map_unwind(u, from, to), c)
+    }
+    Ir2Cfg.Resume(cid, args, rs, n, u, c) -> {
+      Ir2Cfg.Resume(cid, args, rs, map_opt_dest(n, from, to), map_unwind(u, from, to), c)
+    }
+    Ir2Cfg.DropContinuation(cid, u) -> Ir2Cfg.DropContinuation(cid, map_unwind(u, from, to))
+    Ir2Cfg.HandlerCleanup(h, r, u) -> Ir2Cfg.HandlerCleanup(h, r, map_unwind(u, from, to))
+    Ir2Cfg.FailControl(r, u) -> Ir2Cfg.FailControl(r, map_unwind(u, from, to))
+    Ir2Cfg.DefectControl(r, u) -> Ir2Cfg.DefectControl(r, map_unwind(u, from, to))
+  }
+}
+
+fn redirect_to(blocks: List[Ir2Cfg.BlockRow], from: Int, to: Int) -> List[Ir2Cfg.BlockRow] {
+  List.map(blocks, |b| Ir2Cfg.BlockRow(b.params, redirect_term(b.term, from, to)))
+}
+
+fn with_refs_cleanup(blocks: List[Ir2Cfg.BlockRow], idx: Int) -> Bool {
+  List.any(blocks, |b| b.term match {
+    Ir2Cfg.With(_, _, cleanup, _) -> cleanup == idx
+    _ -> False
+  })
+}
+
+fn bypass_allowed(blocks: List[Ir2Cfg.BlockRow], idx: Int) -> Option[Int] {
+  if idx <= 0 || idx >= List.length(blocks) - 1 {
+    None
+  } else {
+    List.get(blocks, idx) match {
+      Some(b) -> b.params match {
+        [] -> b.term match {
+          Ir2Cfg.Cleanup(_, record, u) -> if record != None || u.unwind_args != [] {
+            None
+          } else {
+            dest = u.dest
+            if dest == idx || dest < 0 || dest >= List.length(blocks) {
+              None
+            } else {
+              List.get(blocks, dest) match {
+                Some(db) -> if db.params != [] {
+                  None
+                } else if with_refs_cleanup(blocks, idx) {
+                  db.term match {
+                    Ir2Cfg.Cleanup(_, _, _) -> Some(dest)
+                    _ -> None
+                  }
+                } else if Ir2Cfg.pad(db) {
+                  Some(dest)
+                } else {
+                  None
+                }
+                None -> None
+              }
+            }
+          }
+          _ -> None
+        }
+        _ -> None
+      }
+      None -> None
+    }
+  }
+}
+
+# ---- Unreachable cleanup removal ----
+#
+# Rule ID: U32.CLEAN.UNREACH.1
+# IR pattern: a verified block list containing a `Cleanup`, `HandlerCleanup` or
+#   `Dispatch` pad block not reachable from entry block 0 through any normal,
+#   unwind, dispatch, with or cleanup control edge.
+# Preconditions: verified input; entry block 0 and final `Propagate` block are
+#   never removed; only unreachable cleanup-like blocks are removed; every
+#   destination above a removed index is shifted down deterministically.
+# Postconditions: removed blocks are unreachable cleanup pads (including
+#   bypassed/shared duplicates); all edge destinations are renumbered forward;
+#   candidate verifies; otherwise whole pass rolls back unchanged.
+# Preserves:
+#   - evaluation order: reachable blocks keep relative order and edges.
+#   - defects: unreachable blocks cannot execute; reachable defect blocks stay.
+#   - effects: no reachable effect/with/release is removed or reordered.
+#   - releases: only provably unreachable cleanup blocks are removed.
+#   - suspension: reachable suspension points and their indices/edges are
+#     renumbered consistently and remain intact.
+#   - failures: reachable failure/defect edges are shifted consistently.
+# Deopt conditions: expansion fuel exhausted or post-verification failure leaves
+#   original blocks unchanged.
+# Budget: at most block-count removals; charged through pass 1 on change.
+# Measures: `CleanupOutcome.removed_unreachable` and candidate blocks.
+
+fn shift_dest_rem(d: Int, removed: Int) -> Int {
+  if d > removed { d - 1 } else { d }
+}
+
+fn shift_opt_rem(d: Option[Int], removed: Int) -> Option[Int] {
+  Option.map(d, |x| shift_dest_rem(x, removed))
+}
+
+fn shift_unwind_rem(u: Ir2Cfg.UnwindEdge, removed: Int) -> Ir2Cfg.UnwindEdge {
+  Ir2Cfg.UnwindEdge(shift_dest_rem(u.dest, removed), u.unwind_args)
+}
+
+fn shift_term_rem(t: Ir2Cfg.Terminator, removed: Int) -> Ir2Cfg.Terminator {
+  t match {
+    Ir2Cfg.Invoke(ts, n, u, c) -> Ir2Cfg.Invoke(ts, shift_opt_rem(n, removed), shift_unwind_rem(u, removed), c)
+    Ir2Cfg.Return -> t
+    Ir2Cfg.Dispatch(o, d, n, u) -> Ir2Cfg.Dispatch(o, d, shift_dest_rem(n, removed), shift_unwind_rem(u, removed))
+    Ir2Cfg.Cleanup(n, r, u) -> Ir2Cfg.Cleanup(n, r, shift_unwind_rem(u, removed))
+    Ir2Cfg.Propagate -> t
+    Ir2Cfg.EffectCall(e, o, ev, args, rs, n, u, c) -> {
+      Ir2Cfg.EffectCall(e, o, ev, args, rs, shift_opt_rem(n, removed), shift_unwind_rem(u, removed), c)
+    }
+    Ir2Cfg.Use(e, o, ev, rs, n, u, c) -> {
+      Ir2Cfg.Use(e, o, ev, rs, shift_opt_rem(n, removed), shift_unwind_rem(u, removed), c)
+    }
+    Ir2Cfg.With(h, body, cleanup, u) -> {
+      Ir2Cfg.With(h, shift_dest_rem(body, removed), shift_dest_rem(cleanup, removed), shift_unwind_rem(u, removed))
+    }
+    Ir2Cfg.Suspend(e, o, ev, args, rs, n, u, c) -> {
+      Ir2Cfg.Suspend(e, o, ev, args, rs, shift_opt_rem(n, removed), shift_unwind_rem(u, removed), c)
+    }
+    Ir2Cfg.Resume(cid, args, rs, n, u, c) -> {
+      Ir2Cfg.Resume(cid, args, rs, shift_opt_rem(n, removed), shift_unwind_rem(u, removed), c)
+    }
+    Ir2Cfg.DropContinuation(cid, u) -> Ir2Cfg.DropContinuation(cid, shift_unwind_rem(u, removed))
+    Ir2Cfg.HandlerCleanup(h, r, u) -> Ir2Cfg.HandlerCleanup(h, r, shift_unwind_rem(u, removed))
+    Ir2Cfg.FailControl(r, u) -> Ir2Cfg.FailControl(r, shift_unwind_rem(u, removed))
+    Ir2Cfg.DefectControl(r, u) -> Ir2Cfg.DefectControl(r, shift_unwind_rem(u, removed))
+  }
+}
+
+fn term_targets(t: Ir2Cfg.Terminator, acc: List[Int]) -> List[Int] {
+  t match {
+    Ir2Cfg.Invoke(_, n, u, _) -> List.append(acc, [u.dest, ..shift_none(n)])
+    Ir2Cfg.Return -> acc
+    Ir2Cfg.Dispatch(_, _, n, u) -> List.append(acc, [n, u.dest])
+    Ir2Cfg.Cleanup(_, _, u) -> [u.dest, ..acc]
+    Ir2Cfg.Propagate -> acc
+    Ir2Cfg.EffectCall(_, _, _, _, _, n, u, _) -> List.append(acc, [u.dest, ..shift_none(n)])
+    Ir2Cfg.Use(_, _, _, _, n, u, _) -> List.append(acc, [u.dest, ..shift_none(n)])
+    Ir2Cfg.With(_, body, cleanup, u) -> List.append(acc, [u.dest, body, cleanup])
+    Ir2Cfg.Suspend(_, _, _, _, _, n, u, _) -> List.append(acc, [u.dest, ..shift_none(n)])
+    Ir2Cfg.Resume(_, _, _, n, u, _) -> List.append(acc, [u.dest, ..shift_none(n)])
+    Ir2Cfg.DropContinuation(_, u) -> [u.dest, ..acc]
+    Ir2Cfg.HandlerCleanup(_, _, u) -> [u.dest, ..acc]
+    Ir2Cfg.FailControl(_, u) -> [u.dest, ..acc]
+    Ir2Cfg.DefectControl(_, u) -> [u.dest, ..acc]
+  }
+}
+
+fn shift_none(n: Option[Int]) -> List[Int] {
+  n match {
+    Some(x) -> [x]
+    None -> []
+  }
+}
+
+fn reachable_indices(blocks: List[Ir2Cfg.BlockRow]) -> List[Int] {
+  loop go(pending: [0], seen: []) {
+    pending match {
+      [] -> seen
+      [i, ..rest] -> if i < 0 || i >= List.length(blocks) || List.any(seen, |x| x == i) {
+        go(rest, seen)
+      } else {
+        targets = List.get(blocks, i) match {
+          Some(b) -> term_targets(b.term, [])
+          None -> []
+        }
+        go(List.append(rest, targets), [i, ..seen])
+      }
+    }
+  }
+}
+
+fn cleanup_like(b: Ir2Cfg.BlockRow) -> Bool {
+  b.term match {
+    Ir2Cfg.Cleanup(_, _, _) -> True
+    Ir2Cfg.HandlerCleanup(_, _, _) -> True
+    Ir2Cfg.Dispatch(_, _, _, _) -> True
+    _ -> False
+  }
+}
+
+fn first_unreachable_cleanup(
+  blocks: List[Ir2Cfg.BlockRow],
+  reachable: List[Int]
+) -> Option[Int] {
+  last = List.length(blocks) - 1
+  loop go(idx: 1) {
+    if idx >= last {
+      None
+    } else if List.any(reachable, |x| x == idx) {
+      go(idx + 1)
+    } else {
+      List.get(blocks, idx) match {
+        Some(b) -> if cleanup_like(b) { Some(idx) } else { go(idx + 1) }
+        None -> None
+      }
+    }
+  }
+}
+
+fn remove_block_at(blocks: List[Ir2Cfg.BlockRow], removed: Int) -> List[Ir2Cfg.BlockRow] {
+  loop go(rest: blocks, idx: 0, acc: []) {
+    rest match {
+      [] -> List.reverse(acc)
+      [b, ..tail] -> if idx == removed {
+        go(tail, idx + 1, acc)
+      } else {
+        nb = Ir2Cfg.BlockRow(b.params, shift_term_rem(b.term, removed))
+        go(tail, idx + 1, [nb, ..acc])
+      }
+    }
+  }
+}
+
+fn remove_unreachable_loop(
+  blocks: List[Ir2Cfg.BlockRow],
+  fuel: Int,
+  removed: Int
+) -> (List[Ir2Cfg.BlockRow], Int) {
+  if fuel <= 0 {
+    (blocks, removed)
+  } else {
+    reachable = reachable_indices(blocks)
+    first_unreachable_cleanup(blocks, reachable) match {
+      None -> (blocks, removed)
+      Some(idx) -> remove_unreachable_loop(remove_block_at(blocks, idx), fuel - 1, removed + 1)
+    }
+  }
+}
+
+fn remove_unreachable_cleanups(blocks: List[Ir2Cfg.BlockRow]) -> (List[Ir2Cfg.BlockRow], Int) {
+  remove_unreachable_loop(blocks, List.length(blocks) + 1, 0)
+}
+
+# ---- Cleanup path sharing ----
+#
+# Rule ID: U32.CLEAN.SHARE.1
+# IR pattern: two reachable cleanup-path entry blocks `a < b` with a
+#   `Cleanup` terminator and structurally identical cleanup chains
+#   (same Cleanup names/records/unwind args and recursively equal destination
+#   paths ending in Propagate/Return/Control), both carrying `CleanupFact`s
+#   whose omit reason is Omittable (pure/total/no-finalizer/no-resource/no
+#   observable drop).
+# Preconditions: verified input; canonical unique facts; both paths are
+#   reachable after release omission; both are safe to share (Omittable);
+#   `a < b` so redirecting `a` to `b` keeps every destination forward.
+# Postconditions: safe identical paths are shared by redirecting all
+#   references of the earlier path to the later canonical path and removing the
+#   now-unreachable duplicate; non-safe or non-identical paths are preserved as
+#   separate copies (clone decision, no merge), preserving release count/order.
+# Preserves:
+#   - evaluation order: redirect keeps forward edge order and identical
+#     cleanup step sequence; no path executes earlier/later.
+#   - defects: non-safe paths (defect/failure/resource/finalizer) are never
+#     merged; safe paths have no defects.
+#   - effects: only pure total paths may share; effectful paths stay separate.
+#   - releases: safe shared path has no resource/finalizer/drop and no record
+#     merge; unsafe paths remain cloned copies so release counts/order hold.
+#   - suspension: paths with suspension/interrupt are not Omittable and stay.
+#   - failures: paths with failure record merges are not Omittable and stay.
+# Deopt conditions: no safe identical pair means no sharing; verifier failure
+#   rolls the whole pass back to original blocks.
+# Budget: deterministic O(n^2) pair scan bounded by block count; pass charges 1.
+# Measures: `ShareDecision(block, canonical, shared, reason)` and
+#   `CleanupPlan.shares`.
+
+fn same_cleanup_chain(
+  blocks: List[Ir2Cfg.BlockRow],
+  a: Int,
+  b: Int,
+  fuel: Int
+) -> Bool {
+  if a == b { True }
+  else if fuel <= 0 || a < 0 || b < 0 || a >= List.length(blocks) || b >= List.length(blocks) {
+    False
+  } else {
+    List.get(blocks, a) match {
+      None -> False
+      Some(ba) -> List.get(blocks, b) match {
+        None -> False
+        Some(bb) -> (ba.params == bb.params && ((ba.term, bb.term) match {
+          (Ir2Cfg.Cleanup(n1, r1, u1), Ir2Cfg.Cleanup(n2, r2, u2)) -> {
+            n1 == n2 && r1 == r2 && u1.unwind_args == u2.unwind_args
+              && same_cleanup_chain(blocks, u1.dest, u2.dest, fuel - 1)
+          }
+          (Ir2Cfg.Propagate, Ir2Cfg.Propagate) -> True
+          (Ir2Cfg.Return, Ir2Cfg.Return) -> True
+          (Ir2Cfg.HandlerCleanup(h1, r1, u1), Ir2Cfg.HandlerCleanup(h2, r2, u2)) -> {
+            h1 == h2 && r1 == r2 && u1.unwind_args == u2.unwind_args
+              && same_cleanup_chain(blocks, u1.dest, u2.dest, fuel - 1)
+          }
+          (Ir2Cfg.FailControl(r1, u1), Ir2Cfg.FailControl(r2, u2)) -> {
+            r1 == r2 && u1.unwind_args == u2.unwind_args
+              && same_cleanup_chain(blocks, u1.dest, u2.dest, fuel - 1)
+          }
+          (Ir2Cfg.DefectControl(r1, u1), Ir2Cfg.DefectControl(r2, u2)) -> {
+            r1 == r2 && u1.unwind_args == u2.unwind_args
+              && same_cleanup_chain(blocks, u1.dest, u2.dest, fuel - 1)
+          }
+          _ -> False
+        }))
+      }
+    }
+  }
+}
+
+pub fn same_cleanup_path(
+  blocks: List[Ir2Cfg.BlockRow],
+  a: Int,
+  b: Int
+) -> Bool {
+  if a == b {
+    True
+  } else if !Ir2Cfg.verify(blocks) {
+    False
+  } else {
+    same_cleanup_chain(blocks, a, b, List.length(blocks) + 1)
+  }
+}
+
+pub type ShareDecision(
+  block: Int,
+  canonical: Int,
+  shared: Bool,
+  reason: OmitReason
+)
+  derive Eq
+
+# ---- Ownership / linear closure validation ----
+#
+# Rule ID: U32.CLEAN.BALANCE.1
+# IR pattern: a `CleanupSpec.ownership` record containing `RcFrame.Capture`,
+#   environment `Object`, expected exit list, per-path `RcFrame.Path` charges,
+#   plus `Ir2Handlers.LinearClosure` and `SetupExit` list for a with scope.
+# Preconditions: explicit ownership facts are required (None deopts as
+#   unverified); linear closure starts `Fresh`; every SetupExit consumes Fresh
+#   exactly once (`ReachedProvide -> InvokeOnce`,
+#   `SetupFailed/SetupInterrupted/SetupDefected -> DropWithoutInvoke`) and the
+#   consumed state cannot be consumed again; exits and paths are non-empty and
+#   have identical reason order; every path `stores >= 0` and its bill equals
+#   `Ir2RcFrame.bill(capture, env, stores)`.
+# Postconditions: `BalanceReason` is `Balanced` only when all linear and
+#   ownership/refcount conditions hold; any mismatch blocks all cleanup
+#   rewrites and returns the original IR unchanged.
+# Preserves:
+#   - evaluation order: validation is pure and read-only.
+#   - defects: no defect is introduced or removed.
+#   - effects: no effect operation is executed or changed.
+#   - releases: release ownership/refcount charges are validated and never
+#     rewritten; imbalance rejects the transformation.
+#   - suspension: no suspension terminator or resume point is altered.
+#   - failures: exit/path order including failure exits is checked exactly.
+# Deopt conditions: non-Fresh/consumed linear state, missing setup exits/paths,
+#   invalid exit, exit order mismatch, non-unique environment or charge mismatch
+#   returns a non-Balanced reason and the pass keeps original IR.
+# Budget: validation is linear in exits/paths and consumes no rewrite budget.
+# Measures: `ownership_reason`/`linear_ok`/`ownership_valid` and
+#   `CleanupPlan.linear_ok`/`ownership_ok` expose all results.
+
+pub enum BalanceReason {
+  Balanced
+  LinearAlreadyConsumed
+  MissingSetupExit
+  InvalidSetupExit
+  MissingPaths
+  ExitOrderMismatch
+  EnvNotUnique
+  ChargeMismatch
+}
+  derive Eq
+
+pub type OwnershipFacts(
+  capture: Ir2RcFrame.Capture,
+  env: Ir2RcFrame.Object,
+  exits: List[Ir2RcFrame.Exit],
+  paths: List[Ir2RcFrame.Path],
+  linear: LinearClosure,
+  setup_exits: List[Ir2Handlers.SetupExit]
+)
+  derive Eq
+
+fn consume_matches(linear: LinearClosure, ex: Ir2Handlers.SetupExit) -> Bool {
+  Ir2Handlers.consume(linear, ex) match {
+    Some(next) -> {
+      consumed_again = Ir2Handlers.consume(next, ex) == None
+      expected = ex match {
+        Ir2Handlers.ReachedProvide -> next == Ir2Handlers.InvokeOnce
+        _ -> next == Ir2Handlers.DropWithoutInvoke
+      }
+      consumed_again && expected
+    }
+    None -> False
+  }
+}
+
+pub fn linear_valid(linear: LinearClosure, setup_exits: List[Ir2Handlers.SetupExit]) -> Bool {
+  if linear != Ir2Handlers.Fresh || setup_exits == [] {
+    False
+  } else {
+    List.all(setup_exits, |ex| consume_matches(linear, ex))
+  }
+}
+
+pub fn ownership_reason(o: OwnershipFacts) -> BalanceReason {
+  if o.linear != Ir2Handlers.Fresh {
+    LinearAlreadyConsumed
+  } else if o.setup_exits == [] {
+    MissingSetupExit
+  } else if !List.all(o.setup_exits, |ex| consume_matches(o.linear, ex)) {
+    InvalidSetupExit
+  } else if o.exits == [] || o.paths == [] {
+    MissingPaths
+  } else if List.map(o.paths, |p| p.reason) != o.exits {
+    ExitOrderMismatch
+  } else {
+    first_bill = loop go(rest: o.paths) {
+      rest match {
+        [] -> Balanced
+        [p, ..tail] -> if p.stores < 0 {
+          ChargeMismatch
+        } else {
+          Ir2RcFrame.bill(o.capture, o.env, p.stores) match {
+            None -> EnvNotUnique
+            Some(b) -> if b != p.charge {
+              ChargeMismatch
+            } else {
+              go(tail)
+            }
+          }
+        }
+      }
+    }
+    if first_bill != Balanced {
+      first_bill
+    } else if !Ir2RcFrame.balanced(o.capture, o.env, o.exits, o.paths) {
+      ChargeMismatch
+    } else {
+      Balanced
+    }
+  }
+}
+
+pub fn ownership_valid(o: OwnershipFacts) -> Bool {
+  ownership_reason(o) == Balanced
+}
+
+# ---- Cleanup plan and pass ----
+#
+# Rule ID: U32.CLEAN.PASS.1
+# IR pattern: `Ir2Opt.PassInput` with verified blocks containing a `With` scope
+#   at `spec.with_index`, audited `OptGraph`, valid positive site and budget >
+#   0, plus `CleanupSpec` facts/ownership/proof/gate.
+# Preconditions: budget > 0; valid site <= 2147483647; `Ir2Cfg.verify`; valid
+#   `with_index` with `With` terminator; `Ir2Flatten.opt_audit`; non-empty gate
+#   whose `opt_decide` is Apply for every kind (only Proved/current/audited);
+#   the gate must contain the matching
+#   `FactHandler(KnownOperation(effect, handler))`, `FactEffect(Pure)` or
+#   `FactEffect(Total)` (other FactEffect/FactFrame/handler kinds are rejected);
+#   the `With` HandlerValue must match `spec.handler_id` and `spec.effect_id`;
+#   `spec.proof == Proved`; valid handler/effect ids; canonical unique in-range
+#   `CleanupFact` indices; explicit `OwnershipFacts` are required and
+#   `ownership_reason` must be Balanced (linear closure/SetupExit consumption
+#   and ownership/refcount balance; `ownership: None` deopts); graph/fact
+#   generations and affected versions < 2147483647.
+# Postconditions: release omission, unreachable cleanup removal and safe path
+#   sharing are applied to candidate blocks, which must verify; the result is
+#   Changed cost 1 with graph equal to U20 `site_publication` projection/
+#   publish; unchanged/no-applicable-rule returns original blocks/graph/effects
+#   cost 0; every invalid/tampered/unknown/refuted/budget/verify failure returns
+#   exact original blocks/graph/effects.
+# Preserves:
+#   - evaluation order: original block relative order, values and edge order
+#     are preserved; only provably unreachable blocks are removed and forward
+#     indices are shifted consistently.
+#   - defects: defect paths/releases stay; post-verifier failure rolls back.
+#   - effects: effect/with/use operations and their order/count are unchanged
+#     except removal of pure total no-effect releases.
+#   - releases: release order/count, failure record merge order, finalizer/
+#     resource/drop flags are preserved; only pure total no-record/non-resource
+#     releases are omitted.
+#   - suspension: no Suspend terminator is added/removed/reordered; indices
+#     shift only with unreachable removal and update all unwind edges.
+#   - failures: Fail/Defect/Interrupt/Break/ReleaseCutOff/LaunchUnwind paths
+#     and merge order are preserved; any failure/precondition returns original.
+# Deopt conditions: budget 0/negative, invalid site/ids/blocks/with/facts,
+#   `With` HandlerValue mismatch with spec handler/effect ids, non-audited
+#   graph, empty/wrong-kind/mismatched gate, MissingFact/ProofUnknown/
+#   ProofRefuted/PreconditionFailed/InvalidTable, non-Proved spec proof,
+#   missing/unverified ownership facts, unbalanced ownership/linear state,
+#   stale/maximum version/generation, failed post-verification or
+#   projection/publication; original IR returned.
+# Budget: one accepted changed candidate costs 1; unchanged/deopt cost 0;
+#   budget 0 returns before analysis.
+# Measures: `CleanupPlan` exposes paths, release decisions, share decisions,
+#   linear_ok/ownership_ok; `CleanupOutcome` exposes plan, output and
+#   removed_unreachable count.
+
+pub type CleanupSpec(
+  with_index: Int,
+  handler_id: Ir2Types.HandlerId,
+  effect_id: Ir2Types.EffectId,
+  facts: List[CleanupFact],
+  ownership: Option[OwnershipFacts],
+  proof: Ir2Facts.ProofStatus,
+  gate: List[Ir2Facts.OptFactKind]
+)
+  derive Eq
+
+pub type ReleaseDecision(
+  block: Int,
+  reason: OmitReason,
+  omitted: Bool
+)
+  derive Eq
+
+pub type CleanupPlan(
+  paths: List[ScopePath],
+  releases: List[ReleaseDecision],
+  shares: List[ShareDecision],
+  linear_ok: Bool,
+  ownership_ok: Bool
+)
+  derive Eq
+
+pub type CleanupOutcome(
+  plan: CleanupPlan,
+  output: Ir2Opt.PassOutput,
+  changed: Bool,
+  removed_unreachable: Int
+)
+
+pub fn pass_rule_id() -> String {
+  "U32.CLEAN.PASS.1"
+}
+
+fn pass_reason(d: Ir2Facts.OptDecision) -> Ir2Opt.Reason {
+  d match {
+    Ir2Facts.Apply -> Ir2Opt.NoDeopt
+    Ir2Facts.MissingFact -> Ir2Opt.MissingFact
+    Ir2Facts.ProofUnknown -> Ir2Opt.ProofUnknown
+    Ir2Facts.ProofRefuted -> Ir2Opt.ProofRefuted
+    Ir2Facts.PreconditionFailed -> Ir2Opt.PreconditionFailed
+    Ir2Facts.InvalidTable -> Ir2Opt.InvalidTable
+  }
+}
+
+fn maximum_graph_state(g: Ir2Flatten.OptGraph) -> Bool {
+  (g.graph.generation >= 2147483647 || g.facts.generation >= 2147483647
+    || List.any(g.graph.table.dep_ver, |v| v.number >= 2147483647)
+    || List.any(g.facts.site_ver, |v| v.number >= 2147483647)
+    || List.any(g.facts.facts, |f| f.version >= 2147483647))
+}
+
+fn check_gate(
+  graph: Ir2Flatten.OptGraph,
+  site: Int,
+  gate: List[Ir2Facts.OptFactKind]
+) -> Ir2Facts.OptDecision {
+  loop go(rest: gate) {
+    rest match {
+      [] -> Ir2Facts.Apply
+      [kind, ..tail] -> {
+        d = Ir2Flatten.opt_decide(graph, site, kind, True)
+        if d == Ir2Facts.Apply { go(tail) } else { d }
+      }
+    }
+  }
+}
+
+fn gate_matches_scope(spec: CleanupSpec) -> Bool {
+  List.any(spec.gate, |k| k == Ir2Facts.FactHandler(
+    Ir2Facts.KnownOperation(spec.effect_id.id, spec.handler_id.id))
+    || k == Ir2Facts.FactEffect(Ir2Facts.Pure)
+    || k == Ir2Facts.FactEffect(Ir2Facts.Total))
+}
+
+fn empty_plan() -> CleanupPlan {
+  CleanupPlan([], [], [], False, False)
+}
+
+fn cleanup_unchanged(input: Ir2Opt.PassInput) -> Ir2Opt.PassOutput {
+  Ir2Opt.PassOutput(
+    status: Ir2Opt.Unchanged,
+    reason: Ir2Opt.NoDeopt,
+    blocks: input.blocks,
+    graph: input.graph,
+    effects: input.effects,
+    cost: 0,
+    publication: Ir2Opt.empty_publication()
+  )
+}
+
+fn unchanged_with(
+  input: Ir2Opt.PassInput,
+  reason: Ir2Opt.Reason
+) -> Ir2Opt.PassOutput {
+  Ir2Opt.PassOutput(
+    status: Ir2Opt.Unchanged,
+    reason: reason,
+    blocks: input.blocks,
+    graph: input.graph,
+    effects: input.effects,
+    cost: 0,
+    publication: Ir2Opt.empty_publication()
+  )
+}
+
+fn omit_decision_at(blocks: List[Ir2Cfg.BlockRow], idx: Int, facts: List[CleanupFact])
+  -> Option[OmitReason] {
+  fact_at(facts, idx) match {
+    None -> None
+    Some(f) -> Some(omit_reason(blocks, idx, f))
+  }
+}
+
+fn build_release_decisions(blocks: List[Ir2Cfg.BlockRow], facts: List[CleanupFact])
+  -> List[ReleaseDecision] {
+  loop go(idx: 0, acc: []) {
+    if idx >= List.length(blocks) {
+      List.reverse(acc)
+    } else {
+      omit_decision_at(blocks, idx, facts) match {
+        None -> go(idx + 1, acc)
+        Some(reason) -> go(idx + 1, [ReleaseDecision(idx, reason, False), ..acc])
+      }
+    }
+  }
+}
+
+fn mark_omitted(
+  ds: List[ReleaseDecision],
+  block: Int
+) -> List[ReleaseDecision] {
+  List.map(ds, |d| if d.block == block { ReleaseDecision(d.block, d.reason, True) } else { d })
+}
+
+fn apply_omissions(
+  blocks: List[Ir2Cfg.BlockRow],
+  facts: List[CleanupFact]
+) -> (List[Ir2Cfg.BlockRow], List[Int]) {
+  loop go(idx: 1, work: blocks, omitted: []) {
+    if idx >= List.length(blocks) - 1 {
+      (work, omitted)
+    } else {
+      fact_at(facts, idx) match {
+        None -> go(idx + 1, work, omitted)
+        Some(f) -> if omit_reason(blocks, idx, f) == Omittable {
+          bypass_allowed(work, idx) match {
+            Some(dest) -> go(idx + 1, redirect_to(work, idx, dest), List.append(omitted, [idx]))
+            None -> go(idx + 1, work, omitted)
+          }
+        } else {
+          go(idx + 1, work, omitted)
+        }
+      }
+    }
+  }
+}
+
+fn apply_sharing(
+  blocks: List[Ir2Cfg.BlockRow],
+  facts: List[CleanupFact]
+) -> (List[Ir2Cfg.BlockRow], List[ShareDecision], List[Int]) {
+  reachable = reachable_indices(blocks)
+  loop go(a: 1, work: blocks, decisions: [], shared: []) {
+    if a >= List.length(blocks) - 1 {
+      (work, List.reverse(decisions), shared)
+    } else if !List.any(reachable, |r| r == a) || List.any(shared, |s| s == a) {
+      go(a + 1, work, decisions, shared)
+    } else {
+      fact_at(facts, a) match {
+        None -> go(a + 1, work, decisions, shared)
+        Some(fa) -> {
+          # Find first later reachable cleanup with identical path.
+          pick = loop find(b: a + 1, found: None) {
+            if b >= List.length(blocks) - 1 || found != None {
+              found
+            } else if !List.any(reachable, |r| r == b) {
+              find(b + 1, found)
+            } else {
+              fact_at(facts, b) match {
+                Some(fb) -> if same_cleanup_path(work, a, b) {
+                  find(b + 1, Some((b, omit_reason(work, a, fa), omit_reason(work, b, fb))))
+                } else {
+                  find(b + 1, found)
+                }
+                None -> find(b + 1, found)
+              }
+            }
+          }
+          pick match {
+            None -> go(a + 1, work, decisions, shared)
+            Some((b, ra, rb)) -> {
+              if ra == Omittable && rb == Omittable {
+                nextWork = redirect_to(work, a, b)
+                dec = ShareDecision(a, b, True, Omittable)
+                go(a + 1, nextWork, [dec, ..decisions], List.append(shared, [a]))
+              } else {
+                why = if ra != Omittable { ra } else { rb }
+                dec = ShareDecision(a, b, False, why)
+                go(a + 1, work, [dec, ..decisions], shared)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn validate_ownership_spec(spec: CleanupSpec) -> (Bool, Bool) {
+  spec.ownership match {
+    # Unverified ownership is never treated as balanced: release omission and
+    # cleanup specialization require explicit SetupExit/linear closure and
+    # ownership/refcount balance facts.
+    None -> (False, False)
+    Some(o) -> (linear_valid(o.linear, o.setup_exits),
+      ownership_reason(o) == Balanced)
+  }
+}
+
+pub fn specialize(input: Ir2Opt.PassInput, spec: CleanupSpec) -> CleanupOutcome {
+  if input.config.budget <= 0 {
+    CleanupOutcome(empty_plan(), unchanged_with(input, Ir2Opt.BudgetExhausted), False, 0)
+  } else if input.site <= 0 || input.site > 2147483647 {
+    CleanupOutcome(empty_plan(), unchanged_with(input, Ir2Opt.InvalidInput), False, 0)
+  } else if (!Ir2Types.handler_id_ok(spec.handler_id) || !Ir2Types.effect_id_ok(spec.effect_id)
+    || !Ir2Cfg.verify(input.blocks) || spec.with_index < 0
+    || spec.with_index >= List.length(input.blocks)
+    || !facts_valid(spec.facts, List.length(input.blocks))) {
+    CleanupOutcome(empty_plan(), unchanged_with(input, Ir2Opt.InvalidInput), False, 0)
+  } else {
+    List.get(input.blocks, spec.with_index) match {
+      Some(wb) -> wb.term match {
+        Ir2Cfg.With(h, _, _, _) -> {
+          if h.handler_id != spec.handler_id || h.effect_id != spec.effect_id {
+            CleanupOutcome(empty_plan(),
+              unchanged_with(input, Ir2Opt.PreconditionFailed), False, 0)
+          } else if !Ir2Flatten.opt_audit(input.graph) {
+            CleanupOutcome(empty_plan(), unchanged_with(input, Ir2Opt.InvalidTable), False, 0)
+          } else if List.is_empty(spec.gate) || !gate_matches_scope(spec) {
+            CleanupOutcome(empty_plan(), unchanged_with(input, Ir2Opt.PreconditionFailed), False, 0)
+          } else {
+            gate = check_gate(input.graph, input.site, spec.gate)
+            if gate != Ir2Facts.Apply {
+              CleanupOutcome(empty_plan(), unchanged_with(input, pass_reason(gate)), False, 0)
+            } else if spec.proof == Ir2Facts.Unknown {
+              CleanupOutcome(empty_plan(), unchanged_with(input, Ir2Opt.ProofUnknown), False, 0)
+            } else if spec.proof == Ir2Facts.Refuted {
+              CleanupOutcome(empty_plan(), unchanged_with(input, Ir2Opt.ProofRefuted), False, 0)
+            } else if maximum_graph_state(input.graph) {
+              CleanupOutcome(empty_plan(), unchanged_with(input, Ir2Opt.StaleVersion), False, 0)
+            } else {
+              (lin_ok, own_ok) = validate_ownership_spec(spec)
+              if !lin_ok || !own_ok {
+                plan = CleanupPlan([], [], [], lin_ok, own_ok)
+                CleanupOutcome(plan, unchanged_with(input, Ir2Opt.PreconditionFailed), False, 0)
+              } else {
+                paths = enumerate_paths(input.blocks, spec.with_index)
+                releases0 = build_release_decisions(input.blocks, spec.facts)
+                (after_omit, omitted_blocks) = apply_omissions(input.blocks, spec.facts)
+                releases = List.fold(omitted_blocks, releases0, |ds, idx| mark_omitted(ds, idx))
+                (after_share, shares, shared_sources) = apply_sharing(after_omit, spec.facts)
+                (final_blocks, removed) = remove_unreachable_cleanups(after_share)
+                plan = CleanupPlan(paths, releases, shares, lin_ok, own_ok)
+                if Ir2Opt.same_blocks(final_blocks, input.blocks) {
+                  CleanupOutcome(plan, cleanup_unchanged(input), False, 0)
+                } else if !Ir2Cfg.verify(final_blocks) {
+                  CleanupOutcome(plan, unchanged_with(input, Ir2Opt.PostVerificationFailed), False, 0)
+                } else {
+                  pub_plan = Ir2Opt.site_publication(input.graph, input.site)
+                  Ir2Opt.project_opt(input.graph, pub_plan) match {
+                    None -> CleanupOutcome(plan, unchanged_with(input, Ir2Opt.MappingRejected), False, 0)
+                    Some(cand_graph) -> {
+                      published = Ir2Opt.publish_opt(input.graph, pub_plan, cand_graph)
+                      if published != cand_graph || !Ir2Flatten.opt_audit(published) {
+                        CleanupOutcome(plan, unchanged_with(input, Ir2Opt.PostVerificationFailed), False, 0)
+                      } else {
+                        out = Ir2Opt.PassOutput(
+                          status: Ir2Opt.Changed,
+                          reason: Ir2Opt.NoDeopt,
+                          blocks: final_blocks,
+                          graph: published,
+                          effects: input.effects,
+                          cost: 1,
+                          publication: pub_plan
+                        )
+                        CleanupOutcome(plan, out, True, removed)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        _ -> CleanupOutcome(empty_plan(), unchanged_with(input, Ir2Opt.InvalidInput), False, 0)
+      }
+      None -> CleanupOutcome(empty_plan(), unchanged_with(input, Ir2Opt.InvalidInput), False, 0)
+    }
+  }
+}
+
+pub fn run_pass(input: Ir2Opt.PassInput, spec: CleanupSpec) -> Ir2Opt.PassOutput {
+  specialize(input, spec).output
+}
+
+pub fn pass_for(spec: CleanupSpec) -> Ir2Opt.Pass {
+  run = |input: Ir2Opt.PassInput| run_pass(input, spec)
+  Ir2Opt.Pass(
+    name: "cleanup-specialization",
+    rule_id: pass_rule_id(),
+    run: run,
+    gate: spec.gate
+  )
+}
+
+# ---- Test fixtures ----
+
+fn u32cl_h() -> Ir2Types.HandlerId { Ir2Types.HandlerId(1) }
+fn u32cl_e() -> Ir2Types.EffectId { Ir2Types.EffectId(2) }
+fn u32cl_o() -> Ir2Types.OperationId { Ir2Types.OperationId(7) }
+
+fn u32cl_hv() -> Ir2Types.HandlerValue {
+  Ir2Types.HandlerValue(Ir2Types.HandlerId(1), Ir2Types.EffectId(2),
+    [Ir2Types.CaptureCapability(Ir2Types.CapabilityId(4))],
+    [Ir2Types.OperationRef(Ir2Types.EffectId(2), Ir2Types.OperationId(7))])
+}
+
+fn u32cl_fault(name: String) -> Ir2Cfg.FailureRecord {
+  Ir2Cfg.FailureRecord(Ir2Cfg.Fault(Ir2Cfg.Panic, name), [])
+}
+
+fn u32cl_release_blocks(record: Option[Ir2Cfg.FailureRecord]) -> List[Ir2Cfg.BlockRow] {
+  [Ir2Cfg.BlockRow([], Ir2Cfg.With(u32cl_hv(), 1, 2, Ir2Cfg.UnwindEdge(2, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(3), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([]))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("release", record, Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("scope", None, Ir2Cfg.UnwindEdge(5, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32cl_unreachable_blocks() -> List[Ir2Cfg.BlockRow] {
+  [Ir2Cfg.BlockRow([], Ir2Cfg.With(u32cl_hv(), 1, 2, Ir2Cfg.UnwindEdge(2, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(3), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([]))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("release", None, Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("scope", None, Ir2Cfg.UnwindEdge(6, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("dead", None, Ir2Cfg.UnwindEdge(6, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32cl_share_blocks() -> List[Ir2Cfg.BlockRow] {
+  [Ir2Cfg.BlockRow([], Ir2Cfg.With(u32cl_hv(), 1, 3, Ir2Cfg.UnwindEdge(3, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.With(u32cl_hv(), 2, 4, Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("shared", None, Ir2Cfg.UnwindEdge(5, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("shared", None, Ir2Cfg.UnwindEdge(5, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32cl_defect_release_blocks() -> List[Ir2Cfg.BlockRow] {
+  [Ir2Cfg.BlockRow([], Ir2Cfg.With(u32cl_hv(), 1, 2, Ir2Cfg.UnwindEdge(2, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(3), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([]))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("release", None, Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Dispatch(Ir2Cfg.Attempt(1), 0, 5, Ir2Cfg.UnwindEdge(6, []))),
+   Ir2Cfg.BlockRow([Ir2Cfg.CaughtTy],
+     Ir2Cfg.DefectControl(u32cl_fault("release-defect"), Ir2Cfg.UnwindEdge(6, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32cl_completion_blocks(
+  c: Ir2Cfg.Completion,
+  rec1: Option[Ir2Cfg.FailureRecord],
+  rec2: Option[Ir2Cfg.FailureRecord]
+) -> List[Ir2Cfg.BlockRow] {
+  [Ir2Cfg.BlockRow([], Ir2Cfg.With(u32cl_hv(), 1, 2, Ir2Cfg.UnwindEdge(2, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(u32cl_e(), u32cl_o(), None, [], [],
+     None, Ir2Cfg.UnwindEdge(2, []), c)),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("inner", rec1, Ir2Cfg.UnwindEdge(3, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("outer", rec2, Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32cl_dispatch_blocks() -> List[Ir2Cfg.BlockRow] {
+  [Ir2Cfg.BlockRow([], Ir2Cfg.With(u32cl_hv(), 1, 2, Ir2Cfg.UnwindEdge(2, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(3), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([]))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("inner", None, Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32cl_release_blocks_with_hv(hv: Ir2Types.HandlerValue) -> List[Ir2Cfg.BlockRow] {
+  [Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 2, Ir2Cfg.UnwindEdge(2, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Invoke([], Some(3), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([]))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("release", None, Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("scope", None, Ir2Cfg.UnwindEdge(5, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32cl_wrong_handler_hv() -> Ir2Types.HandlerValue {
+  Ir2Types.HandlerValue(Ir2Types.HandlerId(9), u32cl_e(),
+    [Ir2Types.CaptureCapability(Ir2Types.CapabilityId(4))],
+    [Ir2Types.OperationRef(u32cl_e(), u32cl_o())])
+}
+
+fn u32cl_wrong_effect_hv() -> Ir2Types.HandlerValue {
+  Ir2Types.HandlerValue(u32cl_h(), Ir2Types.EffectId(8),
+    [Ir2Types.CaptureCapability(Ir2Types.CapabilityId(4))],
+    [Ir2Types.OperationRef(Ir2Types.EffectId(8), u32cl_o())])
+}
+
+fn u32cl_nested_unwind_blocks() -> List[Ir2Cfg.BlockRow] {
+  [Ir2Cfg.BlockRow([], Ir2Cfg.With(u32cl_hv(), 1, 5, Ir2Cfg.UnwindEdge(5, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.With(u32cl_hv(), 2, 4, Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.FailControl(
+     Ir2Cfg.FailureRecord(Ir2Cfg.TypedError(9, 0, 0), []), Ir2Cfg.UnwindEdge(4, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("inner", None, Ir2Cfg.UnwindEdge(5, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("outer", None, Ir2Cfg.UnwindEdge(6, []))),
+   Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+}
+
+fn u32cl_key(site: Int) -> Ir2Flatten.Keys {
+  Ir2Flatten.Keys(Ir2Flatten.BindId(1), Ir2Flatten.RegionId(9),
+    Ir2Flatten.BlockId(11), Ir2Flatten.LoweredOpId(site))
+}
+
+fn u32cl_edge(site: Int) -> Ir2Flatten.Edge {
+  Ir2Flatten.Edge(1, u32cl_key(site), True, Ir2RcFrame.Normal, Ir2Flatten.BlockId(81),
+    [1], 99, "release", 1, 1, True)
+}
+
+fn u32cl_graph_kind(
+  site: Int,
+  kind: Ir2Facts.OptFactKind,
+  status: Ir2Facts.ProofStatus,
+  version: Int
+) -> Ir2Flatten.OptGraph {
+  k = u32cl_key(site)
+  es = [u32cl_edge(site)]
+  v = Ir2Flatten.Version(k, 4)
+  fs = [Ir2Flatten.Fact(11, k, [v], [], True)]
+  g = Ir2Flatten.Graph(None, 1, es, Ir2Flatten.indexed(es, fs, [], [v]),
+    Some(Ir2Flatten.rebuild(1, Ir2Flatten.cfg(es, None))))
+  of = Ir2Facts.opt_fact(1, site, kind, [], [], version, status)
+  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create([of]))
+}
+
+fn u32cl_graph(site: Int, status: Ir2Facts.ProofStatus, version: Int)
+  -> Ir2Flatten.OptGraph {
+  u32cl_graph_kind(site,
+    Ir2Facts.FactHandler(Ir2Facts.KnownOperation(u32cl_e().id, u32cl_h().id)),
+    status, version)
+}
+
+fn u32cl_input(
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  site: Int,
+  budget: Int
+) -> Ir2Opt.PassInput {
+  Ir2Opt.PassInput("Cleanup.h", blocks, graph, Ir2Effects.quiet_row(), site,
+    Ir2Opt.Config(budget))
+}
+
+fn u32cl_spec(facts: List[CleanupFact]) -> CleanupSpec {
+  CleanupSpec(
+    with_index: 0,
+    handler_id: u32cl_h(),
+    effect_id: u32cl_e(),
+    facts: facts,
+    ownership: Some(u32cl_balanced_ownership()),
+    proof: Ir2Facts.Proved,
+    gate: [Ir2Facts.FactHandler(Ir2Facts.KnownOperation(u32cl_e().id, u32cl_h().id))]
+  )
+}
+
+fn u32cl_quiet_fact(idx: Int) -> CleanupFact {
+  CleanupFact(idx, Ir2Effects.quiet_row(), False)
+}
+
+fn u32cl_row_fact(idx: Int, row: Ir2Effects.EffectRow, resource: Bool) -> CleanupFact {
+  CleanupFact(idx, row, resource)
+}
+
+fn u32cl_has_cleanup_named(blocks: List[Ir2Cfg.BlockRow], name: String) -> Bool {
+  List.any(blocks, |b| b.term match {
+    Ir2Cfg.Cleanup(n, _, _) -> n == name
+    _ -> False
+  })
+}
+
+fn u32cl_count_cleanup_named(blocks: List[Ir2Cfg.BlockRow], name: String) -> Int {
+  List.length(List.filter(blocks, |b| b.term match {
+    Ir2Cfg.Cleanup(n, _, _) -> n == name
+    _ -> False
+  }))
+}
+
+fn u32cl_with_cleanup_index(blocks: List[Ir2Cfg.BlockRow], with_index: Int) -> Option[Int] {
+  List.get(blocks, with_index) match {
+    Some(b) -> b.term match {
+      Ir2Cfg.With(_, _, cleanup, _) -> Some(cleanup)
+      _ -> None
+    }
+    None -> None
+  }
+}
+
+fn u32cl_balanced_ownership() -> OwnershipFacts {
+  cap = Ir2RcFrame.Capture(Ir2RcFrame.SharedEnv, False)
+  env = Ir2RcFrame.Object(count: 1, borrows: [], boxed: False, repr: 0, shape: 0, alloc: 1)
+  path = Ir2RcFrame.Path(Ir2RcFrame.Normal, 0, Ir2RcFrame.Bill(1, 0, 0, 0))
+  OwnershipFacts(cap, env, [Ir2RcFrame.Normal], [path], Ir2Handlers.Fresh,
+    [Ir2Handlers.ReachedProvide])
+}
+
+fn u32cl_spec_own(facts: List[CleanupFact], own: OwnershipFacts) -> CleanupSpec {
+  CleanupSpec(ownership: Some(own), ..u32cl_spec(facts))
+}
+
+fn u32cl_has_term_with(blocks: List[Ir2Cfg.BlockRow]) -> Bool {
+  List.any(blocks, |b| b.term match {
+    Ir2Cfg.With(_, _, _, _) -> True
+    _ -> False
+  })
+}
+
+# ---- Tests ----
+
+@test
+fn u32cl_path_enumeration_normal_return() {
+  dblocks = u32cl_dispatch_blocks()
+  assert Ir2Cfg.verify(dblocks)
+  dpaths = enumerate_paths(dblocks, 0)
+  kinds = path_kinds(dpaths)
+  # A Return terminator yields exactly one Return path, never a duplicate Normal.
+  assert List.length(dpaths) == 1
+  assert kinds == [CleanupPath.Return]
+  assert !List.any(kinds, |k| k == CleanupPath.Normal)
+  assert dpaths == [ScopePath(CleanupPath.Return, 3, [])]
+  assert List.all(List.filter(dpaths, |p| p.kind == CleanupPath.Return), |p| p.cleanup_chain == [])
+  assert List.map(cleanup_chain(dblocks, 2), |s| s.name) == ["inner"]
+  assert enumerate_paths(dblocks, 99) == []
+  assert enumerate_paths(dblocks, 1) == []
+  # Nested With failure takes inner cleanup then outer cleanup; old code also
+  # spuriously followed the nested cleanup as a Normal path.
+  nblocks = u32cl_nested_unwind_blocks()
+  assert Ir2Cfg.verify(nblocks)
+  npaths = enumerate_paths(nblocks, 0)
+  assert List.length(npaths) == 1
+  assert npaths == [ScopePath(CleanupPath.Failure, 5,
+    [CleanupStep(5, "outer", None)])]
+  assert !List.any(path_kinds(npaths), |k| k == CleanupPath.Normal)
+  # Direct unwinding With entry follows its unwind edge, not its body.
+  direct = walk_scope(nblocks, 5, 1, CleanupPath.Failure, 64, [], [])
+  assert List.length(direct) == 1
+  assert direct == [ScopePath(CleanupPath.Failure, 5,
+    [CleanupStep(5, "outer", None)])]
+}
+
+@test
+fn u32cl_path_enumeration_failure_order() {
+  r1 = u32cl_fault("inner")
+  r2 = u32cl_fault("outer")
+  fblocks = u32cl_completion_blocks(
+    Ir2Cfg.Fail(Ir2Cfg.FailureRecord(Ir2Cfg.TypedError(9, 0, 0), []), None),
+    Some(r1), Some(r2))
+  assert Ir2Cfg.verify(fblocks)
+  fpaths = enumerate_paths(fblocks, 0)
+  assert List.length(fpaths) == 1
+  assert List.length(List.filter(fpaths, |p| p.kind == CleanupPath.Failure)) == 1
+  fpath = List.get(List.filter(fpaths, |p| p.kind == CleanupPath.Failure), 0) match {
+    Some(p) -> p
+    None -> panic("missing failure path")
+  }
+  assert List.map(fpath.cleanup_chain, |s| s.name) == ["inner", "outer"]
+  assert List.map(fpath.cleanup_chain, |s| s.record) == [Some(r1), Some(r2)]
+  assert List.map(fpath.cleanup_chain, |s| s.block) == [2, 3]
+  assert List.map(cleanup_chain(fblocks, 2), |s| s.name) == ["inner", "outer"]
+  assert enumerate_paths(fblocks, -1) == []
+  assert enumerate_paths(fblocks, 99) == []
+}
+
+@test
+fn u32cl_path_enumeration_other_kinds() {
+  db = u32cl_completion_blocks(
+    Ir2Cfg.Defect(u32cl_fault("defect"), None), None, None)
+  ib = u32cl_completion_blocks(Ir2Cfg.Interrupt(1, Ir2Cfg.Outer), None, None)
+  bb = u32cl_completion_blocks(Ir2Cfg.Break(3), None, None)
+  assert Ir2Cfg.verify(db)
+  assert Ir2Cfg.verify(ib)
+  assert Ir2Cfg.verify(bb)
+  assert List.any(path_kinds(enumerate_paths(db, 0)), |k| k == CleanupPath.Defect)
+  assert List.any(path_kinds(enumerate_paths(ib, 0)), |k| k == CleanupPath.Interrupt)
+  assert List.any(path_kinds(enumerate_paths(bb, 0)), |k| k == CleanupPath.Break)
+  assert path_kind_of_completion(
+    Ir2Cfg.ReleaseCutOff(1, 2, 3, u32cl_fault("cut"))) == Some(CleanupPath.Failure)
+  assert path_kind_of_completion(Ir2Cfg.LaunchUnwind(Ir2Cfg.StdoutBrokenPipe))
+    == Some(CleanupPath.Defect)
+}
+
+@test
+fn u32cl_release_omission_and_preservation() {
+  site = 21
+  blocks = u32cl_release_blocks(None)
+  assert Ir2Cfg.verify(blocks)
+  g = u32cl_graph(site, Ir2Facts.Proved, 0)
+  spec = u32cl_spec([u32cl_quiet_fact(2)])
+  out = specialize(u32cl_input(blocks, g, site, 4), spec)
+  assert out.changed && out.output.status == Ir2Opt.Changed && out.output.cost == 1
+  assert out.removed_unreachable == 1
+  assert List.length(out.output.blocks) == 5
+  assert !u32cl_has_cleanup_named(out.output.blocks, "release")
+  assert u32cl_has_cleanup_named(out.output.blocks, "scope")
+  assert u32cl_with_cleanup_index(out.output.blocks, 0) == Some(3)
+  assert List.get(out.plan.releases, 0) == Some(ReleaseDecision(2, Omittable, True))
+  assert Ir2Cfg.verify(out.output.blocks)
+  assert Ir2Cfg.run(out.output.blocks) == Ir2Cfg.run(blocks)
+  assert Ir2Flatten.opt_audit(out.output.graph)
+  assert Ir2Facts.opt_version(out.output.graph.facts, site) == 1
+  assert out.output.effects == Ir2Effects.quiet_row()
+
+  # Every blocking category preserves the release block and original IR.
+  cases = [
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(effects: Ir2Effects.HOST_IO,
+      speculatable: False, ..Ir2Effects.quiet_row()), False), HasEffect),
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(effects: Ir2Effects.MAY_DEFECT,
+      speculatable: False, ..Ir2Effects.quiet_row()), False), HasDefect),
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(finalizer: True,
+      ..Ir2Effects.quiet_row()), False), HasFinalizer),
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(drop_observable: True,
+      ..Ir2Effects.quiet_row()), False), HasObservableDrop),
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND,
+      ..Ir2Effects.quiet_row()), False), NotTotal),
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(unknown: True,
+      ..Ir2Effects.quiet_row()), False), UnknownRow),
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(continuation: ContinuationShape.Unknown,
+      ..Ir2Effects.quiet_row()), False), UnknownRow),
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(exits: Ir2Effects.ERROR_EXIT,
+      ..Ir2Effects.quiet_row()), False), NotTotal),
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(reads: [10],
+      ..Ir2Effects.quiet_row()), False), HasReads),
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(writes: [10],
+      ..Ir2Effects.quiet_row()), False), HasWrites),
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(continuation: ContinuationShape.Multi,
+      ..Ir2Effects.quiet_row()), False), HasContinuation),
+    (u32cl_row_fact(2, Ir2Effects.EffectRow(continuation: ContinuationShape.Once,
+      ..Ir2Effects.quiet_row()), False), HasContinuation)
+  ]
+  assert List.all(cases, |(fact, reason)| {
+    assert omit_reason(blocks, 2, fact) == reason
+    assert !omittable_release(blocks, 2, fact)
+    r = specialize(u32cl_input(blocks, g, site, 4), u32cl_spec([fact]))
+    assert !r.changed && r.output.status == Ir2Opt.Unchanged
+    assert Ir2Opt.same_blocks(r.output.blocks, blocks) && r.output.graph == g
+    assert u32cl_has_cleanup_named(r.output.blocks, "release")
+    assert List.get(r.plan.releases, 0) == Some(ReleaseDecision(2, reason, False))
+    True
+  })
+  # Resource-bearing release is never omitted.
+  resFact = u32cl_row_fact(2, Ir2Effects.quiet_row(), True)
+  assert omit_reason(blocks, 2, resFact) == HasResource
+  rRes = specialize(u32cl_input(blocks, g, site, 4), u32cl_spec([resFact]))
+  assert !rRes.changed && Ir2Opt.same_blocks(rRes.output.blocks, blocks)
+  # Release with a failure record merge is never omitted.
+  recBlocks = u32cl_release_blocks(Some(u32cl_fault("release-fail")))
+  assert Ir2Cfg.verify(recBlocks)
+  recOut = specialize(u32cl_input(recBlocks, g, site, 4), spec)
+  assert !recOut.changed && Ir2Opt.same_blocks(recOut.output.blocks, recBlocks)
+  assert List.get(recOut.plan.releases, 0) == Some(ReleaseDecision(2, HasRecordMerge, False))
+  # A defect control inside the release path keeps the release unchanged.
+  defectBlocks = u32cl_defect_release_blocks()
+  assert Ir2Cfg.verify(defectBlocks)
+  defectReason = omit_reason(defectBlocks, 2, u32cl_quiet_fact(2))
+  assert defectReason == UnsafeBypass
+  defectOut = specialize(u32cl_input(defectBlocks, g, site, 4),
+    u32cl_spec([u32cl_quiet_fact(2)]))
+  assert !defectOut.changed && Ir2Opt.same_blocks(defectOut.output.blocks, defectBlocks)
+  assert List.any(defectOut.output.blocks, |b| b.term match {
+    Ir2Cfg.DefectControl(_, _) -> True
+    _ -> False
+  })
+  # Non-cleanup terminator is not a release.
+  factBody = u32cl_quiet_fact(1)
+  assert omit_reason(blocks, 1, factBody) == NotCleanupTerm
+  bodyOut = specialize(u32cl_input(blocks, g, site, 4), u32cl_spec([factBody]))
+  assert !bodyOut.changed && Ir2Opt.same_blocks(bodyOut.output.blocks, blocks)
+}
+
+@test
+fn u32cl_unreachable_and_safe_sharing() {
+  site = 21
+  g = u32cl_graph(site, Ir2Facts.Proved, 0)
+  # Unreachable cleanup block removed without touching reachable cleanup.
+  ublocks = u32cl_unreachable_blocks()
+  assert Ir2Cfg.verify(ublocks)
+  assert u32cl_has_cleanup_named(ublocks, "dead")
+  uout = specialize(u32cl_input(ublocks, g, site, 4), u32cl_spec([u32cl_quiet_fact(2)]))
+  assert uout.changed && uout.removed_unreachable >= 1
+  assert !u32cl_has_cleanup_named(uout.output.blocks, "dead")
+  assert u32cl_has_cleanup_named(uout.output.blocks, "scope")
+  assert !u32cl_has_cleanup_named(uout.output.blocks, "release")
+  assert Ir2Cfg.verify(uout.output.blocks)
+  assert Ir2Cfg.run(uout.output.blocks) == Ir2Cfg.run(ublocks)
+
+  # Identical safe cleanup paths share; ownership balance validates.
+  sblocks = u32cl_share_blocks()
+  assert Ir2Cfg.verify(sblocks)
+  assert u32cl_count_cleanup_named(sblocks, "shared") == 2
+  facts = [u32cl_quiet_fact(3), u32cl_quiet_fact(4)]
+  own = u32cl_balanced_ownership()
+  assert ownership_reason(own) == Balanced
+  sout = specialize(u32cl_input(sblocks, g, site, 4), u32cl_spec_own(facts, own))
+  assert sout.changed && sout.output.status == Ir2Opt.Changed
+  assert sout.plan.linear_ok && sout.plan.ownership_ok
+  assert u32cl_count_cleanup_named(sout.output.blocks, "shared") == 1
+  assert List.any(sout.plan.shares, |d| {
+    d.block == 3 && d.canonical == 4 && d.shared && d.reason == Omittable
+  })
+  assert Ir2Cfg.verify(sout.output.blocks)
+  assert Ir2Cfg.run(sout.output.blocks) == Ir2Cfg.run(sblocks)
+  assert u32cl_has_term_with(sout.output.blocks)
+
+  # Identical non-safe paths (resource) are not merged; copies stay separate.
+  rfacts = [u32cl_row_fact(3, Ir2Effects.quiet_row(), True),
+    u32cl_row_fact(4, Ir2Effects.quiet_row(), True)]
+  rout = specialize(u32cl_input(sblocks, g, site, 4), u32cl_spec(rfacts))
+  assert !rout.changed && Ir2Opt.same_blocks(rout.output.blocks, sblocks)
+  assert u32cl_count_cleanup_named(rout.output.blocks, "shared") == 2
+  assert List.any(rout.plan.shares, |d| {
+    d.block == 3 && d.canonical == 4 && !d.shared && d.reason == HasResource
+  })
+  # Permuting independent facts yields identical output and decisions.
+  packs = [u32cl_quiet_fact(3), u32cl_quiet_fact(4)]
+  permuted = [u32cl_quiet_fact(4), u32cl_quiet_fact(3)]
+  s1 = specialize(u32cl_input(sblocks, g, site, 4), u32cl_spec_own(packs, own))
+  s2 = specialize(u32cl_input(sblocks, g, site, 4), u32cl_spec_own(permuted, own))
+  assert s1.plan == s2.plan && s1.changed == s2.changed
+  assert Ir2Opt.same_blocks(s1.output.blocks, s2.output.blocks)
+  assert s1.output.graph == s2.output.graph
+}
+
+@test
+fn u32cl_ownership_linear_validation_and_rollback() {
+  own = u32cl_balanced_ownership()
+  assert ownership_valid(own) && linear_valid(own.linear, own.setup_exits)
+  # Invalid linear closure states / setup exits.
+  consumed = OwnershipFacts(linear: Ir2Handlers.InvokeOnce, ..own)
+  assert ownership_reason(consumed) == LinearAlreadyConsumed
+  assert !ownership_valid(consumed)
+  dropConsumed = OwnershipFacts(linear: Ir2Handlers.DropWithoutInvoke, ..own)
+  assert ownership_reason(dropConsumed) == LinearAlreadyConsumed
+  noExit = OwnershipFacts(setup_exits: [], ..own)
+  assert ownership_reason(noExit) == MissingSetupExit
+  assert !linear_valid(Ir2Handlers.Fresh, [])
+  noPaths = OwnershipFacts(paths: [], ..own)
+  assert ownership_reason(noPaths) == MissingPaths
+  noExits = OwnershipFacts(exits: [], ..own)
+  assert ownership_reason(noExits) == MissingPaths
+  orderBad = OwnershipFacts(
+    exits: [Ir2RcFrame.Other(1)],
+    paths: [Ir2RcFrame.Path(Ir2RcFrame.Normal, 0, Ir2RcFrame.Bill(1, 0, 0, 0))],
+    ..own)
+  assert ownership_reason(orderBad) == ExitOrderMismatch
+  chargeBad = OwnershipFacts(
+    paths: [Ir2RcFrame.Path(Ir2RcFrame.Normal, 0, Ir2RcFrame.Bill(1, 0, 0, 9))],
+    ..own)
+  assert ownership_reason(chargeBad) == ChargeMismatch
+  moveCap = Ir2RcFrame.Capture(Ir2RcFrame.MoveUniqueEnv, False)
+  moveEnv = Ir2RcFrame.Object(count: 2, borrows: [], boxed: False, repr: 0, shape: 0, alloc: 1)
+  notUnique = OwnershipFacts(capture: moveCap, env: moveEnv, ..own)
+  assert ownership_reason(notUnique) == EnvNotUnique
+  # Fresh linear state consumes each SetupExit exactly once; consumed state
+  # cannot consume again through any SetupExit.
+  assert Ir2Handlers.consume(Ir2Handlers.Fresh, Ir2Handlers.ReachedProvide)
+    == Some(Ir2Handlers.InvokeOnce)
+  assert List.all([Ir2Handlers.SetupFailed, Ir2Handlers.SetupInterrupted,
+    Ir2Handlers.SetupDefected], |ex| {
+    Ir2Handlers.consume(Ir2Handlers.Fresh, ex) == Some(Ir2Handlers.DropWithoutInvoke)
+  })
+  assert List.all([Ir2Handlers.ReachedProvide, Ir2Handlers.SetupFailed,
+    Ir2Handlers.SetupInterrupted, Ir2Handlers.SetupDefected], |ex| {
+    Ir2Handlers.consume(Ir2Handlers.InvokeOnce, ex) == None
+      && Ir2Handlers.consume(Ir2Handlers.DropWithoutInvoke, ex) == None
+  })
+  # Unbalanced ownership rejects a cleanup transform and keeps original IR.
+  site = 21
+  blocks = u32cl_release_blocks(None)
+  g = u32cl_graph(site, Ir2Facts.Proved, 0)
+  badSpec = u32cl_spec_own([u32cl_quiet_fact(2)], consumed)
+  bad = specialize(u32cl_input(blocks, g, site, 4), badSpec)
+  assert !bad.changed && bad.output.status == Ir2Opt.Unchanged
+  assert bad.output.reason == Ir2Opt.PreconditionFailed
+  assert !bad.plan.linear_ok && !bad.plan.ownership_ok
+  assert Ir2Opt.same_blocks(bad.output.blocks, blocks) && bad.output.graph == g
+  assert u32cl_has_cleanup_named(bad.output.blocks, "release")
+  badCharge = specialize(u32cl_input(blocks, g, site, 4),
+    u32cl_spec_own([u32cl_quiet_fact(2)], chargeBad))
+  assert !badCharge.changed && badCharge.output.reason == Ir2Opt.PreconditionFailed
+  assert Ir2Opt.same_blocks(badCharge.output.blocks, blocks)
+  # Balanced ownership permits omission and reports both checks true.
+  good = specialize(u32cl_input(blocks, g, site, 4),
+    u32cl_spec_own([u32cl_quiet_fact(2)], own))
+  assert good.changed && good.plan.linear_ok && good.plan.ownership_ok
+  assert !u32cl_has_cleanup_named(good.output.blocks, "release")
+  # Missing ownership facts are unverified, never treated as balanced.
+  noneSpec = CleanupSpec(ownership: None, ..u32cl_spec([u32cl_quiet_fact(2)]))
+  noneOut = specialize(u32cl_input(blocks, g, site, 4), noneSpec)
+  assert !noneOut.changed && noneOut.output.reason == Ir2Opt.PreconditionFailed
+  assert !noneOut.plan.linear_ok && !noneOut.plan.ownership_ok
+  assert Ir2Opt.same_blocks(noneOut.output.blocks, blocks) && noneOut.output.graph == g
+  assert u32cl_has_cleanup_named(noneOut.output.blocks, "release")
+}
+
+@test
+fn u32cl_failure_path_order_and_failure_precedence() {
+  r1 = u32cl_fault("inner")
+  r2 = u32cl_fault("outer")
+  bodyFail = Ir2Cfg.Fail(Ir2Cfg.FailureRecord(Ir2Cfg.TypedError(9, 0, 0), []), None)
+  blocks = u32cl_completion_blocks(bodyFail, Some(r1), Some(r2))
+  assert Ir2Cfg.verify(blocks)
+  paths = enumerate_paths(blocks, 0)
+  assert List.length(paths) == 1
+  path = List.get(paths, 0) match {
+    Some(p) -> p
+    None -> panic("missing path")
+  }
+  assert path.kind == CleanupPath.Failure
+  assert List.map(path.cleanup_chain, |s| s.name) == ["inner", "outer"]
+  # Exact failure precedence: inner release defect primary, outer release note.
+  expected = Ir2Cfg.Done(Ir2Cfg.Defect(
+    Ir2Cfg.FailureRecord(Ir2Cfg.Fault(Ir2Cfg.Panic, "inner"),
+      [Ir2Cfg.HandlerReleaseFailed("outer", Ir2Cfg.Fault(Ir2Cfg.Panic, "outer"))]),
+    None))
+  assert Ir2Cfg.run(blocks) == expected
+  # Failure path cleanup remains untouched even with quiet row facts.
+  site = 21
+  g = u32cl_graph(site, Ir2Facts.Proved, 0)
+  spec = u32cl_spec([u32cl_quiet_fact(2), u32cl_quiet_fact(3)])
+  out = specialize(u32cl_input(blocks, g, site, 4), spec)
+  assert !out.changed && Ir2Opt.same_blocks(out.output.blocks, blocks)
+  assert Ir2Cfg.run(out.output.blocks) == expected
+  assert List.map(out.plan.releases, |d| (d.block, d.reason, d.omitted)) == [
+    (2, HasRecordMerge, False), (3, HasRecordMerge, False)
+  ]
+  assert List.map(cleanup_chain(out.output.blocks, 2), |s| s.name) == ["inner", "outer"]
+  # Normal/return path has no cleanup chain, so failure cleanup order cannot
+  # appear before or reorder the normal path.
+  dblocks = u32cl_dispatch_blocks()
+  dpaths = enumerate_paths(dblocks, 0)
+  normalPaths = List.filter(dpaths, |p| p.kind == CleanupPath.Normal)
+  returnPaths = List.filter(dpaths, |p| p.kind == CleanupPath.Return)
+  assert List.length(dpaths) == 1
+  assert normalPaths == [] && List.length(returnPaths) == 1
+  assert List.all(returnPaths, |p| p.cleanup_chain == [])
+}
+
+@test
+fn u32cl_unknown_refuted_budget_tamper_boundary_determinism() {
+  site = 21
+  blocks = u32cl_release_blocks(None)
+  facts = [u32cl_quiet_fact(2)]
+  spec = u32cl_spec(facts)
+  pass = pass_for(spec)
+  assert pass.name == "cleanup-specialization" && pass.rule_id == "U32.CLEAN.PASS.1"
+  assert pass.rule_id == pass_rule_id() && pass.gate == spec.gate
+  g = u32cl_graph(site, Ir2Facts.Proved, 0)
+  inp = u32cl_input(blocks, g, site, 4)
+  r1 = Ir2Opt.run(inp, [pass])
+  assert r1.status == Ir2Opt.Changed && r1.reason == Ir2Opt.NoDeopt
+  assert Ir2Opt.verified(r1) && Ir2Cfg.verify(r1.blocks) && Ir2Flatten.opt_audit(r1.graph)
+  assert r1.graph.graph.generation == 2 && r1.graph.facts.generation == 1
+  assert Ir2Facts.opt_version(r1.graph.facts, site) == 1
+  assert r1.effects == inp.effects && r1.budget == Ir2Opt.Budget(4, 1, 3)
+  assert r1.counters == Ir2Opt.Counters(1, 1, 0, 0, 1, 0, 1, 1)
+  assert Ir2Opt.same_result(r1, Ir2Opt.run(inp, [pass]))
+  d1 = specialize(inp, spec)
+  d2 = specialize(inp, spec)
+  assert d1.plan == d2.plan && d1.changed == d2.changed && d1.removed_unreachable == d2.removed_unreachable
+  assert Ir2Opt.same_blocks(d1.output.blocks, d2.output.blocks)
+  assert d1.output.graph == d2.output.graph && d1.output.publication == d2.output.publication
+  # Unknown/Refuted gate facts deopt exact original.
+  assert List.all([
+    (Ir2Facts.Unknown, Ir2Opt.ProofUnknown),
+    (Ir2Facts.Refuted, Ir2Opt.ProofRefuted)
+  ], |(status, reason)| {
+    gg = u32cl_graph(site, status, 0)
+    ii = u32cl_input(blocks, gg, site, 4)
+    rr = Ir2Opt.run(ii, [pass])
+    dd = run_pass(ii, spec)
+    rr.status == Ir2Opt.Unchanged && rr.reason == reason
+      && Ir2Opt.same_blocks(rr.blocks, blocks) && rr.graph == gg
+      && dd.status == Ir2Opt.Unchanged && dd.reason == reason && dd.cost == 0
+      && Ir2Opt.same_blocks(dd.blocks, blocks) && dd.graph == gg
+  })
+  missing = Ir2Flatten.OptGraph(g.graph, Ir2Facts.opt_empty())
+  mi = u32cl_input(blocks, missing, site, 4)
+  assert run_pass(mi, spec).reason == Ir2Opt.MissingFact
+  assert Ir2Opt.run(mi, [pass]).reason == Ir2Opt.MissingFact
+  wrong = u32cl_graph_kind(site, Ir2Facts.FactEffect(Ir2Facts.Pure), Ir2Facts.Proved, 0)
+  wi = u32cl_input(blocks, wrong, site, 4)
+  assert run_pass(wi, spec).reason == Ir2Opt.MissingFact
+  # Direct proof field Unknown/Refuted.
+  pUnk = specialize(inp, CleanupSpec(proof: Ir2Facts.Unknown, ..spec))
+  assert !pUnk.changed && pUnk.output.reason == Ir2Opt.ProofUnknown
+  assert Ir2Opt.same_blocks(pUnk.output.blocks, blocks)
+  pRef = specialize(inp, CleanupSpec(proof: Ir2Facts.Refuted, ..spec))
+  assert !pRef.changed && pRef.output.reason == Ir2Opt.ProofRefuted
+  assert Ir2Opt.same_blocks(pRef.output.blocks, blocks)
+  # Budget zero/negative deopt before analysis.
+  assert List.all([0, -9], |b| {
+    z = Ir2Opt.run(u32cl_input(blocks, g, site, b), [pass])
+    zz = run_pass(u32cl_input(blocks, g, site, b), spec)
+    z.status == Ir2Opt.Unchanged && z.reason == Ir2Opt.BudgetExhausted
+      && Ir2Opt.same_blocks(z.blocks, blocks) && z.graph == g
+      && zz.reason == Ir2Opt.BudgetExhausted && zz.cost == 0
+      && Ir2Opt.same_blocks(zz.blocks, blocks)
+  })
+  # Stale maximum version and generation.
+  maxv = 2147483647
+  staleG = u32cl_graph(site, Ir2Facts.Proved, maxv)
+  assert Ir2Flatten.opt_audit(staleG)
+  si = u32cl_input(blocks, staleG, site, 4)
+  assert run_pass(si, spec).reason == Ir2Opt.StaleVersion
+  assert Ir2Opt.run(si, [pass]).reason == Ir2Opt.StaleVersion
+  k = u32cl_key(site)
+  es = [u32cl_edge(site)]
+  v = Ir2Flatten.Version(k, 4)
+  mg = Ir2Flatten.Graph(None, maxv, es,
+    Ir2Flatten.indexed(es, [Ir2Flatten.Fact(11, k, [v], [], True)], [], [v]),
+    Some(Ir2Flatten.rebuild(maxv, Ir2Flatten.cfg(es, None))))
+  mgopt = Ir2Flatten.OptGraph(mg, Ir2Facts.opt_create([Ir2Facts.opt_fact(1, site,
+    Ir2Facts.FactHandler(Ir2Facts.KnownOperation(u32cl_e().id, u32cl_h().id)),
+    [], [], 0, Ir2Facts.Proved)]))
+  mi2 = u32cl_input(blocks, mgopt, site, 4)
+  assert run_pass(mi2, spec).reason == Ir2Opt.StaleVersion
+  assert Ir2Opt.run(mi2, [pass]).reason == Ir2Opt.StaleVersion
+  # Invalid inputs: site, ids, blocks, with index, not With, facts.
+  assert run_pass(u32cl_input(blocks, g, 0, 4), spec).reason == Ir2Opt.InvalidInput
+  assert run_pass(u32cl_input(blocks, g, maxv + 1, 4), spec).reason == Ir2Opt.InvalidInput
+  assert run_pass(u32cl_input([], g, site, 4), spec).reason == Ir2Opt.InvalidInput
+  assert run_pass(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(handler_id: Ir2Types.HandlerId(-1), ..spec)).reason == Ir2Opt.InvalidInput
+  assert run_pass(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(effect_id: Ir2Types.EffectId(-1), ..spec)).reason == Ir2Opt.InvalidInput
+  assert run_pass(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(with_index: -1, ..spec)).reason == Ir2Opt.InvalidInput
+  assert run_pass(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(with_index: 99, ..spec)).reason == Ir2Opt.InvalidInput
+  assert run_pass(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(with_index: 1, ..spec)).reason == Ir2Opt.InvalidInput
+  dupFacts = [u32cl_quiet_fact(2), u32cl_quiet_fact(2)]
+  assert run_pass(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(facts: dupFacts, ..spec)).reason == Ir2Opt.InvalidInput
+  badIdx = [u32cl_quiet_fact(0)]
+  assert run_pass(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(facts: badIdx, ..spec)).reason == Ir2Opt.InvalidInput
+  assert run_pass(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(gate: [], ..spec)).reason == Ir2Opt.PreconditionFailed
+  mismGate = [Ir2Facts.FactHandler(Ir2Facts.KnownOperation(99, 1))]
+  assert run_pass(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(gate: mismGate, ..spec)).reason == Ir2Opt.PreconditionFailed
+  # Tamper: forged provenance, duplicate fact, stale site version, bad blocks.
+  baseFact = List.get(g.facts.facts, 0) match {
+    Some(f) -> f
+    None -> panic("missing fact")
+  }
+  forged = Ir2Flatten.OptGraph(g.graph,
+    Ir2Facts.OptTable(facts: [Ir2Facts.OptFact(provenance: "forge", ..baseFact)], ..g.facts))
+  assert !Ir2Flatten.opt_audit(forged)
+  fi = u32cl_input(blocks, forged, site, 4)
+  assert run_pass(fi, spec).reason == Ir2Opt.InvalidTable
+  assert Ir2Opt.run(fi, [pass]).reason == Ir2Opt.InvalidTable
+  assert Ir2Opt.same_blocks(run_pass(fi, spec).blocks, blocks)
+  dup = Ir2Flatten.OptGraph(g.graph, Ir2Facts.opt_create([baseFact, baseFact]))
+  di = u32cl_input(blocks, dup, site, 4)
+  assert run_pass(di, spec).reason == Ir2Opt.InvalidTable
+  staleTable = Ir2Facts.OptTable(facts: [baseFact],
+    site_ver: [Ir2Facts.SiteVersion(site, 3)], ..g.facts)
+  staleV = Ir2Flatten.OptGraph(g.graph, staleTable)
+  assert !Ir2Flatten.opt_audit(staleV)
+  assert run_pass(u32cl_input(blocks, staleV, site, 4), spec).reason == Ir2Opt.InvalidTable
+  badBlocks = [Ir2Cfg.BlockRow([], Ir2Cfg.Propagate), Ir2Cfg.BlockRow([], Ir2Cfg.Propagate)]
+  assert !Ir2Cfg.verify(badBlocks)
+  bi = u32cl_input(badBlocks, g, site, 4)
+  assert run_pass(bi, spec).reason == Ir2Opt.InvalidInput
+  assert Ir2Opt.same_blocks(run_pass(bi, spec).blocks, badBlocks)
+  # Forged post candidate rejected by U20 publication bridge.
+  goodOut = specialize(inp, spec).output
+  goodFact = List.get(goodOut.graph.facts.facts, 0) match {
+    Some(f) -> f
+    None -> panic("missing good fact")
+  }
+  forgedPost = Ir2Flatten.OptGraph(goodOut.graph.graph,
+    Ir2Facts.OptTable(facts: [Ir2Facts.OptFact(provenance: "forge", ..goodFact)], ..goodOut.graph.facts))
+  assert Ir2Opt.publish_opt(g, goodOut.publication, forgedPost) == g
+  assert Ir2Opt.project_opt(g, goodOut.publication) == Some(goodOut.graph)
+  # Boundary max site works and advances version.
+  hiG = u32cl_graph(maxv, Ir2Facts.Proved, 0)
+  hiIn = u32cl_input(blocks, hiG, maxv, 4)
+  hi = run_pass(hiIn, spec)
+  assert hi.status == Ir2Opt.Changed && hi.cost == 1 && Ir2Cfg.verify(hi.blocks)
+  assert Ir2Facts.opt_version(hi.graph.facts, maxv) == 1
+  hir = Ir2Opt.run(hiIn, [pass])
+  assert hir.status == Ir2Opt.Changed && Ir2Opt.verified(hir)
+  # Empty facts boundary still removes unreachable cleanup.
+  ublocks = u32cl_unreachable_blocks()
+  eout = specialize(u32cl_input(ublocks, g, site, 1), u32cl_spec([]))
+  assert eout.changed && !u32cl_has_cleanup_named(eout.output.blocks, "dead")
+  assert Ir2Cfg.verify(eout.output.blocks)
+}
+
+@test
+fn u32cl_spec_ir_gate_and_ownership_validation() {
+  site = 21
+  blocks = u32cl_release_blocks(None)
+  facts = [u32cl_quiet_fact(2)]
+  spec = u32cl_spec(facts)
+  g = u32cl_graph(site, Ir2Facts.Proved, 0)
+  # With HandlerValue must match spec handler_id and effect_id.
+  wh = u32cl_release_blocks_with_hv(u32cl_wrong_handler_hv())
+  we = u32cl_release_blocks_with_hv(u32cl_wrong_effect_hv())
+  assert Ir2Cfg.verify(wh) && Ir2Cfg.verify(we)
+  rh = specialize(u32cl_input(wh, g, site, 4), spec)
+  re = specialize(u32cl_input(we, g, site, 4), spec)
+  assert !rh.changed && rh.output.reason == Ir2Opt.PreconditionFailed
+  assert !re.changed && re.output.reason == Ir2Opt.PreconditionFailed
+  assert Ir2Opt.same_blocks(rh.output.blocks, wh) && rh.output.graph == g
+  assert Ir2Opt.same_blocks(re.output.blocks, we) && re.output.graph == g
+  # Mismatched spec ids against a matching IR handler also deopt.
+  rs = specialize(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(handler_id: Ir2Types.HandlerId(9), ..spec))
+  rsE = specialize(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(effect_id: Ir2Types.EffectId(8), ..spec))
+  assert !rs.changed && rs.output.reason == Ir2Opt.PreconditionFailed
+  assert !rsE.changed && rsE.output.reason == Ir2Opt.PreconditionFailed
+  assert Ir2Opt.same_blocks(rs.output.blocks, blocks)
+  assert Ir2Opt.same_blocks(rsE.output.blocks, blocks)
+  # Wrong gate fact kinds are rejected even when the graph proves that kind.
+  wrongKinds = [
+    Ir2Facts.FactFrame(Ir2Facts.Keep),
+    Ir2Facts.FactFrame(Ir2Facts.Omit),
+    Ir2Facts.FactEffect(Ir2Facts.NonSuspend),
+    Ir2Facts.FactHandler(Ir2Facts.KnownHandler(u32cl_h().id))
+  ]
+  assert List.all(wrongKinds, |kind| {
+    wg = u32cl_graph_kind(site, kind, Ir2Facts.Proved, 0)
+    wspec = CleanupSpec(gate: [kind], ..spec)
+    r = specialize(u32cl_input(blocks, wg, site, 4), wspec)
+    !r.changed && r.output.reason == Ir2Opt.PreconditionFailed
+      && Ir2Opt.same_blocks(r.output.blocks, blocks) && r.output.graph == wg
+  })
+  # Relevant Pure and Total effect facts remain accepted gate facts.
+  assert List.all([Ir2Facts.FactEffect(Ir2Facts.Pure),
+    Ir2Facts.FactEffect(Ir2Facts.Total)], |kind| {
+    ag = u32cl_graph_kind(site, kind, Ir2Facts.Proved, 0)
+    aspec = CleanupSpec(gate: [kind], ..spec)
+    r = specialize(u32cl_input(blocks, ag, site, 4), aspec)
+    r.changed && r.output.status == Ir2Opt.Changed
+      && !u32cl_has_cleanup_named(r.output.blocks, "release")
+  })
+  # Ownership None is rejected (unverified balance), not treated as balanced.
+  rn = specialize(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(ownership: None, ..spec))
+  assert !rn.changed && rn.output.reason == Ir2Opt.PreconditionFailed
+  assert !rn.plan.linear_ok && !rn.plan.ownership_ok
+  assert u32cl_has_cleanup_named(rn.output.blocks, "release")
+}
+
+@test
+fn u32cl_wrong_implementation_guards() {
+  site = 21
+  blocks = u32cl_release_blocks(None)
+  g = u32cl_graph(site, Ir2Facts.Proved, 0)
+  # A wrong implementation checking only summary effects would omit releases
+  # carrying finalizer/drop/resource/defect flags; each must block omission.
+  finalFact = u32cl_row_fact(2, Ir2Effects.EffectRow(finalizer: True,
+    ..Ir2Effects.quiet_row()), False)
+  dropFact = u32cl_row_fact(2, Ir2Effects.EffectRow(drop_observable: True,
+    ..Ir2Effects.quiet_row()), False)
+  resFact = u32cl_row_fact(2, Ir2Effects.quiet_row(), True)
+  defectFact = u32cl_row_fact(2, Ir2Effects.EffectRow(effects: Ir2Effects.MAY_DEFECT,
+    speculatable: False, ..Ir2Effects.quiet_row()), False)
+  assert !omittable_release(blocks, 2, finalFact)
+  assert !omittable_release(blocks, 2, dropFact)
+  readsFact = u32cl_row_fact(2, Ir2Effects.EffectRow(reads: [10],
+    ..Ir2Effects.quiet_row()), False)
+  writesFact = u32cl_row_fact(2, Ir2Effects.EffectRow(writes: [10],
+    ..Ir2Effects.quiet_row()), False)
+  multiFact = u32cl_row_fact(2, Ir2Effects.EffectRow(continuation: ContinuationShape.Multi,
+    ..Ir2Effects.quiet_row()), False)
+  assert !omittable_release(blocks, 2, finalFact)
+  assert !omittable_release(blocks, 2, dropFact)
+  assert !omittable_release(blocks, 2, resFact)
+  assert !omittable_release(blocks, 2, defectFact)
+  assert !omittable_release(blocks, 2, readsFact)
+  assert !omittable_release(blocks, 2, writesFact)
+  assert !omittable_release(blocks, 2, multiFact)
+  assert List.all([finalFact, dropFact, resFact, defectFact, readsFact, writesFact, multiFact], |f| {
+    r = specialize(u32cl_input(blocks, g, site, 4), u32cl_spec([f]))
+    !r.changed && Ir2Opt.same_blocks(r.output.blocks, blocks)
+      && u32cl_has_cleanup_named(r.output.blocks, "release")
+  })
+  # Wrong implementation might remove a cleanup with a failure record merge.
+  recBlocks = u32cl_release_blocks(Some(u32cl_fault("release-fail")))
+  rec = specialize(u32cl_input(recBlocks, g, site, 4),
+    u32cl_spec([u32cl_quiet_fact(2)]))
+  assert !rec.changed && Ir2Opt.same_blocks(rec.output.blocks, recBlocks)
+  assert rec.plan.releases == [ReleaseDecision(2, HasRecordMerge, False)]
+  # Wrong implementation might share unsafe cleanup paths (resource/effect).
+  sblocks = u32cl_share_blocks()
+  unsafe = specialize(u32cl_input(sblocks, g, site, 4), u32cl_spec([
+    u32cl_row_fact(3, Ir2Effects.EffectRow(effects: Ir2Effects.HOST_IO,
+      speculatable: False, ..Ir2Effects.quiet_row()), False),
+    u32cl_row_fact(4, Ir2Effects.EffectRow(effects: Ir2Effects.HOST_IO,
+      speculatable: False, ..Ir2Effects.quiet_row()), False)
+  ]))
+  assert !unsafe.changed && u32cl_count_cleanup_named(unsafe.output.blocks, "shared") == 2
+  assert List.any(unsafe.plan.shares, |d| !d.shared && d.reason == HasEffect)
+  # Wrong implementation might skip ownership/linear validation.
+  badOwn = OwnershipFacts(linear: Ir2Handlers.DropWithoutInvoke, ..u32cl_balanced_ownership())
+  bad = specialize(u32cl_input(blocks, g, site, 4),
+    u32cl_spec_own([u32cl_quiet_fact(2)], badOwn))
+  assert !bad.changed && Ir2Opt.same_blocks(bad.output.blocks, blocks)
+  assert !bad.plan.linear_ok && !bad.plan.ownership_ok
+  # Wrong implementation might remove reachable cleanup in unreachable pass.
+  ublocks = u32cl_unreachable_blocks()
+  uout = specialize(u32cl_input(ublocks, g, site, 4), u32cl_spec([]))
+  assert !u32cl_has_cleanup_named(uout.output.blocks, "dead")
+  assert u32cl_has_cleanup_named(uout.output.blocks, "scope")
+  assert Ir2Cfg.verify(uout.output.blocks)
+  assert Ir2Cfg.run(uout.output.blocks) == Ir2Cfg.run(ublocks)
+  # Wrong implementation might reverse failure cleanup order or promote outer
+  # release failure to primary; verify exact merge precedence is preserved.
+  r1 = u32cl_fault("inner")
+  r2 = u32cl_fault("outer")
+  fblocks = u32cl_completion_blocks(
+    Ir2Cfg.Fail(Ir2Cfg.FailureRecord(Ir2Cfg.TypedError(9, 0, 0), []), None),
+    Some(r1), Some(r2))
+  expected = Ir2Cfg.Done(Ir2Cfg.Defect(
+    Ir2Cfg.FailureRecord(Ir2Cfg.Fault(Ir2Cfg.Panic, "inner"),
+      [Ir2Cfg.HandlerReleaseFailed("outer", Ir2Cfg.Fault(Ir2Cfg.Panic, "outer"))]),
+    None))
+  assert Ir2Cfg.run(fblocks) == expected
+  fout = specialize(u32cl_input(fblocks, g, site, 4),
+    u32cl_spec([u32cl_quiet_fact(2), u32cl_quiet_fact(3)]))
+  assert !fout.changed && Ir2Opt.same_blocks(fout.output.blocks, fblocks)
+  assert Ir2Cfg.run(fout.output.blocks) == expected
+  # Wrong implementation might accept Unknown/Refuted proof or gate.
+  unk = specialize(u32cl_input(blocks, u32cl_graph(site, Ir2Facts.Unknown, 0), site, 4),
+    u32cl_spec([u32cl_quiet_fact(2)]))
+  assert !unk.changed && unk.output.reason == Ir2Opt.ProofUnknown
+  ref = specialize(u32cl_input(blocks, u32cl_graph(site, Ir2Facts.Refuted, 0), site, 4),
+    u32cl_spec([u32cl_quiet_fact(2)]))
+  assert !ref.changed && ref.output.reason == Ir2Opt.ProofRefuted
+  pUnk = specialize(u32cl_input(blocks, g, site, 4),
+    CleanupSpec(proof: Ir2Facts.Unknown, ..u32cl_spec([u32cl_quiet_fact(2)])))
+  assert !pUnk.changed && Ir2Opt.same_blocks(pUnk.output.blocks, blocks)
+}
