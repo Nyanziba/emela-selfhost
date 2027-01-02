@@ -1,0 +1,2383 @@
+# U35: concurrency, fiber, generator and run_nested simplification.
+#
+# This module is a proof-carrying, target-independent optimization module for
+# IRv2.  It analyzes a function/call graph for spawn, tasks, cancellation,
+# interruption, host waits, generator yields, multiple fibers, indirect/unrun/
+# runnable calls and explicit exits.  From the static proof it removes
+# scheduler/cancel/generation/task/HostPin/generator bookkeeping, converts a
+# generator that never yields into an ordinary function, and expands a single
+# executable run_nested into its concrete step sequence.  Every rewrite is
+# budgeted and deterministic; any missing, unknown or refuted condition keeps
+# the original state machine and reports a deopt reason.
+#
+# The IR blocks of the existing IRv2 vocabulary have no dedicated concurrency
+# terminator.  For the U20 pass adapter, concurrency control is represented by
+# EffectCall markers of effect MARKER_EFFECT with the operation ids below.
+# Non-marker Suspend/Resume/Dispatch/With/DropContinuation/HandlerCleanup
+# terminators are treated conservatively as suspension or unknown state.
+
+import Ir2Cfg
+import Ir2Effects
+import Ir2Effects.{ContinuationShape}
+import Ir2Facts
+import Ir2Flatten
+import Ir2Handlers
+import Ir2Opt
+import Ir2RcFrame
+import Ir2Types
+
+# ---- Static concurrency model ----
+
+pub enum Feature {
+  Spawn
+  Task
+  Cancel
+  Interrupt
+  HostWait
+  Yield
+  MultipleFibers
+  IndirectCall
+  UnrunCall
+  RunnableCall
+  ExplicitExit
+  Suspend
+  UnknownFeature
+}
+  derive Eq
+
+pub enum Bookkeeping {
+  Scheduler
+  CancelState
+  GenerationCounter
+  TaskTable
+  HostPin
+  GeneratorMachine
+  YieldQueue
+  FiberFrame
+  RunNestedWrapper
+}
+  derive Eq
+
+pub enum Event {
+  SchedulerStep
+  CancelCheck
+  GenerationAdvance
+  TaskBookkeeping
+  HostPinEvent
+  GeneratorStep
+  YieldQueueEvent
+  FiberFrameEvent
+  RunNestedDispatch
+  Work(Int)
+  Effect(Int)
+  Release(Int, Int)
+  Defect(Int, Int)
+  Fail(Int, Int)
+  Cancel(Int)
+  Interrupt(Int, Int)
+  Spawn(Int)
+  TaskStart(Int)
+  TaskFail(Int, Int)
+  NotifyFailure(Int, Int)
+  HostWait(Int)
+  Yield(Int, Int)
+  Resume(Int, Int)
+  Exit(Int)
+}
+  derive Eq
+
+pub enum Reason {
+  NoDeopt
+  NoChange
+  InvalidInput
+  BudgetExhausted
+  MultipleFibers
+  SpawnPresent
+  HasTasks
+  CancelCapable
+  Interruptible
+  HostWait
+  YieldingGenerator
+  SuspensionPresent
+  IndirectCall
+  UnrunCall
+  RunnableCall
+  UnknownFeature
+  RunNestedOutward
+  RunNestedNotImmediate
+  RunNestedNested
+  RunNestedMultiple
+  RunNestedPrecondition
+  RunNestedInvalid
+}
+  derive Eq
+
+# Bookkeeping markers used in synthetic IR blocks.
+pub const MARKER_EFFECT = 4000
+pub const OP_SCHEDULER = 1
+pub const OP_CANCEL_STATE = 2
+pub const OP_GENERATION = 3
+pub const OP_TASK_TABLE = 4
+pub const OP_HOST_PIN = 5
+pub const OP_GENERATOR_MACHINE = 6
+pub const OP_YIELD_QUEUE = 7
+pub const OP_FIBER_FRAME = 8
+pub const OP_RUN_NESTED_WRAPPER = 9
+
+pub const OP_FEATURE_SPAWN = 101
+pub const OP_FEATURE_TASK = 102
+pub const OP_FEATURE_CANCEL = 103
+pub const OP_FEATURE_INTERRUPT = 104
+pub const OP_FEATURE_HOST_WAIT = 105
+pub const OP_FEATURE_YIELD = 106
+pub const OP_FEATURE_MULTI_FIBER = 107
+pub const OP_FEATURE_INDIRECT = 108
+pub const OP_FEATURE_UNRUN = 109
+pub const OP_FEATURE_RUNNABLE = 110
+pub const OP_FEATURE_EXPLICIT_EXIT = 111
+pub const OP_FEATURE_UNKNOWN = 112
+pub const OP_FEATURE_SUSPEND = 113
+
+const MAX_ID = 2147483647
+const MAX_NESTED_ITERATIONS = 4096
+
+pub type FnNode(
+  id: Int,
+  name: String,
+  features: List[Feature],
+  callees: List[Int],
+  generator: Bool,
+  yields: Bool
+)
+  derive Eq
+
+pub type RunNestedRequest(
+  setup: Bool,
+  provided_body: Bool,
+  release_wait: Bool,
+  enclosing_groups: Bool,
+  outward_r: Bool,
+  immediate_boundary: Bool,
+  single_fiber: Bool,
+  tasks: Bool,
+  indirect: Bool,
+  runnable: Bool,
+  unrun: Bool,
+  host_wait: Bool,
+  iterations: Int,
+  stop: Option[Int],
+  boundary: Int,
+  instances: Int,
+  scope: Int
+)
+  derive Eq
+
+pub type Program(
+  functions: List[FnNode],
+  root: Int,
+  fibers: Int,
+  explicit_exits: List[Int],
+  bookkeeping: List[Bookkeeping],
+  run_nested: Option[RunNestedRequest],
+  observable: List[Event]
+)
+  derive Eq
+
+pub type Analysis(
+  valid: Bool,
+  reachable: List[Int],
+  feature_set: List[Feature],
+  single_fiber: Bool,
+  spawn: Bool,
+  tasks: Bool,
+  cancel: Bool,
+  interruptible: Bool,
+  host_wait: Bool,
+  suspends: Bool,
+  yield_generator: Bool,
+  multiple_fibers: Bool,
+  indirect: Bool,
+  unrun: Bool,
+  runnable: Bool,
+  explicit_exits: List[Int],
+  unknown: Bool,
+  generator_functions: List[Int],
+  yielding_generators: List[Int],
+  yieldless_generators: List[Int]
+)
+  derive Eq
+
+pub type Preserves(
+  evaluation_order: Bool,
+  defects: Bool,
+  effects: Bool,
+  releases: Bool,
+  suspension: Bool,
+  failures: Bool
+)
+  derive Eq
+
+pub type Simplification(
+  changed: Bool,
+  reason: Reason,
+  analysis: Analysis,
+  removed: List[Bookkeeping],
+  kept: List[Bookkeeping],
+  converted_generators: List[Int],
+  kept_generators: List[Int],
+  run_nested_expanded: Bool,
+  steps: List[Ir2Handlers.Step],
+  events: List[Event],
+  preserves: Preserves,
+  cost: Int,
+  remaining: Int
+)
+  derive Eq
+
+pub type RunNestedPlan(
+  expanded: Bool,
+  reason: Reason,
+  steps: List[Ir2Handlers.Step],
+  scope: Int,
+  boundary: Int,
+  kept_scheduler: Bool,
+  cost: Int,
+  remaining: Int
+)
+  derive Eq
+
+# Convenient constructors for ordinary/yieldless and generator graph nodes.
+pub fn node(id: Int, features: List[Feature], callees: List[Int]) -> FnNode {
+  FnNode(id, "f#{id}", features, callees, False, False)
+}
+
+pub fn generator_node(id: Int, features: List[Feature], callees: List[Int], yields: Bool) -> FnNode {
+  FnNode(id, "gen#{id}", features, callees, True, yields)
+}
+
+pub fn program(functions: List[FnNode], root: Int) -> Program {
+  Program(functions, root, 1, [], [], None, [])
+}
+
+pub fn all_features() -> List[Feature] {
+  [
+    Feature.Spawn,
+    Feature.Task,
+    Feature.Cancel,
+    Feature.Interrupt,
+    Feature.HostWait,
+    Feature.Yield,
+    Feature.MultipleFibers,
+    Feature.IndirectCall,
+    Feature.UnrunCall,
+    Feature.RunnableCall,
+    Feature.ExplicitExit,
+    Feature.Suspend,
+    Feature.UnknownFeature,
+  ]
+}
+
+pub fn bookkeeping_order() -> List[Bookkeeping] {
+  [
+    Bookkeeping.Scheduler,
+    Bookkeeping.CancelState,
+    Bookkeeping.GenerationCounter,
+    Bookkeeping.TaskTable,
+    Bookkeeping.HostPin,
+    Bookkeeping.GeneratorMachine,
+    Bookkeeping.YieldQueue,
+    Bookkeeping.FiberFrame,
+    Bookkeeping.RunNestedWrapper,
+  ]
+}
+
+pub fn all_preserved() -> Preserves {
+  Preserves(
+    evaluation_order: True,
+    defects: True,
+    effects: True,
+    releases: True,
+    suspension: True,
+    failures: True
+  )
+}
+
+fn has_int(xs: List[Int], x: Int) -> Bool {
+  List.any(xs, |y| y == x)
+}
+
+fn int_ids_unique(xs: List[Int]) -> Bool {
+  loop go(rest: xs, seen: []) {
+    rest match {
+      [] -> True
+      [x, ..tail] -> if has_int(seen, x) { False } else { go(tail, [x, ..seen]) }
+    }
+  }
+}
+
+fn has_feature(xs: List[Feature], x: Feature) -> Bool {
+  List.any(xs, |f| f == x)
+}
+
+fn canonical_features(xs: List[Feature]) -> List[Feature] {
+  List.filter(all_features(), |f| has_feature(xs, f))
+}
+
+fn has_bookkeeping(xs: List[Bookkeeping], x: Bookkeeping) -> Bool {
+  List.any(xs, |b| b == x)
+}
+
+fn unique_bookkeeping(xs: List[Bookkeeping]) -> Bool {
+  loop go(rest: xs, seen: []) {
+    rest match {
+      [] -> True
+      [x, ..tail] -> if has_bookkeeping(seen, x) { False } else { go(tail, [x, ..seen]) }
+    }
+  }
+}
+
+fn canonical_bookkeeping(xs: List[Bookkeeping]) -> List[Bookkeeping] {
+  List.filter(bookkeeping_order(), |b| has_bookkeeping(xs, b))
+}
+
+fn valid_program(p: Program) -> Bool {
+  List.is_empty(p.functions) == False
+    && p.root > 0 && p.root <= MAX_ID
+    && p.fibers >= 1 && p.fibers <= MAX_ID
+    && int_ids_unique(List.map(p.functions, |f| f.id))
+    && List.all(p.functions, |f| {
+      f.id > 0 && f.id <= MAX_ID
+        && List.all(f.callees, |c| c > 0 && c <= MAX_ID)
+    })
+    && List.any(p.functions, |f| f.id == p.root)
+    && int_ids_unique(p.explicit_exits)
+    && List.all(p.explicit_exits, |e| e > 0 && e <= MAX_ID)
+    && unique_bookkeeping(p.bookkeeping)
+}
+
+fn find_node(fs: List[FnNode], id: Int) -> Option[FnNode] {
+  List.filter(fs, |f| f.id == id) match {
+    [n] -> Some(n)
+    _ -> None
+  }
+}
+
+fn closure(p: Program, work: List[Int], seen: List[Int]) -> List[Int] {
+  work match {
+    [] -> List.sort_by(seen, |a, b| Ord.compare(a, b))
+    [id, ..rest] -> if has_int(seen, id) {
+      closure(p, rest, seen)
+    } else {
+      nexts = find_node(p.functions, id) match {
+        Some(n) -> n.callees
+        None -> []
+      }
+      closure(p, List.append(rest, nexts), [id, ..seen])
+    }
+  }
+}
+
+fn node_features(n: FnNode) -> List[Feature] {
+  extra = if n.yields { [Feature.Yield] } else { [] }
+  List.append(n.features, extra)
+}
+
+fn collect_features(nodes: List[FnNode]) -> List[Feature] {
+  List.fold(nodes, from: [], f: |acc, n| List.append(acc, node_features(n)))
+}
+
+fn sorted_ids(nodes: List[FnNode]) -> List[Int] {
+  List.sort_by(List.map(nodes, |n| n.id), |a, b| Ord.compare(a, b))
+}
+
+# Rule ID: U35.ANALYSIS.1
+# IR pattern: a `Program(functions, root, fibers, explicit_exits, bookkeeping,
+#   run_nested, observable)` call graph analyzed by `analyze` and classified by
+#   `proof_reason`.
+# Preconditions: non-empty unique function ids in 1..2147483647, an existing
+#   root id, fibers in 1..2147483647, unique explicit exit ids in 1..2147483647,
+#   unique bookkeeping variants, and in-range callee ids; otherwise analysis is
+#   invalid.
+# Postconditions: `Analysis.valid` is true only for a valid program; reachable
+#   function ids, explicit exits and generator ids are sorted ascending, feature
+#   and bookkeeping lists use the fixed canonical orders, and `proof_reason`
+#   returns the deterministic conservative priority reason (or NoDeopt when no
+#   blocking feature remains); the input Program is never mutated.
+# Preserves:
+#   - evaluation order: analysis is read-only and never reorders functions or
+#     observable events; only the reported canonical id/feature/exit lists sort.
+#   - defects: invalid programs report valid=False and an empty analysis without
+#     emitting, moving or suppressing a defect.
+#   - effects: no effect, handler, marker or observable event is created,
+#     removed or reordered.
+#   - releases: no with/use/finalizer/drop bookkeeping or release edge changes.
+#   - suspension: Suspend/Yield/HostWait features are classified conservatively;
+#     no suspension point or frame is altered.
+#   - failures: cancel, interrupt, task, unknown, spawn, multiple-fiber and
+#     explicit-exit evidence stays visible in the deterministic analysis.
+# Deopt conditions: invalid program shape, missing root, out-of-range or
+#   duplicate ids/bookkeeping/exits, or missing callee (reported as unknown);
+#   analysis never returns a permissive proof for those inputs.
+# Budget: analysis is read-only and consumes no rewrite budget; rewrite callers
+#   check their own budget before invoking any expansion.
+# Measures: `Analysis` fields and `proof_reason(a)` expose validity, sorted
+#   reachable ids/exits, canonical features, fiber/task/cancel/interrupt/
+#   host-wait/suspension/generator flags and unknown status.
+#
+# Analyze the reachable call graph. Reachable function ids, exits, feature and
+# generator lists are canonical so input permutation does not affect the proof.
+pub fn analyze(p: Program) -> Analysis {
+  if !valid_program(p) {
+    Analysis(
+      valid: False,
+      reachable: [],
+      feature_set: [],
+      single_fiber: False,
+      spawn: False,
+      tasks: False,
+      cancel: False,
+      interruptible: False,
+      host_wait: False,
+      suspends: False,
+      yield_generator: False,
+      multiple_fibers: False,
+      indirect: False,
+      unrun: False,
+      runnable: False,
+      explicit_exits: [],
+      unknown: False,
+      generator_functions: [],
+      yielding_generators: [],
+      yieldless_generators: []
+    )
+  } else {
+    reach = closure(p, [p.root], [])
+    nodes = List.filter(p.functions, |n| has_int(reach, n.id))
+    found = canonical_features(collect_features(nodes))
+    known = List.map(p.functions, |n| n.id)
+    missing_callee = List.any(nodes, |n| {
+      List.any(n.callees, |c| !has_int(known, c))
+    })
+    gens = List.filter(nodes, |n| n.generator)
+    gen_ids = sorted_ids(gens)
+    yielding = List.filter(gens, |n| {
+      n.yields || has_feature(node_features(n), Feature.Yield)
+    })
+    yieldless = List.filter(gens, |n| {
+      !n.yields && !has_feature(node_features(n), Feature.Yield)
+    })
+    yielding_ids = sorted_ids(yielding)
+    yieldless_ids = sorted_ids(yieldless)
+    spawn = has_feature(found, Feature.Spawn)
+    tasks = has_feature(found, Feature.Task)
+    cancel = has_feature(found, Feature.Cancel)
+    interruptible = has_feature(found, Feature.Interrupt)
+    host_wait = has_feature(found, Feature.HostWait)
+    suspends = has_feature(found, Feature.Suspend)
+    multiple = p.fibers != 1 || has_feature(found, Feature.MultipleFibers) || spawn
+    yield_flag = has_feature(found, Feature.Yield) || !List.is_empty(yielding_ids)
+    Analysis(
+      valid: True,
+      reachable: reach,
+      feature_set: found,
+      single_fiber: p.fibers == 1 && !has_feature(found, Feature.MultipleFibers) && !spawn,
+      spawn: spawn,
+      tasks: tasks,
+      cancel: cancel,
+      interruptible: interruptible,
+      host_wait: host_wait,
+      suspends: suspends,
+      yield_generator: yield_flag,
+      multiple_fibers: multiple,
+      indirect: has_feature(found, Feature.IndirectCall),
+      unrun: has_feature(found, Feature.UnrunCall),
+      runnable: has_feature(found, Feature.RunnableCall),
+      explicit_exits: List.sort_by(p.explicit_exits, |a, b| Ord.compare(a, b)),
+      unknown: has_feature(found, Feature.UnknownFeature) || missing_callee,
+      generator_functions: gen_ids,
+      yielding_generators: yielding_ids,
+      yieldless_generators: yieldless_ids
+    )
+  }
+}
+
+# Deterministic rejection priority for the whole-program proof.  A conservative
+# feature earlier in this list keeps the complete existing state machine.
+pub fn proof_reason(a: Analysis) -> Reason {
+  if !a.valid {
+    Reason.InvalidInput
+  } else if a.unknown {
+    Reason.UnknownFeature
+  } else if a.indirect {
+    Reason.IndirectCall
+  } else if a.unrun {
+    Reason.UnrunCall
+  } else if a.runnable {
+    Reason.RunnableCall
+  } else if a.spawn {
+    Reason.SpawnPresent
+  } else if a.multiple_fibers {
+    Reason.MultipleFibers
+  } else if a.tasks {
+    Reason.HasTasks
+  } else if a.cancel {
+    Reason.CancelCapable
+  } else if a.interruptible {
+    Reason.Interruptible
+  } else if a.host_wait {
+    Reason.HostWait
+  } else if a.suspends {
+    Reason.SuspensionPresent
+  } else if a.yield_generator {
+    Reason.YieldingGenerator
+  } else {
+    Reason.NoDeopt
+  }
+}
+
+# Whether the static proof permits removing scheduler/bookkeeping state.
+pub fn can_remove_scheduler(a: Analysis) -> Bool {
+  proof_reason(a) == Reason.NoDeopt
+}
+
+fn bookkeeping_event(b: Bookkeeping) -> Event {
+  b match {
+    Bookkeeping.Scheduler -> Event.SchedulerStep
+    Bookkeeping.CancelState -> Event.CancelCheck
+    Bookkeeping.GenerationCounter -> Event.GenerationAdvance
+    Bookkeeping.TaskTable -> Event.TaskBookkeeping
+    Bookkeeping.HostPin -> Event.HostPinEvent
+    Bookkeeping.GeneratorMachine -> Event.GeneratorStep
+    Bookkeeping.YieldQueue -> Event.YieldQueueEvent
+    Bookkeeping.FiberFrame -> Event.FiberFrameEvent
+    Bookkeeping.RunNestedWrapper -> Event.RunNestedDispatch
+  }
+}
+
+pub fn bookkeeping_trace(bs: List[Bookkeeping]) -> List[Event] {
+  List.map(bs, bookkeeping_event)
+}
+
+pub fn event_trace(p: Program, kept: List[Bookkeeping]) -> List[Event] {
+  List.append(bookkeeping_trace(kept), p.observable)
+}
+
+# ---- run_nested expansion ----
+
+# Rule ID: U35.RUN_NESTED.1
+# IR pattern: a `RunNestedRequest` for the immediate-boundary single-execution
+#   `run_nested` (scope id, boundary id, setup/provided_body/release_wait
+#   brackets, loop facts single_fiber/tasks/indirect/runnable/unrun/host_wait,
+#   iterations, optional stop, and an `instances == 1` call count).
+# Preconditions: `outward_r == False`, `immediate_boundary == True`,
+#   `enclosing_groups == False`, `instances == 1`, at least one of setup,
+#   provided_body or release_wait is present, `Ir2Handlers.can_unroll` holds
+#   (single fiber, no tasks, no indirect/runnable/unrun call, no host wait),
+#   iterations is non-negative, stop is either absent or in 0..iterations-1,
+#   scope and boundary are both in 0..2147483647 inclusive, and budget is at
+#   least 1.
+# Postconditions: the wrapper is replaced by the deterministic expanded step
+#   list from `Ir2Handlers.expand` (`InterruptPoint(i)`, `Produce(i)` in
+#   increasing i, then `Cleanup` and `Leave(boundary)`); the scheduler wrapper
+#   is marked removed (`kept_scheduler` is False) and cost is 1.  On any
+#   failure the result is Unchanged with the original scheduler kept and an
+#   empty step list.
+# Preserves:
+#   - evaluation order: setup/provided_body/release_wait order is not changed;
+#     produced indices and interrupt points stay in strictly increasing order.
+#   - defects: no defect is removed or moved; cleanup remains the final pad
+#     before leaving the boundary.
+#   - effects: the run_nested body invocations and their effect order and count
+#     are unchanged; no operation is duplicated or dropped.
+#   - releases: `Cleanup` and `Leave(boundary)` remain after the last produced
+#     element on normal and stop paths, so release order/count is unchanged.
+#   - suspension: every interrupt point remains at the same index position;
+#     the final interrupt point, cleanup and leave are retained.
+#   - failures: nested/multiple/outward/non-immediate/host-wait/interruptible
+#     inputs deopt unchanged, preserving cancellation, failure and exit order.
+# Deopt conditions: outward_r, not immediate_boundary, enclosing_groups,
+#   instances != 1 (multiple/zero), all setup flags absent, failed
+#   can_unroll (multiple fibers, tasks, indirect, runnable, unrun, host wait),
+#   invalid iterations/stop, out-of-range scope/boundary, budget exhausted or
+#   the bounded expansion cap exceeded; original request remains wrapped and no
+#   steps are emitted.
+# Budget: budget <= 0 is rejected before shape validation with
+#   Unchanged/BudgetExhausted, kept_scheduler True, cost 0 and no steps.  A
+#   successful expansion costs 1 and also requires the effective iteration
+#   count (stop index when present, else iterations) to fit in
+#   `min(2 * budget, MAX_NESTED_ITERATIONS)`; otherwise it deopts as
+#   BudgetExhausted before allocating the step list.
+# Measures: RunNestedPlan reports expanded, reason, exact steps, scope, boundary,
+#   kept_scheduler, cost and remaining budget; tests assert concrete step rows.
+fn max_nested_iterations(budget: Int) -> Int {
+  if budget <= 0 {
+    0
+  } else if budget > MAX_NESTED_ITERATIONS / 2 {
+    MAX_NESTED_ITERATIONS
+  } else {
+    budget * 2
+  }
+}
+
+fn nested_within_budget(req: RunNestedRequest, budget: Int) -> Bool {
+  end_index = req.stop match {
+    None -> req.iterations
+    Some(i) -> i
+  }
+  end_index >= 0 && end_index <= max_nested_iterations(budget)
+}
+
+fn run_nested_stop_invalid(req: RunNestedRequest) -> Bool {
+  req.stop match {
+    None -> False
+    Some(i) -> i < 0 || i >= req.iterations
+  }
+}
+
+fn run_nested_check(req: RunNestedRequest, budget: Int) -> (Bool, Reason) {
+  if budget <= 0 {
+    (False, Reason.BudgetExhausted)
+  } else if req.outward_r {
+    (False, Reason.RunNestedOutward)
+  } else if !req.immediate_boundary {
+    (False, Reason.RunNestedNotImmediate)
+  } else if req.enclosing_groups {
+    (False, Reason.RunNestedNested)
+  } else if req.instances <= 0 {
+    (False, Reason.RunNestedInvalid)
+  } else if req.instances != 1 {
+    (False, Reason.RunNestedMultiple)
+  } else if !(req.setup || req.provided_body || req.release_wait) {
+    (False, Reason.RunNestedPrecondition)
+  } else if req.scope < 0 || req.scope > MAX_ID || req.boundary < 0 || req.boundary > MAX_ID {
+    (False, Reason.RunNestedInvalid)
+  } else if !Ir2Handlers.can_unroll(
+    req.single_fiber,
+    req.tasks,
+    req.indirect,
+    req.runnable,
+    req.unrun,
+    req.host_wait
+  ) {
+    if !req.single_fiber {
+      (False, Reason.MultipleFibers)
+    } else if req.tasks {
+      (False, Reason.HasTasks)
+    } else if req.indirect {
+      (False, Reason.IndirectCall)
+    } else if req.runnable {
+      (False, Reason.RunnableCall)
+    } else if req.unrun {
+      (False, Reason.UnrunCall)
+    } else {
+      (False, Reason.HostWait)
+    }
+  } else if req.iterations < 0 {
+    (False, Reason.RunNestedInvalid)
+  } else if run_nested_stop_invalid(req) {
+    (False, Reason.RunNestedInvalid)
+  } else if !nested_within_budget(req, budget) {
+    (False, Reason.BudgetExhausted)
+  } else {
+    (True, Reason.NoDeopt)
+  }
+}
+
+fn run_nested_steps(req: RunNestedRequest) -> Option[List[Ir2Handlers.Step]] {
+  facts = Ir2Handlers.LoopFacts(
+    req.single_fiber,
+    req.tasks,
+    req.indirect,
+    req.runnable,
+    req.unrun,
+    req.host_wait
+  )
+  Ir2Handlers.expand(facts, req.iterations, req.stop, req.boundary)
+}
+
+pub fn expand_run_nested(req: RunNestedRequest, budget: Int) -> RunNestedPlan {
+  positive = if budget > 0 { budget } else { 0 }
+  if budget <= 0 {
+    RunNestedPlan(
+      expanded: False,
+      reason: Reason.BudgetExhausted,
+      steps: [],
+      scope: req.scope,
+      boundary: req.boundary,
+      kept_scheduler: True,
+      cost: 0,
+      remaining: 0
+    )
+  } else {
+    (ok, why) = run_nested_check(req, budget)
+    if !ok {
+      RunNestedPlan(
+        expanded: False,
+        reason: why,
+        steps: [],
+        scope: req.scope,
+        boundary: req.boundary,
+        kept_scheduler: True,
+        cost: 0,
+        remaining: positive
+      )
+    } else {
+      run_nested_steps(req) match {
+        None -> RunNestedPlan(
+          expanded: False,
+          reason: Reason.RunNestedInvalid,
+          steps: [],
+          scope: req.scope,
+          boundary: req.boundary,
+          kept_scheduler: True,
+          cost: 0,
+          remaining: positive
+        )
+        Some(steps) -> RunNestedPlan(
+          expanded: True,
+          reason: Reason.NoDeopt,
+          steps: steps,
+          scope: req.scope,
+          boundary: req.boundary,
+          kept_scheduler: False,
+          cost: 1,
+          remaining: budget - 1
+        )
+      }
+    }
+  }
+}
+
+# ---- Generator conversion proof ----
+
+# Rule ID: U35.GENERATOR.1
+# IR pattern: a reachable `FnNode(generator=True, yields=False)` with no
+#   `Feature.Yield`, `Feature.Suspend`, host wait, task, cancel, interrupt,
+#   indirect/unrun/runnable call, multiple fiber or unknown feature in its
+#   reachable call graph.
+# Preconditions: `analyze(p).valid` and `proof_reason(analyze(p)) == NoDeopt`;
+#   the generator is reachable, never yields and its function contains no
+#   suspension or host-wait point; generator bookkeeping is present only as
+#   removable unobservable state.
+# Postconditions: every such generator id appears in `converted_generators`
+#   and `kept_generators` is empty; GeneratorMachine and YieldQueue bookkeeping
+#   are removed with the rest of the unnecessary state.  A yielding generator
+#   stays a state machine and causes whole-program deopt with
+#   Reason.YieldingGenerator and all generator ids in `kept_generators`.
+# Preserves:
+#   - evaluation order: calls into the converted generator keep their argument
+#     and body evaluation order; no invocation is moved across another.
+#   - defects: body defects occur at the same source operation and order; the
+#     generator state machine did not contain the body.
+#   - effects: body effects and handler state init/release order/count are
+#     unchanged; only yielded-value queues and resume bookkeeping disappear.
+#   - releases: no with/use/finalizer/drop edge is removed; converting the
+#     wrapper to a plain function keeps body releases on normal and abnormal
+#     paths.
+#   - suspension: a yieldless generator has no suspension point, so no
+#     suspension is removed; any Yield/Suspend feature deopts unchanged.
+#   - failures: typed failure, defect and exit completions/order are preserved;
+#     closing a yieldless generator is a plain function completion.
+# Deopt conditions: Unknown/Refuted proof, missing fact, any yielding generator,
+#   suspend, cancel, interrupt, host wait, task, spawn, indirect/unrun/runnable
+#   call, multiple fibers, unknown feature, invalid graph or budget exhaustion;
+#   original generator state machine and id list are retained unchanged.
+# Budget: one conversion costs 1; a program with generator conversion also
+#   pays 1 if any bookkeeping is removed.  Insufficient budget deopts all of it.
+# Measures: Simplification reports changed/reason, converted_generators,
+#   kept_generators, removed/kept bookkeeping, cost and remaining budget.
+fn convertible_generators(a: Analysis) -> List[Int] {
+  if proof_reason(a) == Reason.NoDeopt {
+    a.yieldless_generators
+  } else {
+    []
+  }
+}
+
+# ---- Whole-program simplification ----
+
+# Rule ID: U35.BOOKKEEPING.1
+# IR pattern: a `Program` whose reachable call graph has no Spawn, Task,
+#   Cancel, Interrupt, HostWait, Yield, MultipleFibers, IndirectCall, UnrunCall,
+#   RunnableCall, Suspend or Unknown feature, no missing callee, `fibers == 1`,
+#   no yielding generator, an expandable or absent single `run_nested`, valid
+#   unique node/exit/bookkeeping ids, and non-empty canonical removable
+#   bookkeeping and/or convertible yieldless generators.
+# Preconditions: `valid_program(p)`, `analyze(p).valid`, `proof_reason` is
+#   NoDeopt, every reachable generator is yieldless, any `run_nested` request
+#   passes U35.RUN_NESTED.1 including its budget/iteration cap, all
+#   bookkeeping/marker ids are valid and unique, and the requested budget
+#   covers the total action cost.
+# Postconditions: on success the result is Changed/NoDeopt, all original
+#   bookkeeping is in `removed`, `kept` is empty, yieldless generator ids are
+#   in `converted_generators`, no generator remains in `kept_generators`, the
+#   expanded steps (if any) are returned, and `events` contains exactly the
+#   original observable events in order (scheduler/cancel/generation/task/
+#   HostPin/generator bookkeeping events are gone).  On any deopt the result is
+#   Unchanged with `removed == []`, canonical original bookkeeping in `kept`,
+#   original generator ids in `kept_generators`, no steps, and events equal to
+#   the canonical bookkeeping trace plus original observable trace.  Canonical
+#   `kept` is computed even for invalid programs, so duplicate input bookkeeping
+#   is reported once in fixed order.
+# Preserves:
+#   - evaluation order: only unobservable bookkeeping markers are removed;
+#     observable Work/Effect/Release/Defect/Fail/Cancel/Interrupt/Task/Exit
+#     events stay in their original relative order.
+#   - defects: Defect events are copied verbatim and never reordered or
+#     dropped; code surrounding a removed bookkeeping marker is untouched.
+#   - effects: Effect events and with/use init/release order/count are kept
+#     verbatim; only proven-unobservable scheduler/state bookkeeping is gone.
+#   - releases: Release events and handler cleanup order remain identical on
+#     normal, failure and defect paths because no release edge is rewritten.
+#   - suspension: a successful proof has no suspension/yield; all other
+#     programs deopt and retain their original suspension points and frames.
+#   - failures: Cancel/Interrupt/TaskFail/NotifyFailure/Fail/Defect/Exit
+#     events and all non-simple programs retain their exact order; failure
+#     notification order is never rewritten.
+# Deopt conditions: invalid/empty graph, duplicate function/exit/bookkeeping
+#   id, missing root/fibers, missing callee or Unknown feature, spawn, multiple
+#   fibers, task, cancel, interrupt, host wait, suspend, yielding generator,
+#   indirect/unrun/runnable call, nested/outward/not-immediate/multiple/invalid
+#   run_nested, budget <= 0 or below total cost; return original state machine
+#   and reason.
+# Budget: deterministic action cost = (1 if any bookkeeping is removed else 0)
+#   + 1 per converted yieldless generator + 1 if run_nested is expanded.
+#   Budget <= 0 is checked before run_nested shape validation and returns
+#   Unchanged/BudgetExhausted with cost 0; run_nested expansion is never
+#   allocated until the budget/iteration cap and total action cost both pass.
+#   A lower budget performs no partial rewrite and returns
+#   Unchanged/BudgetExhausted with cost 0.
+# Measures: Simplification reports changed, reason, analysis, removed/kept,
+#   converted/kept generators, run_nested_expanded, steps, events, preserves,
+#   cost and remaining; tests assert concrete lists, costs and exact reasons.
+fn unchanged_plan(p: Program, a: Analysis, why: Reason, remaining: Int) -> Simplification {
+  kept = canonical_bookkeeping(p.bookkeeping)
+  Simplification(
+    changed: False,
+    reason: why,
+    analysis: a,
+    removed: [],
+    kept: kept,
+    converted_generators: [],
+    kept_generators: a.generator_functions,
+    run_nested_expanded: False,
+    steps: [],
+    events: event_trace(p, kept),
+    preserves: all_preserved(),
+    cost: 0,
+    remaining: remaining
+  )
+}
+
+pub fn simplify_program(p: Program, budget: Int) -> Simplification {
+  a = analyze(p)
+  positive = if budget > 0 { budget } else { 0 }
+  if !a.valid {
+    unchanged_plan(p, a, Reason.InvalidInput, positive)
+  } else {
+    why = proof_reason(a)
+    if why != Reason.NoDeopt {
+      unchanged_plan(p, a, why, positive)
+    } else if budget <= 0 {
+      unchanged_plan(p, a, Reason.BudgetExhausted, positive)
+    } else {
+      rn_result = p.run_nested match {
+        None -> (True, Reason.NoDeopt)
+        Some(req) -> run_nested_check(req, budget)
+      }
+      (rn_ok, rn_reason) = rn_result
+      if !rn_ok {
+        unchanged_plan(p, a, rn_reason, positive)
+      } else {
+        removed = canonical_bookkeeping(p.bookkeeping)
+        converted = convertible_generators(a)
+        rn_present = p.run_nested match {
+          Some(_) -> True
+          None -> False
+        }
+        removal_cost = if List.is_empty(removed) { 0 } else { 1 }
+        expand_cost = if rn_present { 1 } else { 0 }
+        total = removal_cost + List.length(converted) + expand_cost
+        if total == 0 {
+          unchanged_plan(p, a, Reason.NoChange, positive)
+        } else if budget < total {
+          unchanged_plan(p, a, Reason.BudgetExhausted, positive)
+        } else {
+          rn_steps = p.run_nested match {
+            None -> []
+            Some(req) -> run_nested_steps(req) match {
+              Some(steps) -> steps
+              None -> []
+            }
+          }
+          Simplification(
+            changed: True,
+            reason: Reason.NoDeopt,
+            analysis: a,
+            removed: removed,
+            kept: [],
+            converted_generators: converted,
+            kept_generators: [],
+            run_nested_expanded: rn_present,
+            steps: rn_steps,
+            events: event_trace(p, []),
+            preserves: all_preserved(),
+            cost: total,
+            remaining: budget - total
+          )
+        }
+      }
+    }
+  }
+}
+
+# ---- U20 pass adapter ----
+
+fn bookkeeping_op(b: Bookkeeping) -> Int {
+  b match {
+    Bookkeeping.Scheduler -> OP_SCHEDULER
+    Bookkeeping.CancelState -> OP_CANCEL_STATE
+    Bookkeeping.GenerationCounter -> OP_GENERATION
+    Bookkeeping.TaskTable -> OP_TASK_TABLE
+    Bookkeeping.HostPin -> OP_HOST_PIN
+    Bookkeeping.GeneratorMachine -> OP_GENERATOR_MACHINE
+    Bookkeeping.YieldQueue -> OP_YIELD_QUEUE
+    Bookkeeping.FiberFrame -> OP_FIBER_FRAME
+    Bookkeeping.RunNestedWrapper -> OP_RUN_NESTED_WRAPPER
+  }
+}
+
+fn marker_bookkeeping(e: Ir2Types.EffectId, o: Ir2Types.OperationId) -> Option[Bookkeeping] {
+  if e.id != MARKER_EFFECT {
+    None
+  } else if o.id == OP_SCHEDULER {
+    Some(Bookkeeping.Scheduler)
+  } else if o.id == OP_CANCEL_STATE {
+    Some(Bookkeeping.CancelState)
+  } else if o.id == OP_GENERATION {
+    Some(Bookkeeping.GenerationCounter)
+  } else if o.id == OP_TASK_TABLE {
+    Some(Bookkeeping.TaskTable)
+  } else if o.id == OP_HOST_PIN {
+    Some(Bookkeeping.HostPin)
+  } else if o.id == OP_GENERATOR_MACHINE {
+    Some(Bookkeeping.GeneratorMachine)
+  } else if o.id == OP_YIELD_QUEUE {
+    Some(Bookkeeping.YieldQueue)
+  } else if o.id == OP_FIBER_FRAME {
+    Some(Bookkeeping.FiberFrame)
+  } else if o.id == OP_RUN_NESTED_WRAPPER {
+    Some(Bookkeeping.RunNestedWrapper)
+  } else {
+    None
+  }
+}
+
+fn marker_feature(e: Ir2Types.EffectId, o: Ir2Types.OperationId) -> Option[Feature] {
+  if e.id != MARKER_EFFECT {
+    None
+  } else if o.id == OP_FEATURE_SPAWN {
+    Some(Feature.Spawn)
+  } else if o.id == OP_FEATURE_TASK {
+    Some(Feature.Task)
+  } else if o.id == OP_FEATURE_CANCEL {
+    Some(Feature.Cancel)
+  } else if o.id == OP_FEATURE_INTERRUPT {
+    Some(Feature.Interrupt)
+  } else if o.id == OP_FEATURE_HOST_WAIT {
+    Some(Feature.HostWait)
+  } else if o.id == OP_FEATURE_YIELD {
+    Some(Feature.Yield)
+  } else if o.id == OP_FEATURE_MULTI_FIBER {
+    Some(Feature.MultipleFibers)
+  } else if o.id == OP_FEATURE_INDIRECT {
+    Some(Feature.IndirectCall)
+  } else if o.id == OP_FEATURE_UNRUN {
+    Some(Feature.UnrunCall)
+  } else if o.id == OP_FEATURE_RUNNABLE {
+    Some(Feature.RunnableCall)
+  } else if o.id == OP_FEATURE_EXPLICIT_EXIT {
+    Some(Feature.ExplicitExit)
+  } else if o.id == OP_FEATURE_UNKNOWN {
+    Some(Feature.UnknownFeature)
+  } else if o.id == OP_FEATURE_SUSPEND {
+    Some(Feature.Suspend)
+  } else {
+    None
+  }
+}
+
+# Interrupt and LaunchUnwind completions are asynchronous control transfers that
+# no marker classification can hide. Interrupt is an Interrupt feature; an
+# in-flight host launch unwind is conservatively UnknownFeature (deopt) even on
+# an otherwise ordinary call or marker EffectCall/Use/Invoke/Suspend/Resume.
+fn completion_features(c: Ir2Cfg.Completion) -> List[Feature] {
+  c match {
+    Ir2Cfg.Interrupt(_, _) -> [Feature.Interrupt]
+    Ir2Cfg.LaunchUnwind(_) -> [Feature.UnknownFeature]
+    _ -> []
+  }
+}
+
+fn scan_term(
+  term: Ir2Cfg.Terminator,
+  fs: List[Feature],
+  bks: List[Bookkeeping],
+  gen: Bool
+) -> (List[Feature], List[Bookkeeping], Bool) {
+  term match {
+    Ir2Cfg.EffectCall(e, o, _, _, _, _, _, c) -> {
+      with_completion = List.append(completion_features(c), fs)
+      marker_bookkeeping(e, o) match {
+        Some(b) -> (with_completion, [b, ..bks], if b == Bookkeeping.GeneratorMachine { True } else { gen })
+        None -> marker_feature(e, o) match {
+          Some(f) -> ([f, ..with_completion], bks, gen)
+          None -> if e.id == MARKER_EFFECT {
+            ([Feature.UnknownFeature, ..with_completion], bks, gen)
+          } else {
+            (with_completion, bks, gen)
+          }
+        }
+      }
+    }
+    Ir2Cfg.Use(_, _, _, _, _, _, c) -> (List.append(completion_features(c), fs), bks, gen)
+    Ir2Cfg.Suspend(_, _, _, _, _, _, _, c) -> {
+      with_completion = List.append(completion_features(c), fs)
+      ([Feature.Suspend, ..with_completion], bks, gen)
+    }
+    Ir2Cfg.Resume(_, _, _, _, _, c) -> {
+      with_completion = List.append(completion_features(c), fs)
+      ([Feature.UnknownFeature, ..with_completion], bks, gen)
+    }
+    Ir2Cfg.Dispatch(_, _, _, _) -> ([Feature.UnknownFeature, ..fs], bks, gen)
+    Ir2Cfg.DropContinuation(_, _) -> ([Feature.UnknownFeature, ..fs], bks, gen)
+    Ir2Cfg.With(_, _, _, _) -> ([Feature.UnknownFeature, ..fs], bks, gen)
+    Ir2Cfg.HandlerCleanup(_, _, _) -> ([Feature.UnknownFeature, ..fs], bks, gen)
+    Ir2Cfg.Invoke(_, _, _, c) -> (List.append(completion_features(c), fs), bks, gen)
+    _ -> (fs, bks, gen)
+  }
+}
+
+fn scan_blocks(bs: List[Ir2Cfg.BlockRow]) -> (List[Feature], List[Bookkeeping], Bool) {
+  loop go(rest: bs, fs: [], bks: [], gen: False) {
+    rest match {
+      [] -> (canonical_features(fs), canonical_bookkeeping(bks), gen)
+      [b, ..tail] -> {
+        (fs2, bks2, gen2) = scan_term(b.term, fs, bks, gen)
+        go(tail, fs2, bks2, gen2)
+      }
+    }
+  }
+}
+
+fn effect_features(effects: Ir2Effects.EffectRow) -> List[Feature] {
+  base = []
+  f1 = if Ir2Effects.has(effects.effects, Ir2Effects.HOST_IO) {
+    [Feature.HostWait, ..base]
+  } else {
+    base
+  }
+  f2 = if effects.interrupt_point || Ir2Effects.has(effects.effects, Ir2Effects.MAY_INTERRUPT) {
+    [Feature.Interrupt, ..f1]
+  } else {
+    f1
+  }
+  f3 = if effects.suspension != 0 {
+    [Feature.Suspend, ..f2]
+  } else {
+    f2
+  }
+  if Ir2Effects.has(effects.effects, Ir2Effects.MAY_LAUNCH_UNWIND) {
+    [Feature.UnknownFeature, ..f3]
+  } else {
+    f3
+  }
+}
+
+# The U20 block adapter always constructs `run_nested: None` because
+# `Ir2Cfg.BlockRow` has no RunNestedRequest fields (scope/boundary, loop facts,
+# iterations/stop, instances). Therefore U35.RUN_NESTED.1 is only exercised by
+# the Program-level API (`expand_run_nested` and `simplify_program` when
+# `p.run_nested` is Some). In the adapter path a RunNestedWrapper marker is
+# ordinary bookkeeping removable only after the whole-program U35.ANALYSIS.1 /
+# U35.GENERATOR.1 / U35.BOOKKEEPING.1 proof succeeds; no unproved wrapper
+# expansion is synthesized.
+fn adapter_program(
+  name: String,
+  blocks: List[Ir2Cfg.BlockRow],
+  effects: Ir2Effects.EffectRow
+) -> Program {
+  (block_features, block_books, block_gen) = scan_blocks(blocks)
+  features = canonical_features(List.append(block_features, effect_features(effects)))
+  books = canonical_bookkeeping(block_books)
+  yields = has_feature(features, Feature.Yield) || has_bookkeeping(books, Bookkeeping.YieldQueue)
+  generator = block_gen || yields
+  fibers = if has_feature(features, Feature.MultipleFibers) || has_feature(features, Feature.Spawn) {
+    2
+  } else {
+    1
+  }
+  exits = if has_feature(features, Feature.ExplicitExit) { [1] } else { [] }
+  n = FnNode(1, name, features, [], generator, yields)
+  Program([n], 1, fibers, exits, books, None, [])
+}
+
+fn removable_marker(e: Ir2Types.EffectId, o: Ir2Types.OperationId, removed: List[Bookkeeping]) -> Bool {
+  if e.id != MARKER_EFFECT {
+    False
+  } else {
+    marker_bookkeeping(e, o) match {
+      Some(b) -> has_bookkeeping(removed, b)
+      None -> False
+    }
+  }
+}
+
+fn rewrite_blocks(
+  bs: List[Ir2Cfg.BlockRow],
+  removed: List[Bookkeeping]
+) -> (List[Ir2Cfg.BlockRow], Int) {
+  loop go(rest: bs, acc: [], count: 0) {
+    rest match {
+      [] -> (List.reverse(acc), count)
+      [b, ..tail] -> b.term match {
+        Ir2Cfg.EffectCall(e, o, _, _, rs, n, u, c) where removable_marker(e, o, removed) -> {
+          next = Ir2Cfg.BlockRow(b.params, Ir2Cfg.Invoke(rs, n, u, c))
+          go(tail, [next, ..acc], count + 1)
+        }
+        _ -> go(tail, [b, ..acc], count)
+      }
+    }
+  }
+}
+
+fn maximum_state(g: Ir2Flatten.OptGraph) -> Bool {
+  (g.graph.generation >= MAX_ID
+    || g.facts.generation >= MAX_ID
+    || List.any(g.graph.table.dep_ver, |v| v.number >= MAX_ID)
+    || List.any(g.facts.site_ver, |v| v.number >= MAX_ID)
+    || List.any(g.facts.facts, |f| f.version >= MAX_ID))
+}
+
+fn gate_failure_reason(d: Ir2Facts.OptDecision) -> Ir2Opt.Reason {
+  d match {
+    Ir2Facts.Apply -> Ir2Opt.NoDeopt
+    Ir2Facts.MissingFact -> Ir2Opt.MissingFact
+    Ir2Facts.ProofUnknown -> Ir2Opt.ProofUnknown
+    Ir2Facts.ProofRefuted -> Ir2Opt.ProofRefuted
+    Ir2Facts.PreconditionFailed -> Ir2Opt.PreconditionFailed
+    Ir2Facts.InvalidTable -> Ir2Opt.InvalidTable
+  }
+}
+
+fn pass_unchanged(input: Ir2Opt.PassInput, reason: Ir2Opt.Reason) -> Ir2Opt.PassOutput {
+  Ir2Opt.PassOutput(
+    status: Ir2Opt.Unchanged,
+    reason: reason,
+    blocks: input.blocks,
+    graph: input.graph,
+    effects: input.effects,
+    cost: 0,
+    publication: Ir2Opt.empty_publication()
+  )
+}
+
+# Rule ID: U35.CONCURRENCY.1
+# IR pattern: an `Ir2Opt.PassInput` whose blocks contain concurrency marker
+#   EffectCalls of MARKER_EFFECT (bookkeeping ops 1..9 and feature marker ops
+#   101..113), ordinary IR terminators, a valid OptGraph with a Proved
+#   `FactEffect(Pure)` at `site`, a known EffectRow, and a positive budget.
+# Preconditions: `run_pass` itself re-checks the `FactEffect(Pure)` gate with
+#   `Ir2Flatten.opt_decide` at `site` and requires Apply (Proved/current/
+#   audited; MissingFact/ProofUnknown/ProofRefuted skip the pass even on direct
+#   calls), `input.site` in 1..2147483647, budget > 0,
+#   `Ir2Cfg.verify(input.blocks)`, `Ir2Flatten.opt_audit(input.graph)`,
+#   `Ir2Effects.row_known(input.effects)` with no observable finalizer/drop
+#   (`Ir2Effects.observable_finalizer` is false), the derived program passes
+#   U35.ANALYSIS.1/U35.BOOKKEEPING.1/U35.GENERATOR.1 proofs for a simple
+#   single-fiber non-interruptible program with no spawn/task/cancel/host-wait/
+#   yield/indirect/unknown feature, and the affected graph generations/versions
+#   are below 2147483647. The adapter has no RunNestedRequest metadata, so its
+#   Program has `run_nested: None` and U35.RUN_NESTED.1 is Program-level only.
+# Postconditions: on success each removable bookkeeping marker EffectCall is
+#   replaced by an `Invoke` with the same result types, normal destination,
+#   unwind edge and completion (removing only the proven-unobservable marker
+#   effect); the resulting blocks pass `Ir2Cfg.verify`; the candidate OptGraph
+#   is the exact `Ir2Opt.site_publication` / `project_opt` publication with
+#   generation + 1 and the site/fact version bumped; cost equals the
+#   U35.BOOKKEEPING.1 action cost and the driver publishes it.  On any failure
+#   the exact original blocks, graph and effects are returned unchanged.
+# Preserves:
+#   - evaluation order: only marker EffectCall tags change to Invoke with the
+#     same successor and value transfer; all other blocks and edges keep order.
+#   - defects: original completion and unwind edges are preserved verbatim, so
+#     defects occur at the same block and in the same order; non-simple inputs
+#     keep their original blocks unchanged.
+#   - effects: only proven-unobservable bookkeeping marker calls are replaced;
+#     all ordinary calls, handler operations and their order/count stay fixed.
+#   - releases: no With/Cleanup/HandlerCleanup/DropContinuation terminator is
+#     rewritten; release edges and release order/count remain unchanged.
+#   - suspension: non-marker Suspend/Resume/Dispatch/With/HandlerCleanup are
+#     classified as suspension/unknown and deopt unchanged; no suspension point
+#     is added or removed.
+#   - failures: cancel/interrupt/task/host-wait/indirect markers and non-normal
+#     completion edges are never dropped; all failures, cancellations,
+#     interrupts and exits retain their original block and order.
+# Deopt conditions: budget <= 0/insufficient, invalid site or blocks, non-audited
+#   graph, unknown EffectRow, observable finalizer/drop, missing/Unknown/Refuted
+#   gate fact (including direct `run_pass` calls), any non-simple concurrency
+#   feature or yielding generator, async Interrupt/LaunchUnwind completion on
+#   any call/marker terminator, failed post-verification, maximum generation/
+#   version, or rejected publication mapping; original IR/facts are returned
+#   unchanged with a distinct deopt reason.
+# Budget: U35.BOOKKEEPING.1 generator/run_nested action cost is charged from
+#   `Config.budget`; budget 0/negative never invokes a rewrite and returns
+#   Unchanged/BudgetExhausted with cost 0.
+# Measures: PassOutput returns Changed/Unchanged, reason, rewritten blocks,
+#   published OptGraph, cost and publication; the U20 Result exposes decisions,
+#   counters, budget accounting, verification and bumped site/fact versions.
+pub fn run_pass(input: Ir2Opt.PassInput) -> Ir2Opt.PassOutput fails {} uses {} {
+  if input.config.budget <= 0 {
+    pass_unchanged(input, Ir2Opt.BudgetExhausted)
+  } else if input.site <= 0 || input.site > MAX_ID {
+    pass_unchanged(input, Ir2Opt.InvalidInput)
+  } else if !Ir2Cfg.verify(input.blocks) {
+    pass_unchanged(input, Ir2Opt.InvalidInput)
+  } else if !Ir2Flatten.opt_audit(input.graph) {
+    pass_unchanged(input, Ir2Opt.InvalidTable)
+  } else {
+    d = Ir2Flatten.opt_decide(
+      input.graph,
+      input.site,
+      Ir2Facts.FactEffect(Ir2Facts.Pure),
+      True
+    )
+    if d != Ir2Facts.Apply {
+      pass_unchanged(input, gate_failure_reason(d))
+    } else if (!Ir2Effects.row_known(input.effects)
+      || Ir2Effects.observable_finalizer(input.effects)) {
+      pass_unchanged(input, Ir2Opt.PreconditionFailed)
+    } else {
+      p = adapter_program(input.function, input.blocks, input.effects)
+      plan = simplify_program(p, input.config.budget)
+      if !plan.changed {
+        why = if plan.reason == Reason.InvalidInput {
+          Ir2Opt.InvalidInput
+        } else if plan.reason == Reason.BudgetExhausted {
+          Ir2Opt.BudgetExhausted
+        } else if plan.reason == Reason.NoChange {
+          Ir2Opt.NoChange
+        } else {
+          Ir2Opt.PreconditionFailed
+        }
+        pass_unchanged(input, why)
+      } else {
+        (next_blocks, removed_count) = rewrite_blocks(input.blocks, plan.removed)
+        if removed_count == 0 {
+          pass_unchanged(input, Ir2Opt.NoChange)
+        } else if !Ir2Cfg.verify(next_blocks) {
+          pass_unchanged(input, Ir2Opt.PostVerificationFailed)
+        } else if maximum_state(input.graph) {
+          pass_unchanged(input, Ir2Opt.StaleVersion)
+        } else {
+          plan_pub = Ir2Opt.site_publication(input.graph, input.site)
+          Ir2Opt.project_opt(input.graph, plan_pub) match {
+            None -> pass_unchanged(input, Ir2Opt.MappingRejected)
+            Some(candidate) -> if !Ir2Flatten.opt_audit(candidate) {
+              pass_unchanged(input, Ir2Opt.PostVerificationFailed)
+            } else {
+              Ir2Opt.PassOutput(
+                status: Ir2Opt.Changed,
+                reason: Ir2Opt.NoDeopt,
+                blocks: next_blocks,
+                graph: candidate,
+                effects: input.effects,
+                cost: plan.cost,
+                publication: plan_pub
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn concurrency_pass() -> Ir2Opt.Pass {
+  Ir2Opt.Pass(
+    "concurrency-simplify",
+    "U35.CONCURRENCY.1",
+    run_pass,
+    [Ir2Facts.FactEffect(Ir2Facts.Pure)]
+  )
+}
+
+pub fn pass() -> Ir2Opt.Pass {
+  concurrency_pass()
+}
+
+# ---- Tests ----
+
+fn u35_node(id: Int, feature: Feature, callees: List[Int]) -> FnNode {
+  node(id, [feature], callees)
+}
+
+fn u35_prog(
+  nodes: List[FnNode],
+  bookkeeping: List[Bookkeeping],
+  observable: List[Event]
+) -> Program {
+  Program(nodes, 1, 1, [], bookkeeping, None, observable)
+}
+
+fn u35_req(instances: Int) -> RunNestedRequest {
+  RunNestedRequest(
+    setup: True,
+    provided_body: False,
+    release_wait: False,
+    enclosing_groups: False,
+    outward_r: False,
+    immediate_boundary: True,
+    single_fiber: True,
+    tasks: False,
+    indirect: False,
+    runnable: False,
+    unrun: False,
+    host_wait: False,
+    iterations: 2,
+    stop: None,
+    boundary: 9,
+    instances: instances,
+    scope: 7
+  )
+}
+
+fn u35_ts(op: Int) -> List[Ir2Cfg.Ty] {
+  e = Ir2Types.EffectId(MARKER_EFFECT)
+  o = Ir2Types.OperationId(op)
+  rt = Ir2Types.Con("Int.Int", [])
+  [Ir2Cfg.OperationTy(e, o, rt)]
+}
+
+fn u35_marker_blocks(ops: List[Int]) -> List[Ir2Cfg.BlockRow] {
+  n = List.length(ops)
+  cleanup_idx = n + 1
+  e = Ir2Types.EffectId(MARKER_EFFECT)
+  rt = Ir2Types.Con("Int.Int", [])
+  (markers, final_ts) = loop go(rest: ops, i: 0, prev_ts: [], acc: []) {
+    rest match {
+      [] -> (List.reverse(acc), prev_ts)
+      [op, ..tail] -> {
+        o = Ir2Types.OperationId(op)
+        ts = u35_ts(op)
+        res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(i + 1)], rt)
+        term = Ir2Cfg.EffectCall(
+          e,
+          o,
+          None,
+          [Ir2Cfg.Number(i + 1)],
+          ts,
+          Some(i + 1),
+          Ir2Cfg.UnwindEdge(cleanup_idx, []),
+          Ir2Cfg.Normal([res])
+        )
+        b = Ir2Cfg.BlockRow(prev_ts, term)
+        go(tail, i + 1, ts, [b, ..acc])
+      }
+    }
+  }
+  List.append(
+    markers,
+    [
+      Ir2Cfg.BlockRow(final_ts, Ir2Cfg.Return),
+      Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(n + 2, []))),
+      Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+    ]
+  )
+}
+
+fn u35_keys(site: Int) -> Ir2Flatten.Keys {
+  Ir2Flatten.Keys(
+    Ir2Flatten.BindId(1),
+    Ir2Flatten.RegionId(9),
+    Ir2Flatten.BlockId(11),
+    Ir2Flatten.LoweredOpId(site)
+  )
+}
+
+fn u35_edge(site: Int) -> Ir2Flatten.Edge {
+  k = u35_keys(site)
+  Ir2Flatten.Edge(
+    1,
+    k,
+    True,
+    Ir2RcFrame.Normal,
+    Ir2Flatten.BlockId(81),
+    [1],
+    99,
+    "release",
+    1,
+    1,
+    True
+  )
+}
+
+fn u35_graph(site: Int, status: Ir2Facts.ProofStatus, version: Int) -> Ir2Flatten.OptGraph {
+  k = u35_keys(site)
+  es = [u35_edge(site)]
+  v = Ir2Flatten.Version(k, 4)
+  fs = [Ir2Flatten.Fact(11, k, [v], [], True)]
+  g = Ir2Flatten.Graph(
+    None,
+    1,
+    es,
+    Ir2Flatten.indexed(es, fs, [], [v]),
+    Some(Ir2Flatten.rebuild(1, Ir2Flatten.cfg(es, None)))
+  )
+  of = Ir2Facts.opt_fact(
+    1,
+    site,
+    Ir2Facts.FactEffect(Ir2Facts.Pure),
+    [],
+    [],
+    version,
+    status
+  )
+  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create([of]))
+}
+
+fn u35_input(
+  name: String,
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  effects: Ir2Effects.EffectRow,
+  site: Int,
+  budget: Int
+) -> Ir2Opt.PassInput {
+  Ir2Opt.PassInput(name, blocks, graph, effects, site, Ir2Opt.Config(budget))
+}
+
+fn u35_count_op(bs: List[Ir2Cfg.BlockRow], effect_id: Int, op_id: Int) -> Int {
+  List.length(List.filter(bs, |b| b.term match {
+    Ir2Cfg.EffectCall(e, o, _, _, _, _, _, _) -> e.id == effect_id && o.id == op_id
+    _ -> False
+  }))
+}
+
+fn u35_count_marker_effects(bs: List[Ir2Cfg.BlockRow]) -> Int {
+  List.length(List.filter(bs, |b| b.term match {
+    Ir2Cfg.EffectCall(e, _, _, _, _, _, _, _) -> e.id == MARKER_EFFECT
+    _ -> False
+  }))
+}
+
+fn u35_count_invokes(bs: List[Ir2Cfg.BlockRow]) -> Int {
+  List.length(List.filter(bs, |b| b.term match {
+    Ir2Cfg.Invoke(_, _, _, _) -> True
+    _ -> False
+  }))
+}
+
+fn u35_unchanged_exact(r: Ir2Opt.Result, input: Ir2Opt.PassInput) -> Bool {
+  r.status == Ir2Opt.Unchanged
+    && Ir2Opt.same_blocks(r.blocks, input.blocks)
+    && r.graph == input.graph
+    && r.effects == input.effects
+    && r.counters.applied == 0
+    && r.counters.rewrites == 0
+}
+
+fn u35_unchanged_plan(s: Simplification, p: Program) -> Bool {
+  !s.changed
+    && List.is_empty(s.removed)
+    && s.kept == canonical_bookkeeping(p.bookkeeping)
+    && List.is_empty(s.converted_generators)
+    && List.is_empty(s.steps)
+    && s.events == event_trace(p, canonical_bookkeeping(p.bookkeeping))
+}
+
+fn u35_direct_unchanged_exact(
+  out: Ir2Opt.PassOutput,
+  input: Ir2Opt.PassInput,
+  why: Ir2Opt.Reason
+) -> Bool {
+  out.status == Ir2Opt.Unchanged
+    && out.reason == why
+    && Ir2Opt.same_blocks(out.blocks, input.blocks)
+    && out.graph == input.graph
+    && out.effects == input.effects
+    && out.cost == 0
+    && out.publication == Ir2Opt.empty_publication()
+}
+
+fn u35_call_term_blocks(term: Ir2Cfg.Terminator) -> List[Ir2Cfg.BlockRow] {
+  [
+    Ir2Cfg.BlockRow([], term),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(2, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u35_nonmarker_op1_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = Ir2Types.EffectId(1)
+  o = Ir2Types.OperationId(1)
+  rt = Ir2Types.Con("Int.Int", [])
+  res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts, Some(1), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u35_suspend_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = Ir2Types.EffectId(2)
+  o = Ir2Types.OperationId(7)
+  rt = Ir2Types.Con("Int.Int", [])
+  res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Suspend(e, o, None, [Ir2Cfg.Number(9)], ts, Some(1), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u35_resume_blocks() -> List[Ir2Cfg.BlockRow] {
+  rt = Ir2Types.Con("Int.Int", [])
+  cid = Ir2Types.ContinuationId(3)
+  res = Ir2Cfg.Runtime(rt, 3)
+  rs = [Ir2Cfg.RuntimeTy(rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Resume(cid, [Ir2Cfg.Number(9)], rs, Some(1), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(rs, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u35_dispatch_blocks() -> List[Ir2Cfg.BlockRow] {
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Dispatch(Ir2Cfg.Attempt(1), 0, 2, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([Ir2Cfg.CaughtTy], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u35_with_blocks() -> List[Ir2Cfg.BlockRow] {
+  h = Ir2Types.HandlerValue(
+    Ir2Types.HandlerId(1),
+    Ir2Types.EffectId(2),
+    [],
+    [Ir2Types.OperationRef(Ir2Types.EffectId(2), Ir2Types.OperationId(7))]
+  )
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(h, 1, 2, Ir2Cfg.UnwindEdge(2, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u35_handler_cleanup_blocks() -> List[Ir2Cfg.BlockRow] {
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.HandlerCleanup(Ir2Types.HandlerId(1), None, Ir2Cfg.UnwindEdge(1, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(2, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u35_drop_continuation_blocks() -> List[Ir2Cfg.BlockRow] {
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.DropContinuation(Ir2Types.ContinuationId(3), Ir2Cfg.UnwindEdge(1, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(2, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u35_use_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = Ir2Types.EffectId(1)
+  o = Ir2Types.OperationId(1)
+  ref = Ir2Cfg.OperationReference(e, o, None)
+  ts = [Ir2Cfg.OperationRefTy(e, o)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.Use(e, o, None, ts, Some(1), Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([ref]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+@test
+fn u35_analysis_reachable_cycle_exits_and_missing_callee() {
+  chain = [
+    node(1, [], [2]),
+    node(2, [], [3]),
+    u35_node(3, Feature.Cancel, []),
+    u35_node(4, Feature.HostWait, []),
+  ]
+  p = Program(chain, 1, 1, [4, 9], [], None, [])
+  a = analyze(p)
+  assert a.valid
+  assert a.reachable == [1, 2, 3]
+  assert a.feature_set == [Feature.Cancel]
+  assert a.single_fiber && a.cancel && !a.host_wait
+  assert a.explicit_exits == [4, 9]
+  assert proof_reason(a) == Reason.CancelCapable
+
+  cycle = [node(1, [], [2]), node(2, [], [1])]
+  ac = analyze(Program(cycle, 1, 1, [], [], None, []))
+  assert ac.valid && ac.reachable == [1, 2]
+  assert proof_reason(ac) == Reason.NoDeopt
+
+  missing = [node(1, [], [99])]
+  am = analyze(Program(missing, 1, 1, [], [], None, []))
+  assert am.valid && am.unknown && proof_reason(am) == Reason.UnknownFeature
+}
+
+@test
+fn u35_simple_program_removes_bookkeeping_and_preserves_trace() {
+  books = [
+    Bookkeeping.Scheduler,
+    Bookkeeping.CancelState,
+    Bookkeeping.GenerationCounter,
+    Bookkeeping.TaskTable,
+    Bookkeeping.HostPin,
+    Bookkeeping.FiberFrame,
+  ]
+  obs = [Event.Work(7), Event.Effect(2), Event.Release(1, 4), Event.Exit(3)]
+  p = u35_prog([node(1, [], [])], books, obs)
+  a = analyze(p)
+  assert a.valid && a.reachable == [1] && List.is_empty(a.feature_set)
+  assert a.single_fiber && !a.tasks && !a.cancel && !a.interruptible
+  assert !a.host_wait && !a.yield_generator && !a.unknown
+  assert proof_reason(a) == Reason.NoDeopt
+
+  s = simplify_program(p, 10)
+  assert s.changed && s.reason == Reason.NoDeopt
+  assert s.removed == books && List.is_empty(s.kept)
+  assert List.is_empty(s.converted_generators) && List.is_empty(s.kept_generators)
+  assert !s.run_nested_expanded && List.is_empty(s.steps)
+  assert s.cost == 1 && s.remaining == 9
+  assert s.events == obs
+  assert s.events != event_trace(p, books)
+  assert bookkeeping_trace(books) == [
+    Event.SchedulerStep,
+    Event.CancelCheck,
+    Event.GenerationAdvance,
+    Event.TaskBookkeeping,
+    Event.HostPinEvent,
+    Event.FiberFrameEvent,
+  ]
+  assert s.preserves == all_preserved()
+}
+
+@test
+fn u35_concurrency_features_keep_state_machine_with_reasons() {
+  books = [Bookkeeping.Scheduler, Bookkeeping.CancelState, Bookkeeping.TaskTable, Bookkeeping.HostPin]
+  obs = [Event.Effect(1), Event.Release(2, 3)]
+  cases = [
+    ([Feature.Cancel], 1, Reason.CancelCapable),
+    ([Feature.Task], 1, Reason.HasTasks),
+    ([Feature.HostWait], 1, Reason.HostWait),
+    ([Feature.Interrupt], 1, Reason.Interruptible),
+    ([Feature.Spawn], 1, Reason.SpawnPresent),
+    ([], 2, Reason.MultipleFibers),
+    ([Feature.MultipleFibers], 1, Reason.MultipleFibers),
+    ([Feature.IndirectCall], 1, Reason.IndirectCall),
+    ([Feature.UnrunCall], 1, Reason.UnrunCall),
+    ([Feature.RunnableCall], 1, Reason.RunnableCall),
+    ([Feature.UnknownFeature], 1, Reason.UnknownFeature),
+    ([Feature.Suspend], 1, Reason.SuspensionPresent),
+  ]
+  assert List.all(cases, |(features, fibers, expected)| {
+    p = Program([node(1, features, [])], 1, fibers, [], books, None, obs)
+    s = simplify_program(p, 8)
+    s.reason == expected && u35_unchanged_plan(s, p)
+      && s.kept == books && s.preserves == all_preserved()
+      && s.events == List.append(bookkeeping_trace(books), obs)
+      && s.cost == 0 && s.remaining == 8
+  })
+  # Priority is deterministic when several blocking features coexist.
+  mixed = Program([node(1, [Feature.Interrupt, Feature.Cancel, Feature.UnknownFeature], [])], 1, 1, [], books, None, obs)
+  assert simplify_program(mixed, 8).reason == Reason.UnknownFeature
+  cancel_interrupt = Program([node(1, [Feature.Interrupt, Feature.Cancel], [])], 1, 1, [], books, None, obs)
+  assert simplify_program(cancel_interrupt, 8).reason == Reason.CancelCapable
+}
+
+@test
+fn u35_yieldless_vs_yielding_generator() {
+  books = [Bookkeeping.Scheduler, Bookkeeping.HostPin, Bookkeeping.GeneratorMachine, Bookkeeping.YieldQueue]
+  obs = [Event.Work(1), Event.Release(2, 3)]
+  yieldless = u35_prog([generator_node(1, [], [], False)], books, obs)
+  a = analyze(yieldless)
+  assert a.generator_functions == [1]
+  assert List.is_empty(a.yielding_generators) && a.yieldless_generators == [1]
+  assert !a.yield_generator && proof_reason(a) == Reason.NoDeopt
+  s = simplify_program(yieldless, 4)
+  assert s.changed && s.reason == Reason.NoDeopt
+  assert s.converted_generators == [1] && List.is_empty(s.kept_generators)
+  assert s.removed == books && List.is_empty(s.kept)
+  assert s.events == obs
+  assert s.cost == 2 && s.remaining == 2
+
+  yielding = u35_prog([generator_node(1, [], [], True)], books, obs)
+  ay = analyze(yielding)
+  assert ay.generator_functions == [1] && ay.yielding_generators == [1]
+  assert List.is_empty(ay.yieldless_generators) && ay.yield_generator
+  sy = simplify_program(yielding, 4)
+  assert sy.reason == Reason.YieldingGenerator && u35_unchanged_plan(sy, yielding)
+  assert sy.kept_generators == [1] && List.is_empty(sy.converted_generators)
+  assert sy.events == List.append(bookkeeping_trace(books), obs)
+
+  # A non-generator node carrying Yield is also conservatively blocked.
+  odd = u35_prog([node(1, [Feature.Yield], [])], books, obs)
+  assert simplify_program(odd, 4).reason == Reason.YieldingGenerator
+}
+
+@test
+fn u35_run_nested_single_nested_multiple_and_boundaries() {
+  base = u35_req(1)
+  plan = expand_run_nested(base, 4)
+  assert plan.expanded && plan.reason == Reason.NoDeopt
+  assert plan.kept_scheduler == False && plan.scope == 7 && plan.boundary == 9
+  assert plan.steps == [
+    Ir2Handlers.InterruptPoint(0),
+    Ir2Handlers.Produce(0),
+    Ir2Handlers.InterruptPoint(1),
+    Ir2Handlers.Produce(1),
+    Ir2Handlers.InterruptPoint(2),
+    Ir2Handlers.Cleanup,
+    Ir2Handlers.Leave(9),
+  ]
+  assert plan.cost == 1 && plan.remaining == 3
+
+  nested = expand_run_nested(RunNestedRequest(enclosing_groups: True, ..base), 4)
+  assert !nested.expanded && nested.reason == Reason.RunNestedNested
+  assert List.is_empty(nested.steps) && nested.kept_scheduler && nested.cost == 0
+  multi = expand_run_nested(u35_req(2), 4)
+  assert !multi.expanded && multi.reason == Reason.RunNestedMultiple && multi.kept_scheduler
+  outward = expand_run_nested(RunNestedRequest(outward_r: True, ..base), 4)
+  assert !outward.expanded && outward.reason == Reason.RunNestedOutward
+  not_immediate = expand_run_nested(RunNestedRequest(immediate_boundary: False, ..base), 4)
+  assert !not_immediate.expanded && not_immediate.reason == Reason.RunNestedNotImmediate
+  precondition = expand_run_nested(
+    RunNestedRequest(setup: False, provided_body: False, release_wait: False, ..base),
+    4
+  )
+  assert !precondition.expanded && precondition.reason == Reason.RunNestedPrecondition
+  zero_instances = expand_run_nested(u35_req(0), 4)
+  assert !zero_instances.expanded && zero_instances.reason == Reason.RunNestedInvalid
+
+  loop_cases = [
+    (RunNestedRequest(single_fiber: False, ..base), Reason.MultipleFibers),
+    (RunNestedRequest(tasks: True, ..base), Reason.HasTasks),
+    (RunNestedRequest(indirect: True, ..base), Reason.IndirectCall),
+    (RunNestedRequest(runnable: True, ..base), Reason.RunnableCall),
+    (RunNestedRequest(unrun: True, ..base), Reason.UnrunCall),
+    (RunNestedRequest(host_wait: True, ..base), Reason.HostWait),
+    (RunNestedRequest(iterations: -1, ..base), Reason.RunNestedInvalid),
+    (RunNestedRequest(iterations: 2, stop: Some(2), ..base), Reason.RunNestedInvalid),
+    (RunNestedRequest(boundary: -1, ..base), Reason.RunNestedInvalid),
+  ]
+  assert List.all(loop_cases, |(req, expected)| {
+    r = expand_run_nested(req, 4)
+    !r.expanded && r.reason == expected && r.kept_scheduler && List.is_empty(r.steps)
+  })
+
+  stopped = expand_run_nested(RunNestedRequest(iterations: 3, stop: Some(1), ..base), 4)
+  assert stopped.expanded && stopped.steps == [
+    Ir2Handlers.InterruptPoint(0),
+    Ir2Handlers.Produce(0),
+    Ir2Handlers.InterruptPoint(1),
+    Ir2Handlers.Produce(1),
+    Ir2Handlers.Cleanup,
+    Ir2Handlers.Leave(9),
+  ]
+  empty_loop = expand_run_nested(RunNestedRequest(iterations: 0, boundary: 4, ..base), 4)
+  assert empty_loop.expanded && empty_loop.steps == [
+    Ir2Handlers.InterruptPoint(0),
+    Ir2Handlers.Cleanup,
+    Ir2Handlers.Leave(4),
+  ]
+
+  z = expand_run_nested(base, 0)
+  assert !z.expanded && z.reason == Reason.BudgetExhausted && z.kept_scheduler
+  assert z.cost == 0 && z.remaining == 0 && List.is_empty(z.steps)
+  one = expand_run_nested(base, 1)
+  assert one.expanded && one.cost == 1 && one.remaining == 0
+  neg = expand_run_nested(base, -3)
+  assert !neg.expanded && neg.reason == Reason.BudgetExhausted && neg.remaining == 0
+
+  # Scope and boundary are inclusive 0..MAX_ID ids.
+  over = MAX_ID + 1
+  range_cases = [
+    (RunNestedRequest(scope: -1, ..base), Reason.RunNestedInvalid),
+    (RunNestedRequest(scope: over, ..base), Reason.RunNestedInvalid),
+    (RunNestedRequest(boundary: -1, ..base), Reason.RunNestedInvalid),
+    (RunNestedRequest(boundary: over, ..base), Reason.RunNestedInvalid),
+  ]
+  assert List.all(range_cases, |(req, expected)| {
+    r = expand_run_nested(req, 4)
+    !r.expanded && r.reason == expected && r.kept_scheduler && r.cost == 0 && List.is_empty(r.steps)
+  })
+  zero_ids = expand_run_nested(RunNestedRequest(scope: 0, boundary: 0, ..base), 4)
+  assert zero_ids.expanded && zero_ids.scope == 0 && zero_ids.boundary == 0
+  assert List.get(zero_ids.steps, List.length(zero_ids.steps) - 1) == Some(Ir2Handlers.Leave(0))
+  max_ids = expand_run_nested(RunNestedRequest(scope: MAX_ID, boundary: MAX_ID, ..base), 4)
+  assert max_ids.expanded && max_ids.scope == MAX_ID && max_ids.boundary == MAX_ID
+  assert List.get(max_ids.steps, List.length(max_ids.steps) - 1) == Some(Ir2Handlers.Leave(MAX_ID))
+
+  # Budget is checked before shape/expansion and bounds the iteration count;
+  # huge requests deopt immediately without building a step list.
+  huge = RunNestedRequest(iterations: MAX_ID, ..base)
+  zh = expand_run_nested(huge, 4)
+  assert !zh.expanded && zh.reason == Reason.BudgetExhausted && zh.kept_scheduler
+  assert zh.cost == 0 && zh.remaining == 4 && List.is_empty(zh.steps)
+  zh0 = expand_run_nested(huge, 0)
+  assert !zh0.expanded && zh0.reason == Reason.BudgetExhausted && zh0.remaining == 0 && List.is_empty(zh0.steps)
+  zhmax = expand_run_nested(huge, MAX_ID)
+  assert !zhmax.expanded && zhmax.reason == Reason.BudgetExhausted && List.is_empty(zhmax.steps)
+  zshape = expand_run_nested(RunNestedRequest(outward_r: True, ..base), 0)
+  assert !zshape.expanded && zshape.reason == Reason.BudgetExhausted && List.is_empty(zshape.steps)
+
+  # Program-level expansion and deopt keep concrete bookkeeping/steps.
+  books = [Bookkeeping.Scheduler, Bookkeeping.HostPin, Bookkeeping.RunNestedWrapper]
+  simple = Program([node(1, [], [])], 1, 1, [], books, Some(base), [Event.Work(5)])
+  sp = simplify_program(simple, 4)
+  assert sp.changed && sp.reason == Reason.NoDeopt && sp.run_nested_expanded
+  assert sp.removed == books && sp.steps == plan.steps
+  assert sp.cost == 2 && sp.remaining == 2
+  nested_program = Program([node(1, [], [])], 1, 1, [], books, Some(RunNestedRequest(enclosing_groups: True, ..base)), [Event.Work(5)])
+  sn = simplify_program(nested_program, 4)
+  assert sn.reason == Reason.RunNestedNested && u35_unchanged_plan(sn, nested_program)
+  assert !sn.run_nested_expanded && List.is_empty(sn.steps)
+  huge_program = Program([node(1, [], [])], 1, 1, [], books, Some(huge), [Event.Work(5)])
+  sh = simplify_program(huge_program, 4)
+  assert sh.reason == Reason.BudgetExhausted && sh.remaining == 4 && sh.cost == 0
+  assert u35_unchanged_plan(sh, huge_program) && List.is_empty(sh.steps)
+  sh0 = simplify_program(huge_program, 0)
+  assert sh0.reason == Reason.BudgetExhausted && sh0.remaining == 0 && sh0.cost == 0
+  assert u35_unchanged_plan(sh0, huge_program) && List.is_empty(sh0.steps)
+}
+
+@test
+fn u35_cancel_interrupt_failure_order_preserved() {
+  books = [
+    Bookkeeping.Scheduler,
+    Bookkeeping.CancelState,
+    Bookkeeping.GenerationCounter,
+    Bookkeeping.TaskTable,
+    Bookkeeping.HostPin,
+  ]
+  obs = [
+    Event.TaskStart(1),
+    Event.TaskStart(2),
+    Event.TaskFail(1, 7),
+    Event.NotifyFailure(2, 7),
+    Event.Cancel(2),
+    Event.Interrupt(1, 3),
+    Event.Release(1, 4),
+    Event.Release(2, 5),
+    Event.Defect(1, 9),
+    Event.Fail(2, 8),
+    Event.Exit(1),
+  ]
+  p = Program(
+    [node(1, [Feature.Task, Feature.Cancel, Feature.Interrupt, Feature.ExplicitExit], [])],
+    1,
+    1,
+    [4],
+    books,
+    None,
+    obs
+  )
+  s = simplify_program(p, 16)
+  assert s.reason == Reason.HasTasks && !s.changed
+  assert s.kept == books && List.is_empty(s.removed) && s.cost == 0
+  expected = [
+    Event.SchedulerStep,
+    Event.CancelCheck,
+    Event.GenerationAdvance,
+    Event.TaskBookkeeping,
+    Event.HostPinEvent,
+    Event.TaskStart(1),
+    Event.TaskStart(2),
+    Event.TaskFail(1, 7),
+    Event.NotifyFailure(2, 7),
+    Event.Cancel(2),
+    Event.Interrupt(1, 3),
+    Event.Release(1, 4),
+    Event.Release(2, 5),
+    Event.Defect(1, 9),
+    Event.Fail(2, 8),
+    Event.Exit(1),
+  ]
+  assert s.events == expected
+  assert s.analysis.explicit_exits == [4]
+
+  # Cancel/interrupt observability is preserved even without tasks.
+  ci_obs = [
+    Event.Cancel(2),
+    Event.Interrupt(1, 3),
+    Event.Release(1, 4),
+    Event.Fail(1, 5),
+    Event.Release(2, 6),
+  ]
+  ci = u35_prog([node(1, [Feature.Cancel, Feature.Interrupt], [])], books, ci_obs)
+  sci = simplify_program(ci, 16)
+  assert sci.reason == Reason.CancelCapable && !sci.changed
+  assert sci.events == List.append(bookkeeping_trace(books), ci_obs)
+  assert sci.preserves == all_preserved()
+}
+
+@test
+fn u35_boundary_empty_budget_and_max_ids() {
+  empty = Program([], 1, 1, [], [], None, [])
+  ae = analyze(empty)
+  assert !ae.valid && proof_reason(ae) == Reason.InvalidInput
+  se = simplify_program(empty, 4)
+  assert se.reason == Reason.InvalidInput && !se.changed
+  assert se.cost == 0 && se.remaining == 4 && se.events == []
+
+  dup = Program([node(1, [], []), node(1, [], [])], 1, 1, [], [], None, [])
+  assert simplify_program(dup, 4).reason == Reason.InvalidInput
+  bad_root = Program([node(2, [], [])], 1, 1, [], [], None, [])
+  assert simplify_program(bad_root, 4).reason == Reason.InvalidInput
+  zero_fibers = Program([node(1, [], [])], 1, 0, [], [], None, [])
+  assert simplify_program(zero_fibers, 4).reason == Reason.InvalidInput
+  bad_callee = Program([node(1, [], [-2])], 1, 1, [], [], None, [])
+  assert simplify_program(bad_callee, 4).reason == Reason.InvalidInput
+  dup_books = u35_prog(
+    [node(1, [], [])],
+    [Bookkeeping.Scheduler, Bookkeeping.Scheduler],
+    [Event.Work(7)]
+  )
+  sd = simplify_program(dup_books, 4)
+  assert sd.reason == Reason.InvalidInput && !sd.changed
+  assert sd.kept == [Bookkeeping.Scheduler] && List.is_empty(sd.removed)
+  assert sd.events == [Event.SchedulerStep, Event.Work(7)]
+  dup_exits = Program([node(1, [], [])], 1, 1, [5, 5], [], None, [])
+  assert simplify_program(dup_exits, 4).reason == Reason.InvalidInput
+
+  books = [Bookkeeping.Scheduler, Bookkeeping.HostPin]
+  p = u35_prog([node(1, [], [])], books, [Event.Work(1)])
+  z = simplify_program(p, 0)
+  assert z.reason == Reason.BudgetExhausted && !z.changed && z.cost == 0 && z.remaining == 0
+  assert z.kept == books && List.is_empty(z.removed) && z.events == List.append(bookkeeping_trace(books), [Event.Work(1)])
+  neg = simplify_program(p, -3)
+  assert neg.reason == Reason.BudgetExhausted && neg.remaining == 0
+  one = simplify_program(p, 1)
+  assert one.changed && one.cost == 1 && one.remaining == 0
+
+  gen_books = [Bookkeeping.GeneratorMachine]
+  gen = u35_prog([generator_node(1, [], [], False)], gen_books, [])
+  short = simplify_program(gen, 1)
+  assert short.reason == Reason.BudgetExhausted && !short.changed
+  assert short.kept == gen_books && short.kept_generators == [1]
+  enough = simplify_program(gen, 2)
+  assert enough.changed && enough.cost == 2 && enough.remaining == 0
+  assert enough.converted_generators == [1] && enough.removed == gen_books
+
+  no_action = u35_prog([node(1, [], [])], [], [Event.Effect(3), Event.Release(3, 4)])
+  na = simplify_program(no_action, 4)
+  assert na.reason == Reason.NoChange && !na.changed && na.cost == 0 && na.remaining == 4
+  assert List.is_empty(na.removed) && List.is_empty(na.kept)
+  assert na.events == [Event.Effect(3), Event.Release(3, 4)]
+
+  high = MAX_ID
+  maxp = Program([node(high, [], [])], high, 1, [], [Bookkeeping.Scheduler], None, [Event.Work(high)])
+  am = analyze(maxp)
+  assert am.valid && am.reachable == [high]
+  sm = simplify_program(maxp, 1)
+  assert sm.changed && sm.cost == 1 && sm.remaining == 0
+  over = u35_prog([node(high + 1, [], [])], [], [])
+  assert simplify_program(over, 4).reason == Reason.InvalidInput
+}
+
+@test
+fn u35_pass_adapter_rewrites_markers_and_publishes_facts() {
+  blocks = u35_marker_blocks([OP_SCHEDULER, OP_HOST_PIN])
+  assert Ir2Cfg.verify(blocks)
+  assert u35_count_marker_effects(blocks) == 2 && u35_count_invokes(blocks) == 0
+  original_run = Ir2Cfg.run(blocks)
+  input = u35_input(
+    "Main.simple",
+    blocks,
+    u35_graph(21, Ir2Facts.Proved, 4),
+    Ir2Effects.quiet_row(),
+    21,
+    4
+  )
+  r = Ir2Opt.run(input, [concurrency_pass()])
+  assert r.status == Ir2Opt.Changed && r.reason == Ir2Opt.NoDeopt
+  assert Ir2Opt.verified(r)
+  assert r.verification == Ir2Opt.Verification(True, True, True)
+  assert r.decisions == [Ir2Opt.Decision("concurrency-simplify", Ir2Opt.Applied, Ir2Opt.Changed, Ir2Opt.NoDeopt, 1)]
+  assert r.counters == Ir2Opt.Counters(1, 1, 0, 0, 1, 0, 1, 1)
+  assert r.budget == Ir2Opt.Budget(4, 1, 3)
+  assert r.rolled_back == 0
+  assert Ir2Cfg.verify(r.blocks) && Ir2Flatten.opt_audit(r.graph)
+  assert u35_count_marker_effects(r.blocks) == 0 && u35_count_invokes(r.blocks) == 2
+  assert Ir2Cfg.run(r.blocks) == original_run
+  assert Ir2Facts.opt_version(r.graph.facts, 21) == 5
+  assert r.graph.graph.generation == 2
+  plan_pub = Ir2Opt.site_publication(input.graph, 21)
+  assert Ir2Opt.project_opt(input.graph, plan_pub) == Some(r.graph)
+  assert pass().rule_id == "U35.CONCURRENCY.1"
+  assert pass().name == "concurrency-simplify"
+  assert pass().gate == [Ir2Facts.FactEffect(Ir2Facts.Pure)]
+}
+
+@test
+fn u35_pass_adapter_rejects_features_and_gate_failures() {
+  feature_ops = [
+    OP_FEATURE_CANCEL,
+    OP_FEATURE_TASK,
+    OP_FEATURE_HOST_WAIT,
+    OP_FEATURE_INTERRUPT,
+    OP_FEATURE_MULTI_FIBER,
+    OP_FEATURE_INDIRECT,
+    OP_FEATURE_UNRUN,
+    OP_FEATURE_RUNNABLE,
+    OP_FEATURE_UNKNOWN,
+    OP_FEATURE_SUSPEND,
+  ]
+  assert List.all(feature_ops, |op| {
+    blocks = u35_marker_blocks([OP_SCHEDULER, op])
+    assert Ir2Cfg.verify(blocks)
+    input = u35_input(
+      "Main.keep",
+      blocks,
+      u35_graph(21, Ir2Facts.Proved, 4),
+      Ir2Effects.quiet_row(),
+      21,
+      4
+    )
+    r = Ir2Opt.run(input, [concurrency_pass()])
+    u35_unchanged_exact(r, input)
+      && r.reason == Ir2Opt.PreconditionFailed
+      && Ir2Opt.verified(r)
+      && r.decisions == [Ir2Opt.Decision("concurrency-simplify", Ir2Opt.Skipped, Ir2Opt.Unchanged, Ir2Opt.PreconditionFailed, 0)]
+      && r.counters.skipped == 1 && r.counters.deopts == 1
+      && r.budget == Ir2Opt.Budget(4, 0, 4)
+      && u35_count_marker_effects(r.blocks) == 2
+      && u35_count_invokes(r.blocks) == 0
+  })
+
+  # Yielding generator marker keeps GeneratorMachine/YieldQueue state.
+  yield_blocks = u35_marker_blocks([OP_GENERATOR_MACHINE, OP_YIELD_QUEUE, OP_FEATURE_YIELD])
+  assert Ir2Cfg.verify(yield_blocks)
+  yi = u35_input("Main.yield", yield_blocks, u35_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 21, 4)
+  ry = Ir2Opt.run(yi, [concurrency_pass()])
+  assert u35_unchanged_exact(ry, yi) && ry.reason == Ir2Opt.PreconditionFailed
+  assert u35_count_marker_effects(ry.blocks) == 3 && u35_count_invokes(ry.blocks) == 0
+
+  # Effect-row host/interrupt/suspend/unknown facts keep original state.
+  simple_blocks = u35_marker_blocks([OP_SCHEDULER])
+  assert Ir2Cfg.verify(simple_blocks)
+  rows = [
+    Ir2Effects.EffectRow(effects: Ir2Effects.HOST_IO, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(interrupt_point: True, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(unknown: True, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(continuation: ContinuationShape.Unknown, ..Ir2Effects.quiet_row()),
+  ]
+  assert List.all(rows, |row| {
+    input = u35_input("Main.row", simple_blocks, u35_graph(21, Ir2Facts.Proved, 4), row, 21, 4)
+    r = Ir2Opt.run(input, [concurrency_pass()])
+    u35_unchanged_exact(r, input) && r.reason == Ir2Opt.PreconditionFailed
+      && u35_count_marker_effects(r.blocks) == 1 && u35_count_invokes(r.blocks) == 0
+  })
+
+  # Gate fact missing, Unknown, Refuted and wrong kind skip before the pass.
+  field = u35_input("Main.gate", simple_blocks, u35_graph(21, Ir2Facts.Unknown, 4), Ir2Effects.quiet_row(), 21, 4)
+  ru = Ir2Opt.run(field, [concurrency_pass()])
+  assert u35_unchanged_exact(ru, field) && ru.reason == Ir2Opt.ProofUnknown
+  assert ru.decisions == [Ir2Opt.Decision("concurrency-simplify", Ir2Opt.Skipped, Ir2Opt.Unchanged, Ir2Opt.ProofUnknown, 0)]
+  ref = u35_input("Main.gate", simple_blocks, u35_graph(21, Ir2Facts.Refuted, 4), Ir2Effects.quiet_row(), 21, 4)
+  rr = Ir2Opt.run(ref, [concurrency_pass()])
+  assert u35_unchanged_exact(rr, ref) && rr.reason == Ir2Opt.ProofRefuted
+  base_g = u35_graph(21, Ir2Facts.Proved, 4)
+  missing = Ir2Opt.PassInput(
+    "Main.gate",
+    simple_blocks,
+    Ir2Flatten.OptGraph(base_g.graph, Ir2Facts.opt_empty()),
+    Ir2Effects.quiet_row(),
+    21,
+    Ir2Opt.Config(4)
+  )
+  rm = Ir2Opt.run(missing, [concurrency_pass()])
+  assert u35_unchanged_exact(rm, missing) && rm.reason == Ir2Opt.MissingFact
+  wrong_fact = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.NonSuspend), [], [], 4, Ir2Facts.Proved)
+  wrong = Ir2Opt.PassInput(
+    "Main.gate",
+    simple_blocks,
+    Ir2Flatten.OptGraph(base_g.graph, Ir2Facts.opt_create([wrong_fact])),
+    Ir2Effects.quiet_row(),
+    21,
+    Ir2Opt.Config(4)
+  )
+  rw = Ir2Opt.run(wrong, [concurrency_pass()])
+  assert u35_unchanged_exact(rw, wrong) && rw.reason == Ir2Opt.MissingFact
+}
+
+@test
+fn u35_pass_adapter_yieldless_generator_and_budget() {
+  blocks = u35_marker_blocks([OP_GENERATOR_MACHINE, OP_SCHEDULER])
+  assert Ir2Cfg.verify(blocks)
+  original_run = Ir2Cfg.run(blocks)
+  input = u35_input("Main.gen", blocks, u35_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 21, 4)
+  r = Ir2Opt.run(input, [concurrency_pass()])
+  assert r.status == Ir2Opt.Changed && r.reason == Ir2Opt.NoDeopt && Ir2Opt.verified(r)
+  assert r.budget == Ir2Opt.Budget(4, 2, 2)
+  assert r.decisions == [Ir2Opt.Decision("concurrency-simplify", Ir2Opt.Applied, Ir2Opt.Changed, Ir2Opt.NoDeopt, 2)]
+  assert r.counters == Ir2Opt.Counters(1, 1, 0, 0, 1, 0, 1, 1)
+  assert Ir2Cfg.verify(r.blocks) && Ir2Flatten.opt_audit(r.graph)
+  assert u35_count_marker_effects(r.blocks) == 0 && u35_count_invokes(r.blocks) == 2
+  assert Ir2Cfg.run(r.blocks) == original_run
+
+  # Budget 1 is below the two-action cost: the pass deopts with no change.
+  cheap = u35_input("Main.gen", blocks, u35_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 21, 1)
+  rc = Ir2Opt.run(cheap, [concurrency_pass()])
+  assert u35_unchanged_exact(rc, cheap) && rc.reason == Ir2Opt.BudgetExhausted
+  assert rc.budget == Ir2Opt.Budget(1, 0, 1) && rc.counters.skipped == 1
+  assert u35_count_marker_effects(rc.blocks) == 2 && u35_count_invokes(rc.blocks) == 0
+
+  # Direct pass run at budget zero and invalid site keeps exact input.
+  direct0 = u35_input("Main.gen", blocks, u35_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 21, 0)
+  out0 = run_pass(direct0)
+  assert out0.status == Ir2Opt.Unchanged && out0.reason == Ir2Opt.BudgetExhausted
+  assert out0.cost == 0 && Ir2Opt.same_blocks(out0.blocks, blocks) && out0.graph == direct0.graph
+  bad_site = u35_input("Main.gen", blocks, u35_graph(21, Ir2Facts.Proved, 4), Ir2Effects.quiet_row(), 0, 4)
+  out_site = run_pass(bad_site)
+  assert out_site.status == Ir2Opt.Unchanged && out_site.reason == Ir2Opt.InvalidInput
+}
+
+@test
+fn u35_pass_adapter_completion_interrupt_launch_unwind_deopts() {
+  e1 = Ir2Types.EffectId(1)
+  o1 = Ir2Types.OperationId(1)
+  me = Ir2Types.EffectId(MARKER_EFFECT)
+  mo = Ir2Types.OperationId(OP_SCHEDULER)
+  interrupt = Ir2Cfg.Interrupt(3, Ir2Cfg.Outer)
+  launch = Ir2Cfg.LaunchUnwind(Ir2Cfg.StdoutBrokenPipe)
+  terms = [
+    Ir2Cfg.Invoke([], None, Ir2Cfg.UnwindEdge(1, []), interrupt),
+    Ir2Cfg.Invoke([], None, Ir2Cfg.UnwindEdge(1, []), launch),
+    Ir2Cfg.EffectCall(e1, o1, None, [], [], None, Ir2Cfg.UnwindEdge(1, []), interrupt),
+    Ir2Cfg.EffectCall(e1, o1, None, [], [], None, Ir2Cfg.UnwindEdge(1, []), launch),
+    Ir2Cfg.Use(e1, o1, None, [], None, Ir2Cfg.UnwindEdge(1, []), interrupt),
+    Ir2Cfg.Use(e1, o1, None, [], None, Ir2Cfg.UnwindEdge(1, []), launch),
+    Ir2Cfg.EffectCall(me, mo, None, [], [], None, Ir2Cfg.UnwindEdge(1, []), interrupt),
+    Ir2Cfg.EffectCall(me, mo, None, [], [], None, Ir2Cfg.UnwindEdge(1, []), launch),
+  ]
+  assert List.all(terms, |term| {
+    blocks = u35_call_term_blocks(term)
+    assert Ir2Cfg.verify(blocks)
+    input = u35_input(
+      "Main.completion",
+      blocks,
+      u35_graph(21, Ir2Facts.Proved, 4),
+      Ir2Effects.quiet_row(),
+      21,
+      4
+    )
+    r = Ir2Opt.run(input, [concurrency_pass()])
+    u35_unchanged_exact(r, input) && r.reason == Ir2Opt.PreconditionFailed
+      && r.decisions == [Ir2Opt.Decision("concurrency-simplify", Ir2Opt.Skipped, Ir2Opt.Unchanged, Ir2Opt.PreconditionFailed, 0)]
+  })
+}
+
+@test
+fn u35_pass_adapter_terminator_branches_and_marker_collisions() {
+  branches = [
+    (u35_suspend_blocks(), Ir2Opt.PreconditionFailed),
+    (u35_resume_blocks(), Ir2Opt.PreconditionFailed),
+    (u35_dispatch_blocks(), Ir2Opt.PreconditionFailed),
+    (u35_with_blocks(), Ir2Opt.PreconditionFailed),
+    (u35_handler_cleanup_blocks(), Ir2Opt.PreconditionFailed),
+    (u35_drop_continuation_blocks(), Ir2Opt.PreconditionFailed),
+    (u35_use_blocks(), Ir2Opt.NoChange),
+  ]
+  assert List.all(branches, |(blocks, why)| {
+    assert Ir2Cfg.verify(blocks)
+    input = u35_input(
+      "Main.branch",
+      blocks,
+      u35_graph(21, Ir2Facts.Proved, 4),
+      Ir2Effects.quiet_row(),
+      21,
+      4
+    )
+    r = Ir2Opt.run(input, [concurrency_pass()])
+    u35_unchanged_exact(r, input) && r.reason == why
+      && r.budget == Ir2Opt.Budget(4, 0, 4)
+      && r.decisions == [Ir2Opt.Decision("concurrency-simplify", Ir2Opt.Skipped, Ir2Opt.Unchanged, why, 0)]
+      && r.counters.skipped == 1 && r.counters.deopts == 1
+  })
+
+  marker_cases = [
+    (u35_marker_blocks([999]), Ir2Opt.PreconditionFailed),
+    (u35_marker_blocks([OP_FEATURE_SPAWN]), Ir2Opt.PreconditionFailed),
+    (u35_marker_blocks([OP_FEATURE_EXPLICIT_EXIT]), Ir2Opt.NoChange),
+    (u35_nonmarker_op1_blocks(), Ir2Opt.NoChange),
+  ]
+  assert List.all(marker_cases, |(blocks, why)| {
+    assert Ir2Cfg.verify(blocks)
+    input = u35_input(
+      "Main.collision",
+      blocks,
+      u35_graph(21, Ir2Facts.Proved, 4),
+      Ir2Effects.quiet_row(),
+      21,
+      4
+    )
+    r = Ir2Opt.run(input, [concurrency_pass()])
+    u35_unchanged_exact(r, input) && r.reason == why
+      && Ir2Opt.same_blocks(r.blocks, blocks)
+      && u35_count_invokes(r.blocks) == 0
+  })
+
+  # The adapter has no RunNestedRequest; its wrapper marker is ordinary
+  # bookkeeping removed only after the whole-program proof succeeds.
+  wrapper_blocks = u35_marker_blocks([OP_RUN_NESTED_WRAPPER])
+  assert Ir2Cfg.verify(wrapper_blocks)
+  wi = u35_input(
+    "Main.wrapper",
+    wrapper_blocks,
+    u35_graph(21, Ir2Facts.Proved, 4),
+    Ir2Effects.quiet_row(),
+    21,
+    4
+  )
+  wr = Ir2Opt.run(wi, [concurrency_pass()])
+  assert wr.status == Ir2Opt.Changed && wr.reason == Ir2Opt.NoDeopt && wr.budget.used == 1
+  assert u35_count_marker_effects(wr.blocks) == 0 && u35_count_invokes(wr.blocks) == 1
+}
+
+@test
+fn u35_pass_direct_gate_and_finalizer_rejections() {
+  blocks = u35_marker_blocks([OP_SCHEDULER])
+  assert Ir2Cfg.verify(blocks)
+  base_graph = u35_graph(21, Ir2Facts.Proved, 4)
+  missing_graph = Ir2Flatten.OptGraph(base_graph.graph, Ir2Facts.opt_empty())
+  wrong_fact = Ir2Facts.opt_fact(
+    1,
+    21,
+    Ir2Facts.FactEffect(Ir2Facts.NonSuspend),
+    [],
+    [],
+    4,
+    Ir2Facts.Proved
+  )
+  wrong_graph = Ir2Flatten.OptGraph(base_graph.graph, Ir2Facts.opt_create([wrong_fact]))
+  gate_cases = [
+    (missing_graph, Ir2Opt.MissingFact),
+    (wrong_graph, Ir2Opt.MissingFact),
+    (u35_graph(21, Ir2Facts.Unknown, 4), Ir2Opt.ProofUnknown),
+    (u35_graph(21, Ir2Facts.Refuted, 4), Ir2Opt.ProofRefuted),
+  ]
+  assert List.all(gate_cases, |(graph, why)| {
+    input = u35_input("Main.direct", blocks, graph, Ir2Effects.quiet_row(), 21, 4)
+    out = run_pass(input)
+    u35_direct_unchanged_exact(out, input, why)
+      && u35_count_marker_effects(out.blocks) == 1
+      && u35_count_invokes(out.blocks) == 0
+  })
+
+  ok_input = u35_input("Main.direct", blocks, base_graph, Ir2Effects.quiet_row(), 21, 4)
+  ok_out = run_pass(ok_input)
+  assert ok_out.status == Ir2Opt.Changed && ok_out.reason == Ir2Opt.NoDeopt
+  assert ok_out.cost == 1 && Ir2Cfg.verify(ok_out.blocks)
+  assert u35_count_marker_effects(ok_out.blocks) == 0 && u35_count_invokes(ok_out.blocks) == 1
+  assert Ir2Facts.opt_version(ok_out.graph.facts, 21) == 5
+  assert ok_out.graph.graph.generation == 2
+
+  rows = [
+    Ir2Effects.EffectRow(finalizer: True, ..Ir2Effects.quiet_row()),
+    Ir2Effects.EffectRow(drop_observable: True, ..Ir2Effects.quiet_row()),
+  ]
+  assert List.all(rows, |row| {
+    input = u35_input("Main.finalizer", blocks, base_graph, row, 21, 4)
+    direct = run_pass(input)
+    r = Ir2Opt.run(input, [concurrency_pass()])
+    u35_direct_unchanged_exact(direct, input, Ir2Opt.PreconditionFailed)
+      && u35_unchanged_exact(r, input)
+      && r.reason == Ir2Opt.PreconditionFailed
+      && r.decisions == [Ir2Opt.Decision("concurrency-simplify", Ir2Opt.Skipped, Ir2Opt.Unchanged, Ir2Opt.PreconditionFailed, 0)]
+      && u35_count_marker_effects(r.blocks) == 1
+      && u35_count_invokes(r.blocks) == 0
+  })
+}
+
+@test
+fn u35_pass_tamper_version_determinism() {
+  blocks = u35_marker_blocks([OP_SCHEDULER, OP_HOST_PIN])
+  graph = u35_graph(21, Ir2Facts.Proved, 4)
+  input = u35_input("Main.det", blocks, graph, Ir2Effects.quiet_row(), 21, 4)
+  r1 = Ir2Opt.run(input, [concurrency_pass()])
+  r2 = Ir2Opt.run(input, [concurrency_pass()])
+  assert Ir2Opt.same_result(r1, r2)
+  assert Ir2Cfg.verify(blocks) && Ir2Flatten.opt_audit(graph)
+
+  # Determinism over permuted node/feature/bookkeeping order.
+  books_a = [Bookkeeping.Scheduler, Bookkeeping.CancelState, Bookkeeping.HostPin, Bookkeeping.TaskTable]
+  books_b = [Bookkeeping.HostPin, Bookkeeping.TaskTable, Bookkeeping.Scheduler, Bookkeeping.CancelState]
+  p_a = Program([node(1, [Feature.ExplicitExit], [2]), node(2, [Feature.Cancel], [])], 1, 1, [3], books_a, None, [Event.Work(1)])
+  p_b = Program([node(2, [Feature.Cancel], []), node(1, [Feature.ExplicitExit], [2])], 1, 1, [3], books_b, None, [Event.Work(1)])
+  assert simplify_program(p_a, 8) == simplify_program(p_b, 8)
+
+  simple_books = [Bookkeeping.Scheduler, Bookkeeping.HostPin]
+  simple_a = u35_prog([node(1, [Feature.ExplicitExit], [])], simple_books, [Event.Effect(2)])
+  simple_b = u35_prog([node(1, [Feature.ExplicitExit], [])], List.reverse(simple_books), [Event.Effect(2)])
+  assert simplify_program(simple_a, 4) == simplify_program(simple_b, 4)
+
+  # Explicit exits are sorted so exit-list permutation is deterministic.
+  exits_a = Program([node(1, [Feature.Cancel], [])], 1, 1, [9, 4], simple_books, None, [Event.Work(1)])
+  exits_b = Program([node(1, [Feature.Cancel], [])], 1, 1, [4, 9], simple_books, None, [Event.Work(1)])
+  sx_a = simplify_program(exits_a, 4)
+  assert sx_a == simplify_program(exits_b, 4)
+  assert sx_a.reason == Reason.CancelCapable && sx_a.analysis.explicit_exits == [4, 9]
+
+  # Duplicate and forged fact tables are rejected by the U20 audit pre-check.
+  base_fact = List.get(graph.facts.facts, 0) match {
+    Some(f) -> f
+    None -> panic("missing fact")
+  }
+  dup_graph = Ir2Flatten.OptGraph(graph.graph, Ir2Facts.opt_create([base_fact, base_fact]))
+  dup_input = u35_input("Main.tamper", blocks, dup_graph, Ir2Effects.quiet_row(), 21, 4)
+  rd = Ir2Opt.run(dup_input, [concurrency_pass()])
+  assert u35_unchanged_exact(rd, dup_input) && rd.reason == Ir2Opt.InvalidTable
+  forged_fact = Ir2Facts.OptFact(provenance: "forge", ..base_fact)
+  forged_graph = Ir2Flatten.OptGraph(graph.graph, Ir2Facts.OptTable(facts: [forged_fact], ..graph.facts))
+  forged_input = u35_input("Main.tamper", blocks, forged_graph, Ir2Effects.quiet_row(), 21, 4)
+  rf = Ir2Opt.run(forged_input, [concurrency_pass()])
+  assert u35_unchanged_exact(rf, forged_input) && rf.reason == Ir2Opt.InvalidTable
+
+  # Maximum version/generation cannot advance: StaleVersion, exact input kept.
+  maxv = MAX_ID
+  max_input = u35_input("Main.max", blocks, u35_graph(21, Ir2Facts.Proved, maxv), Ir2Effects.quiet_row(), 21, 4)
+  rv = Ir2Opt.run(max_input, [concurrency_pass()])
+  assert u35_unchanged_exact(rv, max_input) && rv.reason == Ir2Opt.StaleVersion
+  k = u35_keys(21)
+  es = [u35_edge(21)]
+  v = Ir2Flatten.Version(k, 4)
+  max_graph = Ir2Flatten.Graph(
+    None,
+    maxv,
+    es,
+    Ir2Flatten.indexed(es, [Ir2Flatten.Fact(11, k, [v], [], True)], [], [v]),
+    Some(Ir2Flatten.rebuild(maxv, Ir2Flatten.cfg(es, None)))
+  )
+  of = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.Pure), [], [], 4, Ir2Facts.Proved)
+  max_opt = Ir2Flatten.OptGraph(max_graph, Ir2Facts.opt_create([of]))
+  gen_input = u35_input("Main.maxgen", blocks, max_opt, Ir2Effects.quiet_row(), 21, 4)
+  rg = Ir2Opt.run(gen_input, [concurrency_pass()])
+  assert u35_unchanged_exact(rg, gen_input) && rg.reason == Ir2Opt.StaleVersion
+}
