@@ -85,9 +85,18 @@ fn local_path(specifier: String) -> Option[String] {
     path = List.join(String.split(up_to(up_to(path, "?"), "#"), "\\"), "/")
     steps = String.split(path, "/") match {
       ["", "", _, ..steps] -> steps
+      ["", ..steps]        -> steps
       steps                -> steps
     }
-    without_escapes(List.join(steps, "/")) |> Option.map(|path| normalize_path("/#{path}"))
+    # A `..` takes away the step before it, also an empty one.
+    steps = List.fold(steps, from: [], f: |before, step| {
+      List.join(String.split(String.to_ascii_lowercase(step), "%2e"), ".") match {
+        "."  -> before
+        ".." -> List.drop(before, 1)
+        _    -> [step, ..before]
+      }
+    })
+    without_escapes("/#{List.join(List.reverse(steps), "/")}")
   })
 }
 
@@ -124,8 +133,8 @@ fn working_dir() -> String fails LinkError {
       entries = Fs.list_dir(parent) |> Option.or([])
       paths = List.map(entries, |name| join_path(parent, name))
       found = loop find(rest: paths) {
-        same_input(here, rest) match {
-          Some(path) where SourceFile.is_link(path) -> find(List.filter(rest, |p| p != path))
+        same_as(here, rest) match {
+          Some(path) where SourceFile.is_any_link(path) -> find(List.filter(rest, |p| p != path))
           result -> result
         }
       }
@@ -215,132 +224,88 @@ pub fn resolve(b: Bindings, files: List[ModuleFile], out: String) -> (Bindings, 
   (Bindings(imports: List.reverse(imports), ..b), assets)
 }
 
-# `go_to` enters the last folder on the way to a path that is there, and `$new` has the rest of the way, such as
-# `/new/x`. Only the shell knows where a link and the `..` after it lead to. `mkdir_all` also makes the folders that a
-# `..` leaves again. The exit code 255 says that there is no answer.
-const GO_TO = """
-  exec 2> /dev/null
-  set -f
-  CDPATH= IFS=/
-  cd -P .
-  start=$PWD
-  [ "$start" -ef . ] || exit 255
-  go_to() {
-    case "$1" in /*) cd -P / ;; *) cd -P "$start" ;; esac || exit 255
-    new=
-    for part in $1; do
-      case "$part" in
-        ''|.) ;;
-        ..) if [ "$new" ]; then new=${new%/*}; else cd -P .. || exit 255; fi ;;
-        *)
-          if [ "$new" ] || [ ! -d "./$part" ]; then
-            new=$new/$part
-          else
-            cd -P "./$part" || exit 255
-          fi ;;
-      esac
-    done
-  }
-  """
-
-# `is_in` goes up to the root, one folder after the other: the path of a deep one can be too long for the system.
-const OVERLAP = """
-  is_in() {
-    while :; do
-      for root do if [ . -ef "$root" ]; then return 0; fi; done
-      if [ . -ef .. ]; then return 1; fi
-      # No module was found in a folder that cannot be entered.
-      cd -P .. || return 1
-    done
-  }
-  kind=$1 program=$2 remarks=$3 copies=$4
-  shift 4
-  for root do
-    shift
-    [ "$kind" = tree ] || [ -L "$root" ] || continue
-    case "$root" in /*) at=$root ;; *) at=$start/$root ;; esac
-    [ "$at" -ef "$root" ] || exit 255
-    set -- "$@" "$at"
-  done
-  [ "$#" = 0 ] && exit 0
-  go_to "$program"
-  is_in "$@" && exit 1
-  go_to "$remarks"
-  is_in "$@" && exit 2
-  go_to "$copies"
-  copies=$PWD
-  [ "$new" ] || [ . -ef "$copies" ] || exit 255
-  is_in "$@" && exit 3
-  [ "$new" ] && exit 0
-  for root do
-    cd -P "$root" || exit 255
-    is_in "$copies" && exit 3
-  done
-  exit 0
-  """
-
-fn run(script: String, arguments: List[String]) -> Int {
-  SourceFile.run("#{GO_TO}\n#{script}", arguments)
-}
-
-## Nothing may be written in or around one of these folders. Of those in a `Tree` only links are looked at:
-## the others are where the `Tree` is. A call of the shell takes many, because there can be thousands, and if
-## it has found one, or there are too many for it, the two halves are looked at.
-fn keep_apart(paths: List[String], kind: Kind, folders: List[String]) -> () fails LinkError {
-  count = List.length(folders)
-  status = if count == 0 { 0 } else if count > 200 { -1 } else {
-    name = if kind == Tree { "tree" } else { "inner" }
-    run(OVERLAP, [name, ..List.append(paths, folders)])
-  }
-  folders match {
-    _ where status == 0 -> ()
-    [folder] -> List.get(paths, status - 1) match {
-      Some(path) -> {
-        fail LinkError("output `#{path}` overlaps `#{folder}`, whose JS modules are copied: choose another folder")
-      }
-      None -> fail LinkError("could not check whether an output overlaps `#{folder}`, whose JS modules are copied")
-    }
-    _ -> {
-      keep_apart(paths, kind, List.take(folders, count / 2))
-      keep_apart(paths, kind, List.drop(folders, count / 2))
-    }
-  }
-}
-
+## Refuses an output that is an input, or that is in a folder whose files are copied, or whose copies go around such a
+## folder. This looks at what is there: if a folder has to be made for an output, it has to be asked again after that.
 pub fn protect(assets: List[Asset], outputs: List[String]) -> () fails LinkError {
   if !List.is_empty(assets) {
-    program = List.head(outputs) |> Option.or("")
-    paths = [program, List.last(outputs) |> Option.or(program), "#{program}.modules"]
-    List.each([Tree, Inner], |kind| {
-      keep_apart(paths, kind, List.filter_map(assets, |a| if a.kind == kind { Some(a.source) } else { None }))
-    })
     inputs = List.map(assets, |a| a.source)
+    found = List.flat_map(assets, |a| if a.kind == Tree { gather(a.source, "", 0) } else { [] })
+    of_kind = |kind| List.filter_map(found, |a| if a.kind == kind { Some(a.source) } else { None })
+    trees = of_kind(Tree)
+    inner = of_kind(Inner)
     List.each(outputs, |path| {
       if Fs.is_dir(path) { fail LinkError("could not write output `#{path}`") }
-      # `new/../host.mjs` is there as soon as `new` is.
-      if Fs.exists(path) || String.contains(path, "..") {
-        same_input(path, inputs) match {
-          Some(source) -> fail LinkError("output `#{path}` would overwrite JS input `#{source}`")
-          None         -> ()
+      folder_of(path) match {
+        None -> ()
+        Some((folder, is_there)) -> {
+          keep_apart(path, same_as(folder, List.append(trees, inner)))
+          file = join_path(folder, List.last(String.split(path, "/")) |> Option.or(""))
+          input = if is_there && Fs.exists(file) { same_as(file, inputs) } else { None }
+          input match {
+            None         -> ()
+            Some(source) -> fail LinkError("output `#{path}` would overwrite JS input `#{source}`")
+          }
         }
+      }
+      copies = "#{path}.modules"
+      if Fs.is_dir(copies) {
+        # Below a `Tree`, only a link can lead to another place.
+        keep_apart(copies, first(WITHIN, ["any", copies], trees))
+        keep_apart(copies, first(WITHIN, ["link", copies], inner))
       }
     })
   }
 }
 
-# Compares a file with many at a time, without a shell for each of them.
-fn same_input(path: String, inputs: List[String]) -> Option[String] fails LinkError {
-  loop go(rest: inputs) {
-    if List.is_empty(rest) {
-      None
-    } else {
+fn keep_apart(output: String, found: Option[String]) -> () fails LinkError {
+  found match {
+    None         -> ()
+    Some(folder) -> {
+      fail LinkError("output `#{output}` overlaps `#{folder}`, whose JS modules are copied: choose another folder")
+    }
+  }
+}
+
+# The folder of `path`, or the last one on the way to it that is there, and whether it is the folder itself. Every step
+# that is missing is a folder that will be made, until a `..` leaves it again. Nobody can tell yet what comes after a
+# link that leads to nothing, or after a folder that cannot be listed.
+fn folder_of(path: String) -> Option[(String, Bool)] {
+  folder = parent_dir(path)
+  # Somebody who cannot list a folder on the way can still get through it.
+  if Fs.is_dir(folder) { Some((folder, True)) } else {
+    steps = List.filter(String.split(folder, "/"), |step| step != "" && step != ".")
+    loop go(rest: steps, here: if String.starts_with(path, "/") { "/" } else { "." }, missing: 0) {
+      rest match {
+        [] -> Some((here, missing == 0))
+        [step, ..rest] -> {
+          next = join_path(here, step)
+          if missing == 0 && Fs.is_dir(next) {
+            go(rest, next, 0)
+          } else if missing == 0 && (step == ".." || Fs.exists(next) || SourceFile.is_any_link(next)) {
+            None
+          } else {
+            go(rest, here, if step == ".." { missing - 1 } else { missing + 1 })
+          }
+        }
+      }
+    }
+  }
+}
+
+# The first of `others` that is the same file or folder as `path`, by whatever name.
+fn same_as(path: String, others: List[String]) -> Option[String] fails LinkError {
+  first(SAME, [path], others)
+}
+
+# The first of `names` for which the script ends with its number. A call takes 100 of them: there can be thousands.
+fn first(script: String, arguments: List[String], names: List[String]) -> Option[String] fails LinkError {
+  loop go(rest: names) {
+    if List.is_empty(rest) { None } else {
       batch = List.take(rest, 100)
-      status = run(SAME_INPUT, [SourceFile.as_path(path), ..batch])
-      if status == 0 {
-        go(List.drop(rest, 100))
-      } else {
+      status = SourceFile.run(script, List.append(arguments, batch))
+      if status == 0 { go(List.drop(rest, 100)) } else {
         List.get(batch, status - 1) match {
-          None  -> fail LinkError("could not check JS inputs for `#{path}`")
+          None  -> fail LinkError("could not compare `#{List.last(arguments) |> Option.or("")}` with the JS modules")
           found -> found
         }
       }
@@ -348,23 +313,31 @@ fn same_input(path: String, inputs: List[String]) -> Option[String] fails LinkEr
   }
 }
 
-# The exit code is the number of the first file that `$1` is, or will be once the folders on its way are there.
-const SAME_INPUT = """
-  out=$1
+const SAME = """
+  one=$1
   shift
-  if [ ! -e "$out" ]; then
-    go_to "$out"
-    [ -e ".$new" ] || exit 0
-    out=$PWD$new
-    [ "$out" -ef ".$new" ] || exit 255
-    cd -P "$start" || exit 255
-  fi
   i=0
-  for input do
+  for other do
     i=$((i+1))
-    if [ "$out" -ef "$input" ] && [ ! "$out" -ef /dev/null ]; then exit "$i"; fi
+    if [ "$one" -ef "$other" ]; then exit "$i"; fi
   done
-  exit 0
+  """
+
+# Goes up from every folder, or from those that are links.
+const WITHIN = """
+  kind=$1 outer=$2
+  shift 2
+  i=0
+  for folder do
+    i=$((i+1))
+    [ "$kind" = any ] || [ -L "$folder" ] || continue
+    while [ -d "$folder" ]; do
+      if [ "$folder" -ef "$outer" ]; then exit "$i"; fi
+      if [ "$folder" -ef / ]; then break; fi
+      # With all its `..` the name of a deep folder would be too long for the system.
+      if [ "${folder%/*}" -ef "$folder/.." ]; then folder=${folder%/*}; else folder=$folder/..; fi
+    done
+  done
   """
 
 # A changed copy can replace only an ordinary file that no input names.
@@ -386,7 +359,7 @@ fn may_copy(
     fail LinkError("unsafe JS module path `#{path}`")
   }
   if !is_there { True } else if Fs.read_bytes(path) == Some(data) { False } else {
-    if Option.is_some(same_input(path, inputs)) {
+    if Option.is_some(same_as(path, inputs)) {
       fail LinkError("copy `#{path}` would overwrite a JS input")
     }
     True
@@ -425,7 +398,8 @@ pub fn write(assets: List[Asset], out: String, outputs: List[String]) -> () fail
 @test
 fn absolute_js_specifiers_name_local_inputs() {
   assert local_path("file:///a%20b/x%23y.mjs?query#fragment") == Some("/a b/x#y.mjs")
-  assert local_path("/a/../b.mjs") == Some("/b.mjs")
+  assert local_path("/a/../b.mjs") == Some("/b.mjs") && local_path("/../b.mjs") == Some("/b.mjs")
+  assert local_path("/a//../b.mjs") == Some("/a/b.mjs") && local_path("file:///a/./b//.%2e/c.mjs") == Some("/a/b/c.mjs")
   assert local_path(" FILE://LocalHost/a/h\to\r\nst.mjs\u{1} ") == Some("/a/host.mjs")
   assert local_path("file:a\\b/%2E%2e/%09.mjs#?") == Some("/a/\t.mjs")
   assert local_path("/a\u{3000}") == Some("/a\u{3000}")

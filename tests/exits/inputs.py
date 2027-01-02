@@ -1,6 +1,7 @@
 """None of the outputs may replace a local JS input, even through another name."""
 from pathlib import Path
 import os
+import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -22,12 +23,14 @@ with tempfile.TemporaryDirectory(dir='build/exits') as tmp:
     def snapshot(folder):
         return {p: p.read_bytes() if p.is_file() else None for p in folder.rglob('*')}
 
-    def reject(source, out, *args, command='build', target='js', why=None):
+    def reject(source, out, *args, command='build', target='js', why=None, made=None):
         before = snapshot(root)
         options = ['-o', out] if out else []
         p = sp.run([sys.argv[1], command, source, '--lib', 'lib', '--target', target,
                     *options, *args], capture_output=True, timeout=5)
         assert p.returncode == 1 and any(w in p.stderr for w in ([why] if why else [b'JS input', b'whose JS modules'])), p
+        if made:
+            made.rmdir()
         assert before == snapshot(root)
 
     def use(path):
@@ -139,7 +142,7 @@ export const answer = () => a + b + 1;
     os.link(host, notes)
     uri = host.resolve().as_uri()
     for specifier in ['./main.mjs', str(host.resolve()), uri + '?v=1', uri.replace('file://', 'FILE://LocalHost'),
-                      str(host.resolve()).replace('main', r'ma\tin')]:
+                      str(host.resolve()).replace('main', r'ma\tin'), uri.replace('/main.mjs', '//%2E./main.mjs')]:
         # There is no file with the other two names, which nothing else may care about.
         main.write_text(f'''@external(js, "{specifier}", "answer")
 pure fn unused() -> Int
@@ -156,10 +159,27 @@ fn check() {{ assert True }}
             reject(main, host, command=command)
             reject(project, root / 'output.mjs', '--opt-remarks', notes, command=command)
             reject(project, host, command=command, target='linux-arm64')
-    # A link decides where the `..` after it leads to, and `new` is there only later.
+    # A link decides where the `..` after it leads to. A link to `new` leads to something only when `new` is there.
     (root / 'jump').symlink_to((src / 'out').resolve())
-    reject(project, str(root / 'jump') + '/../new/../main.mjs', target='linux-arm64')
-    reject(project, str(root / 'jump') + '/../new/../main.mjs')
+    (root / 'later').symlink_to(src.resolve() / 'new')
+    for target in ['js', 'linux-arm64']:
+        reject(project, str(root / 'jump') + '/../new/../main.mjs', target=target)
+        reject(project, str(src / 'new') + '/../../../later/../main.mjs', target=target, made=src / 'new')
+    # A folder that nobody can list is still one on the way.
+    mode = project.stat().st_mode
+    project.chmod(0o311)
+    try:
+        for target in ['js', 'linux-arm64']:
+            for folder in [src, src / 'missing' / '..']:
+                before = snapshot(src)
+                p = sp.run([sys.argv[1], 'build', main, '--lib', 'lib', '--target', target, '-o', folder / 'main.mjs'],
+                           capture_output=True, timeout=5)
+                assert p.returncode == 1 and before == snapshot(src), p
+    finally:
+        project.chmod(mode)
+    # No step of a URL is without a meaning, also an empty one: `//..` is the folder itself.
+    (project / 'main.mjs').write_text('')
+    sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', '-o', project / 'main.mjs'], check=True, timeout=5)
     (root / 'other' / 'nested').mkdir(parents=True)
     (src / 'via').symlink_to((root / 'other' / 'nested').resolve())
     for target in ['js', 'linux-arm64']:
@@ -173,6 +193,14 @@ fn check() {{ assert True }}
     deep.mkdir(parents=True)
     reject(project, deep / 'app.mjs')
     reject(project, root / 'output.mjs', '--opt-remarks', deep / 'r.jsonl')
+    p = sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', '-o', root / 'output.mjs', '--opt-remarks',
+                str(src / 'new') + '/../../../later/../r.jsonl'], capture_output=True, timeout=5)
+    assert p.returncode == 1 and b'whose JS modules' in p.stderr and not (src / 'r.jsonl').exists(), p
+    # The same on the way up from a project deep in the copies of its own output.
+    far = (root / 'far.mjs.modules').joinpath(*['a-folder-in-a-row'] * 48)
+    shutil.copytree(src, far / 'src', ignore=lambda *_: ['a-folder-in-a-row'])
+    shutil.copy(project / 'Pome.toml', far)
+    reject(far, root / 'far.mjs')
     # A function of a dependency that this target cannot call names a file as well.
     user = root / 'user'
     (user / 'src').mkdir(parents=True)

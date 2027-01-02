@@ -104,6 +104,21 @@ pub fn main() { assert fetch() == 73 }
             assert compile_js(source.resolve(), out, cwd=source.parent).returncode == 0
     finally:
         project.chmod(mode)
+    # A link to a folder can lead to another one later: the program has the folder's own name.
+    sub = root / 'real' / 'sub'
+    sub.mkdir(parents=True)
+    (sub / 'main.emel').write_text('''@external(js, "../host.mjs", "answer")
+pure fn fetch() -> Int
+pub fn main() { assert fetch() == 73 }
+''')
+    (sub.parent / 'host.mjs').write_text('export const answer = () => 73;')
+    links = [root / name for name in 'abcdefgh']
+    for link in links:
+        link.symlink_to('real')
+    assert compile_js('main.emel', out, cwd=sub).returncode == 0
+    for link in links:
+        link.unlink()
+    sp.run(['node', out], check=True, timeout=10)
     # A second executable must leave the first one's relative imports alone.
     for n in [73, 74, 75]:
         directory = root / str(n)
