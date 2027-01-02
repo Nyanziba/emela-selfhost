@@ -39,8 +39,13 @@ import Target.{LinuxArm64, MacOsArm64, Target}
 ## Code with a name: a function of the program or of the runtime.
 pub type Routine(name: String, code: List[Ins])
 
-## The words of `x27` before the first const: argc, argv, current_const.
-pub const CONSTS_FROM = 3
+## The words of `x27` before the first const: argc, argv, current_const, the address and the size of the
+## heap that is not in use, and what `collect` has to keep free.
+pub const CONSTS_FROM = 6
+
+## The first of the words after all consts where a function leaves the parts of its result
+## (`IrParts`). The collector does not look there. An instruction reaches 4,095 words.
+pub const PARTS_FROM = 4032
 
 ## `const_count` consts are kept. `returns_code` is whether main returns an `ExitCode`.
 pub fn routines(
@@ -68,6 +73,11 @@ pub fn routines(
     ("compare", COMPARE),
     ("same_text", SAME_TEXT),
     ("concat", CONCAT),
+    ("grow_text", GROW_TEXT),
+    ("find_byte", FIND_BYTE),
+    ("ascii_end", ASCII_END),
+    ("is_at", IS_AT),
+    ("copy_bytes", COPY_BYTES),
     ("slice", SLICE),
     ("bytes", BYTES),
     ("words_le_rev", WORDS_LE_REV),
@@ -142,24 +152,21 @@ fn collect_keep_code() -> List[Ins] {
 
 ## Unwinds to the top defect handler (`x27[2]`), or prints `defect: <msg>\n` to stderr and exits
 ## 101 if uncaught. Inputs: `x0` = msg (`String`), `x1` = is_cycle (`0` or `1`).
+##
+## What the frames that it leaves hold stays there, as after a return. To clear them here would be
+## wrong: the collector stops to clear the stack where there are many zeros (`COLLECT`), and then the
+## addresses further below would stay.
 fn throw_defect_code() -> List[Ins] {
   List.flatten([
     [
       Aarch.ldr(2, 27, 2),
       Aarch.IfZero(2, 0),
-      # Caught: pop handler, restore fp/sp (zeroing unwound stack words for GC), branch to catch_addr.
+      # Caught: pop handler, restore fp/sp, branch to catch_addr.
       Aarch.ldr(3, 2, 0),
       Aarch.str(3, 27, 2),
       Aarch.ldr(4, 2, 1),
       Aarch.ldr(29, 2, 2),
       Aarch.ldr(5, 2, 3),
-      Aarch.add_i(6, Aarch.SP, 0),
-      Aarch.Mark(1),
-      Aarch.cmp(6, 4),
-      Aarch.GotoIf(Aarch.HS, 2),
-      Aarch.str_post(Aarch.ZERO, 6, 8),
-      Aarch.Goto(1),
-      Aarch.Mark(2),
       Aarch.add_i(Aarch.SP, 4, 0),
       Aarch.br(5),
       # Uncaught: write `defect: <msg>\n` to fd 2 and exit(101).
@@ -321,12 +328,39 @@ fn current_const_code() -> List[Ins] {
 const PROCESS_OF_MACOS = """
     mov x19 x0
     mov x20 x1
+    ; Let write report EPIPE, even when stderr has no reader.
+    ; Darwin sigaction(SIGPIPE, {SIG_IGN, trampoline=0, mask=0, flags=0}, NULL)
+    subi sp sp 32
+    movz x0 1 0
+    str x0 sp 0
+    str zr sp 1
+    str zr sp 2
+    movz x0 13 0
+    addi x1 sp 0
+    movz x2 0 0
+    movz x16 46 0
+    svc
+    addi sp sp 32
   """
 
 ## The kernel has put argc and then the pointers of argv on the stack.
 const PROCESS_OF_LINUX = """
     ldr x19 sp 0
     addi x20 sp 8
+    ; Linux rt_sigaction(SIGPIPE, {SIG_IGN, 0, 0, 0}, NULL, sizeof(kernel_sigset_t))
+    subi sp sp 32
+    movz x0 1 0
+    str x0 sp 0
+    str zr sp 1
+    str zr sp 2
+    str zr sp 3
+    movz x0 13 0
+    addi x1 sp 0
+    movz x2 0 0
+    movz x3 8 0
+    movz x8 134 0
+    svc0
+    addi sp sp 32
   """
 
 ## The number of the call is in x16. The carry flag tells that x0 is an error number.
@@ -637,14 +671,22 @@ const START = """
     mov x27 x0
     str x19 x27 0
     str x20 x27 1
-    ; The heap, with 128 KiB above the limit: objects can go 64 KiB beyond it.
+    ; The heap: the first collection comes after 16 MiB. It is large enough to be used again after the
+    ; second one, if there is less than 10 MiB alive by then (`COLLECT`). What is not touched takes no
+    ; memory.
     movz x23 1026 1
     mov x1 x23
     call map
     mov x24 x0
     mov x28 x0
-    movz x1 1024 1
+    movz x1 256 1
     add x26 x24 x1
+    ; The lowest part of the stack goes, and it is larger than any frame. So calls that need more than the
+    ; stack end the program, and do not write over what is below it.
+    movz x1 0x4000 1
+    sub x0 x25 x1
+    movz x1 1 1
+    call sys_unmap
   """
 
 const AFTER_MAIN = """
@@ -671,7 +713,16 @@ const MAP = """
     jump Prelude.panic
   """
 
-## Copies the objects that are alive to a new heap. x0 is the room needed after it, in bytes.
+## Copies the objects that are alive to the other heap. x0 is the room needed after it, in bytes.
+##
+## There are two heaps, and each collection goes from one to the other. The one that is left stays with
+## the process: new memory from the system costs a fault for every page and the time to clear it, which
+## was more than all the copying. It only goes back when the program needs a larger one, or 8 times less
+## than it has.
+##
+## After a collection the program gets twice what is alive, twice the size of the stack (which every
+## collection has to look at) and 16 MiB. So the time for collections stays in proportion to what the
+## program allocates, and with little alive both heaps stay small enough for the caches.
 ##
 ## The words of the stack below `sp` are set to zero, so that no later frame starts with an address
 ## in the old heap: a frame does not clear its slots, so a slot may hold what was there before.
@@ -679,17 +730,44 @@ const COLLECT = """
     enter 2
     str x0 sp 0
     str zr sp 1
-    ; The size: three times the words in use, the room, and 1026 times 64 KiB.
-    sub x1 x28 x24
-    add x2 x1 x1
+    ; x2 what has to be free after the objects: the room, twice the stack, and 16 MiB.
+    addi x2 sp 0
+    sub x2 x25 x2
+    add x2 x2 x2
+    add x2 x2 x0
+    movz x3 256 1
+    add x2 x2 x3
+    str x2 x27 5
+    ; x1 the least size of the other heap: the words in use, x2, and 128 KiB above the limit, because
+    ; objects can go 64 KiB beyond it. A new one gets three times the words in use.
+    sub x3 x28 x24
+    add x1 x3 x2
+    movz x2 2 1
     add x1 x1 x2
-    add x1 x1 x0
-    movz x2 1026 1
-    add x1 x1 x2
-    lsri x1 x1 16
-    lsli x1 x1 16
-    mov x19 x1
+    add x19 x1 x3
+    add x19 x19 x3
+    lsri x19 x19 16
+    lsli x19 x19 16
+    ldr x0 x27 3
+    ldr x20 x27 4
+    cmp x20 x1
+    if lo other
+    lsri x3 x20 3
+    cmp x3 x19
+    if hi other
+    mov x19 x20
+    goto mapped
+    ; There is no other heap until the system gives one: a program can catch `out of memory` and go on.
+  other:
+    str zr x27 3
+    str zr x27 4
+    ifzero x0 fresh
+    mov x1 x20
+    call sys_unmap
+  fresh:
+    mov x1 x19
     call map
+  mapped:
     ; x20 start of the new heap, x21 its next free word. The words from x22 up to x6 are looked at:
     ; those of the stack, the consts, and then the fields of each object in the new heap, in order,
     ; until it stops growing.
@@ -700,7 +778,7 @@ const COLLECT = """
     addi x22 sp 0
     mov x6 x25
     call move
-    addi x22 x27 24
+    addi x22 x27 48
     int x6 consts
     addwords x6 x22 x6
     int x0 consts
@@ -722,28 +800,38 @@ const COLLECT = """
     lsri x6 x6 3
     addwords x22 x22 x6
     goto object
-    ; The old heap goes back to the system.
   copied:
-    mov x0 x24
-    mov x1 x23
-    call sys_unmap
+    str x24 x27 3
+    str x23 x27 4
     mov x24 x20
     mov x23 x19
     mov x28 x21
-    ; The limit: three times what is alive, the room, and 64 MiB.
+    ; The limit: three times what is alive and what has to be free, but 128 KiB before the end.
     sub x1 x28 x24
     add x2 x1 x1
     add x1 x1 x2
-    ldr x0 sp 0
+    ldr x0 x27 5
     add x1 x1 x0
-    movz x2 1024 1
-    add x1 x1 x2
+    movz x2 2 1
+    sub x2 x23 x2
+    cmp x1 x2
+    if ls limit
+    mov x1 x2
+  limit:
     add x26 x24 x1
-    ; Below the stack pointer, until 64 KiB of zeros: more than any frame.
+    ; Below the stack pointer, until 64 KiB of zeros or the lowest address of the stack (`START`). A
+    ; function has the address where it returns to at the start of its frame. A part of the runtime has it
+    ; after its slots, but one that leaves only zeros in these has called another part, which has left such
+    ; an address below them. A later call can only put something else there if it goes as far down. So these
+    ; zeros are only below all the calls since the last collection.
     addi x1 sp 0
+    movz x4 0x3fff 1
+    sub x4 x25 x4
   more:
     movz x2 0 0
   clear:
+    cmp x1 x4
+    if ls cleared
     subi x1 x1 8
     ldr x3 x1 0
     ifzero x3 zero
@@ -753,6 +841,7 @@ const COLLECT = """
     addi x2 x2 8
     cmppages x2 16
     if lo clear
+  cleared:
     leave
   """
 
@@ -785,11 +874,15 @@ const MOVE = """
     strnear x21 x22 -8
     eor x2 x21 x5
     mov x4 x0
+    ; Keep the destination header. Compaction drops the capacity prefix.
+    mov x8 x21
   copy:
     ldpqpost v0 x4 32
     stpqpost v0 x21 32
     cmp x21 x3
     if lo copy
+    asrwi x1 x1 31
+    strb x1 x8 3
     str x2 x0 0
     mov x21 x3
     goto word
@@ -926,8 +1019,9 @@ const COMPARE = """
     movz x0 1 0
     leave
   raw:
-    int x8 -1
-    cmpw x4 x8
+    ldrh x8 x0 0
+    movz x9 65535 0
+    cmpw x8 x9
     if eq strings
     int x8 -3
     cmpw x4 x8
@@ -967,6 +1061,22 @@ const COMPARE = """
     ldrw x7 x1 1
     addi x0 x0 8
     addi x1 x1 8
+  text_words:
+    cmpi x6 16
+    if lo byte
+    cmpi x7 16
+    if lo byte
+    ldrq v0 x0 0
+    ldrq v1 x1 0
+    eor16b v0 v0 v1
+    umaxvb v0 v0
+    fmovxd x2 x0
+    ifnotzero x2 byte
+    addi x0 x0 16
+    addi x1 x1 16
+    subi x6 x6 16
+    subi x7 x7 16
+    goto text_words
   byte:
     ifzero x6 sizes
     ifzero x7 sizes
@@ -1018,6 +1128,125 @@ const SAME_TEXT = """
     ret
   """
 
+## x0 buffer, x1 start, x2 byte. A matching vector is revisited in
+## order. Both scans stop at the first hit or the logical length.
+const FIND_BYTE = """
+    ldrw x3 x0 1
+    cmp x1 x3
+    if hs miss
+    cmpi x2 255
+    if hi miss
+    addi x4 x0 8
+    add x4 x4 x1
+    sub x6 x3 x1
+    cmpi x6 16
+    if lo tail
+    dup16b v1 x2
+  block:
+    ldrq v0 x4 0
+    cmeq16b v0 v0 v1
+    umaxvb v0 v0
+    fmovxd x5 x0
+    ifnotzero x5 tail
+    addi x4 x4 16
+    addi x1 x1 16
+    subi x6 x6 16
+    cmpi x6 16
+    if hs block
+  tail:
+    cmp x1 x3
+    if hs miss
+    ldrbpost x5 x4 1
+    cmp x5 x2
+    if eq found
+    addi x1 x1 1
+    goto tail
+  found:
+    mov x0 x1
+    ret
+  miss:
+    mov x0 x3
+    ret
+  """
+
+const ASCII_END = """
+    ldrw x3 x0 1
+    cmp x1 x3
+    if hs miss
+    addi x4 x0 8
+    add x4 x4 x1
+    sub x6 x3 x1
+    cmpi x6 16
+    if lo tail
+  block:
+    ldrq v0 x4 0
+    umaxvb v0 v0
+    fmovxd x5 x0
+    cmpi x5 128
+    if hs tail
+    addi x4 x4 16
+    addi x1 x1 16
+    subi x6 x6 16
+    cmpi x6 16
+    if hs block
+  tail:
+    cmp x1 x3
+    if hs miss
+    ldrbpost x5 x4 1
+    cmpi x5 128
+    if hs found
+    addi x1 x1 1
+    goto tail
+  found:
+    mov x0 x1
+    ret
+  miss:
+    mov x0 x3
+    ret
+  """
+
+## x0 haystack, x1 needle, x2 offset (zero extended). Compare only
+## complete vectors; neither the last word nor a terminator is assumed.
+const IS_AT = """
+    ldrw x3 x0 1
+    ldrw x4 x1 1
+    add x5 x2 x4
+    cmp x5 x3
+    if hi no
+    add x0 x0 x2
+    addi x0 x0 8
+    addi x1 x1 8
+    cmpi x4 16
+    if lo tail
+  block:
+    ldrq v0 x0 0
+    ldrq v1 x1 0
+    eor16b v0 v0 v1
+    umaxvb v0 v0
+    fmovxd x5 x0
+    ifnotzero x5 no
+    addi x0 x0 16
+    addi x1 x1 16
+    subi x4 x4 16
+    cmpi x4 16
+    if hs block
+  tail:
+    ifzero x4 yes
+  byte:
+    ldrbpost x2 x0 1
+    ldrbpost x3 x1 1
+    cmp x2 x3
+    if ne no
+    subi x4 x4 1
+    ifnotzero x4 byte
+  yes:
+    int x0 1
+    ret
+  no:
+    int x0 0
+    ret
+  """
+
 ## The strings of the list x0, joined.
 ##
 ## Copy only complete words, then the remaining bytes of each part.
@@ -1032,6 +1261,8 @@ const CONCAT = """
     ldr x3 x2 1
     ldrw x3 x3 1
     add x1 x1 x3
+    lsri x3 x1 31
+    ifnotzero x3 overflow
     ldr x2 x2 2
     goto size
   sized:
@@ -1044,29 +1275,127 @@ const CONCAT = """
     int x2 -1
     lsli x1 x1 32
     add x2 x2 x1
-    strpost x2 x0 8
+    str x2 x0 0
+    ifzero x1 end
+    addi x4 x0 8
   part:
     ifzero x5 end
     ldr x1 x5 1
     ldr x5 x5 2
-    ldrw x3 x1 1
+    ldrw x2 x1 1
+    ifzero x2 part
     addi x1 x1 8
-  words:
-    cmpi x3 8
-    if lo bytes
-    ldrpost x2 x1 8
-    strpost x2 x0 8
-    subi x3 x3 8
-    goto words
-  bytes:
-    ifzero x3 part
-    ldrbpost x2 x1 1
-    strbpost x2 x0 1
-    subi x3 x3 1
-    goto bytes
+    call copy_bytes
+    goto part
   end:
     ldr x0 sp 1
     leave
+  overflow:
+    text x0 out of memory
+    jump Prelude.panic
+  """
+
+## Copies exactly x2 bytes from x1 to x4, advancing x4. No allocation or
+## overrun: the destination may be followed immediately by another object.
+const COPY_BYTES = """
+    cmpi x2 8
+    if eq one
+    if lo tail
+    cmpi x2 32
+    if lo words
+  block:
+    ldpqpost v0 x1 32
+    stpqpost v0 x4 32
+    subi x2 x2 32
+    cmpi x2 32
+    if hs block
+  words:
+    cmpi x2 8
+    if lo tail
+    ldrpost x3 x1 8
+    strpost x3 x4 8
+    subi x2 x2 8
+    goto words
+  tail:
+    ifzero x2 end
+  byte:
+    ldrbpost x3 x1 1
+    strbpost x3 x4 1
+    subi x2 x2 1
+    ifnotzero x2 byte
+  end:
+    ret
+  one:
+    ldr x3 x1 0
+    strpost x3 x4 8
+    ret
+  """
+
+## Growth objects keep capacity at -8 in bytes (text) or elements (arrays).
+## Byte 3 is FE for private text, 01 for an array. Byte 2 is still the
+## share mark. MOVE restores the ordinary tag and copies only live data.
+## Only IrConcatGrowth can consume the left operand of this routine.
+const GROW_TEXT = """
+    enter 4
+    ldrw x2 x0 1
+    ldrw x3 x1 1
+    add x6 x2 x3
+    lsri x4 x6 31
+    ifnotzero x4 overflow
+    ldrw x4 x0 0
+    movz x5 65535 0
+    movk x5 0xFEFF 1
+    cmpw x4 x5
+    if ne fresh
+    subi x4 x0 8
+    ldr x4 x4 0
+    cmp x6 x4
+    if hi fresh
+    ifzero x3 end
+    addi x4 x0 8
+    add x4 x4 x2
+    strw x6 x0 1
+    mov x2 x3
+    addi x1 x1 8
+    call copy_bytes
+    goto end
+  fresh:
+    str x0 sp 0
+    str x1 sp 1
+    str x6 sp 2
+    add x4 x2 x2
+    cmp x4 x6
+    if hs room
+    mov x4 x6
+  room:
+    str x4 sp 3
+    addi x0 x4 16
+    call allocate
+    ldr x4 sp 3
+    strpost x4 x0 8
+    movz x3 65535 0
+    movk x3 0xFEFF 1
+    strw x3 x0 0
+    ldr x6 sp 2
+    strw x6 x0 1
+    ifzero x6 end
+    addi x4 x0 8
+    ldr x1 sp 0
+    ldrw x2 x1 1
+    ifzero x2 next
+    addi x1 x1 8
+    call copy_bytes
+  next:
+    ldr x1 sp 1
+    ldrw x2 x1 1
+    ifzero x2 end
+    addi x1 x1 8
+    call copy_bytes
+  end:
+    leave
+  overflow:
+    text x0 out of memory
+    jump Prelude.panic
   """
 
 ## The proved list has the same representation and uses the same rooted frame.
@@ -1089,18 +1418,16 @@ const SLICE = """
     int x2 -1
     lsli x4 x3 32
     add x2 x2 x4
-    strpost x2 x0 8
+    str x2 x0 0
+    ifzero x3 end
+    addi x0 x0 8
     ldr x1 sp 0
     ldr x2 sp 1
     add x1 x1 x2
     addi x1 x1 8
-    add x4 x0 x3
-  copy:
-    cmp x0 x4
-    if hs end
-    ldrpost x2 x1 8
-    strpost x2 x0 8
-    goto copy
+    mov x4 x0
+    mov x2 x3
+    call copy_bytes
   end:
     ldr x0 sp 3
     leave
@@ -1131,8 +1458,8 @@ const BYTES = """
     addi x1 x0 8
   byte:
     ifzero x5 end
-    ldr x2 x5 1
-    ldr x5 x5 2
+    ; List nodes need not be adjacent. Load each byte and its link together.
+    ldpcons x2 x5 x5
     strbpost x2 x1 1
     goto byte
   end:
@@ -1229,6 +1556,8 @@ const ARRAY = """
     ldr x2 x2 2
     goto count
   counted:
+    lsri x3 x1 31
+    ifnotzero x3 overflow
     str x1 sp 1
     lsli x0 x1 3
     addi x0 x0 8
@@ -1237,15 +1566,18 @@ const ARRAY = """
     ldr x5 sp 0
     lsli x1 x1 32
     str x1 x0 0
+    ifzero x5 end
     addi x1 x0 8
   item:
-    ifzero x5 end
     ldr x2 x5 1
     ldr x5 x5 2
     strpost x2 x1 8
-    goto item
+    ifnotzero x5 item
   end:
     leave
+  overflow:
+    text x0 out of memory
+    jump Prelude.panic
   """
 
 ## x0 is the only heap root. Compute the interior address after allocation may move it.
@@ -1262,11 +1594,12 @@ const ARRAY_SLICE = """
     ldr x1 sp 0
     ldr x3 sp 1
     ldr x2 sp 2
+    lsli x4 x2 32
+    str x4 x0 0
+    ifzero x2 end
     addwords x1 x1 x3
     addi x1 x1 8
-    lsli x3 x2 32
-    mov x4 x0
-    strpost x3 x4 8
+    addi x4 x0 8
     cmpi x2 4
     if lo tail
   block:
@@ -1286,62 +1619,72 @@ const ARRAY_SLICE = """
     leave
   """
 
-## x0 and x1 are both heap roots. Reload each source after allocate may move them.
+## x0 and x1 are both heap roots. Reload each source after allocate may move them. The copy of a shared
+## array gets no room to grow: a program that keeps each version would hold all of that room.
 const ARRAY_APPEND = """
     enter 4
-    str x0 sp 0
-    str x1 sp 1
     ldrw x2 x0 1
     ldrw x3 x1 1
-    add x4 x2 x3
-    str x4 sp 2
-    str zr sp 3
+    add x6 x2 x3
+    lsri x4 x6 31
+    ifnotzero x4 overflow
+    ldrw x4 x0 0
+    movz x5 256 1
+    cmpw x4 x5
+    if ne fresh
+    subi x4 x0 8
+    ldr x4 x4 0
+    cmp x6 x4
+    if hi fresh
+    ifzero x3 end
+    addi x4 x0 8
+    addwords x4 x4 x2
+    strw x6 x0 1
+    goto second
+  fresh:
+    str x0 sp 0
+    str x1 sp 1
+    str x6 sp 2
+    ldrh x5 x0 1
+    cmpi x5 1
+    if eq exact
+    add x4 x2 x2
+    cmp x4 x6
+    if hs room
+  exact:
+    mov x4 x6
+  room:
+    str x4 sp 3
     lsli x0 x4 3
-    addi x0 x0 8
+    addi x0 x0 16
     call allocate
-    ldr x2 sp 2
-    lsli x3 x2 32
-    mov x4 x0
-    strpost x3 x4 8
+    ldr x4 sp 3
+    strpost x4 x0 8
+    movz x3 256 1
+    strw x3 x0 0
+    ldr x6 sp 2
+    strw x6 x0 1
+    ifzero x6 end
+    addi x4 x0 8
     ldr x1 sp 0
     ldrw x2 x1 1
+    ifzero x2 next
     addi x1 x1 8
-    cmpi x2 4
-    if lo tail_a
-  block_a:
-    ldpqpost v0 x1 32
-    stpqpost v0 x4 32
-    subi x2 x2 4
-    cmpi x2 4
-    if hs block_a
-  tail_a:
-    ifzero x2 copy_b
-  item_a:
-    ldrpost x3 x1 8
-    strpost x3 x4 8
-    subi x2 x2 1
-    ifnotzero x2 item_a
-  copy_b:
+    lsli x2 x2 3
+    call copy_bytes
+  next:
     ldr x1 sp 1
-    ldrw x2 x1 1
+    ldrw x3 x1 1
+  second:
+    ifzero x3 end
     addi x1 x1 8
-    cmpi x2 4
-    if lo tail_b
-  block_b:
-    ldpqpost v0 x1 32
-    stpqpost v0 x4 32
-    subi x2 x2 4
-    cmpi x2 4
-    if hs block_b
-  tail_b:
-    ifzero x2 end
-  item_b:
-    ldrpost x3 x1 8
-    strpost x3 x4 8
-    subi x2 x2 1
-    ifnotzero x2 item_b
+    lsli x2 x3 3
+    call copy_bytes
   end:
     leave
+  overflow:
+    text x0 out of memory
+    jump Prelude.panic
   """
 
 ## Only the high 32 bits hold the length. The share flag can differ.
@@ -1355,27 +1698,19 @@ const ARRAY_SAME = """
     if eq same
     addi x0 x0 8
     addi x1 x1 8
-    cmpi x2 4
+    cmpi x2 2
     if lo tail
   block:
-    ldrpost x3 x0 8
-    ldrpost x4 x1 8
-    eor x3 x3 x4
-    ldrpost x4 x0 8
-    ldrpost x5 x1 8
-    eor x4 x4 x5
-    orr x3 x3 x4
-    ldrpost x4 x0 8
-    ldrpost x5 x1 8
-    eor x4 x4 x5
-    orr x3 x3 x4
-    ldrpost x4 x0 8
-    ldrpost x5 x1 8
-    eor x4 x4 x5
-    orr x3 x3 x4
+    ldrq v0 x0 0
+    ldrq v1 x1 0
+    eor16b v0 v0 v1
+    umaxvb v0 v0
+    fmovxd x3 x0
     ifnotzero x3 different
-    subi x2 x2 4
-    cmpi x2 4
+    addi x0 x0 16
+    addi x1 x1 16
+    subi x2 x2 2
+    cmpi x2 2
     if hs block
   tail:
     ifzero x2 same
@@ -1400,16 +1735,34 @@ const ARRAY_SCAN = """
     ifzero x2 missing
     addi x0 x0 8
     int x3 0
-  item:
-    ldrpost x4 x0 8
+    cmpi x2 2
+    if lo tail
+    dupq v1 x1
+  block:
+    ldrq v0 x0 0
+    cmeq2d v0 v0 v1
+    umaxvb v0 v0
+    fmovxd x4 x0
+    ifnotzero x4 hit
+    addi x0 x0 16
+    addi x3 x3 2
+    subi x2 x2 2
+    cmpi x2 2
+    if hs block
+  tail:
+    ifzero x2 missing
+    ldr x4 x0 0
     cmp x4 x1
     if eq found
-    addi x3 x3 1
-    cmp x3 x2
-    if ne item
   missing:
     int x0 -1
     ret
+  hit:
+    ; At least one whole lane matched. The left one must win a tie.
+    ldr x4 x0 0
+    cmp x4 x1
+    if eq found
+    addi x3 x3 1
   found:
     mov x0 x3
     ret
@@ -1461,17 +1814,23 @@ const ARRAY_FILL = """
     ldr x2 sp 0
     ldr x3 sp 1
     lsli x4 x3 32
-    mov x1 x0
-    strpost x4 x1 8
-    addwords x3 x1 x3
-    ; Four words at a time. What is written after the end is free there.
+    str x4 x0 0
+    ifzero x3 end
+    addi x1 x0 8
+    cmpi x3 4
+    if lo item
     dupq v0 x2
     dupq v1 x2
-  item:
-    cmp x1 x3
-    if hs end
+  block:
     stpqpost v0 x1 32
-    goto item
+    subi x3 x3 4
+    cmpi x3 4
+    if hs block
+    ifzero x3 end
+  item:
+    strpost x2 x1 8
+    subi x3 x3 1
+    ifnotzero x3 item
   end:
     leave
   """
@@ -1487,16 +1846,14 @@ const ARRAY_COPY = """
     call allocate
     ldr x1 sp 0
     ldrw x3 x1 1
-    addwords x5 x0 x3
-    mov x4 x0
-    ; Four words at a time, the header first. What is written after the end is free there.
-  copy:
-    ldpqpost v0 x1 32
-    stpqpost v0 x4 32
-    cmp x4 x5
-    if ls copy
-    lsli x3 x3 32
-    str x3 x0 0
+    lsli x2 x3 32
+    str x2 x0 0
+    ifzero x3 end
+    lsli x2 x3 3
+    addi x1 x1 8
+    addi x4 x0 8
+    call copy_bytes
+  end:
     leave
   """
 
@@ -1614,7 +1971,7 @@ const OWN_PATH_ON_MACOS = """
     ret
   """
 
-## readlinkat(AT_FDCWD, "/proc/self/exe", x1, 4096). The text ends in NULs, which fill its last word.
+## readlinkat(AT_FDCWD, "/proc/self/exe", x1, 4096).
 const OWN_PATH_ON_LINUX = """
     mov x2 x1
     text x1 /proc/self/exe
@@ -1647,6 +2004,18 @@ const FORK_ON_MACOS = """
     svc
     if hs error
     ifzero x1 end
+    ; A child must not pass our ignored SIGPIPE through exec.
+    subi sp sp 32
+    str zr sp 0
+    str zr sp 1
+    str zr sp 2
+    str zr sp 3
+    movz x0 13 0
+    addi x1 sp 0
+    movz x2 0 0
+    movz x16 46 0
+    svc
+    addi sp sp 32
     movz x0 0 0
   end:
     ret
@@ -1669,6 +2038,8 @@ const FORK_ON_LINUX = """
     movz x3 8 0
     movz x8 134 0
     svc0
+    ; The collector needs a word here that is not 0 (`COLLECT`).
+    str x8 sp 0
     addi sp sp 32
     movz x0 17 0
     movz x1 0 0
@@ -1677,6 +2048,22 @@ const FORK_ON_LINUX = """
     movz x4 0 0
     movz x8 220 0
     svc0
+    ifnotzero x0 end
+    ; A child must not pass our ignored SIGPIPE through exec.
+    subi sp sp 32
+    str zr sp 0
+    str zr sp 1
+    str zr sp 2
+    str zr sp 3
+    movz x0 13 0
+    addi x1 sp 0
+    movz x2 0 0
+    movz x3 8 0
+    movz x8 134 0
+    svc0
+    addi sp sp 32
+    movz x0 0 0
+  end:
     ret
   """
 
@@ -1799,12 +2186,22 @@ const WRITE = """
     ; EINTR
     addi x3 x0 4
     ifzero x3 more
+    ; EPIPE on stdout ends this launch. A failed stderr write must
+    ; never mask the original defect being reported.
+    addi x3 x0 32
+    ifzero x3 broken
     cmpi x0 0
     if le end
     ldr x3 sp 2
     add x3 x3 x0
     str x3 sp 2
     goto more
+  broken:
+    ldr x3 sp 0
+    cmpi x3 1
+    if ne end
+    movz x0 141 0
+    jump exit
   end:
     movz x0 0 0
     leave
@@ -2055,19 +2452,34 @@ const FS_EXISTS = """
     leave
   """
 
+## A folder that nobody may list is one as well. The system says EACCES (13) for it, and also for what is behind a folder
+## that nobody may enter: that is nowhere for `access`.
 const FS_IS_DIR = """
-    enter 0
+    enter 2
+    str zr sp 0
+    str zr sp 1
     call cstr
+    str x0 sp 0
     addi x0 x0 8
     call sys_open_dir
     cmpi x0 0
-    if lt no
+    if lt closed
     call sys_close
+  yes:
     movz x0 1 0
     leave
+  closed:
+    addi x0 x0 13
+    ifzero x0 look
   no:
     movz x0 0 0
     leave
+  look:
+    ldr x0 sp 0
+    addi x0 x0 8
+    call sys_access
+    ifzero x0 yes
+    goto no
   """
 
 const FS_MKDIR = """
@@ -2199,7 +2611,7 @@ fn neon_owned() -> List[Ins] {
   [
     Aarch.str(1, 31, 10), Aarch.cmp_wi(2, 0), Aarch.GotoIf(Aarch.LE, NEON_PACK),
     Aarch.cmp(0, 1), Aarch.cset(8, Aarch.EQ),
-    Aarch.ldr_h(16, 1, 1), Aarch.IfNotZero(16, NEON_COPY), Aarch.IfZero(8, NEON_READY),
+    Aarch.ldrb(16, 1, 2), Aarch.IfNotZero(16, NEON_COPY), Aarch.IfZero(8, NEON_READY),
     Aarch.Mark(NEON_COPY),
     Aarch.stp(0, 8, 31, 10), Aarch.stp(2, 3, 31, 12),
     Aarch.stp(4, 5, 31, 14), Aarch.stp(6, 7, 31, 16),

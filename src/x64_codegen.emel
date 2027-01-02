@@ -9,6 +9,8 @@
 # decides where the values are after that, and each path gets the code that brings them there.
 
 import CollectFacts
+import IrVector
+import X64Vector
 import Core.{
   Again,
   Branch,
@@ -26,6 +28,7 @@ import Core.{
   Shape,
   TooManyLocals,
 }
+import Fixed
 import Scope
 import Std.Bytes.{Bytes}
 import Table.{Table}
@@ -205,11 +208,14 @@ enum Catcher {
 ## The start of a loop, and where everything is there.
 type Head(label: Int, at: Places)
 
+type Globals(consts: Table[String, Int], floats: Table[String, Int])
+
 type Ctx(
   name: String,
   can_fail: Bool,
   kinds: Table[Int, Int],
-  consts: Table[String, Int],
+  globals: Globals,
+  result: Int,
   ## The first number that no local has. Values that wait for others have the numbers from here on.
   temps: Int,
   ## The number and the place of the next one.
@@ -241,12 +247,23 @@ pub fn generate(
   entry_name: String,
   returns_code: Bool,
 ) -> List[X64Routine] fails TooManyLocals {
-  names = Table.keys(program.consts)
+  generate_with_vectors(program, entry_name, returns_code, None)
+}
+
+pub fn generate_with_vectors(
+  program: Program, entry_name: String, returns_code: Bool, vectors: Option[IrVector.Mode],
+) -> List[X64Routine] fails TooManyLocals {
+  known = Known(vectors:, ..X64Low.known(program))
+  names = List.filter(Table.keys(program.consts), |name| !Table.contains(known.literals, name))
   if List.length(names) > 2000 { panic("the program has more than 2000 consts") }
   consts = List.fold(List.enumerate(names), from: Table.empty(), f: |t, (i, name)| {
     Table.insert(t, name, CONSTS + 16 * i)
   })
-  known = X64Low.known(program)
+  floats = List.fold(Table.values(program.functions), from: Table.empty(), f: |t, f| {
+    mask = X64Low.float_signature(f)
+    if mask == 0 || f.name == entry_name { t } else { Table.insert(t, f.name, mask) }
+  })
+  globals = Globals(consts, floats)
   needed = CollectFacts.needed(program, [entry_name])
   uses_run = CollectFacts.uses(needed, "Std.Process.run")
   uses_path = CollectFacts.uses(needed, "Std.Process.own_path")
@@ -258,24 +275,40 @@ pub fn generate(
     ],
   )
   done = List.fold(fixed, from: Table.empty(), f: |t, r| Table.insert(t, r.name, True))
-  loop go(pending: calls_of(fixed), done: done, acc: List.reverse(fixed)) {
+  (calls, seen) = calls_of(fixed, Table.empty())
+  loop go(pending: calls, done: done, seen: seen, acc: List.reverse(fixed)) {
     pending match {
       [] -> List.reverse(acc)
       [name, ..rest] -> {
         if Table.contains(done, name) {
-          go(rest, done, acc)
+          go(rest, done, seen, acc)
         } else {
-          made = compile(program, known, consts, name)
+          made = compile(program, known, globals, name)
           done = List.fold(made, from: done, f: |t, r| Table.insert(t, r.name, True))
-          go(List.append(calls_of(made), rest), done, List.append(List.reverse(made), acc))
+          (calls, seen) = calls_of(made, seen)
+          go(List.append(calls, rest), done, seen, List.append(List.reverse(made), acc))
         }
       }
     }
   }
 }
 
-fn calls_of(routines: List[X64Routine]) -> List[String] {
-  List.flat_map(routines, |r| r.calls)
+## The routines that these need, without those in consts that were `seen` before.
+fn calls_of(
+  routines: List[X64Routine],
+  seen: Table[String, Bool],
+) -> (List[String], Table[String, Bool]) {
+  (names, seen) = List.fold(routines, from: ([], seen), f: |(names, seen), r| {
+    names = List.append(List.reverse(r.calls), names)
+    List.fold(r.spots, from: (names, seen), f: |acc, spot| {
+      (names, seen) = acc
+      spot match {
+        Amd64.AtObject(value) -> Fixed.in_object(value, names, seen)
+        _                     -> acc
+      }
+    })
+  })
+  (List.reverse(names), seen)
 }
 
 const THUNK = "$thunk$"
@@ -283,7 +316,7 @@ const THUNK = "$thunk$"
 fn compile(
   program: Program,
   known: Known,
-  consts: Table[String, Int],
+  globals: Globals,
   name: String,
 ) -> List[X64Routine] fails TooManyLocals {
   if name == "Prelude.panic" {
@@ -293,7 +326,7 @@ fn compile(
   } else if String.starts_with(name, THUNK) {
     # A function that cannot fail, in the form for closures.
     called = List.join(List.drop(String.split(name, THUNK), 1), THUNK)
-    [X64Assembler.written(name, [CallTo(called), xor32_rr(RCX, RCX), ret()])]
+    [X64Assembler.written(name, thunk(called, signature(globals, called)))]
   } else {
     (f, is_const) = Table.get(program.functions, name) match {
       Some(f) -> (f, False)
@@ -311,9 +344,9 @@ fn compile(
           (low, more) = X64Low.function(known, l, f.types, is_closure || f.can_fail)
           if X64Low.is_too_large(low) { fail TooManyLocals(l.name) }
           made = if is_const && !is_closure {
-            const_routine(low, consts)
+            const_routine(low, globals)
           } else {
-            function_routine(low, consts)
+            function_routine(low, globals)
           }
           go(List.append(more, rest), [made, ..acc])
         }
@@ -327,12 +360,13 @@ fn compile(
 const FRAMED = 0
 const BARE = 1
 
-fn start_of(f: Fn, consts: Table[String, Int]) -> (Ctx, St) {
+fn start_of(f: Fn, globals: Globals) -> (Ctx, St) {
   ctx = Ctx(
     f.name,
     f.can_fail,
     f.kinds,
-    consts,
+    globals,
+    result_code(signature(globals, f.name)),
     f.next,
     f.next,
     f.places,
@@ -345,8 +379,8 @@ fn start_of(f: Fn, consts: Table[String, Int]) -> (Ctx, St) {
   (ctx, St([], at, Rest(Table.empty(), [], Table.empty(), 2, 0, 0)))
 }
 
-fn function_routine(f: Fn, consts: Table[String, Int]) -> X64Routine fails TooManyLocals {
-  (ctx, st) = start_of(f, consts)
+fn function_routine(f: Fn, globals: Globals) -> X64Routine fails TooManyLocals {
+  (ctx, st) = start_of(f, globals)
   (_, st) = flow(ctx, with_params(ctx, st, f), f.body, Out, [])
   finished(f.name, st)
 }
@@ -354,11 +388,12 @@ fn function_routine(f: Fn, consts: Table[String, Int]) -> X64Routine fails TooMa
 ## The parameters, each in a register for its kind.
 fn with_params(ctx: Ctx, st: St, f: Fn) -> St {
   own = if f.own < 0 { [] } else { [(R11, f.own)] }
-  params = List.map(List.enumerate(f.params), |(i, id)| (argument(i), id))
+  mask = signature(ctx.globals, f.name)
+  params = List.map(List.enumerate(f.params), |(i, id)| (parameter(mask, i), id))
   needed = List.filter(List.append(own, params), |(_, id)| X64Low.is_needed(f.at, id))
-  st = List.fold(needed, from: st, f: |st, (r, _)| occupied(st, code_of(WORD, r)))
+  st = List.fold(needed, from: st, f: |st, (r, _)| occupied(st, r))
   List.fold(needed, from: st, f: |st, (r, id)| {
-    converted(st, In(code_of(WORD, r)), kind_of_local(ctx, id), SHORT, 0) match {
+    converted(st, In(r), kind_of_local(ctx, id), SHORT, 0) match {
       (In(code), st) -> hold(st, id, code)
       (_, st)        -> st
     }
@@ -367,6 +402,33 @@ fn with_params(ctx: Ctx, st: St, f: Fn) -> St {
 
 fn kind_of_local(ctx: Ctx, id: Int) -> Int {
   Table.at(ctx.kinds, id) |> Option.or(WORD)
+}
+
+fn signature(globals: Globals, name: String) -> Int {
+  Table.get(globals.floats, name) |> Option.or(0)
+}
+
+fn parameter(mask: Int, i: Int) -> Int {
+  if Int.bit_and(mask, Int.shift_left(1, i)) != 0 {
+    code_of(REAL, i)
+  } else {
+    code_of(WORD, argument(i))
+  }
+}
+
+fn result_code(mask: Int) -> Int {
+  code_of(if Int.bit_and(mask, X64Low.FLOAT_RESULT) != 0 { REAL } else { WORD }, 0)
+}
+
+## The public closure entry still takes and returns words. It cannot
+## collect between unpacking the arguments and reaching the direct entry.
+fn thunk(name: String, mask: Int) -> List[Ins] {
+  unpack = List.flat_map(List.range(0, 8), |i| {
+    to = parameter(mask, i)
+    if kind_in(to) == REAL { X64Places.move(to, argument(i)) } else { [] }
+  })
+  pack = if kind_in(result_code(mask)) == REAL { X64Places.move(RAX, result_code(mask)) } else { [] }
+  List.flatten([unpack, [CallTo(name)], pack, [xor32_rr(RCX, RCX), ret()]])
 }
 
 ## The register for the argument number `i`.
@@ -452,12 +514,13 @@ fn value(ctx: Ctx, st: St, e: Low, kind: Int, wish: Int) -> (Val, St) {
     }
     Const(name) -> global(ctx, st, name, kind, wish)
     Call(name, args, fails, True) -> {
-      (moves, st) = arguments(ctx, st, args, 0)
-      result(ctx, called(st, moves, [CallTo(name)]), fails, kind, wish)
+      mask = signature(ctx.globals, name)
+      (moves, st) = arguments(ctx, st, args, mask)
+      result(ctx, called(st, moves, [CallTo(name)]), fails, result_code(mask), kind, wish)
     }
     Invoke(args, fails) -> {
       (moves, st) = arguments(ctx, st, args, -1)
-      result(ctx, called(st, moves, [call_mem(R11, 8)]), fails, kind, wish)
+      result(ctx, called(st, moves, [call_mem(R11, 8)]), fails, RAX, kind, wish)
     }
     _ -> {
       if is_simple(e) {
@@ -689,14 +752,14 @@ fn is_last(pieces: List[Piece], id: Int) -> Bool {
 
 # ---- Calls ----
 
-## The arguments of a call. With `first` below 0, the first one is the closure.
-fn arguments(ctx: Ctx, st: St, args: List[Low], first: Int) -> (List[(Int, Val)], St) {
+## A negative mask denotes a closure followed by word arguments.
+fn arguments(ctx: Ctx, st: St, args: List[Low], mask: Int) -> (List[(Int, Val)], St) {
   places = List.map(List.enumerate(args), |(i, _)| {
-    if i + first < 0 { R11 } else { argument(i + first) }
+    if mask >= 0 { parameter(mask, i) } else if i == 0 { R11 } else { argument(i - 1) }
   })
-  wants = List.map(List.zip(args, places), |(e, r)| Want(e, WORD, r))
+  wants = List.map(List.zip(args, places), |(e, code)| Want(e, kind_in(code), register(code)))
   (vals, st) = operands(ctx, st, wants, 0)
-  (List.zip(List.map(places, |r| code_of(WORD, r)), vals), st)
+  (List.zip(places, vals), st)
 }
 
 fn called(st: St, moves: List[(Int, Val)], call: List[Ins]) -> St {
@@ -705,9 +768,9 @@ fn called(st: St, moves: List[(Int, Val)], call: List[Ins]) -> St {
 }
 
 ## The result of a call, if it did not fail.
-fn result(ctx: Ctx, st: St, fails: Bool, kind: Int, wish: Int) -> (Val, St) {
-  st = occupied(if fails { checked(ctx, st) } else { st }, code_of(WORD, RAX))
-  converted(st, In(code_of(WORD, RAX)), kind, wish, 0)
+fn result(ctx: Ctx, st: St, fails: Bool, code: Int, kind: Int, wish: Int) -> (Val, St) {
+  st = occupied(if fails { checked(ctx, st) } else { st }, code)
+  converted(st, In(code), kind, wish, 0)
 }
 
 ## Goes to the catcher if the last call has failed.
@@ -733,7 +796,7 @@ fn exit_of_errors(st: St) -> (Int, St) {
 
 ## The end of the function, with its result.
 fn returned(ctx: Ctx, st: St, v: Val) -> St {
-  st = done_with(arrange(st, [(code_of(WORD, RAX), v)]), v)
+  st = done_with(arrange(st, [(ctx.result, v)]), v)
   st = if st.at.has_frame { put(st, Leave) } else { st }
   dead(puts(st, if ctx.can_fail { [xor32_rr(RCX, RCX), ret()] } else { [ret()] }))
 }
@@ -758,7 +821,7 @@ fn jumped(st: St, moves: List[(Int, Val)], jump: Ins) -> St {
 
 ## The value of a const. The first time, its function makes it.
 fn global(ctx: Ctx, st: St, name: String, kind: Int, wish: Int) -> (Val, St) {
-  at = Table.get(ctx.consts, name) match {
+  at = Table.get(ctx.globals.consts, name) match {
     Some(at) -> at
     None     -> panic("there is no const #{name}")
   }
@@ -940,7 +1003,7 @@ fn has_ways(e: Low) -> Bool {
   e match {
     If(_, _, _, _)          -> True
     Cases(_, _, _)          -> True
-    Loop(_, _, _, _, _, _)  -> True
+    Loop(..)                  -> True
     Catch(_, _, _, _)       -> True
     CatchDefect(_, _, _, _) -> True
     Round(_, _)             -> True
@@ -1044,8 +1107,8 @@ fn flow(ctx: Ctx, st: St, e: Low, goal: Goal, exits: List[Exit]) -> (List[Exit],
       Then(first, after)    -> flow(ctx, run(ctx, st, first), after, goal, exits)
       If(test, yes, no, _)  -> branches(ctx, st, test, yes, no, goal, exits)
       Cases(ways, lost, _)  -> cases(ctx, st, ways, lost, goal, exits)
-      Loop(label:, params:, body:, weights:, calls:, ..) -> {
-        (ctx, st) = started(ctx, st, label, params, body, weights, calls)
+      Loop(label:, params:, body:, weights:, calls:, vector:, ..) -> {
+        (ctx, st) = started(ctx, st, label, params, body, weights, calls, vector)
         flow(ctx, st, body.body, goal, exits)
       }
       Round(label, args) -> (exits, round(ctx, st, label, args))
@@ -1060,7 +1123,7 @@ fn flow(ctx: Ctx, st: St, e: Low, goal: Goal, exits: List[Exit]) -> (List[Exit],
         caught_defect(ctx, st, body, caught, on_catch, goal, exits)
       }
       Call(name, args, _, False) -> {
-        (moves, st) = arguments(ctx, st, args, 0)
+        (moves, st) = arguments(ctx, st, args, signature(ctx.globals, name))
         (exits, dead(put(arrange(st, moves), JumpTo(name))))
       }
       _ -> last(ctx, st, e, goal, exits)
@@ -1073,7 +1136,10 @@ fn last(ctx: Ctx, st: St, e: Low, goal: Goal, exits: List[Exit]) -> (List[Exit],
   goal match {
     Out -> e match {
       Call(name, args, fails, _) where can_jump(ctx, fails, False) -> {
-        (moves, st) = arguments(ctx, st, args, 0)
+        mask = signature(ctx.globals, name)
+        # A caller returning a word can tail-jump to the word adapter.
+        (name, mask) = if result_code(mask) == ctx.result { (name, mask) } else { ("#{THUNK}#{name}", 0) }
+        (moves, st) = arguments(ctx, st, args, mask)
         (exits, jumped(st, moves, JumpTo(name)))
       }
       Invoke(args, fails) where can_jump(ctx, fails, True) -> {
@@ -1081,7 +1147,7 @@ fn last(ctx: Ctx, st: St, e: Low, goal: Goal, exits: List[Exit]) -> (List[Exit],
         (exits, jumped(st, moves, jmp_mem(R11, 8)))
       }
       _ -> {
-        (v, st) = operand(ctx, st, e, WORD, RAX)
+        (v, st) = operand(ctx, st, e, kind_in(ctx.result), RAX)
         (exits, returned(ctx, st, v))
       }
     }
@@ -1138,13 +1204,40 @@ fn branches(
   falls = is_first(yes, no)
   (first, second) = if falls { (yes, no) } else { (no, yes) }
   (same, other, st) = cond(ctx, st, test, falls)
-  (exits, st) = way_on(ctx, st, base, same, first, goal, exits)
+  # Repeat a one-instruction test at the bottom only when the body would jump
+  # straight back to it and falling through reaches the same single exit.
+  # Keep the first test for zero trips, and the old head for any other back edges.
+  rotate = (same, other, st.out) match {
+    ([], [exit], [Jcc(cc, target), Amd64.Op(n, lo, hi), Mark(head), ..]) where target == exit.label -> {
+      if first.at.floor > second.at.floor && !is_cold(second) {
+        Some((head, cc, Amd64.Op(n, lo, hi)))
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
+  (exits, st) = rotate match {
+    Some((head, cc, test)) -> {
+      (body, st) = new_label(st)
+      (exits, st) = way_on(ctx, put(st, Mark(body)), base, same, first, goal, exits)
+      (exits, St(out: bottom_test(st.out, head, body, cc, test), ..st))
+    }
+    None -> way_on(ctx, st, base, same, first, goal, exits)
+  }
   if is_cold(second) {
     out = st.out
     (exits, st) = way_on(ctx, St(out: [], ..st), base, other, second, goal, exits)
     (exits, St(out, st.at, Rest(late: [st.out, ..st.rest.late], ..st.rest)))
   } else {
     way_on(ctx, st, base, other, second, goal, exits)
+  }
+}
+
+fn bottom_test(out: List[Ins], head: Int, body: Int, cc: Int, test: Ins) -> List[Ins] {
+  out match {
+    [Jmp(label), ..rest] where label == head -> [Jcc(inverse(cc), body), test, ..rest]
+    _ -> out
   }
 }
 
@@ -1312,7 +1405,7 @@ fn started(
   params: List[(Int, Low)],
   body: Arm,
   weights: List[(Int, Int)],
-  calls: Int,
+  calls: Int, vector: Option[IrVector.Proof],
 ) -> (Ctx, St) {
   wants = List.map(params, |(id, e)| Want(e, kind_of_local(ctx, id), LONG))
   (vals, st) = operands(ctx, st, wants, 0)
@@ -1328,9 +1421,10 @@ fn started(
       st
     }
   })
-  st = if calls > 0 { with_frame(st) } else { st }
+  # Keep a register-only head bare, even if some path calls. On a round
+  # from a path that did make a frame, `round` already takes it down.
   (l, st) = new_label(with_places(st, Places(room: 0, ..st.at)))
-  st = put(st, Mark(l))
+  st = put(X64Vector.prefix(st, vector), Mark(l))
   heads = Table.set(ctx.heads, label, Head(l, st.at))
   (Ctx(heads:, kept: st.at.held, ..ctx), st)
 }
@@ -1603,10 +1697,10 @@ fn caught_defect(
 ## The routine of a const makes its value the first time and keeps it. The state is next to the
 ## value: 0 before that, 1 while the value is made, 2 after that, and 3 after a defect, with its
 ## message as the value.
-fn const_routine(f: Fn, consts: Table[String, Int]) -> X64Routine fails TooManyLocals {
-  at = Table.get(consts, f.name) |> Option.or(0)
+fn const_routine(f: Fn, globals: Globals) -> X64Routine fails TooManyLocals {
+  at = Table.get(globals.consts, f.name) |> Option.or(0)
   short = Scope.const_display_name(f.name)
-  (ctx, st) = start_of(f, consts)
+  (ctx, st) = start_of(f, globals)
   (no_value, st) = new_label(st)
   (no_defect, st) = new_label(st)
   (is_first, st) = new_label(st)
@@ -1668,7 +1762,7 @@ fn code_of_function(params: List[Int], body: Core) -> List[Ins] {
   known = X64Low.known(Program(Table.empty(), Table.empty()))
   start = Lifted("Main.f", -1, params, [], Table.empty(), body)
   (f, _) = X64Low.function(known, start, Table.empty(), False)
-  (ctx, st) = start_of(f, Table.empty())
+  (ctx, st) = start_of(f, Globals(Table.empty(), Table.empty()))
   (_, st) = flow(ctx, with_params(ctx, st, f), f.body, Out, [])
   List.reverse(List.flatten([List.flatten(st.rest.late), st.out]))
 }
@@ -1711,7 +1805,7 @@ fn only_the_path_with_a_call_makes_a_frame() {
 fn has_code(body: Core) -> Bool {
   f = CoreFn("Main.f", [], [], body, False, Table.empty())
   program = Program(Table.insert(Table.empty(), "Main.f", f), Table.empty())
-  made = compile(program, X64Low.known(program), Table.empty(), "Main.f") escape {
+  made = compile(program, X64Low.known(program), Globals(Table.empty(), Table.empty()), "Main.f") escape {
     TooManyLocals(function:) -> {
       assert function == "Main.f"
       []
@@ -1747,4 +1841,73 @@ fn a_function_value_that_takes_too_many_locals_is_refused() {
   }
   assert !has_code(locals(MOST_SLOTS * 2, takes))
   assert has_code(locals(1000, takes))
+}
+
+@test
+fn only_a_jump_back_to_the_same_test_can_be_rotated() {
+  test = Amd64.rr(Amd64.TEST, RAX, RAX)
+  assert bottom_test([Jmp(2), ret()], 2, 4, CC_E, test) == [Jcc(CC_NE, 4), test, ret()]
+  assert bottom_test([Jmp(3)], 2, 4, CC_E, test) == [Jmp(3)]
+  assert bottom_test([ret()], 2, 4, CC_E, test) == [ret()]
+  turn = Branch(Local(1), Again(9, [minus_one(Local(1))]), Num(0))
+  code = code_of_function([0], Repeat(9, [(1, Local(0))], turn))
+  assert List.length(List.filter(code, |i| i == test)) == 2
+  assert !List.any(code, |i| i match {
+    Jmp(_) -> True
+    _      -> False
+  })
+}
+
+@test
+fn a_base_case_before_a_recursive_call_keeps_the_stack_pointer() {
+  call = CallFn("Main.f", [], [Local(0), minus_one(Local(1))], False)
+  tail = CallFn("Main.f", [], [minus_one(Local(0)), call], False)
+  code = code_of_function([0, 1], Branch(Local(0), tail, Local(1)))
+  assert uses_frame(code)
+  assert code match {
+    [Mark(_), _, Jcc(_, _), ..] -> True
+    _ -> False
+  }
+}
+
+@test
+fn direct_float_calls_keep_a_word_adapter_for_function_values() {
+  mask = X64Low.FLOAT_RESULT + 2
+  assert parameter(mask, 0) == RAX && parameter(mask, 1) == code_of(REAL, 1)
+  assert result_code(mask) == code_of(REAL, 0)
+  assert thunk("f", mask) == List.flatten([
+    X64Places.move(code_of(REAL, 1), RCX),
+    [CallTo("f")],
+    X64Places.move(RAX, code_of(REAL, 0)),
+    [xor32_rr(RCX, RCX), ret()],
+  ])
+  assert thunk("f", 0) == [CallTo("f"), xor32_rr(RCX, RCX), ret()]
+}
+
+@test
+fn a_function_can_be_reached_through_two_consts() {
+  body = |name, e| CoreFn(name, [], [], e, False, Table.empty())
+  inner = body("A", object_of([Core.FnValue("f", []), Core.FnValue("g", [])]))
+  outer = body("B", object_of([Core.Global("A", []), Core.Global("A", [])]))
+  consts = Table.insert(Table.insert(Table.empty(), "A", inner), "B", outer)
+  main = body("main", Core.Global("B", []))
+  g = CoreFn("g", [], [], Num(0), True, Table.empty())
+  functions = Table.insert(Table.insert(Table.empty(), "main", main), "g", g)
+  program = Program(functions, consts)
+  made = compile(program, X64Low.known(program), Globals(Table.empty(), Table.empty()), "main") escape {
+    TooManyLocals(..) -> []
+  }
+  (calls, seen) = calls_of(made, Table.empty())
+  assert calls == ["$thunk$f", "g"]
+  (again, _) = calls_of(made, seen)
+  assert again == []
+  assert made match {
+    [r] -> {
+      r.code match {
+        [Amd64.Near(_, Amd64.AtObject(_), _, _), last] -> last == ret()
+        _                                              -> False
+      }
+    }
+    _ -> False
+  }
 }

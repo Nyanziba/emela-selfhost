@@ -6,11 +6,11 @@ import Aarch.{
   CallTo,
   GotoIf,
   IfZero,
-  Ins,
   JumpTo,
   Leave,
   Mark,
   NE,
+  ObjectAt,
   TextAt,
   ZERO,
   cmp_i,
@@ -23,9 +23,9 @@ import Aarch.{
   str,
 }
 import ArmBody
-import ArmBody.{Known}
-import ArmPlan.{Home, Lifted, Long, Node, OBJECT, Real, Text, Word}
-import ArmPrims.{SIGNED, UNSIGNED}
+import ArmPlan
+import ArmPlan.{Home, Known, Lifted, OBJECT}
+import IrVector
 import ArmState
 import ArmState.{State, new_label, put_all}
 import CollectFacts
@@ -34,26 +34,24 @@ import Core.{
   Closure,
   Core,
   CoreFn,
-  FloatVal,
+  FnValue,
+  Global,
   Local,
   MOST_SLOTS,
   Make,
   Num,
-  Num64,
-  NumU32,
   Program,
   Repeat,
   Shape,
-  Str,
   TooManyLocals,
 }
+import Fixed
 import Runtime.{CONSTS_FROM, Routine}
 import Scope
 import Table.{Table}
 import Target.{Target}
 
-## The whole program. `literals` are the consts that are a number or a text.
-type Whole(program: Program, known: Known, literals: Table[String, Node])
+type Whole(program: Program, known: Known)
 
 # ---- The program ----
 
@@ -64,80 +62,83 @@ pub fn generate(
   entry_name: String,
   returns_code: Bool,
 ) -> List[Routine] fails TooManyLocals {
-  names = Table.keys(program.consts)
+  generate_with_vectors(target, program, entry_name, returns_code, None)
+}
+
+pub fn generate_with_vectors(
+  target: Target, program: Program, entry_name: String, returns_code: Bool, vectors: Option[IrVector.Mode],
+) -> List[Routine] fails TooManyLocals {
+  whole = whole_program(program, vectors)
+  const_count = List.length(Table.keys(whole.known.consts))
   # The runtime maps 64 KiB for them (2 words per const: value + state), and an instruction reaches 32 KiB.
-  if List.length(names) > 2000 { panic("the program has more than 2000 consts") }
-  whole = whole_program(program)
+  if const_count > 2000 { panic("the program has more than 2000 consts") }
   needed = CollectFacts.needed(program, [entry_name])
   uses_run = CollectFacts.uses(needed, "Std.Process.run")
   uses_path = CollectFacts.uses(needed, "Std.Process.own_path")
   fixed = List.flatten(
     [
-      Runtime.routines(target, List.length(names), entry_name, returns_code),
+      Runtime.routines(target, const_count, entry_name, returns_code),
       if uses_run { Runtime.process_routines(target) } else { [] },
       if uses_path { Runtime.own_path_routines(target) } else { [] },
     ],
   )
   done = List.fold(fixed, from: Table.empty(), f: |m, r| Table.insert(m, r.name, True))
-  loop go(pending: [entry_name, ..calls_of(fixed)], done: done, acc: List.reverse(fixed)) {
+  (calls, seen) = calls_of(fixed, Table.empty())
+  loop go(pending: [entry_name, ..calls], done: done, seen: seen, acc: List.reverse(fixed)) {
     pending match {
       [] -> List.reverse(acc)
       [name, ..rest] -> {
         if Table.contains(done, name) {
-          go(rest, done, acc)
+          go(rest, done, seen, acc)
         } else {
           made = compile(whole, name)
           marked = List.fold(made, from: done, f: |m, r| Table.insert(m, r.name, True))
-          go(List.append(calls_of(made), rest), marked, List.append(List.reverse(made), acc))
+          (calls, seen) = calls_of(made, seen)
+          go(List.append(calls, rest), marked, seen, List.append(List.reverse(made), acc))
         }
       }
     }
   }
 }
 
-fn whole_program(program: Program) -> Whole {
-  consts = List.fold(
-    List.enumerate(Table.keys(program.consts)),
-    from: Table.empty(),
-    f: |m, (i, name)| Table.insert(m, name, i * 2 + CONSTS_FROM),
-  )
-  can_fail = List.fold(
-    Table.values(program.functions),
-    from: Table.empty(),
-    f: |m, f| Table.insert(m, f.name, f.can_fail),
-  )
-  literals = List.fold(Table.keys(program.consts), from: Table.empty(), f: |m, name| {
-    Option.and_then(Table.get(program.consts, name), |c| literal_of(c.body)) match {
-      Some(node) -> Table.insert(m, name, node)
-      None       -> m
+fn whole_program(program: Program, vectors: Option[IrVector.Mode]) -> Whole {
+  # A function value always sets x1, and a function that cannot fail does not.
+  routine = |name| Table.get(program.functions, name) match {
+    Some(f) where f.can_fail -> name
+    _                        -> "$thunk$#{name}"
+  }
+  fixed = Fixed.of_consts(program.consts, routine)
+  literals = List.fold(Table.keys(fixed), from: Table.empty(), f: |m, name| {
+    Table.get(fixed, name) match {
+      Some(value) -> Table.insert(m, name, ArmPlan.node_of(value))
+      None        -> m
     }
   })
-  Whole(program, Known(consts, can_fail), literals)
+  names = List.filter(Table.keys(program.consts), |name| !Table.contains(literals, name))
+  consts = List.fold(List.enumerate(names), from: Table.empty(), f: |m, (i, name)| {
+    Table.insert(m, name, i * 2 + CONSTS_FROM)
+  })
+  Whole(program, Known(consts, literals, routine, vectors))
 }
 
-fn literal_of(e: Core) -> Option[Node] {
-  e match {
-    Num(n)                     -> Some(Word(n))
-    NumU32(n)                  -> Some(Word(n))
-    Num64(hi, lo, is_unsigned) -> Some(Long(if is_unsigned { UNSIGNED } else { SIGNED }, hi, lo))
-    FloatVal(hi, lo)           -> Some(Real(hi, lo))
-    Str(s)                     -> Some(Text(s))
-    Make(shape, [])            -> Some(Word(shape.tag))
-    _                          -> None
-  }
-}
-
-fn calls_of(routines: List[Routine]) -> List[String] {
-  List.flat_map(routines, |r| List.filter_map(r.code, callee))
-}
-
-fn callee(i: Ins) -> Option[String] {
-  i match {
-    CallTo(name)       -> Some(name)
-    JumpTo(name)       -> Some(name)
-    AddressOf(_, name) -> Some(name)
-    _                  -> None
-  }
+## The routines that these need, without those in consts that were `seen` before.
+fn calls_of(
+  routines: List[Routine],
+  seen: Table[String, Bool],
+) -> (List[String], Table[String, Bool]) {
+  (names, seen) = List.fold(routines, from: ([], seen), f: |acc, r| {
+    List.fold(r.code, from: acc, f: |acc, i| {
+      (names, seen) = acc
+      i match {
+        ObjectAt(_, value) -> Fixed.in_object(value, names, seen)
+        CallTo(name)       -> ([name, ..names], seen)
+        JumpTo(name)       -> ([name, ..names], seen)
+        AddressOf(_, name) -> ([name, ..names], seen)
+        _                  -> acc
+      }
+    })
+  })
+  (List.reverse(names), seen)
 }
 
 ## The function `name`, or the initializer of the const `name`, and the function values in it.
@@ -147,7 +148,6 @@ fn compile(whole: Whole, name: String) -> List[Routine] fails TooManyLocals {
   } else if name == "Prelude.panic_const_cycle" {
     [Routine(name, [JumpTo("cycle_defect")])]
   } else if String.starts_with(name, "$thunk$") {
-    # A function value always sets x1, and a function that cannot fail does not.
     target = List.join(List.drop(String.split(name, "$thunk$"), 1), "$thunk$")
     [Routine(name, List.flatten([enter(), [CallTo(target), movz(1, 0, 0)], leave(), [ret()]]))]
   } else {
@@ -177,7 +177,7 @@ fn with_lifted(
     [] -> List.reverse(acc)
     [l, ..rest] -> {
       if List.length(l.params) > 8 { panic("#{l.name} has more than 8 parameters") }
-      s = ArmBody.write_function(whole.known, Home(l.name, f.types, whole.literals, l.own), l)
+      s = ArmBody.write_function(Home(l.name, f.types, whole.known, l.own), l)
       with_lifted(whole, f, List.append(s.made.lifted, rest), [framed(l.name, s), ..acc])
     }
   }
@@ -223,8 +223,8 @@ fn initializer(whole: Whole, c: CoreFn, name: String) -> State {
   s = ArmState.take_slots(put_all(s, look), 4)
   at = ArmState.word_at(s.reg)
   body = Lifted(name, OBJECT, [], [], c.body, False, Table.empty())
-  home = Home(name, c.types, whole.literals, OBJECT)
-  s = ArmBody.write_const(put_all(s, ArmBody.set_handler(at, defect)), whole.known, home, body)
+  home = Home(name, c.types, whole.known, OBJECT)
+  s = ArmBody.write_const(put_all(s, ArmBody.set_handler(at, defect)), home, body)
   s = if ArmState.is_lost(s) {
     s
   } else {
@@ -254,7 +254,7 @@ fn initializer(whole: Whole, c: CoreFn, name: String) -> State {
 fn has_code(body: Core) -> Bool {
   f = CoreFn("Main.f", [], [], body, False, Table.empty())
   program = Program(Table.insert(Table.empty(), "Main.f", f), Table.empty())
-  made = compile(whole_program(program), "Main.f") escape {
+  made = compile(whole_program(program, None), "Main.f") escape {
     TooManyLocals(function:) -> {
       assert function == "Main.f"
       []
@@ -290,4 +290,25 @@ fn a_function_value_that_takes_too_many_locals_is_refused() {
   assert !has_code(locals(MOST_SLOTS * 2, takes))
   # One that fits is an object of more bytes than an instruction adds at a time.
   assert has_code(locals(1000, takes))
+}
+
+@test
+fn a_function_can_be_reached_through_two_consts() {
+  body = |name, e| CoreFn(name, [], [], e, False, Table.empty())
+  inner = body("A", object_of([FnValue("f", []), FnValue("g", [])]))
+  outer = body("B", object_of([Global("A", []), Global("A", [])]))
+  consts = Table.insert(Table.insert(Table.empty(), "A", inner), "B", outer)
+  main = body("main", Global("B", []))
+  g = CoreFn("g", [], [], Num(0), True, Table.empty())
+  functions = Table.insert(Table.insert(Table.empty(), "main", main), "g", g)
+  whole = whole_program(Program(functions, consts), None)
+  made = compile(whole, "main") escape { TooManyLocals(..) -> [] }
+  (calls, seen) = calls_of(made, Table.empty())
+  assert calls == ["$thunk$f", "g"]
+  (again, _) = calls_of(made, seen)
+  assert again == []
+  assert made match {
+    [Routine(_, [ObjectAt(0, Fixed.Const("B", _)), last])] -> last == ret()
+    _                                                      -> False
+  }
 }

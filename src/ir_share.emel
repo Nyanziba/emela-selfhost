@@ -23,8 +23,8 @@
 # - Elements of arrays, consts, and what a function value uses from outside have the mark put on them
 #   whenever they are taken: the array, the const and the function value go on having them.
 #
-# The size of an array, the constructor of an object and its fields never change. So reading only
-# those needs nothing, and a place counts as needed only if an array in it is read.
+# A constructor and the locations of its fields never change. A length read
+# counts as a use only for arrays whose class reaches an append.
 #
 # The operands of a node are evaluated from the first to the last, and `$ir.array_set` looks at the
 # mark after all of its own. A backend may not evaluate something that reads an array later than it
@@ -69,7 +69,7 @@ import Core.{
 import IrClasses
 import IrClasses.{FieldKey}
 import IrContract
-import IrContract.{ArraySet}
+import IrContract.{ArrayRepeat, ArraySet}
 import IrKernel
 import IrTakes
 import IrTakes.{Change, Mode, Read, Size, Take, Takes}
@@ -115,20 +115,47 @@ type Here(
   inside: Table[Int, List[(Int, List[FieldKey])]],
   ## What the next turns of a loop need, by its label, and what is needed after the loop.
   turns: Table[Int, (Places, List[Places])],
-  ## What the escape arms and the code after them may still need.
+  ## What can still be needed after an error or a defect here: by the handlers around, and by the code after
+  ## them. What is needed after an expression (`live`) always has all of it too.
   after_error: List[Places],
+  ## In how many loops `handed_back` is looking at this moment.
+  searches: Int,
 )
 
-## An expression after this pass, what it needs, and the next free number for a local.
-type Done(e: Core, uses: Places, next: Int)
+## An expression after this pass, what it needs, and the next free number for a local. `leaves` is True if
+## the code after it never runs, because every way through it ends with an error or with the next turn of a
+## loop around it.
+type Done(e: Core, uses: Places, next: Int, leaves: Bool)
+
+## The complexity guarantee is independent of optional harvesting. Resolve
+## the checked standard definition before the inliner can change a helper.
+pub fn canonical_updates(p: Program) -> Program {
+  # The ordinary repeat uses the target's checked allocation. This keeps
+  # count normalization and capacity checks even with no optional facts.
+  functions = List.fold([ArraySet, ArrayRepeat], from: p.functions, f: |functions, c| {
+    if !IrContract.keeps(p, c) { functions } else {
+      List.fold(Table.values(p.functions), from: functions, f: |fs, f| {
+        if !IrContract.is_about(c, f.name) { fs } else {
+          IrKernel.body_for(c, f) match {
+            Some(body) -> Table.insert(fs, f.name, CoreFn(body:, ..f))
+            None -> fs
+          }
+        }
+      })
+    }
+  })
+  Program(functions:, ..p)
+}
 
 ## Every function that can run is changed. A program that changes no array stays as it is.
 pub fn mark(program: Program, entry_name: String) -> Program {
-  if Table.contains(program.functions, IrContract.declaration(ArraySet)) {
+  appends = |f: CoreFn| has_prim(f.body, "$ir.array_append")
+  if (Table.contains(program.functions, IrContract.declaration(ArraySet))
+      || List.any(Table.values(program.functions), appends) || List.any(Table.values(program.consts), appends)) {
     program_in_use = in_use(program, entry_name)
     fns = Table.values(program_in_use.functions)
     consts = Table.values(program_in_use.consts)
-    if List.any(fns, |f| has_prim(f.body, "$ir.array_set")) {
+    if List.any(List.append(fns, consts), |f| has_prim(f.body, "$ir.array_set") || appends(f)) {
       marked(program, fns, consts)
     } else {
       program
@@ -163,7 +190,7 @@ fn marked(program: Program, fns: List[CoreFn], consts: List[CoreFn]) -> Program 
 }
 
 fn start(takes: Takes, lent: Table[Int, List[Int]], base: Int) -> Here {
-  Here(takes, lent, base, 0, Table.empty(), Table.empty(), Table.empty(), [])
+  Here(takes, lent, base, 0, Table.empty(), Table.empty(), Table.empty(), [], 0)
 }
 
 fn mode_for(takes: Takes, n: Int) -> Mode {
@@ -478,9 +505,8 @@ fn within(here: Here, own: Int, params: List[Int]) -> Here {
 
 ## A read-only loop parameter may borrow from another parameter on a later turn. For
 ## example, a list reversal moves elements from the initial list into an empty accumulator.
-## Keep every borrowed initial value and the values captured by the loop live for a result
-## that can come from a changing parameter. A parameter passed through unchanged only borrows
-## its own initial value.
+## So all parameters that change borrow the same: every borrowed initial value, and what
+## `handed_back` finds. A parameter passed through unchanged only borrows its own initial value.
 fn in_loop(here: Here, label: Int, inits: List[(Int, Core)], body: Core) -> Here {
   (inside, borrowed, changing) = List.fold(
     List.enumerate(inits),
@@ -496,7 +522,7 @@ fn in_loop(here: Here, label: Int, inits: List[(Int, Core)], body: Core) -> Here
         if stays(label, i, id, body) {
           (named(inside, id, Lent(from_start)), borrowed, changing)
         } else {
-          (inside, borrowed, [id, ..changing])
+          (inside, borrowed, [(i, id), ..changing])
         }
       }
     },
@@ -504,9 +530,85 @@ fn in_loop(here: Here, label: Int, inits: List[(Int, Core)], body: Core) -> Here
   if List.is_empty(changing) {
     inside
   } else {
-    sources = join(borrowed, places_of(here, mentioned(here, body)))
-    List.fold(changing, from: inside, f: |inside, id| named(inside, id, Lent(sources)))
+    all_lent = |ps| List.fold(changing, from: inside, f: |inside, (_, id)| named(inside, id, Lent(ps)))
+    # All that the body can read from outside of the loop.
+    most = join(borrowed, places_of(here, mentioned(here, body)))
+    if most.count == borrowed.count || here.searches >= MOST_SEARCHES {
+      all_lent(most)
+    } else {
+      loop go(ps: borrowed, turns: 1) {
+        inside = all_lent(ps)
+        handed_back(Here(searches: here.searches + 1, ..inside), here, label, changing, body) match {
+          Some(more) -> {
+            more = join(ps, more)
+            if more.count == ps.count {
+              inside
+            } else if turns == MOST_SEARCHES {
+              all_lent(most)
+            } else {
+              go(more, turns + 1)
+            }
+          }
+          None       -> all_lent(most)
+        }
+      }
+    }
   }
+}
+
+const MOST_SEARCHES = 3
+
+## The places outside of the loop that the parameters in `changing`, with their positions, can be at
+## or hold something of when a turn has handed them on. Code after a loop can be at the end of its
+## body, so a turn may read much that no parameter gets. None if some jump is not at the end of a way
+## through the body.
+fn handed_back(
+  inside: Here,
+  outside: Here,
+  label: Int,
+  changing: List[(Int, Int)],
+  body: Core,
+) -> Option[Places] {
+  jumps = jumps_in(body, label)
+  loop go(work: [(inside, body)], jumps: jumps, found: no_places()) {
+    work match {
+      [] -> if jumps == 0 { Some(found) } else { None }
+      [(here, e), ..rest] -> e match {
+        Again(l, args) where l == label -> {
+          found = List.fold(changing, from: found, f: |found, (i, _)| {
+            List.get(args, i) match {
+              Some(x) -> List.fold(all_of(held_by(here, x)), from: found, f: |found, p| {
+                # A local of the turn goes away with it. Whoever else has its value has the mark on it.
+                is_outside = p.root == OUTSIDE || Option.is_some(Table.at(outside.names, p.root))
+                if is_outside { with_place(found, p) } else { found }
+              })
+              None    -> found
+            }
+          })
+          go(rest, jumps - 1, found)
+        }
+        Let(id, bound, body)        -> go([(with_let(here, id, bound), body), ..rest], jumps, found)
+        Seq(_, after)               -> go([(here, after), ..rest], jumps, found)
+        Branch(_, yes, no)          -> go([(here, yes), (here, no), ..rest], jumps, found)
+        Repeat(l, inits, body) where jumps_in(body, label) > 0 -> {
+          go([(in_loop(here, l, inits, body), body), ..rest], jumps, found)
+        }
+        Select(_, _)                -> go(origins(here, e, rest), jumps, found)
+        Rescue(_, _, _)             -> go(origins(here, e, rest), jumps, found)
+        RescueDefect(_, _, _)       -> go(origins(here, e, rest), jumps, found)
+        _                           -> go(rest, jumps, found)
+      }
+    }
+  }
+}
+
+fn jumps_in(e: Core, label: Int) -> Int {
+  Core.fold_all(e, from: 0, f: |n, x| {
+    x match {
+      Again(l, _) where l == label -> n + 1
+      _                            -> n
+    }
+  })
 }
 
 ## True if every turn of the loop passes on the parameter `id` at `index` as it is.
@@ -839,14 +941,14 @@ fn class_of(here: Here, e: Core) -> Option[Int] {
 ## expression are done from the last to the first.
 fn go(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Done {
   e match {
-    Num(_)         -> Done(e, no_places(), next)
-    NumU32(_)      -> Done(e, no_places(), next)
-    Num64(_, _, _) -> Done(e, no_places(), next)
-    FloatVal(_, _) -> Done(e, no_places(), next)
-    Str(_)         -> Done(e, no_places(), next)
-    FnValue(_, _)  -> Done(e, no_places(), next)
-    Make(_, [])    -> Done(e, no_places(), next)
-    Global(_, _)   -> Done(taken_from_outside(here, e, e, mode), no_places(), next)
+    Num(_)         -> Done(e, no_places(), next, False)
+    NumU32(_)      -> Done(e, no_places(), next, False)
+    Num64(_, _, _) -> Done(e, no_places(), next, False)
+    FloatVal(_, _) -> Done(e, no_places(), next, False)
+    Str(_)         -> Done(e, no_places(), next, False)
+    FnValue(_, _)  -> Done(e, no_places(), next, False)
+    Make(_, [])    -> Done(e, no_places(), next, False)
+    Global(_, _)   -> Done(taken_from_outside(here, e, e, mode), no_places(), next, False)
     Local(_)       -> go_path(here, e, mode, live, next)
     Part(_, _) -> IrTakes.path_of(e) match {
       Some(_) -> go_path(here, e, mode, live, next)
@@ -857,7 +959,20 @@ fn go(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Done {
       finished(ops, CallFn(name, types, ops.args, can_fail))
     }
     Prim(name, args) -> {
-      ops = operands(here, args, IrTakes.modes_of(name, args), live, next)
+      # A later read of just the length also observes an append. Keep the
+      # cheaper Size mode for arrays that can only be updated by index.
+      modes = (name, args) match {
+        ("Std.Array.size", [a]) -> {
+          cs = here.takes.classes
+          grows = class_of(here, a) match {
+            Some(c) -> Table.at(cs.growing, IrClasses.root(cs, c)) |> Option.or(False)
+            None -> True
+          }
+          if grows { [Read] } else { [Size] }
+        }
+        _ -> IrTakes.modes_of(name, args)
+      }
+      ops = operands(here, args, modes, live, next)
       made = Prim(name, ops.args)
       made = if name == "Std.Array.item_at" {
         taken_from_outside(here, e, made, mode)
@@ -892,12 +1007,13 @@ fn go(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Done {
       no = go(here, no, mode, live, next)
       yes = go(here, yes, mode, live, no.next)
       uses = join(yes.uses, no.uses)
-      c = go(here, c, Read, [uses, ..live], yes.next)
-      Done(Branch(c.e, yes.e, no.e), join(c.uses, uses), c.next)
+      leaves = yes.leaves && no.leaves
+      c = go(here, c, Read, [uses, ..needed_after(here, leaves, live)], yes.next)
+      Done(Branch(c.e, yes.e, no.e), join(c.uses, uses), c.next, leaves)
     }
     Select(id, cases) -> {
-      (cases, uses, next) = go_cases(here, id, cases, mode, live, live, next)
-      Done(Select(id, cases), uses, next)
+      (cases, uses, next, leaves) = go_cases(here, id, cases, mode, live, live, next)
+      Done(Select(id, cases), uses, next, leaves)
     }
     Closure(own, params, body, can_fail) -> {
       result = IrTakes.result_of_class(here.takes.classes, here.base + own)
@@ -910,7 +1026,7 @@ fn go(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Done {
       } else {
         made
       }
-      Done(made, places_of(here, used), done.next)
+      Done(made, places_of(here, used), done.next, False)
     }
     Repeat(label, inits, body) -> go_loop(here, label, inits, body, mode, live, next)
     Again(label, args) -> {
@@ -922,7 +1038,7 @@ fn go(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Done {
       # The next iteration also reads captured values that do not appear in `args`. Carry
       # them back through all preceding expressions, including the right side of a let.
       done = finished(ops, Again(label, ops.args))
-      Done(uses: join(turns, done.uses), ..done)
+      Done(uses: join(turns, done.uses), leaves: True, ..done)
     }
     Compare(op, ty, left, right) -> {
       ops = operands(here, [left, right], [Read, Read], live, next)
@@ -937,22 +1053,23 @@ fn go(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Done {
     }
     Raise(value) -> {
       done = go(here, value, Take, here.after_error, next)
-      Done(Raise(done.e), done.uses, done.next)
+      Done(Raise(done.e), done.uses, done.next, True)
     }
     Rescue(body, caught, cases) -> {
       whole = Place(caught, [])
       inside = named(here, caught, At(whole))
       # An error that no case takes goes on to the next handler.
-      (cases, uses, next) = go_cases(inside, caught, cases, mode, live, [one(whole), ..live], next)
+      (cases, uses, next, _) = go_cases(inside, caught, cases, mode, live, [one(whole), ..live], next)
       # Taking a field from a caught error must not change an alias used after the escape.
       done = go(Here(after_error: [uses, ..live], ..here), body, mode, [uses, ..live], next)
-      Done(Rescue(done.e, caught, cases), join(done.uses, uses), done.next)
+      Done(Rescue(done.e, caught, cases), join(done.uses, uses), done.next, False)
     }
     RescueDefect(body, caught, on_defect) -> {
       after = go(here, on_defect, mode, live, next)
-      inside = Here(after_error: [after.uses, ..here.after_error], ..here)
-      done = go(inside, body, mode, [after.uses, ..live], after.next)
-      Done(RescueDefect(done.e, caught, after.e), join(done.uses, after.uses), done.next)
+      # After the defect is caught the code behind goes on, as after a caught error.
+      needed = [after.uses, ..live]
+      done = go(Here(after_error: needed, ..here), body, mode, needed, after.next)
+      Done(RescueDefect(done.e, caught, after.e), join(done.uses, after.uses), done.next, False)
     }
     _              -> panic("internal error: an expression of the checker is left in the program")
   }
@@ -974,7 +1091,7 @@ fn taken_from_outside(here: Here, e: Core, made: Core, mode: Mode) -> Core {
 
 fn go_path(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Done {
   ops = operands(here, [e], [mode], live, next)
-  Done(List.head(ops.args) |> Option.or(e), ops.uses, ops.next)
+  Done(List.head(ops.args) |> Option.or(e), ops.uses, ops.next, False)
 }
 
 ## A part of a value that has no local. If the part is taken, the value gets one, to look at its mark.
@@ -988,12 +1105,12 @@ fn go_part(here: Here, e: Core, mode: Mode, live: List[Places], next: Int) -> Do
     }
     done = go(here, value, Take, live, next + 1)
     p = Place(next, steps)
-    Done(Let(next, done.e, tested(p, path(p))), done.uses, done.next)
+    Done(Let(next, done.e, tested(p, path(p))), done.uses, done.next, False)
   } else {
     e match {
       Part(record, i) -> {
         done = go(here, record, Read, live, next)
-        Done(taken_from_outside(here, e, Part(done.e, i), mode), done.uses, done.next)
+        Done(taken_from_outside(here, e, Part(done.e, i), mode), done.uses, done.next, False)
       }
       _ -> go(here, e, mode, live, next)
     }
@@ -1026,24 +1143,31 @@ fn go_up(last: Done, steps: List[Step], live: List[Places]) -> Done {
     steps match {
       [] -> after
       [Before(first, here), ..rest] -> {
-        done = go(here, first, Read, [after.uses, ..live], after.next)
-        up(Done(Seq(done.e, after.e), join(done.uses, after.uses), done.next), rest)
+        done = go(here, first, Read, [after.uses, ..needed_after(here, after.leaves, live)], after.next)
+        up(Done(Seq(done.e, after.e), join(done.uses, after.uses), done.next, after.leaves), rest)
       }
       [Bind(id, bound, here), ..rest] -> {
         # Another name for something needs nothing. Its uses count where they are.
         if Option.is_some(IrTakes.path_of(bound)) {
-          up(Done(Let(id, bound, after.e), after.uses, after.next), rest)
+          up(Done(e: Let(id, bound, after.e), ..after), rest)
         } else {
           n = here.base + id
           has_owner = IrClasses.is_tracked(here.takes.classes, n)
             && !IrTakes.is_shared_from_the_start(bound)
           mode = if has_owner { mode_for(here.takes, n) } else { Read }
-          done = go(here, bound, mode, [after.uses, ..live], after.next)
-          up(Done(Let(id, done.e, after.e), join(done.uses, after.uses), done.next), rest)
+          done = go(here, bound, mode, [after.uses, ..needed_after(here, after.leaves, live)], after.next)
+          up(Done(Let(id, done.e, after.e), join(done.uses, after.uses), done.next, after.leaves), rest)
         }
       }
     }
   }
+}
+
+## What is needed after an expression with this `leaves`, where `live` is what the code after it needs. That
+## code does not run if the expression leaves. What the next turn of a loop needs, all that the loop has from
+## outside, is among the uses of the jump to it.
+fn needed_after(here: Here, leaves: Bool, live: List[Places]) -> List[Places] {
+  if leaves { here.after_error } else { live }
 }
 
 ## `after_all` is what is needed if a guard is False and none of the other cases fits.
@@ -1055,17 +1179,18 @@ fn go_cases(
   live: List[Places],
   after_all: List[Places],
   next: Int,
-) -> (List[Case], Places, Int) {
-  List.fold(List.reverse(cases), from: ([], no_places(), next), f: |(done, others, next), c| {
+) -> (List[Case], Places, Int, Bool) {
+  List.fold(List.reverse(cases), from: ([], no_places(), next, True), f: |(done, others, next, leaves), c| {
     inside = with_pattern(here, id, c)
     body = go(inside, c.body, mode, live, next)
+    leaves = leaves && body.leaves
     c.guard match {
       Some(guard) -> {
         guard = go(inside, guard, Read, [body.uses, others, ..after_all], body.next)
         uses = join(join(guard.uses, body.uses), others)
-        ([Case(c.pattern, Some(guard.e), body.e), ..done], uses, guard.next)
+        ([Case(c.pattern, Some(guard.e), body.e), ..done], uses, guard.next, leaves)
       }
-      None -> ([Case(c.pattern, None, body.e), ..done], join(body.uses, others), body.next)
+      None -> ([Case(c.pattern, None, body.e), ..done], join(body.uses, others), body.next, leaves)
     }
   })
 }
@@ -1086,9 +1211,9 @@ fn go_loop(
   body = go(inside, body, mode, live, next)
   (ids, firsts) = List.unzip(inits)
   modes = List.map(ids, |id| mode_for(here.takes, here.base + id))
-  ops = operands(here, firsts, modes, [body.uses, ..live], body.next)
+  ops = operands(here, firsts, modes, [body.uses, ..needed_after(here, body.leaves, live)], body.next)
   done = finished(ops, Repeat(label, List.zip(ids, ops.args), body.e))
-  Done(uses: join(done.uses, body.uses), ..done)
+  Done(uses: join(done.uses, body.uses), leaves: body.leaves, ..done)
 }
 
 ## `made` is a function value that is kept, so it is another owner of all that it uses.
@@ -1115,7 +1240,7 @@ type Operands(args: List[Core], first: List[(Int, Core)], uses: Places, next: In
 type Operand(e: Core, mode: Mode, path: Option[(Int, List[FieldKey])], before: Places)
 
 fn finished(ops: Operands, e: Core) -> Done {
-  Done(List.fold(ops.first, from: e, f: |e, (id, x)| Let(id, x, e)), ops.uses, ops.next)
+  Done(List.fold(ops.first, from: e, f: |e, (id, x)| Let(id, x, e)), ops.uses, ops.next, False)
 }
 
 ## Locals and their parts count as used by the node itself, after all its other operands. So one that
@@ -1422,6 +1547,13 @@ fn a_guard_can_leave_the_value_for_the_next_case() {
     )
   }
   assert after_pass(in_case(Local(2))) == in_case(copied(Local(2)))
+  # An error that no case takes goes on to the next handler, which can need the array.
+  goes_on = |array| {
+    case = Case(Tagged(BAD, [Bound(3)]), Some(read(change(array))), Num(0))
+    inner = Rescue(Raise(Make(BAD, [Num(1)])), 2, [case])
+    Rescue(inner, 4, [Case(Tagged(BAD, [Bound(5)]), None, read(Local(0)))])
+  }
+  assert after_pass(goes_on(Local(0))) == goes_on(copied(Local(0)))
 }
 
 @test
@@ -1501,6 +1633,34 @@ fn a_parameter_of_a_loop_can_be_changed_in_every_turn() {
 }
 
 @test
+fn a_parameter_of_a_loop_has_only_what_the_turns_hand_on() {
+  # What comes after the loop 8 is in it: the array 2 is changed there, and the parameter 4 is read.
+  turns = |given, array| {
+    last = Let(5, change(array), Seq(read(Part(Local(4), 0)), Again(9, [Local(5)])))
+    inner = Repeat(8, [(4, Num(0))], Branch(Num(1), Again(8, [pair(given, Local(4))]), last))
+    Repeat(9, [(2, Local(0))], inner)
+  }
+  assert after_pass(turns(Local(1), Local(2))) == turns(Local(1), Local(2))
+  assert after_pass(turns(Local(2), Local(2))) == turns(Local(2), copied(Local(2)))
+  # It comes there through another parameter, in the turn after the next one.
+  through = |given, array| {
+    last = Let(5, change(array), Seq(read(Part(Local(6), 0)), Again(9, [Local(5)])))
+    jump = Again(8, [pair(given, Num(0)), Local(4)])
+    inner = Repeat(8, [(4, Num(0)), (6, Num(0))], Branch(Num(1), jump, last))
+    Repeat(9, [(2, Local(0))], inner)
+  }
+  assert after_pass(through(Local(1), Local(2))) == through(Local(1), Local(2))
+  assert after_pass(through(Local(2), Local(2))) == through(Local(2), copied(Local(2)))
+  # A jump from the middle of a turn: then all that the loop reads counts.
+  middle = |array| {
+    jump = Branch(Num(1), Again(8, [pair(Local(1), Local(4))]), Num(0))
+    last = Let(5, change(array), Seq(read(Part(Local(4), 0)), Again(9, [Local(5)])))
+    Repeat(9, [(2, Local(0))], Repeat(8, [(4, Num(0))], Let(7, jump, last)))
+  }
+  assert after_pass(middle(Local(2))) == middle(copied(Local(2)))
+}
+
+@test
 fn a_jump_leaves_what_is_around_it_in_the_loop() {
   jumps = |array, around| {
     inner = Repeat(8, [(3, Num(0))], Branch(Local(3), Again(9, [change(array)]), Num(0)))
@@ -1511,6 +1671,51 @@ fn a_jump_leaves_what_is_around_it_in_the_loop() {
   # The change itself can fail, and what is needed then is still needed.
   rescued = |inner| Rescue(inner, 4, [Case(Tagged(BAD, [Bound(5)]), None, read(Local(2)))])
   assert after_pass(jumps(Local(2), rescued)) == jumps(copied(Local(2)), rescued)
+}
+
+@test
+fn what_is_before_a_jump_needs_nothing_from_the_code_after_it() {
+  # An inner loop whose turn is `turn`, and what is around it.
+  nested = |turn, around| {
+    Repeat(9, [(2, Local(0))], around(Repeat(8, [(3, Num(0))], Branch(Local(3), turn, Num(0)))))
+  }
+  # A turn that ends like `end`, with the changed array in 4.
+  before = |array, end, around| nested(Let(4, change(array), end), around)
+  jump = Again(9, [Local(4)])
+  read_after = |inner| Seq(inner, read(Local(2)))
+  stays = |end, around| after_pass(before(Local(2), end, around)) == before(Local(2), end, around)
+  copies = |end, around| after_pass(before(Local(2), end, around)) == before(copied(Local(2)), end, around)
+  assert stays(jump, read_after)
+  other = Prim("$ir.array_fill", [Num(0), Num(3)])
+  first = nested(Seq(read(change(Local(2))), Again(9, [other])), read_after)
+  assert after_pass(first) == first
+  in_loop = nested(Repeat(7, [(4, change(Local(2)))], jump), read_after)
+  assert after_pass(in_loop) == in_loop
+  # More ways, and all of them leave.
+  failed = Raise(Make(BAD, [Num(1)]))
+  ways = |a, b| Branch(read(Local(4)), a, b)
+  assert stays(ways(jump, failed), read_after)
+  assert stays(Seq(read(Local(4)), ways(failed, jump)), read_after)
+  cases = |a, b| Let(5, Num(1), Select(5, [Case(Core.Any, Some(read(Local(4))), a), Case(Core.Any, None, b)]))
+  assert stays(cases(jump, failed), read_after)
+  assert stays(Repeat(7, [(6, Num(0))], ways(Again(7, [Num(1)]), jump)), read_after)
+  # One way goes on behind the inner loop, now or after its next turn.
+  assert copies(ways(jump, Num(0)), read_after)
+  assert copies(ways(Num(0), jump), read_after)
+  assert copies(cases(jump, Num(0)), read_after)
+  assert copies(cases(Num(0), jump), read_after)
+  assert copies(ways(Again(8, [Num(0)]), jump), read_after)
+  assert copies(Repeat(7, [(6, Num(0))], ways(Num(0), jump)), read_after)
+  # A jump or an error that leaves the change itself, and a handler that needs the array.
+  rescued = |inner| Rescue(inner, 10, [Case(Tagged(BAD, [Bound(11)]), None, read(Local(2)))])
+  assert copies(failed, rescued)
+  assert copies(jump, rescued)
+  # A handler goes on behind the inner loop, whatever the code in it does.
+  assert copies(Rescue(failed, 10, [Case(Tagged(BAD, [Bound(11)]), None, Num(0))]), read_after)
+  assert copies(RescueDefect(jump, 10, Num(0)), read_after)
+  # A jump can be a defect before it leaves. Then the code after the handler needs the array.
+  caught = |inner| Seq(RescueDefect(inner, 10, Num(0)), read(Local(2)))
+  assert copies(Again(9, [Prim("$ir.array_fill", [Prim("/", [Num(1), Num(0)]), Num(3)])]), caught)
 }
 
 @test
@@ -1630,4 +1835,15 @@ fn a_large_tag_still_requires_sharing_before_mutation() {
   shape = Shape(2047, 1, [(0, 1), (2047, 1)])
   mutate = |a| Let(2, Make(shape, [Local(0)]), Seq(read(change(a)), read(Part(Local(2), 0))))
   assert after_pass(mutate(Local(0))) == mutate(copied(Local(0)))
+}
+
+@test
+fn append_takes_the_first_operand_and_size_remains_observable() {
+  append = |a, b| Prim("$ir.array_append", [a, b, Num(0)])
+  a = Local(0)
+  b = Local(1)
+  assert after_pass(append(a, b)) == append(a, b)
+  size = Prim("Std.Array.size", [a])
+  assert after_pass(Seq(append(a, b), size)) == Seq(append(with_mark(a), b), size)
+  assert after_pass(append(a, a)) == append(with_mark(a), a)
 }

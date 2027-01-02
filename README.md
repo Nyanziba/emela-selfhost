@@ -9,8 +9,8 @@ by itself, and C for a C compiler:
 | `macos-arm64` (default on macOS) | `main` | Mach-O (AArch64) with an ad-hoc signature |
 | `linux-arm64` (default on Linux ARM64) | `main` | static ELF64 (AArch64), for kernels with pages of 4, 16 or 64 KiB |
 | `linux-x86_64` (default on Linux x86_64) | `main` | static ELF64 (x86_64) |
-| `js` | `main.mjs` | self-contained Node.js ESM (`#!/usr/bin/env node`) |
-| `wasm` | `main.wasm` | standalone WASI preview1 WebAssembly binary (runnable with `wasmtime`) |
+| `js` | `main.mjs` | Node.js ESM, with module files copied for relative host imports |
+| `wasm` | `main.wasm` | WASI preview1 core module, or a WASI 0.3 CLI component with `--wasi 0.3` |
 | `machine` | `main` | the executable file for this computer, and its assembly, `main.s` |
 | `native` | `main` | one C11 file, `main.c`, and the program that the C compiler of the system makes of it, as with the official compiler |
 
@@ -77,14 +77,19 @@ emelac build tests/programs/hello.emel --target linux-x86_64 -o hello.s        #
 emelac build tests/programs/hello.emel --target native -o hello && ./hello     # leaves hello.c too
 EMELA_CC=clang EMELA_CC_ARGS=-O3 emelac build . --target native -o build/emelac-c
 emelac build . --target native -o build/emelac.c                               # needs no C compiler
+emelac build tests/programs/hello.emel --target wasm --wasi 0.3 -o cli.wasm
+wasmtime run -S p3=y cli.wasm one two
 emelac test . -o build/selftest && ./build/selftest
 ```
 
 Options:
 - `build [INPUT]` / `test [INPUT]`: `INPUT` defaults to `.` (accepts a project directory, a
-  `Pome.toml` path, or a single `.emel` file).
+  `Pome.toml` path, or a single `.emel` file). If its folder has a link on the way, a `..` of a
+  dependency or of a JS import starts from where the link leads to, as for the official compiler.
 - `--target NAME`: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `machine`, `native`, `js`, or `wasm`
   (overrides `[build].target` in `Pome.toml` and defaults to the host OS and architecture).
+- `--wasi 0.3` with `--target wasm` emits a `wasi:cli/run@0.3.0` component. The default
+  remains a preview1 core module. See [the target limits](docs/subset.md#host-boundaries).
 - `-o FILE` / `--out-dir DIR`: output path (default for projects:
   `<project>/target/emela/<target>/<main|main.mjs|main.wasm>`; for single files:
   `main`, `main.mjs`, or `main.wasm`). With `--target native` the C file is `FILE.c`, and `-o NAME.c`
@@ -102,10 +107,16 @@ Options:
 - `--opt-profile NAME` selects `speed`, `balanced`, `size`, `low-memory`, or `dev`. The default is
   `balanced` on every target (`size` is available explicitly). `dev` skips optional optimizations. All profiles use
   the same calling conventions and representation of values.
+- `--no-fact-harvest` disables optional fact collection while keeping the selected profile's
+  inlining and size budgets. Checked array allocation, ownership and the final IR checks remain active.
+- `--symbols FILE.symbols` writes a line for each routine: where it starts, in bytes from the start of the
+  code (the address 0x100001000), and its name. Profilers need it, because the executable has no names. It
+  needs a target of machine code: `native`, `js` and `wasm` have no such places. What is there already has
+  to be a file of symbols, not a link to a file, and it is written last, when the output is there.
 - `--opt-remarks FILE.jsonl` records optimization decisions and suggestions, one JSON object per
   line. When a callback loop would exceed its budget, `evidence` gives the requested growth and
   the limit. The name has to end in `.jsonl`. What is there already has to be a file of remarks, not a
-  link. They are written last, when the output is there.
+  link to a file. They are written last, when the output is there.
 
 ## Dependencies
 
@@ -135,8 +146,10 @@ them has to find it out again from calls and lists:
 | `Array.fold`, `map`, `each`, `find_index` with a callback that is written in the call | a loop with the callback in it |
 | Supported list and array operations followed by a single traversal | a loop that avoids the intermediate collection when evaluation order permits it |
 | `Array.map`, `Array.repeat`, `Array.set` | one array, without a list of its elements |
-| `Array.append` and two-element `Array.concat([a, b])` on raw-word elements | one bulk array allocation and copy (`$ir.array_append`) with length-overflow check |
-| `String.append`, `Bytes.append`, `String.concat([..])` and `"#{..}"` in one another | one join of all the pieces |
+| `Array.append` and two-element `Array.concat([a, b])` on raw-word elements | checked bulk append, reusing private capacity on machine code targets |
+| `String.append`, `Bytes.append`, `String.concat([..])` and `"#{..}"` in one another | one join of all the pieces, which grows in place for private loop accumulators on machine code targets |
+| `List.append(xs, [x])` as the only use of an initially empty accumulator until return | prepend each item and reverse once |
+| `String.split`, `contains`, `starts_with`, UTF-8 validation | byte search, comparison and ASCII scanning in blocks of 16 bytes on machine code targets |
 | `Math.Root.sqrt` (from `x/math`, matching its exact contract) | hardware / target `sqrt` (`fsqrt`, `sqrtsd`, `Math.sqrt`, `f64.sqrt`) |
 | `/`, `%`, and shifts by a number | the operation without its check |
 
@@ -162,8 +175,16 @@ function. Array ownership is computed on the resulting program.
 
 `IrShare` tracks which arrays may still be read by another owner. An update can reuse the storage of
 a uniquely owned array. A shared array is copied. The shared mark sticks, so a later update can still
-copy after the other owner has gone away. This analysis also runs on `dev`. The specification lets JS
-copy on every update. The generated JS writes in place like the other targets.
+copy after the other owner has gone away. This analysis also runs on `dev`. JS recursively
+copies arrays on both sides of a host call and marks the Emela arrays shared. A host can never
+observe a later in-place update to the internal backing store. This also holds for nested arrays
+and arrays passed through callbacks. See [host boundaries](docs/subset.md#host-boundaries).
+
+On AArch64 and x86-64 a growing object has a capacity word before its header. The collector
+copies only the logical contents and clears the capacity flag. The next append can allocate
+again. A length read counts as an observable use for arrays that may grow. For strings and
+bytes, `IrConcatGrowth` checks the initial value and every back edge of a loop. If an old
+value could escape between iterations, the loop keeps its ordinary join.
 
 ## Backends
 
@@ -201,7 +222,18 @@ bin/c-conformance build/stage2           # the programs of tests/programs by way
 bin/c-runtime-test build/stage2          # the C code that every such program has
 bin/machine-conformance build/stage2     # the programs of tests/programs made again from their assembly
 bin/install-check build/stage2           # install.sh, emelac update, and the library that an installed compiler finds
+tests/exits/check ./build/stage2         # Python 3, Node.js and Wasmtime with WASI 0.3
+bin/conformance-profiles build/stage2    # compare all five profiles and balanced without harvesting
+bin/conformance-profiles build/stage2 --target machine  # the same with the machine code for this computer
+bin/conformance-profiles build/stage2 --target native -j 1
+bin/check-growth build/stage2            # retired instructions on macOS or Linux with perf
+bin/check-growth build/stage2 --page-faults  # Linux without perf access
 ```
+
+`bin/conformance-profiles` uses Python 3 and runs accepted programs with Node by default. Rejected
+programs, contract checks and remark tests always use the native compiler target. Each profile
+gets a separate execution. The script compares the compiler and program exit codes, stdout
+and stderr byte for byte, including defects. Use `--target native` to include native-only optimizations.
 
 GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) bootstraps from
 `seed/emelac.mjs` independently on `macos-latest` (`macos-arm64`), `ubuntu-24.04` (`linux-x86_64`),
@@ -242,6 +274,7 @@ maps relative file paths to Emela module names.
 `IrDepth` (optimizer), `IrVerify` (its proofs),
 `IrInline` with `IrReduce`, `IrTrees` and `IrProof` (specialization and rechecking),
 `IrShare` with `IrClasses` and `IrTakes` (array ownership), `IrMeta`,
+`IrFacts` with `IrFactRemap` and `IrHandoff` (consume proofs and replay late transforms after packing),
 `IrHints` and `OptPolicy` (`--opt-remarks` and `--opt-profile`),
 `SelfRec` (stackless state-machine lowering for deep non-tail self-recursion), `Macho` with `Digest`
 (Mach-O + ad-hoc signature), `Elf` (ELF64 for AArch64 and x86_64), `MachineOutput` (what only machine

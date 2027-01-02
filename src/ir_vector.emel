@@ -1,0 +1,457 @@
+# Closed loops at the native exit. The scalar Repeat is still the only
+# continuation, including on every failed guard. No new calls, cleanups,
+# allocation sites or ownership changes are introduced here.
+import Core
+import Core.{Again, Branch, Compare, Core, FloatVal, Let, Local, Num, Prim, Seq}
+import IrFacts
+import IrFastPath
+import IrFastPath.{DenseLoopKernel, InPlaceMap, OrderedFold, ReassociableReduction, ResourcePostRC}
+import OptPolicy.{Policy}
+import Scope.{INT}
+import Table.{Table}
+import Target.{LinuxArm64, LinuxX86_64, MacOsArm64, Target}
+
+pub fn enabled(policy: Policy, target: Target) -> Option[Target] {
+  if policy.emit_facts && policy.enable_fact_harvest && policy.optimize && policy.loop_growth >= 256
+    && (target == MacOsArm64 || target == LinuxArm64 || target == LinuxX86_64) {
+    Some(target)
+  } else { None }
+}
+
+# Each row is a window of exactly limit - counter elements. Terms are
+# invariant and added to counter with the same wrapping Int arithmetic as
+# the index in the source. Check the resulting start, not the individual
+# terms. A passing unsigned start + count <= length (widened) proves every
+# access, including the increments inside each unrolled group.
+pub type Row(array: Int, terms: List[Core])
+  derive Eq
+
+pub enum Result {
+  # Row zero is written. All other windows must be disjoint from it.
+  Write(real: Bool)
+  Fold(op: String, acc: Int)
+  # Only the summands are packed. The two scalar adds are ordered.
+  Ordered(acc: Int)
+}
+  derive Eq
+
+pub type Constant(value: Core, real: Bool)
+  derive Eq
+
+# Two 64-bit lanes in every register. Negative register numbers refer to
+# the splats, in order -1, -2, ... . Only nonnegative registers are written.
+pub enum Op {
+  Read(d: Int, row: Int, real: Bool)
+  Move(d: Int, from: Int)
+  Unary(d: Int, op: String)
+  Shift(d: Int, op: String, bits: Int)
+  Binary(d: Int, op: String, right: Int)
+  Test(d: Int, op: String, right: Int, real: Bool)
+  Blend(d: Int, yes: Int, no: Int)
+}
+  derive Eq
+
+pub type Plan(
+  counter: Int, limit: Core, rows: List[Row], constants: List[Constant],
+  ops: List[Op], temps: Int, result: Result,
+  origin: Int, point: IrFastPath.AdoptionPoint, required: List[IrFastPath.FactKind],
+)
+  derive Eq
+
+# Keep the scalar source and exact binding at the point of adoption until
+# machine emission. A changed plan or incomplete proof must never be emitted.
+pub type Proof(plan: Plan, dense: Option[Checked], label: Int, params: List[Int], body: Core, target: Target, names: fn(Int) -> Option[Core] fails {} uses {})
+
+error Reject
+type Store(array: Int, index: Core, value: Core)
+type Env(bound: Table[Int, Core], write: Option[Store])
+type Loop(counter: Int, state: Int, names: fn(Int) -> Option[Core] fails {} uses {})
+type Code(rows: List[Row], constants: List[Constant], rev: List[Op], temps: Int)
+
+fn binary(op: String) -> Bool {
+  (op == "+" || op == "-" || op == "*" || op == "Int.bit_and" || op == "Int.bit_or" || op == "Int.bit_xor"
+    || op == "Float.+" || op == "Float.-" || op == "Float.*" || op == "Float./")
+}
+
+fn shift(op: String) -> Bool {
+  op == "$ir.shl_in_range" || op == "$ir.shr_arith_in_range" || op == "$ir.shr_logical_in_range"
+}
+
+fn relation(op: String) -> Bool {
+  op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">="
+}
+
+fn float_test(op: String) -> Bool {
+  op == "Float.==" || op == "Float.!=" || op == "Float.<" || op == "Float.>" || op == "Float.<=" || op == "Float.>="
+}
+
+fn unary(op: String) -> Bool {
+  op == "Float.neg" || op == "$ir.float_sqrt" || op == "$ir.float_abs"
+}
+
+# Check even unused lets. Neither arm of a selection may have a side
+# effect. Reads in either arm are covered by the same unconditional guards.
+fn quiet(e: Core) -> Bool {
+  e match {
+    Num(_) -> True
+    FloatVal(..) -> True
+    Local(_) -> True
+    Compare(op, ty, _, _) -> ty == INT && relation(op)
+    Branch(..) -> True
+    Prim("not", [_]) -> True
+    Prim("Std.Array.size", [_]) -> True
+    Prim("Std.Array.item_at", [_, _]) -> True
+    Prim(op, [_]) -> unary(op)
+    Prim(op, [_, _]) -> binary(op) || shift(op) || float_test(op)
+    _ -> False
+  }
+}
+
+fn expand(e: Core, env: Env) -> Core fails Reject {
+  x = e match {
+    Local(id) -> Table.at(env.bound, id) |> Option.or(e)
+    _ -> {
+      if !quiet(e) { fail Reject }
+      (x, ok) = Core.map_parts(e, True, |child, ok| {
+        if !ok { (child, False) } else {
+          (expand(child, env), True) escape { Reject -> (child, False) }
+        }
+      })
+      if !ok { fail Reject }
+      x
+    }
+  }
+  # Avoid exponential expansion of shared arithmetic and any read after
+  # the write (including reads via a let-bound alias).
+  if Core.size_up_to(x, 97) > 96 { fail Reject }
+  if Option.is_some(env.write) && !Core.all_in(x, |n| n match {
+    Prim("Std.Array.item_at", _) -> False
+    _ -> True
+  }) { fail Reject }
+  x
+}
+
+fn linear(e: Core, env: Env, tail: Bool) -> (Core, Option[Store]) fails Reject {
+  e match {
+    Let(id, value, after) -> {
+      (v, write) = linear(value, env, False)
+      linear(after, Env(Table.set(env.bound, id, v), write), tail)
+    }
+    Seq(first, after) -> {
+      (_, write) = linear(first, env, False)
+      linear(after, Env(write:, ..env), tail)
+    }
+    Prim("$ir.array_put", [a, index, value]) where Option.is_none(env.write) -> {
+      array = local(expand(a, env))
+      (Num(0), Some(Store(array, expand(index, env), expand(value, env))))
+    }
+    Again(label, [i]) where tail -> (Again(label, [expand(i, env)]), env.write)
+    Again(label, [i, x]) where tail -> {
+      (v, write) = linear(x, env, False)
+      (Again(label, [expand(i, env), v]), write)
+    }
+    _ -> (expand(e, env), env.write)
+  }
+}
+
+fn local(x: Core) -> Int fails Reject {
+  x match {
+    Local(id) -> id
+    _ -> fail Reject
+  }
+}
+
+fn name(l: Loop, id: Int) -> Core fails Reject {
+  l.names(id) match {
+    Some(x) -> x
+    None -> fail Reject
+  }
+}
+
+fn fixed(l: Loop, x: Core) -> Core fails Reject {
+  x match {
+    Local(id) where id != l.counter && id != l.state -> name(l, id)
+    Num(_) -> x
+    FloatVal(..) -> x
+    _ -> fail Reject
+  }
+}
+
+fn offset(l: Loop, e: Core) -> List[Core] fails Reject {
+  e match {
+    Local(id) where id == l.counter -> []
+    Prim("+", [a, b]) -> {
+      (index, base) = if Core.mentions(a, l.counter) { (a, b) } else { (b, a) }
+      [fixed(l, base), ..offset(l, index)]
+    }
+    _ -> fail Reject
+  }
+}
+
+fn window(l: Loop, array: Int, index: Core) -> Row fails Reject {
+  if array == l.counter { fail Reject }
+  terms = offset(l, index)
+  if List.length(terms) > 3 { fail Reject }
+  Row(local(name(l, array)), terms)
+}
+
+fn add(c: Code, op: Op, d: Int) -> Code {
+  Code(rev: [op, ..c.rev], temps: Int.max(c.temps, d + 1), ..c)
+}
+
+fn real_value(e: Core) -> Bool {
+  e match {
+    Prim(op, _) -> unary(op) || (binary(op) && String.starts_with(op, "Float."))
+    Branch(_, a, b) -> real_value(a) || real_value(b)
+    _ -> False
+  }
+}
+
+fn splat(c: Code, k: Constant) -> (Int, Code) {
+  List.find_index(c.constants, |x| x == k) match {
+    Some(i) -> (-1 - i, c)
+    None -> (-1 - List.length(c.constants), Code(constants: List.append(c.constants, [k]), ..c))
+  }
+}
+
+fn operand(l: Loop, c: Code, x: Core, d: Int, real: Bool) -> (Int, Code) fails Reject {
+  x match {
+    Local(_) -> splat(c, Constant(fixed(l, x), real))
+    FloatVal(..) -> splat(c, Constant(x, real))
+    Num(_) -> splat(c, Constant(x, real))
+    _ -> (d, expression(l, c, x, d, real))
+  }
+}
+
+fn expression(l: Loop, c: Code, x: Core, d: Int, real: Bool) -> Code fails Reject {
+  x match {
+    Prim("Std.Array.item_at", [Local(array), index]) -> {
+      r = window(l, array, index)
+      (i, c) = List.find_index(c.rows, |a| a == r) match {
+        Some(i) -> (i, c)
+        None -> (List.length(c.rows), Code(rows: List.append(c.rows, [r]), ..c))
+      }
+      add(c, Read(d, i, real), d)
+    }
+    Prim("not", [a]) where !real -> expression(l, c, Prim("Int.bit_xor", [a, Num(1)]), d, False)
+    Prim(op, [a, Num(n)]) where shift(op) && n >= 0 && n < 32 && !real -> {
+      add(expression(l, c, a, d, False), Shift(d, op, n), d)
+    }
+    Prim(op, [a]) where unary(op) && real -> add(expression(l, c, a, d, True), Unary(d, op), d)
+    Prim(op, [a, b]) where binary(op) && real_value(x) == real -> {
+      c = expression(l, c, a, d, real)
+      (r, c) = operand(l, c, b, d + 1, real)
+      add(c, Binary(d, op, r), d)
+    }
+    Branch(test, yes, no) -> {
+      (op, a, b, fp) = test match {
+        Compare(op, ty, a, b) where ty == INT && relation(op) -> (op, a, b, False)
+        Prim(op, [a, b]) where float_test(op) -> (op, a, b, True)
+        _ -> fail Reject
+      }
+      c = expression(l, c, a, d, fp)
+      c = expression(l, c, b, d + 1, fp)
+      c = add(c, Test(d, op, d + 1, fp), d)
+      c = expression(l, c, yes, d + 1, real)
+      c = expression(l, c, no, d + 2, real)
+      add(c, Blend(d, d + 1, d + 2), d)
+    }
+    _ -> {
+      (r, c) = splat(c, Constant(fixed(l, x), real))
+      add(c, Move(d, r), d)
+    }
+  }
+}
+
+fn analyze(label: Int, params: List[Int], body: Core, target: Target, names: fn(Int) -> Option[Core] fails {} uses {}) -> Plan fails Reject {
+  (i, state) = params match {
+    [i] -> (i, -1)
+    [i, a] -> (i, a)
+    _ -> fail Reject
+  }
+  l = Loop(i, state, names)
+  (limit, step, done) = body match {
+    Branch(Compare(op, ty, Local(j), n), yes, no) where i == j && ty == INT -> {
+      if op == "==" || op == ">=" { (n, no, yes) }
+      else if op == "!=" || op == "<" { (n, yes, no) }
+      else { fail Reject }
+    }
+    _ -> fail Reject
+  }
+  if Core.size_up_to(step, 161) > 160 || Core.contains_again(label, done) { fail Reject }
+  n = fixed(l, limit)
+  (edge, write) = linear(step, Env(Table.empty(), None), True)
+  args = edge match {
+    Again(k, [next, ..rest]) where k == label && next == Prim("+", [Local(i), Num(1)]) -> rest
+    _ -> fail Reject
+  }
+  (kind, rows, value, real, result) = (write, args) match {
+    (Some(w), _) where (state < 0 && args == []) || (state == w.array && args == [Local(state)]) -> {
+      # An independent map also has a unique destination here. Its fresh
+      # allocation and length are still provided by the original scalar IR.
+      fp = real_value(w.value)
+      (InPlaceMap, [window(l, w.array, w.index)], w.value, fp, Write(fp))
+    }
+    (None, [Prim(op, [Local(a), v])]) where a == state && state >= 0 && !Core.mentions(v, a) -> {
+      acc = local(name(l, state))
+      if op == "Float.+" { (OrderedFold, [], v, True, Ordered(acc)) }
+      else if op == "+" || op == "Int.bit_and" || op == "Int.bit_or" || op == "Int.bit_xor" {
+        (ReassociableReduction, [], v, False, Fold(op, acc))
+      } else { fail Reject }
+    }
+    _ -> fail Reject
+  }
+  c = expression(l, Code(rows, [], [], 0), value, 0, real)
+  if c.rows == [] || List.length(c.rows) > 6 || List.length(c.rev) > 32 { fail Reject }
+  # Reject statically overlapping neighbours. All remaining pairs of
+  # distinct rows are guarded at entry, including rows of the same array.
+  if kind == InPlaceMap && List.any(List.drop(c.rows, 1), |r| (rows, r.terms) match {
+    ([Row(a, [])], [Num(k)]) where a == r.array -> k > -8 && k < 8
+    ([Row(a, [Num(k)])], []) where a == r.array -> k > -8 && k < 8
+    _ -> False
+  }) { fail Reject }
+  required = IrFastPath.required_facts(DenseLoopKernel(kind), target)
+  # Admit only obligations proved here. The checks on the branch and
+  # backedge prove the origin, pure region, trip shape and SSA properties.
+  # Each window in the plan mandates a bounds guard, and every distinct
+  # source of a Write must pass the disjointness guard. A new obligation
+  # added to the table must not silently become a proof.
+  if !List.all(required, |fact| fact match {
+    IrFastPath.KernelOrigin -> True
+    IrFastPath.PureNoInterruptRegion -> True
+    IrFastPath.AffineTripCount -> True
+    IrFastPath.InBoundsAccess -> True
+    IrFastPath.NoLoopCarriedMemoryDep -> True
+    IrFastPath.NoLoopCarriedSsaDep -> True
+    IrFastPath.UniqueInPlaceOutput -> kind == InPlaceMap
+    IrFastPath.DisjointBuffers -> kind == InPlaceMap
+    IrFastPath.ReductionShape -> kind == OrderedFold || kind == ReassociableReduction
+    _ -> False
+  }) { fail Reject }
+  p = Plan(local(name(l, i)), n, c.rows, c.constants, List.reverse(c.rev), c.temps, result,
+    label, ResourcePostRC, required)
+  n match {
+    Num(limit) where limit < unroll(p) * 2 -> fail Reject
+    _ -> p
+  }
+}
+
+pub fn lower(
+  target: Option[Target], label: Int, params: List[Int], body: Core, names: fn(Int) -> Option[Core] fails {} uses {},
+) -> Option[Proof] {
+  target match {
+    Some(t) where label >= 0 && (t == MacOsArm64 || t == LinuxArm64 || t == LinuxX86_64) -> {
+      p = analyze(label, params, body, t, names)
+      Some(Proof(p, None, label, params, body, t, names))
+    } escape { Reject -> None }
+    _ -> None
+  }
+}
+
+pub fn verified(proof: Proof) -> Plan {
+  p = analyze(proof.label, proof.params, proof.body, proof.target, proof.names) escape {
+    Reject -> panic("invalid SIMD loop")
+  }
+  p = inherited(p, proof.dense, proof.body, proof.target)
+  if proof.plan != p { panic("stale SIMD plan") }
+  p
+}
+
+pub fn at(xs: List[Int], i: Int) -> Int {
+  List.get(xs, i) match {
+    Some(r) -> r
+    None -> panic("unassigned SIMD operand")
+  }
+}
+
+pub fn inputs(p: Plan) -> List[Int] {
+  terms = List.flat_map(p.rows, |r| [Local(r.array), ..r.terms])
+  others = List.append(terms, List.map(p.constants, |k| k.value))
+  ids = List.filter_map([p.limit, ..others], |x| x match {
+    Local(id) -> Some(id)
+    _ -> None
+  })
+  acc = p.result match {
+    Write(_) -> []
+    Fold(_, id) -> [id]
+    Ordered(id) -> [id]
+  }
+  [p.counter, ..List.append(acc, ids)]
+}
+
+pub fn writing(p: Plan) -> Bool {
+  p.result match {
+    Write(_) -> True
+    _ -> False
+  }
+}
+
+pub fn unroll(p: Plan) -> Int {
+  if List.length(p.ops) > 12 { 2 } else { 4 }
+}
+
+# The exact dense owner was verified again after packing. Select its
+# original canonical loop (including the original fresh allocation) rather
+# than re-creating one from the name or operands of a machine primitive.
+pub type Checked(claim: IrFacts.DenseClaim, ids: List[String])
+pub type Mode(target: Target, dense: Table[String, Checked])
+
+pub fn prepare(
+  program: Core.Program, facts: IrFacts.FactTable, policy: Policy, target: Target,
+) -> (Core.Program, Option[Mode]) {
+  if Option.is_none(enabled(policy, target)) { (program, None) } else {
+    loop go(p: program, id: 0, owners: Table.empty()) {
+      ids = IrFacts.dense_ids(facts, id)
+      if List.is_empty(ids) { (p, Some(Mode(target, owners))) } else {
+        c = IrFacts.consumed_dense(facts, id, target) match {
+          Some(c) -> c
+          None -> panic("stale dense evidence")
+        }
+        table = if c.is_const { p.consts } else { p.functions }
+        f = Table.get(table, c.owner) match {
+          Some(f) where f.body == c.replacement -> f
+          _ -> panic("changed dense SIMD owner")
+        }
+        table = Table.insert(table, c.owner, Core.CoreFn(body: c.original, ..f))
+        p = if c.is_const { Core.Program(consts: table, ..p) } else { Core.Program(functions: table, ..p) }
+        go(p, id + 1, Table.insert(owners, c.owner, Checked(c, ids)))
+      }
+    }
+  }
+}
+
+fn inherited(p: Plan, dense: Option[Checked], body: Core, target: Target) -> Plan {
+  dense match {
+    None -> p
+    Some(Checked(c, ids)) -> {
+      same = c.original match {
+        Let(_, _, Core.Repeat(k, _, e)) -> k == p.origin && e == body
+        Let(_, _, Let(_, _, Core.Repeat(k, _, e))) -> k == p.origin && e == body
+        _ -> False
+      }
+      op = IrFacts.dense_op(c.kind)
+      required = IrFastPath.required_facts(op, target)
+      if (!same || c.target != target || c.label != p.origin || List.length(ids) < List.length(required)
+        || !IrFastPath.are_distinct(ids) || !IrFacts.dense_payload(c, c.args, c.replacement)) {
+        panic("invalid inherited SIMD plan")
+      }
+      Plan(point: IrFastPath.ResourcePreFreeze, required:, ..p)
+    }
+  }
+}
+
+pub fn candidate(
+  mode: Option[Mode], owner: String, label: Int, params: List[Int], body: Core,
+  names: fn(Int) -> Option[Core] fails {} uses {},
+) -> Option[Proof] {
+  mode match {
+    None -> None
+    Some(m) -> lower(Some(m.target), label, params, body, names) match {
+      None -> None
+      Some(proof) -> {
+        dense = Table.get(m.dense, owner)
+        Some(Proof(plan: inherited(proof.plan, dense, body, m.target), dense:, ..proof))
+      }
+    }
+  }
+}

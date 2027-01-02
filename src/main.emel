@@ -1,7 +1,7 @@
 # The self-hosted Emela compiler.
 #
 # Direct file/project mode (default):
-#   (build | test) [INPUT] [--target NAME] [-o FILE | --out-dir DIR] [--lib DIR]
+#   (build | test) [INPUT] [--target NAME] [--wasi 0.3] [-o FILE | --out-dir DIR] [--lib DIR]
 #
 # The compiler itself, as `install.sh` installed it:
 #   update | --version
@@ -38,10 +38,14 @@ import Core.{
   Ty,
 }
 import Derive
+import HostBoundary.{Bindings, LinkError}
 import Infer.{FailGraph, IoGraph}
 import Installed
 import Installed.{NotUpdated}
+import IrContract
+import IrParts
 import IrPipeline
+import IrVector
 import IrFusion
 import IrHints
 import IrInline
@@ -52,6 +56,7 @@ import IrShare
 import IrVerify
 import IrVerify.{VerifyError}
 import JsCodegen
+import JsModules
 import LeftOut
 import Lexer.{CompileError}
 import MachineOutput
@@ -102,7 +107,6 @@ import Syntax.{
   DataDecl,
   Decl,
   ErrorKind,
-  ExternalAttr,
   Function,
   FunctionDecl,
   Given,
@@ -149,13 +153,16 @@ enum Outcome {
 type Cli(
   is_test: Bool,
   hex_mode: Bool,
+  component: Bool,
   target: Option[String],
   output: Option[String],
   out_dir: Option[String],
   lib_dir: Option[String],
   positional: List[String],
   opt_profile: Option[String],
+  no_fact_harvest: Bool,
   opt_remarks: Option[String],
+  symbols: Option[String],
 )
 
 ## What to make. `name` is that of its folder in a project. With `has_assembly` the program gets its
@@ -164,7 +171,14 @@ type Goal(target: Target, name: String, has_assembly: Bool)
   derive Eq
 
 ## `file` is the program, or its C file. `assembly` and `remarks` are empty if nobody asked for them.
-type Built(file: Bytes, assembly: Option[Bytes], remarks: List[OptRemark])
+## `symbols` has the routines of a machine code target.
+type Built(
+  file: Bytes,
+  assembly: Option[Bytes],
+  remarks: List[OptRemark],
+  symbols: List[(String, Int)],
+  assets: List[JsModules.Asset],
+)
 
 fn main() -> ExitCode {
   with SystemArgs, SystemStdout, SystemStderr {
@@ -200,13 +214,13 @@ fn run(args: List[String]) -> Outcome fails Failure {
     }
     ["--version"] -> Print("#{Installed.shown(own_paths())}\n")
     _ -> fail Failure(
-      "usage: (build | test) [INPUT] [--target NAME] [-o FILE | --out-dir DIR] [--lib DIR] [--opt-profile NAME] [--opt-remarks FILE]\n       update | --version",
+      "usage: (build | test) [INPUT] [--target NAME] [--wasi 0.3] [-o FILE | --out-dir DIR] [--lib DIR] [--opt-profile NAME] [--no-fact-harvest] [--opt-remarks FILE] [--symbols FILE]\n       update | --version",
     )
   }
 }
 
 fn compile(is_test: Bool, args: List[String]) -> Outcome fails Failure {
-  cli = parse_cli(args, Cli(is_test, False, None, None, None, None, [], None, None))
+  cli = parse_cli(args, Cli(is_test, False, False, None, None, None, None, [], None, False, None, None))
   use_hex = cli.hex_mode || is_legacy_hex(cli)
   if use_hex {
     target = cli.target match {
@@ -216,7 +230,10 @@ fn compile(is_test: Bool, args: List[String]) -> Outcome fails Failure {
     if Option.is_some(cli.opt_remarks) {
       fail Failure("error: --opt-remarks does not work with --hex")
     }
-    built = build_bytes(target, pair_sources(cli.positional, []), cli, False)
+    if Option.is_some(cli.symbols) {
+      fail Failure("error: --symbols does not work with --hex")
+    }
+    built = build_bytes(target, pair_sources(cli.positional, []), cli, False, [], "")
     Print(Bytes.to_hex(built.file))
   } else {
     run_direct(cli)
@@ -227,6 +244,8 @@ fn compile(is_test: Bool, args: List[String]) -> Outcome fails Failure {
 fn parse_cli(args: List[String], cli: Cli) -> Cli fails Failure {
   args match {
     [] -> Cli(positional: List.reverse(cli.positional), ..cli)
+    ["--wasi", "0.3", ..more] -> parse_cli(more, Cli(component: True, ..cli))
+    ["--wasi", .._] -> fail Failure("error: expected --wasi 0.3")
     ["--hex", ..more] -> parse_cli(more, Cli(hex_mode: True, ..cli))
     ["--target", name, ..more] -> parse_cli(more, Cli(target: Some(name), ..cli))
     ["--target"] -> fail Failure("error: --target requires a target name")
@@ -241,6 +260,7 @@ fn parse_cli(args: List[String], cli: Cli) -> Cli fails Failure {
     ["--out-dir"] -> fail Failure("error: --out-dir requires a directory path")
     ["--lib", dir, ..more] -> parse_cli(more, Cli(lib_dir: Some(dir), ..cli))
     ["--lib"] -> fail Failure("error: --lib requires a directory path")
+    ["--no-fact-harvest", ..more] -> parse_cli(more, Cli(no_fact_harvest: True, ..cli))
     ["--opt-profile", name, ..more] -> parse_cli(more, Cli(opt_profile: Some(name), ..cli))
     ["--opt-profile"] -> fail Failure(
       "error: --opt-profile requires a preset name (speed, balanced, size, low-memory, dev)",
@@ -253,6 +273,13 @@ fn parse_cli(args: List[String], cli: Cli) -> Cli fails Failure {
       parse_cli(more, Cli(opt_remarks: Some(path), ..cli))
     }
     ["--opt-remarks"] -> fail Failure("error: --opt-remarks requires an output file path")
+    ["--symbols", path, ..more] -> {
+      if !String.ends_with(path, ".symbols") {
+        fail Failure("error: --symbols requires a path that ends in `.symbols`, not `#{path}`")
+      }
+      parse_cli(more, Cli(symbols: Some(path), ..cli))
+    }
+    ["--symbols"] -> fail Failure("error: --symbols requires an output file path")
     [arg, ..more] -> {
       if cli.hex_mode {
         # In explicit --hex mode, everything from the first positional onward is module/source pairs.
@@ -367,26 +394,32 @@ fn run_direct(cli: Cli) -> () fails Failure {
     if !Fs.exists(input) {
       fail Failure("error: manifest `#{input}` does not exist")
     }
-    dir = Pome.parent_dir(input)
+    dir = true_dir(Pome.parent_dir(input))
     (m, files) = Pome.load_project(dir, cli.is_test) escape {
       PomeError(message:) -> fail Failure("error: #{message}")
     }
     (Some(dir), m, files)
   } else if Fs.is_dir(input) {
-    (m, files) = Pome.load_project(input, cli.is_test) escape {
+    dir = true_dir(input)
+    (m, files) = Pome.load_project(dir, cli.is_test) escape {
       PomeError(message:) -> fail Failure("error: #{message}")
     }
-    (Some(input), m, files)
+    (Some(dir), m, files)
   } else if String.ends_with(input, ".emel") {
     if !Fs.exists(input) {
       fail Failure("error: file `#{input}` does not exist")
     }
-    (None, None, [ModuleFile("Main", input, None, False)])
+    name = List.last(String.split(input, "/")) |> Option.or(input)
+    path = Pome.join_path(true_dir(Pome.parent_dir(input)), name)
+    (None, None, [ModuleFile("Main", path, None, False)])
   } else {
     fail Failure("error: `#{input}` is not a directory or .emel file")
   }
 
   goal = resolve_goal(cli.target, manifest)
+  if Option.is_some(cli.symbols) && !Target.is_machine(goal.target) {
+    fail Failure("error: --symbols needs a target of machine code, not `#{goal.name}`")
+  }
   lib_dir = Pome.find_lib_dir(cli.lib_dir, project_dir, own_paths()) match {
     Some(d) -> d
     None    -> fail Failure("error: could not find lib/ directory (use --lib DIR)")
@@ -399,51 +432,116 @@ fn run_direct(cli: Cli) -> () fails Failure {
   out_path = resolve_output(cli.output, cli.out_dir, project_dir, goal)
   ending = text_ending(goal, out_path)
   check_name(out_path, ending)
-  built = build_bytes(goal.target, modules, cli, ending == Some(".s"))
-
   out_parent = Pome.parent_dir(out_path)
-  if !Fs.mkdir_all(out_parent) {
-    fail Failure("error: could not create output directory `#{out_parent}`")
-  }
+  built = build_bytes(goal.target, modules, cli, ending == Some(".s"), all_files, out_path)
+
   outputs = ending match {
     None    -> [out_path]
     Some(e) -> [out_path, SourceFile.name_of(out_path, e)]
   }
-  cli.opt_remarks match {
-    None       -> ()
-    Some(path) -> check_remarks(path, outputs)
+  remarks = cli.opt_remarks |> Option.map(|path| {
+    text = IrMeta.remarks_for_target(built.remarks, Some(goal.target))
+    Extra("--opt-remarks", "remarks", path, IrMeta.REMARK_START, text, outputs)
+  })
+  symbols = cli.symbols |> Option.map(|path| {
+    others = cli.opt_remarks match {
+      None        -> outputs
+      Some(other) -> [other, ..outputs]
+    }
+    Extra("--symbols", "symbols", path, SYMBOLS_START, symbol_lines(built.symbols), others)
+  })
+  extras = List.filter_map([remarks, symbols], |extra| extra)
+  paths = List.append(outputs, List.map(extras, |e| e.path))
+  protect(built.assets, out_parent, paths)
+  List.each(extras, check_extra)
+  # All folders are made before anything is written: each can make a link or a `..` on the way to an output or an input
+  # lead to something else.
+  make_folders = |needed| {
+    missing = List.filter(List.append(needed, List.map(extras, |e| Pome.parent_dir(e.path))), |dir| !Fs.is_dir(dir))
+    if !List.is_empty(missing) {
+      made_all(missing)
+      List.find(needed, |dir| !Fs.is_dir(dir)) match {
+        Some(dir) -> fail Failure("error: could not create output directory `#{dir}`")
+        None      -> ()
+      }
+      protect(built.assets, out_parent, paths)
+    }
+  }
+  make_folders([out_parent])
+  copies = JsModules.changed(built.assets, out_parent, paths) escape {
+    LinkError(message:) -> fail Failure("error: #{message}")
+  }
+  make_folders(List.map(copies, |(name, _)| Pome.parent_dir(Pome.join_path(out_parent, name))))
+  () = JsModules.write(copies, built.assets, out_parent, paths) escape {
+    LinkError(message:) -> fail Failure("error: #{message}")
   }
   write_output(goal.target, out_path, built) escape {
     NotMade(message:) -> fail Failure(message)
   }
-  cli.opt_remarks match {
-    None       -> ()
-    Some(path) -> {
-      text = IrMeta.remarks_for_target(built.remarks, Some(goal.target))
-      write_remarks(path, text, outputs)
+  List.each(extras, write_extra)
+}
+
+## Makes what it can of these folders. The way to one can go through another one.
+fn made_all(folders: List[String]) -> () {
+  left = List.filter(folders, |dir| !Fs.mkdir_all(dir))
+  if !List.is_empty(left) && List.length(left) < List.length(folders) { made_all(left) }
+}
+
+## The folder that the names in a project, or in a source file, start from. Like the official compiler, this takes the
+## true one: a `..` after a link does not lead back to the folder of the link.
+fn true_dir(folder: String) -> String fails Failure {
+  if folder == "." || !SourceFile.goes_by_link(folder) { folder } else {
+    found = JsModules.true_dir(folder) escape { LinkError(message:) -> fail Failure("error: #{message}") }
+    found match {
+      Some(path) -> path
+      None       -> fail Failure("error: could not resolve the true folder of `#{folder}`")
     }
   }
 }
 
-## Refuses a name for the remarks that is one of an output, or that something else has.
-fn check_remarks(path: String, outputs: List[String]) -> () fails Failure {
+fn protect(assets: List[JsModules.Asset], out: String, outputs: List[String]) -> () fails Failure {
+  JsModules.protect(assets, out, outputs) escape { LinkError(message:) -> fail Failure("error: #{message}") }
+}
+
+## The start of every file of `--symbols` that has a routine.
+const SYMBOLS_START = "0 start\n"
+
+## What an option writes next to the program: `text`, which begins with `start`, to `path`. `others` are
+## the files that come before it.
+type Extra(
+  option: String,
+  name: String,
+  path: String,
+  start: String,
+  text: String,
+  others: List[String],
+)
+
+## Refuses a name for the remarks or the symbols that is one of an output, or that something else has.
+fn check_extra(extra: Extra) -> () fails Failure {
+  path = extra.path
   name = Pome.normalize_path(path)
-  if List.any(outputs, |o| Pome.normalize_path(o) == name || SourceFile.is_same(o, path)) {
-    fail Failure("error: --opt-remarks would write over the output: `#{path}`")
+  if List.any(extra.others, |o| Pome.normalize_path(o) == name || SourceFile.is_same(o, path)) {
+    fail Failure("error: #{extra.option} would write over the output: `#{path}`")
   }
-  if SourceFile.is_link(path) || !SourceFile.is_free(path, IrMeta.REMARK_START) {
-    fail Failure("error: `#{path}` is not a file of remarks: use --opt-remarks with another name")
+  if SourceFile.is_link(path) || !SourceFile.is_free(path, extra.start) {
+    fail Failure("error: `#{path}` is not a file of #{extra.name}: use #{extra.option} with another name")
   }
 }
 
-## Writes the remarks. They come after the outputs: only now every folder and file is there that their
-## name can lead to.
-fn write_remarks(path: String, text: String, outputs: List[String]) -> () fails Failure {
-  has_folder = Fs.mkdir_all(Pome.parent_dir(path))
-  check_remarks(path, outputs)
-  if !has_folder || !Fs.write_text(path, text) {
-    fail Failure("error: could not write remarks `#{path}`")
+## Writes the remarks or the symbols. They come after the outputs: only now every file is there that their name can lead
+## to.
+fn write_extra(extra: Extra) -> () fails Failure {
+  check_extra(extra)
+  if !Fs.write_text(extra.path, extra.text) {
+    fail Failure("error: could not write #{extra.name} `#{extra.path}`")
   }
+}
+
+## A line for each routine: where it starts, in bytes from the start of the code, and its name. The code
+## is at the address 0x100001000 on every system, without what the loader adds to it.
+fn symbol_lines(symbols: List[(String, Int)]) -> String {
+  String.concat(List.map(symbols, |(name, at)| "#{at} #{name}\n"))
 }
 
 fn write_output(target: Target, path: String, built: Built) -> () fails NotMade {
@@ -489,6 +587,10 @@ fn text_ending(goal: Goal, path: String) -> Option[String] {
 ## Refuses a program with the name of a text: somebody has forgotten the target. For some file systems
 ## `A.C` is `a.c`, but for a C compiler it is C++.
 fn check_name(path: String, ending: Option[String]) -> () fails Failure {
+  last = List.last(String.split(path, "/"))
+  if List.any(["", ".", ".."], |name| last == Some(name)) {
+    fail Failure("error: could not write output `#{path}`: it is the name of a folder")
+  }
   check_ending(path, ending, ".s", "assembly: use `.s` with --target machine")
   check_ending(path, ending, ".c", "C: use `.c` with --target native")
 }
@@ -575,24 +677,49 @@ fn build_bytes(
   modules: List[Source],
   cli: Cli,
   wants_assembly: Bool,
+  files: List[ModuleFile],
+  out_path: String,
 ) -> Built fails Failure {
+  if cli.component && target != Wasm { fail Failure("error: --wasi requires --target wasm") }
   policy = policy_of(cli.opt_profile, target)
+  policy = if cli.no_fact_harvest { Policy(enable_fact_harvest: False, ..policy) } else { policy }
   is_test = cli.is_test
-  (units, globals, checked) = check_program(target, modules)
+  units = read_all(modules)
+  named = JsModules.declared(List.map(units, |u| u.module), files)
+  (units, globals, checked) = check_program(target, units)
   checked = Attempt.complete(globals, checked)
   entry_name = if is_test { "$test_runner.main" } else { "Main.main" }
   raw_program = if is_test { with_tests(globals, checked, units) } else { checked }
+  no_entry = cli.component && !Table.contains(raw_program.functions, entry_name)
+  raw_program = if no_entry {
+    stub = CoreFn(entry_name, [], [], Num(0), False, Table.empty())
+    Program(Table.insert(raw_program.functions, entry_name, stub), raw_program.consts)
+  } else { raw_program }
   mono_program = Mono.specialize(globals, raw_program) escape {
     MonoError(message:) -> fail Failure("error: #{message}")
   }
+  exports = if is_test { [] } else {
+    main = Table.contains(mono_program.functions, entry_name)
+    HostBoundary.exported(globals, List.map(units, |u| u.module), target, main) escape {
+      LinkError(message:) -> fail Failure("error: #{message}")
+    }
+  }
+  mono_program = if target == Js { HostBoundary.with_display(globals, mono_program, exports) } else { mono_program }
   source = ShowLower.lower(globals, mono_program, !is_test) escape {
     ShowError(message:) -> fail Failure("error: #{message}")
   }
-  result = IrPipeline.run_with_globals(source, globals, policy, target, entry_name, Option.is_some(cli.opt_remarks)) escape {
+  host = HostBoundary.link(target, globals, exports, source, entry_name, cli.component) escape {
+    LinkError(message:) -> fail Failure("error: #{message}")
+  }
+  (host, copies) = if target == Js {
+    JsModules.resolve(host, files, out_path) escape { LinkError(message:) -> fail Failure("error: #{message}") }
+  } else { (host, []) }
+  (rooted, root) = HostBoundary.rooted(source, host, entry_name)
+  result = IrPipeline.run_with_globals(rooted, globals, policy, target, root, Option.is_some(cli.opt_remarks)) escape {
     VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
   }
   remarks = result.remarks
-  returns_code = !is_test && main_returns_code(globals)
+  returns_code = !no_entry && !is_test && (host.main || List.is_empty(host.exports)) && main_returns_code(globals)
   program = result.program
   program = target match {
     Js      -> program
@@ -600,30 +727,48 @@ fn build_bytes(
     CSource -> program
     _       -> MachineOutput.prepared(program)
   }
-  () = IrPipeline.verify_after_pack(result.program, program, target) escape {
+  () = IrPipeline.verify_after_pack(result, program, target) escape {
     VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
   }
-  (file, assembly) = outputs_of(target, program, entry_name, returns_code, wants_assembly) escape {
+  (program, vectors) = IrVector.prepare(program, result.facts, policy, target)
+  # Keep proof owners intact through verification and vector selection.
+  program = IrContract.with_own_rounding(rooted, program)
+  (program, in_parts) = if Target.is_machine(target) && policy.optimize {
+    IrParts.lower(program, entry_name) escape {
+      VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
+    }
+  } else {
+    (program, [])
+  }
+  remarks = if Option.is_some(cli.opt_remarks) {
+    List.append(remarks, IrParts.remarks(in_parts, policy))
+  } else {
+    remarks
+  }
+  (file, assembly, symbols) = outputs_of(target, program, entry_name, returns_code, wants_assembly, host, cli.component, vectors) escape {
     TooManyLocals(function:) -> fail Failure(
       "error: #{shown_function(function)} keeps too many values at the same time for #{Target.to_name(target)}, which has room for #{MOST_SLOTS}: move a part of it to another function",
     )
   }
-  Built(file, assembly, remarks)
+  Built(file, assembly, remarks, symbols, List.append(named, copies))
 }
 
-## The file that runs `entry_name`, and its assembly.
+## The file that runs `entry_name`, its assembly, and where its routines are if they are machine code.
 fn outputs_of(
   target: Target,
   program: Program,
   entry_name: String,
   returns_code: Bool,
   wants_assembly: Bool,
-) -> (Bytes, Option[Bytes]) fails TooManyLocals {
+  host: Bindings,
+  component: Bool,
+  vectors: Option[IrVector.Mode],
+) -> (Bytes, Option[Bytes], List[(String, Int)]) fails TooManyLocals {
   target match {
-    Js      -> (Bytes.encode_utf8(JsCodegen.generate(program, entry_name, returns_code)), None)
-    Wasm    -> (WasmCodegen.generate(program, entry_name, returns_code), None)
-    CSource -> (Bytes.encode_utf8(CCodegen.generate(program, entry_name, returns_code)), None)
-    _       -> MachineOutput.files(target, program, entry_name, returns_code, wants_assembly)
+    Js      -> (Bytes.encode_utf8(JsCodegen.generate(program, entry_name, returns_code, host)), None, [])
+    Wasm    -> (WasmCodegen.generate(program, entry_name, returns_code, host.imports, component), None, [])
+    CSource -> (Bytes.encode_utf8(CCodegen.generate(program, entry_name, returns_code)), None, [])
+    _       -> MachineOutput.files(target, program, entry_name, returns_code, wants_assembly, vectors)
   }
 }
 
@@ -636,14 +781,18 @@ fn shown_function(name: String) -> String {
   }
 }
 
-## Reads and checks the modules. When a declaration of a dependency has a mistake, for example because
-## it needs an effect, everything is checked again without it.
-fn check_program(target: Target, modules: List[Source]) -> (List[Unit], Globals, Program)
-  fails Failure {
+fn read_all(modules: List[Source]) -> List[Unit] fails Failure {
   known = List.fold(modules, from: Table.empty(), f: |m, s| {
     Table.insert(m, s.name, Option.is_none(s.imports))
   })
-  loop go(units: read(modules, known)) {
+  read(modules, known)
+}
+
+## Checks the modules. When a declaration of a dependency has a mistake, for example because it needs an
+## effect, everything is checked again without it.
+fn check_program(target: Target, units: List[Unit]) -> (List[Unit], Globals, Program)
+  fails Failure {
+  loop go(units: units) {
     result = Ok(check_modules(target, units)) escape {
       Refused(mistakes:) -> Err(mistakes)
     }
@@ -785,8 +934,44 @@ fn check_modules(target: Target, units: List[Unit]) -> (Globals, Program)
     fail_graph1b,
   )
   check_poly_recursion(units, checked0)
-  check_consts_pure(units, io_graph2)
-  (globals, check_and_resolve_fails(units, fail_graph2, checked0))
+  checked = check_and_resolve_fails(units, fail_graph2, checked0)
+  graph = if target == Js { check_js_exports(units, checked, io_graph2) } else { io_graph2 }
+  check_consts_pure(units, IoGraph(edges: [(1, Infer.CONSOLE_IO), ..graph.edges], ..graph))
+  (globals, checked)
+}
+
+# Only the body must be pure and infallible. A returned callback has its own sets.
+fn check_js_exports(units: List[Unit], program: Program, graph: IoGraph) -> IoGraph fails Failure {
+  main = List.find(units, |u| u.module.name == "Main")
+  main match {
+    None -> graph
+    Some(u) -> {
+      sinks = List.fold(u.module.decls, from: [], f: |sinks, d| d match {
+        FunctionDecl(f) where List.any(f.exports, |e| e.target == "js") -> {
+          name = "Main.#{f.name}"
+          message = "E4301: `#{name}` cannot expose errors or effects"
+          if Table.get(program.functions, name) |> Option.map(|fn_| fn_.can_fail) |> Option.or(False) {
+            fail located(u.source, f.at, message)
+          }
+          Table.get(graph.defs, name) match {
+            Some(def) -> [PureSink(def.body_io, [], True, "Main", f.at, message), ..sinks]
+            None -> sinks
+          }
+        }
+        _ -> sinks
+      })
+      if !List.is_empty(sinks) {
+        # Console implements its output with Process, which other callers still need to check.
+        calls = List.filter(graph.insts, |i| {
+          i.callee != "Std.Console.console_print_line" && i.callee != "Std.Console.console_print_error_line"
+        })
+        check_consts_pure(units, IoGraph(insts: calls, pure_sinks: List.append(sinks, graph.pure_sinks), ..graph))
+        # An explicit uses {} on this same body is covered by the export check.
+        other = List.filter(graph.pure_sinks, |s| !s.is_body_sink || !List.any(sinks, |e| e.io_id == s.io_id))
+        IoGraph(pure_sinks: other, ..graph)
+      } else { graph }
+    }
+  }
 }
 
 fn policy_of(profile: Option[String], target: Target) -> Policy fails Failure {
@@ -1078,7 +1263,7 @@ fn declare(units: List[Unit]) -> (Globals, DeclCounters) fails Refused | Failure
     }
   }
   # Pass 3: trait supertraits, method signatures, supertrait cycle check & transitive closure.
-  cnt_init = DeclCounters(1, 0, 2, [], 1, [], [])
+  cnt_init = DeclCounters(1, 0, Infer.CONSOLE_IO + 1, [], 1, [], [])
   (traits1, cnt_after_tr) = loop go_tb(rest: units, g: traits0, cnt: cnt_init) {
     rest match {
       [] -> (g, cnt)
@@ -1230,14 +1415,14 @@ fn check_units(
         dependencies,
         start,
         |u, (p, g, io, fl)| {
-          check_decls(target, u.module.decls, u.scope, default_fns, g, p, io, fl)
+          check_decls(target, True, u.module.decls, u.scope, default_fns, g, p, io, fl)
         },
       )
       check_units(target, own, default_fns, g1, program1, io_graph1, fail_graph1)
     }
     [u, ..rest] -> {
       (program1, g1, io_graph1, fail_graph1) = check_decls(
-        target,
+        target, False,
         u.module.decls,
         u.scope,
         default_fns,
@@ -1253,87 +1438,9 @@ fn check_units(
   }
 }
 
-fn is_valid_external_print_attr(e: ExternalAttr) -> Bool {
-  is_js = e.target == "js" && e.args == ["console.log"]
-  is_c = e.target == "c" && (e.args match {
-    [_, "emela_test_print"] -> True
-    ["emela_test_print"]    -> True
-    _                       -> False
-  })
-  is_wasm = e.target == "wasm" && (e.args match {
-    ["env", "print"]        -> True
-    [_, "emela_test_print"] -> True
-    _                       -> False
-  })
-  is_js || is_c || is_wasm
-}
-
-fn validate_external_attrs(f: Function, needed_lang: String) -> () fails CompileError {
-  (has_needed, _) = loop go(rest: f.externals, seen: [], found: False) {
-    rest match {
-      [] -> (found, seen)
-      [e, ..more] -> {
-        if e.target != "js" && e.target != "c" && e.target != "wasm" {
-          fail CompileError(f.at, "unknown `@external` target language `#{e.target}`")
-        }
-        argc = List.length(e.args)
-        if argc != 1 && argc != 2 {
-          fail CompileError(f.at, "invalid `@external` arguments for `#{f.name}`")
-        }
-        if List.any(seen, |x| x == e.target) {
-          fail CompileError(f.at, "duplicate `@external` attribute for target `#{e.target}`")
-        }
-        if !is_valid_external_print_attr(e) {
-          fail CompileError(f.at, "unsupported `@external` declaration")
-        }
-        go(more, [e.target, ..seen], found || e.target == needed_lang)
-      }
-    }
-  }
-  if !has_needed {
-    fail CompileError(
-      f.at,
-      "`@external` function `#{f.name}` has no declaration for target `#{needed_lang}`",
-    )
-  }
-  ()
-}
-
-fn check_external(target: Target, g: Globals, scope: Scope, f: Function) -> CoreFn
-  fails CompileError {
-  if f.is_test {
-    fail CompileError(f.at, "`@test` cannot be used on an `@external` function")
-  }
-  info = Table.get(g.functions, "#{scope.module}.#{f.name}") match {
-    Some(found) -> found
-    None        -> fail CompileError(f.at, "internal error: missing external `#{f.name}`")
-  }
-  if !info.has_return_annotation {
-    fail CompileError(f.at, "`@external` function `#{f.name}` must declare a return type")
-  }
-  needed_lang = target match {
-    Js   -> "js"
-    Wasm -> "wasm"
-    _    -> "c"
-  }
-  validate_external_attrs(f, needed_lang)
-  valid_sig = List.is_empty(info.type_params)
-    && (info.params match {
-      [(_, pty)] -> pty == TEXT
-      _          -> False
-    })
-    && info.returns == UNIT
-    && List.is_empty(info.fails)
-  if valid_sig {
-    body = Prim("Std.Process.write", [Num(1), Join([Local(0), Str("\n")])])
-    CoreFn(info.name, [], [0], body, False, Table.empty())
-  } else {
-    fail CompileError(f.at, "unsupported `@external` declaration")
-  }
-}
-
 fn check_decls(
   target: Target,
+  dependency: Bool,
   decls: List[Decl],
   scope: Scope,
   default_fns: Table[String, (CoreFn, Int, Int)],
@@ -1357,8 +1464,12 @@ fn check_decls(
         FunctionDecl(f) -> {
           qname = "#{scope.module}.#{f.name}"
           if !List.is_empty(f.externals) {
-            checked = check_external(target, g, scope, f)
-            io1 = Check.register_external_io(io_graph, checked.name, f.is_pure)
+            info = Table.get(g.functions, qname) match {
+              Some(found) -> found
+              None -> fail CompileError(f.at, "missing external declaration")
+            }
+            checked = HostBoundary.checked(target, info, f, dependency)
+            io1 = Check.register_external_io(io_graph, checked.name, f.is_pure || f.has_uses && List.is_empty(f.uses))
             fl1 = Check.register_external_fail(fail_graph, checked.name)
             (
               Program(functions: Table.insert(program.functions, checked.name, checked), ..program),
@@ -1395,7 +1506,7 @@ fn check_decls(
           }
         }
       }
-      check_decls(target, rest, scope, default_fns, next_g, next_prog, next_io, next_fail)
+      check_decls(target, dependency, rest, scope, default_fns, next_g, next_prog, next_io, next_fail)
     }
   }
 }
@@ -1545,7 +1656,7 @@ fn verdict(dep: String, main: String) -> String {
   visible = Some(Table.insert(Table.empty(), "Dep", "Dep"))
   own = [Source("Dep", dep, visible, True), Source("Main", main, visible, False)]
   {
-    _ = check_program(Js, List.append(library, own))
+    _ = check_program(Js, read_all(List.append(library, own)))
     "ok"
   } escape {
     Failure(message:) -> message
@@ -1701,7 +1812,7 @@ fn a_pattern_can_take_the_place_of_self() {
 
 ## Where the command line puts the remarks and the program, or the message that refuses it.
 fn files_of(args: List[String]) -> (String, String) {
-  none = Cli(False, False, None, None, None, None, [], None, None)
+  none = Cli(False, False, False, None, None, None, None, [], None, False, None, None)
   cli = parse_cli(args, none) escape {
     Failure(message:) -> Cli(opt_remarks: Some(message), output: Some(message), ..none)
   }
@@ -1736,6 +1847,22 @@ fn remarks_only_go_to_a_file_that_is_not_a_source() {
 }
 
 @test
+fn symbols_only_go_to_a_file_that_is_not_a_source() {
+  none = Cli(False, False, False, None, None, None, None, [], None, False, None, None)
+  symbols_of = |args: List[String]| {
+    cli = parse_cli(args, none) escape {
+      Failure(message:) -> Cli(symbols: Some(message), ..none)
+    }
+    Option.or(cli.symbols, "none")
+  }
+  assert symbols_of(["a.emel", "--symbols", "out/a.symbols", "-o", "a"]) == "out/a.symbols"
+  assert symbols_of(["a.emel", "-o", "a"]) == "none"
+  assert symbols_of(["--symbols", "a.emel"])
+    == "error: --symbols requires a path that ends in `.symbols`, not `a.emel`"
+  assert String.starts_with(symbol_lines([("start", 0), ("map", 88)]), SYMBOLS_START)
+}
+
+@test
 fn native_is_c_and_machine_has_its_assembly() {
   host = host_target()
   assert goal_of("native") == Some(Goal(CSource, "native", False))
@@ -1757,4 +1884,18 @@ fn the_text_of_a_program_is_next_to_it() {
   }
   assert in_project("machine") == "p/target/emela/machine/main"
   assert in_project("native") == "p/target/emela/native/main"
+}
+
+@test
+fn js_exports_have_no_inferred_errors_or_effects() {
+  export = "@export(js, \"f\")\npub fn probe()"
+  loss = "error Lost(id: Int)\nfn lost() -> Int fails Lost { fail Lost(7) }\n"
+  pull = "@external(js, \"pull\")\nfn pull() -> Int\n"
+  rejects = |text| String.contains(verdict("", text), "E4301")
+  assert rejects("#{loss}#{export} { lost() }")
+  assert rejects("#{loss}fn relay() { lost() }\n#{export} { relay() }")
+  assert rejects("#{pull}#{export} -> Int { pull() }")
+  assert rejects("#{pull}fn relay() -> Int { pull() }\n#{export} { relay() }")
+  assert verdict("", "#{loss}#{export} { lost() escape { Lost(..) -> 0 } }") == "ok"
+  assert verdict("", "#{pull}#{export} -> Int { 42 }") == "ok"
 }
