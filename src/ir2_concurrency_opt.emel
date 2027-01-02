@@ -384,13 +384,17 @@ fn node_features(n: FnNode) -> List[Feature] {
 
 # A generator yields when it or any reachable callee explicitly yields or
 # suspends; the closure is over callee edges and is cycle-safe via `closure`.
+# A reachable missing callee is conservatively treated as potentially yielding
+# so the generator is never classified as yieldless without a complete graph.
 fn generator_yields(p: Program, n: FnNode) -> Bool {
   ids = closure(p, [n.id], [])
+  known = List.map(p.functions, |f| f.id)
   List.any(p.functions, |f| {
     has_int(ids, f.id)
       && (f.yields
         || has_feature(node_features(f), Feature.Yield)
-        || has_feature(node_features(f), Feature.Suspend))
+        || has_feature(node_features(f), Feature.Suspend)
+        || List.any(f.callees, |c| !has_int(known, c)))
   })
 }
 
@@ -414,7 +418,9 @@ fn sorted_ids(nodes: List[FnNode]) -> List[Int] {
 #   function ids, explicit exits and generator ids are sorted ascending, feature
 #   and bookkeeping lists use the fixed canonical orders, a generator is placed
 #   in `yielding_generators` whenever it or any transitively reachable callee has
-#   `yields`, `Feature.Yield` or `Feature.Suspend`, and `proof_reason` returns
+#   `yields`, `Feature.Yield`, `Feature.Suspend`, or a callee id missing from
+#   the program (so a generator reaching a missing callee is never reported in
+#   `yieldless_generators`), and `proof_reason` returns
 #   the deterministic conservative priority reason (or NoDeopt when no blocking
 #   feature remains); the input Program is never mutated.
 # Preserves:
@@ -850,7 +856,9 @@ fn convertible_generators(a: Analysis) -> List[Int] {
 #   id, missing root/fibers, missing callee or Unknown feature, spawn, multiple
 #   fibers, task, cancel, interrupt, host wait, suspend, yielding generator,
 #   indirect/unrun/runnable call, nested/outward/not-immediate/multiple/invalid
-#   run_nested, budget <= 0 or below total cost; return original state machine
+#   run_nested, `Bookkeeping.RunNestedWrapper` without a `run_nested` request
+#   (deopts unchanged as RunNestedPrecondition because U35.RUN_NESTED.1 cannot
+#   be proved), budget <= 0 or below total cost; return original state machine
 #   and reason.
 # Budget: deterministic action cost = (1 if any bookkeeping is removed else 0)
 #   + 1 per converted yieldless generator + 1 if run_nested is expanded.
@@ -895,7 +903,11 @@ pub fn simplify_program(p: Program, budget: Int) -> Simplification {
       unchanged_plan(p, a, why, positive)
     } else {
       rn_result = p.run_nested match {
-        None -> (True, Reason.NoDeopt)
+        None -> if has_bookkeeping(p.bookkeeping, Bookkeeping.RunNestedWrapper) {
+          (False, Reason.RunNestedPrecondition)
+        } else {
+          (True, Reason.NoDeopt)
+        }
         Some(req) -> run_nested_check(req, budget)
       }
       (rn_ok, rn_reason) = rn_result
@@ -2748,7 +2760,6 @@ fn u35_pass_run_pass_tamper_rollback_permutation() {
   rba = Ir2Opt.run(input_ba, [concurrency_pass()])
   assert rab.status == Ir2Opt.Changed && rab.reason == Ir2Opt.NoDeopt
   assert Ir2Opt.verified(rab) && Ir2Opt.verified(rba) && Ir2Opt.same_result(rab, rba)
-  assert rab.status == Ir2Opt.Changed && rab.reason == Ir2Opt.NoDeopt
   assert u35_count_marker_effects(rab.blocks) == 0 && u35_count_invokes(rab.blocks) == 2
   assert Ir2Facts.opt_version(rab.graph.facts, 21) == 5
   assert List.map(rab.graph.facts.facts, |f| (f.id, f.status, f.version)) == [(1, Ir2Facts.Proved, 5)]
@@ -2834,4 +2845,56 @@ fn u35_budget_zero_precedes_proof_and_run_nested_shape() {
   sz = simplify_program(nested, 0)
   assert sz.reason == Reason.BudgetExhausted && sz.cost == 0 && sz.remaining == 0
   assert u35_unchanged_plan(sz, nested)
+}
+
+@test
+fn u35_run_nested_wrapper_requires_request() {
+  books = [Bookkeeping.Scheduler, Bookkeeping.RunNestedWrapper]
+  p = u35_prog([node(1, [], [])], books, [Event.Work(5)])
+  assert analyze(p).valid
+  s = simplify_program(p, 4)
+  assert !s.changed && s.reason == Reason.RunNestedPrecondition
+  assert u35_unchanged_plan(s, p)
+  assert s.kept == books && List.is_empty(s.removed)
+  assert !s.run_nested_expanded && List.is_empty(s.steps)
+  assert s.events == List.append(bookkeeping_trace(books), [Event.Work(5)])
+  assert simplify_program(p, 0).reason == Reason.BudgetExhausted
+
+  plain_books = [Bookkeeping.Scheduler]
+  plain = u35_prog([node(1, [], [])], plain_books, [Event.Work(5)])
+  sp = simplify_program(plain, 4)
+  assert sp.changed && sp.reason == Reason.NoDeopt
+  assert sp.removed == plain_books && List.is_empty(sp.kept)
+
+  base = u35_req(1)
+  proven = Program([node(1, [], [])], 1, 1, [], books, Some(base), [Event.Work(5)])
+  sr = simplify_program(proven, 4)
+  assert sr.changed && sr.reason == Reason.NoDeopt && sr.run_nested_expanded
+  assert sr.removed == books && List.is_empty(sr.kept)
+}
+
+@test
+fn u35_generator_with_missing_callee_is_not_yieldless() {
+  books = [Bookkeeping.GeneratorMachine, Bookkeeping.YieldQueue]
+  direct = u35_prog([generator_node(1, [], [99], False)], books, [])
+  a = analyze(direct)
+  assert a.valid && a.unknown && proof_reason(a) == Reason.UnknownFeature
+  assert a.generator_functions == [1]
+  assert a.yielding_generators == [1] && List.is_empty(a.yieldless_generators)
+  assert a.yield_generator
+  s = simplify_program(direct, 4)
+  assert !s.changed && s.reason == Reason.UnknownFeature
+  assert u35_unchanged_plan(s, direct)
+  assert s.kept_generators == [1] && List.is_empty(s.converted_generators)
+
+  transitive = u35_prog(
+    [generator_node(1, [], [2], False), node(2, [], [99])],
+    books,
+    []
+  )
+  at = analyze(transitive)
+  assert at.valid && at.unknown && proof_reason(at) == Reason.UnknownFeature
+  assert at.generator_functions == [1]
+  assert at.yielding_generators == [1] && List.is_empty(at.yieldless_generators)
+  assert simplify_program(transitive, 4).reason == Reason.UnknownFeature
 }
