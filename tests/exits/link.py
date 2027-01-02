@@ -94,14 +94,14 @@ pub fn main() { assert fetch() == 73 }
     p = compile_js('../main.emel', out, cwd=nested)
     assert p.returncode == 0, p
     sp.run(['node', out], cwd=relocated, check=True, timeout=10)
-    # An absolute input does not require listing the working directory's ancestors.
+    # Nobody has to be able to list the folders above the working directory.
     mode = project.stat().st_mode
     try:
         project.chmod(0o311)
-        if not os.access(project, os.R_OK):
-            p = compile_js('main.emel', out, cwd=source.parent)
-            assert p.returncode == 1 and b'absolute path' in p.stderr, p
-            assert compile_js(source.resolve(), out, cwd=source.parent).returncode == 0
+        for name in ('main.emel', source.resolve()):
+            p = compile_js(name, out, cwd=source.parent)
+            assert p.returncode == 0, p
+            sp.run(['node', out], cwd=relocated, check=True, timeout=10)
     finally:
         project.chmod(mode)
     # A link to a folder can lead to another one later: the program has the folder's own name.
@@ -121,7 +121,7 @@ pub fn main() { assert fetch() == 73 }
     sp.run(['node', out], check=True, timeout=10)
     # The names in a project or in a source file start from the true folder of that: after a link, a `..` is not the
     # folder before it.
-    place = root / 'place'
+    place = root / 'plac\u00e9 1'
     for folder, value in [(place / 'project', 73), (place / 'helper', 73), (root / 'helper', 99)]:
         (folder / 'src').mkdir(parents=True)
         (folder / 'Pome.toml').write_text(f'[pome]\nname = "example.org/{folder.name}"\nversion = "1.0.0"\n')
@@ -140,12 +140,8 @@ pub fn main() { assert fetch() + Helper.value() == 146 }
 ''')
     (place / 'project' / 'src' / 'deep').mkdir()
     (root / 'host.mjs').write_text('export const answer = () => 99;')
-    (root / 'near').symlink_to('place/project')
+    (root / 'near').symlink_to(f'{place.name}/project')
     (root / 'deep').symlink_to((place / 'project' / 'src' / 'deep').resolve())
-    for name in ['near', 'near/', 'deep/../..', 'deep/../../Pome.toml', root.resolve() / 'near']:
-        p = compile_js(name, 'linked.mjs', cwd=root)
-        assert p.returncode == 0, p
-        sp.run(['node', root / 'linked.mjs'], check=True, timeout=10)
     (place / 'project' / 'src' / 'alone.emel').write_text('''@external(js, "./host.mjs", "answer")
 pure fn fetch() -> Int
 @external(js, "../../beside.mjs", "answer")
@@ -153,10 +149,18 @@ pure fn beside() -> Int
 pub fn main() { assert fetch() + beside() == 146 }
 ''')
     (place / 'beside.mjs').write_text('export const answer = () => 73;')
-    for name in ['deep/../alone.emel', 'near/src/alone.emel', root.resolve() / 'deep/../alone.emel']:
-        p = compile_js(name, 'linked.mjs', cwd=root)
-        assert p.returncode == 0, p
-        sp.run(['node', root / 'linked.mjs'], check=True, timeout=10)
+    mode = place.stat().st_mode
+    for can_list in (True, False):
+        try:
+            if not can_list:
+                place.chmod(0o311)
+            for name in ['near', 'near/', 'deep/../..', 'deep/../../Pome.toml', root.resolve() / 'near',
+                         'deep/../alone.emel', 'near/src/alone.emel', root.resolve() / 'deep/../alone.emel']:
+                p = compile_js(name, 'linked.mjs', cwd=root)
+                assert p.returncode == 0, p
+                sp.run(['node', root / 'linked.mjs'], check=True, timeout=10)
+        finally:
+            place.chmod(mode)
     # A second executable must leave the first one's relative imports alone.
     for n in [73, 74, 75]:
         directory = root / str(n)

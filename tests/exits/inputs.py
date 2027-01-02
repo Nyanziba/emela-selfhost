@@ -176,8 +176,11 @@ fn check() {{ assert True }}
     (src / 'later.mjs').unlink()
     written = root / 'written.mjs'
     written.write_bytes(host.read_bytes())
+    # The folder of the remarks can be one that cannot be made before the one of the copies.
+    (root / 'hop').symlink_to('written.mjs.modules')
     for way, options in [('new/../written.mjs', ['--opt-remarks', root / 'new' / 'r.jsonl']),
-                         ('written.mjs.modules/../written.mjs', [])]:
+                         ('written.mjs.modules/../written.mjs', []),
+                         ('written.mjs.modules/new/../../written.mjs', ['--opt-remarks', root / 'hop' / 'new' / 'r.jsonl'])]:
         (root / 'later.mjs').symlink_to(way)
         main.write_text(f'''@external(js, "{(root.resolve() / 'later.mjs').as_uri()}", "answer")
 pure fn later() -> Int

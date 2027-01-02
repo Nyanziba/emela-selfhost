@@ -161,8 +161,8 @@ files. Keep hand-written files out of these copy directories. A project build re
 outputs or remarks inside a source tree it copies and refuses overlapping copy directories.
 For every target, no output replaces a file that an `@external(js, ..)` of the program or of a
 dependency names, also if nothing uses the function. The files are compared, not their names, so
-a link to one counts as well. Where a link leads to something only when the folder of an output is
-made, this is found out after that, and the folder stays.
+a link to one counts as well. All folders are made before anything is written. Where a link leads to
+something only when one of them is there, this is found out after that, and the folder stays.
 Dependency directories currently use the resolved module root as their name. Files outside
 the source root may still depend on their original location.
 
@@ -177,13 +177,14 @@ process-wide exception handling alone.
 
 When an executable uses the JS boundary, returning from `main` lets Node finish pending
 work. A live interval keeps it running. Uncaught exceptions and unhandled rejections after
-`main` returns leave its status unchanged. On a defect the launcher uncorks both output
-streams, prints the diagnostic after all queued writes, and exits with 101. This preserves
-output that the official 0.30.0 launcher can truncate on a slow pipe. As there, microtasks and
-`nextTick` callbacks that the host had queued before the defect run first, and a
-`process.exit(code)` in one of them, or an `exit` listener, chooses another code. If the host ends
-the program while output is still queued, the diagnostic comes at that moment. The launcher waits
-only for the streams of Node.js, not for others that the host has put in their place.
+`main` returns leave its status unchanged. On a defect the launcher does as the official 0.30.0 one:
+it prints the diagnostic at once, and ends with 101 when stderr has sent what the host had written
+there. Microtasks and `nextTick` callbacks that the host had queued before run first, and a
+`process.exit(code)` in one of them, or an `exit` listener, chooses another code. What the host had
+written to stdout, and a slow reader has not taken yet, is lost with the official launcher. This one
+waits for it, and by then it is too late for the host to choose the code with `process.exit`. It does
+not wait for output that the host holds back with `cork`, or for a stream that the host has put in the
+place of one of Node.js.
 
 The boundary accepts the numeric primitives, Bool, String, Bytes, unit, host objects,
 functions, and arrays of boundary values other than functions. Convert Option and records

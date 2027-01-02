@@ -79,12 +79,14 @@ pub fn main()''' + result + r''' {
         if mode == 'micro':
             assert (stdout, stderr) == (b'micro\n', b'defect: stop\n')
         elif mode == 'cork':
-            assert (stdout, stderr) == (b'pending', b'pendingdefect: stop\n')
+            # Nobody waits for what the host itself holds back.
+            assert (stdout, stderr) == (b'', b'defect: stop\n')
         elif mode == 'cork-code':
             assert stdout in (b'', b'pending') and stderr in (b'', b'pending')
         elif mode == 'defect':
             assert stdout in (data, data + b'later\n')
-            assert stderr == data + b'defect: stop\n'
+            # The diagnostic comes at once, also before what the host has queued.
+            assert stderr.count(b'defect: stop\n') == 1 and stderr.replace(b'defect: stop\n', b'') == data
         else:
             assert (stdout, stderr) == (data + b'later\n', data)
     src.write_text('''@external(js, "./timer.mjs", "start")
@@ -111,7 +113,7 @@ pub fn main() {
         ('timer', 101, 'setTimeout(() => process.exit(3), 1);'),
         ('code', 7, 'process.on("exit", () => { process.exitCode = 7; }); setTimeout(() => process.exit(3), 1);'),
         ('argument', 101, 'process.on("exit", c => { process.exitCode = c; }); setTimeout(() => process.exit(3), 1);'),
-        ('later', 101, 'setTimeout(() => { process.removeAllListeners("exit"); process.exit(3); }, 1);'),
+        ('many', 101, 'for (let i = 0; i < 10; i++) process.on("exit", () => {}); setTimeout(() => process.exit(3), 1);'),
         ('exit', 8, 'process.on("exit", () => process.exit(8)); Promise.resolve().then(() => process.exit(3));'),
         ('remove', 3, 'queueMicrotask(() => { process.removeAllListeners("exit"); process.exit(3); });'),
         ('add', 8, 'process.nextTick(() => { process.prependListener("exit", () => process.exit(8)); process.exit(3); });'),
@@ -121,6 +123,11 @@ pub fn main() {
         ('fixed', 101, 'Object.defineProperty(process, "exit", { writable: false }); setInterval(() => {}, 100);'),
         ('own', 7, 'const exit = process.exit; process.exit = () => exit(7);'),
         ('first', 7, 'queueMicrotask(() => process.prependListener("exit", () => { process.exitCode = 7; }));'),
+        ('first-timer', 7, 'queueMicrotask(() => process.prependListener("exit", () => { process.exitCode = 7; }));'
+            + 'setTimeout(() => process.exit(3), 1);'),
+        ('first-drain', 101, 'let n = 0; setTimeout(() => process.prependListener("exit", () => writeSync(2, "exit:" + (++n) + "\\n")), 1);'),
+        ('cork', 3, 'process.stderr.cork(); process.stderr.write("!"); setTimeout(() => process.exit(3), 10);'
+            + 'setTimeout(() => process.stderr.uncork(), 50);'),
         ('refuse', 101, 'process.on("newListener", () => { throw Error("late"); });'),
         ('restored', 3, HOOK + 'queueMicrotask(() => { process.emit = emit; process.exit(3); });'),
         ('restored-late', 101, HOOK + 'setTimeout(() => { process.emit = emit; process.exit(3); }, 1);'),
@@ -129,9 +136,9 @@ pub fn main() {
         ('getter', 101, 'Object.defineProperty(process, "stdout", { get() { throw Error("late"); } });'),
     ]:
         log = 'console.log("x".repeat(320000));' if mode in (
-            'end', 'mute', 'timer', 'code', 'argument', 'later', 'unasked', 'saved', 'restored', 'restored-late') else ''
+            'end', 'mute', 'timer', 'code', 'argument', 'many', 'unasked', 'saved', 'first-timer', 'first-drain', 'restored', 'restored-late') else ''
         (root / 'timer.mjs').write_text(
-            'import { PassThrough } from "node:stream"; export function start() {' + log + action + '}')
+            'import { writeSync } from "node:fs"; import { PassThrough } from "node:stream"; export function start() {' + log + action + '}')
         sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out],
                check=True, timeout=30)
         if mode == 'terminal':
@@ -149,8 +156,12 @@ pub fn main() {
                 if mode in ('end', 'mute'):
                     assert p.stdout.read(1000) == b'x' * 1000
                     p.stdout.close()
+                elif mode == 'first-drain':
+                    time.sleep(0.05)
+                    assert len(p.stdout.read()) == 320001
                 p.wait(timeout=3)
-                assert (p.returncode, p.stderr.read()) == (status, b'defect: stop\n'), mode
+                want_err = b'defect: stop\nexit:1\n' if mode == 'first-drain' else b'defect: stop\n'
+                assert (p.returncode, p.stderr.read()) == (status, want_err), mode
             finally:
                 p.kill()
     # In a worker Node.js itself ends stderr when the host ends the worker, and the launcher comes after the host.
@@ -162,10 +173,8 @@ new Worker(process.argv[2]).on("exit", code => { process.exitCode = code; });
                            (7, 'process.on("exit", () => { process.exitCode = 7; });')]:
         (root / 'timer.mjs').write_text('''export function start() {
   for (let i = 0; i < 5; i++) process.stdout.write("x".repeat(64000));
-  process.stdout.cork();
-  process.stdout.write("end");
   ''' + action + '}')
         sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out], check=True, timeout=30)
         p = sp.run(['node', root / 'worker.mjs', out.resolve()], capture_output=True, timeout=10)
-        assert (p.returncode, p.stdout, p.stderr) == (status, b'x' * 320000 + b'end', b'defect: stop\n'), (action, p)
+        assert (p.returncode, p.stdout, p.stderr) == (status, b'x' * 320000, b'defect: stop\n'), (action, p)
 print('ok console pipes')
