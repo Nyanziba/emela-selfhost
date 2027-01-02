@@ -13,8 +13,20 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
   call gives (`Option.or_fail`).
 - `uses` with what a function takes from its caller: `Args`, `Stdout`, `Stderr`, `Console`, or a type
   parameter `R` (`fn(A) -> B uses { R }`). `uses {}` is a function without effects. The caller has to
-  be in a `with` that gives them, or to have them in its own `uses`. `main`, tests and trait methods
-  cannot have a `uses` with a name in it.
+  be in a `with` that gives them, or have them in its own `uses`. When a function omits `uses`,
+  the compiler infers its process effects from resolved references, including recursive groups.
+  `main`, tests and trait methods must handle the effects they use.
+- User effects with type parameters, their aliases and labels, static handlers, `dyn handler` with
+  `provide`, and layers. The compiler checks operation results and typed failures in the
+  handlers. It infers requirements of top-level functions through calls, including recursive
+  groups. An item without a name provides its effect to the body. A named item only binds the
+  capability. Later providers override earlier ones. Initializers run in dependency order.
+  The compiler closes handlers in reverse order after a result, a typed error or a defect.
+  An applied effect such as `Box[Int]` can be used alongside `Box[String]`. A label can fix
+  the arguments of an effect, and a callback can receive the dictionaries in its declared
+  `uses` clause at the call site. A callback with `uses {}` cannot capture a scoped handler.
+- Postfix `!` on `Option` and `Result`, `?` to catch `Option.Missing` and `?T?` to catch just
+  the error T. A plain `?` needs a concrete `Option.Missing` in the operand's error set.
 - `trait` declarations (`[pub] trait Name [: Super1 + Super2] { ... }`) with `self` methods,
   associated functions, optional default bodies, supertraits (with cycle detection and transitive
   satisfaction), and `fails` / `uses` clauses.
@@ -37,8 +49,14 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
 - Attributes: `@test` (0-parameter test functions with bodies; failing tests report failure and
   exit 1), `@intrinsic` (for `lib/`), `@doc(...)`, `@deprecated(...)`, `@internal`, field/variant
   `@key("...")` / `@tag("...")`, and stacked `@external(...)` declarations (including contextual
-  `pure fn` on `@external`, strictly validating `@external(js, "console.log")`,
-  `@external(c, ..., "emela_test_print")`, and `@external(wasm, ...)` print hooks).
+  `pure fn` on `@external`). JS can call global functions with supported scalar arguments
+  and results, for example `@external(js, "Math.abs")`. The test print hooks work on
+  C and WASM. JS and native builds can import local host modules, including
+  `@external` bindings declared as `suspend fn`. Unsupported bindings are rejected
+  on use during emission.
+- Cooperative tasks use a common Emela scheduler. The host bridges for JS and
+  native support suspended callbacks, cancellation, nested releases and
+  exhaustion. See [the host tests](../tests/host/async.mjs).
 
 ## Expressions
 
@@ -64,6 +82,12 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
   propagation through higher-order functions (e.g. `List.map`), rigid hidden error-set soundness,
   and uniform indirect-call error propagation across all targets.
 - `Record(field: v, ..base)` and `record.field`.
+- `ensure` conditions, including a pattern and `where`, with an `instead` block.
+- Synchronous `for` over a producer, including nested loops and `break`.
+- Markup in `.emelx` documents, including fragments, lazy children and interpolation.
+- Top-level functions accepting callbacks with declared user effects. Each invocation
+  supplies the dictionary of the enclosing handler. The checker also tracks the
+  transitive error set through direct calls and `escape`.
 - `&& || !`.
 - Blocks, bindings with patterns, local functions, `|x| body` and typed `|x: T| body`, `if`,
   `match` with `where` or `if`, `loop name(p: v) { .. }`, `fail`, `escape` (including wildcard `_ -> ...`
@@ -83,12 +107,28 @@ to cover every value.
 `Bool`, `Eq`, `Float`, `Int`, `Int64`, `List`, `Option`, `Ord`, `Prelude`, `Result`, `Show`,
 `String`, `UInt`, `UInt64`, `UInt8`, `Std.Array`, `Std.Bytes`, `Std.Cause`, `Std.Console`,
 `Std.Duration`, `Std.Dynamic`, `Std.Dynamic.Number`, `Std.Dynamic.Presence`, `Std.Exit`, `Std.Fs`,
-`Std.Instant`, `Std.Json`, `Std.Map`, `Std.Path`, `Std.Process`, `Std.Set` and `Std.Shape`, in `lib/`.
-A module of `Std` is in a program only if something imports it.
+`Std.Instant`, `Std.Json`, `Std.Map`, `Std.Path`, `Std.Process`, `Std.Set`, `Std.Shape`, `Std.Clock`,
+`Std.Env`, `Std.FileSystem`, `Std.State`, `Std.Generator`, `Std.Seq`, `Std.Queue`,
+`Std.Semaphore` and `Std.Task`, in `lib/`. `Std.Seq` uses the generator protocol for
+transformations, short-circuit consumers and folds. A `for` loop opens a producer and
+closes it on normal exit, `break` or failure. The compiler loads the protocol even
+when a lambda provides the producer without an import. Tasks share a cooperative
+scheduler. A task uses the group's surrounding handlers, and a background group drains
+before those handlers close. Multiple joins return the same value.
 
-Those of `Std` but `Std.Fs` are modules of the official library, with the public names that they have
-in 0.29.2, except for `Cause.raise`, the standard input, and the handlers for tests (`TestConsole`,
-`TestStdout`, ..). `Duration`, `Dynamic` with `Number` and `Presence`, `Instant`, `Json`, `Path`, `Set`
+`Std.State` supports named cells, `get`, `set` and `update`, and unnamed state through
+`st <- State[T]` and `State.run`. An alias resolves when its operation is called, while a named item keeps its
+own cell. `Std.FileSystem` supplies `SystemFileSystem` with `Process`, and `TestFileSystem` uses
+only `State[TestFiles]`. `Std.Clock` provides `SystemClock` (synchronous wait) and `TestClock`
+using `State[Instant]`. The test handlers do not use host storage or the wall clock. WASI
+modules use the preview 1 `clock_time_get` and `poll_oneoff` imports.
+
+`Exit.attempt` catches errors and defects. `Cause.raise` propagates the original payload.
+A child failure during cleanup adds a note to that occurrence of the error. Raising the
+same value elsewhere does not reuse another task's notes. The test handlers include
+`TestConsole`, `TestStdin`, `TestStdout` and `TestStderr`.
+
+Library coverage varies by module. `Duration`, `Dynamic` with `Number` and `Presence`, `Instant`, `Json`, `Path`, `Set`
 and `Shape` are the official files (Apache License 2.0, `lib/APACHE-LICENSE.txt`). The compiler makes
 the body of `Exit.attempt` (`src/attempt.emel`).
 
@@ -115,6 +155,13 @@ are evaluated, but no program runs and the result is always 127. On `--target js
 signal that Node.js has no name for, and a script that is named without a `/` finds `./` before its name
 in `$0`.
 
+The same module supplies three operations for tools. `read_stdin() -> Option[Bytes]`
+returns after one successful read, with empty bytes at EOF or `None` on error. It does
+not decode the chunk because a UTF-8 character can span reads. `variable(name)` returns
+`Some("")` for an empty environment variable and `None` for a missing name or non-UTF-8
+value. `working_directory()` asks the operating system for the directory. On WASI these
+three operations currently return `None`. They are extensions of this compiler's library.
+
 ## Dependencies
 
 A project (`Pome.toml`) can depend on others by the path of their source. The compiler does not
@@ -139,27 +186,26 @@ only a dependency needs. The version does not matter.
 - `{ path = ".." }` in `[dependencies]` takes the modules of a directory by their own names, as if
   they were in the project. Only this compiler reads that.
 
-A dependency may have declarations that this compiler cannot build: `effect`, `handler`, `layer`,
-`suspend fn`, `@external`, and what uses them or a missing module. They are taken out of its module,
+A dependency may have declarations that this compiler cannot build, including bindings for a different target or functions that use a missing module. They are taken out of its module,
 and the error comes only where the program reaches one:
 
 ```
-error: Main:3:13: `Dep.now` cannot be used: Dep:6:23: there is no module `Std.Clock`
+error: Main:3:13: `Dep.fetch` cannot be used: Dep:6:23: there is no module `Std.Http`
 ```
 
 ## Left out
 
-In the program itself: `effect`, `handler`, `layer`, other names in `uses`, `suspend` and fibers,
-general FFI `@external` beyond the test print hook, and `derive` rules inside `trait` bodies. Also
-`x?`, `x!`, `ensure`, Float patterns, and `Record(field: v, ..base)` that changes a type parameter.
+In the program itself: generic user-defined operations, arbitrary nested effect sets,
+full C and WASM FFI, and `derive` rules inside `trait` bodies. Also
+Float patterns, and `Record(field: v, ..base)` that changes a type parameter.
 
 ## Differences
 
-- `uses` is not inferred: a function that takes the output, or calls one that does, has to say so. A
-  local function without `uses` takes it from the `with` around it.
 - A closure that has the output of a `with` can be called after the end of that `with`.
-- Words that Emela keeps for later (`mod`, ..) can be names, and what is experimental in the library (the
-  bits of a Float, in `Float` and `Std.Bytes`) needs no `[experimental]` in `Pome.toml`.
+  User effects of local functions and lambdas are captured at creation. The self-hosted
+  checker does not yet enforce all lifetime, identity and visibility restrictions of a
+  capability. It is not a substitute for the reference checker in those cases.
+- Standalone `emelac` does not enforce the `[experimental]` feature gate for float bits.
 - A failed `assert` writes `defect: assertion failed`, without the expression and its values.
 - A generic function cannot be used for types that are nested in each other more than 24 levels deep.
 - In machine code and with `--target native`, recursion depth is limited by a stack of 1 GiB rather than the

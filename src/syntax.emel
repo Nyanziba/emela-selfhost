@@ -7,14 +7,14 @@ pub enum TypeExpr {
   Named(name: Name, args: List[TypeExpr], at: Int)
   ## `()` is the tuple without elements.
   TupleOf(List[TypeExpr])
-  ## `uses_clause`: `None` = omitted, `Some(Uses([], _))` = `uses {}`.
+  ## `uses_clause`: `None` = omitted, `Some(Uses([], _, []))` = `uses {}`.
   ## `fails_clause`: `None` = omitted (hidden/inferred/empty by position),
   ## `Some([])` = explicit `fails {}`, `Some(ns)` = explicit `fails E1 | E2`.
   Arrow(List[TypeExpr], TypeExpr, Option[Uses], Option[List[Name]])
 }
 
 ## The effects of a function type, and where they are written.
-pub type Uses(effects: List[Name], at: Int)
+pub type Uses(effects: List[Name], at: Int, arguments: List[(Name, List[TypeExpr])])
 
 pub type Expr(node: Node, at: Int)
 
@@ -39,14 +39,23 @@ pub enum Node {
   Match(Expr, List[Arm])
   Escape(Expr, List[Arm])
   Fail(Expr)
+  Divert(Expr)
+  Rejoin(Expr, Option[Name])
   Assert(Expr)
   Block(List[Statement])
   Lambda(List[(Pattern, Option[TypeExpr])], Expr)
   Loop(String, List[Arg], Expr)
+  For(Pattern, Expr, Expr)
+  Break
   Tuple(List[Expr])
   ListOf(List[Expr], Option[Expr])
   ## `with A, B { .. }`.
   With(List[Name], Expr)
+  ## Surface forms. The elaborator converts these into typed closures and blocks.
+  WithItems(List[Provider], Expr)
+  Finally(Expr, Expr, String)
+  Provide(List[ImplMethod], Option[Expr])
+  CapabilityOf(Name, List[TypeExpr])
 }
 
 ## `label` is "" for a positional argument.
@@ -65,7 +74,10 @@ pub enum Statement {
 pub enum Pattern {
   Wildcard
   Binder(name: String, at: Int)
+  ## Introduced by effect lowering at a capability boundary.
+  Scoped(name: String, at: Int, provider: String)
   IntPattern(raw: String, neg: Bool)
+  FloatPattern(raw: String, at: Int)
   TextPattern(String)
   ConstPattern(name: Name, at: Int)
   ## `open` is whether `..` ends the arguments. A label is "" for a positional argument.
@@ -76,11 +88,11 @@ pub enum Pattern {
 
 pub type TypeParam(name: String, bounds: List[Name])
 
-pub type Param(name: String, ty: TypeExpr)
+pub type Param(name: String, ty: TypeExpr, at: Int)
 
 pub type FieldSpec(name: String, ty: TypeExpr, key: Option[String])
 
-pub type ExternalAttr(target: String, args: List[String])
+pub type ExternalAttr(target: String, args: List[String], suspends: Bool)
 
 pub type Function(
   name: String,
@@ -89,7 +101,10 @@ pub type Function(
   returns: Option[TypeExpr],
   fails: List[Name],
   uses: List[Name],
+  effect_arguments: List[(Name, List[TypeExpr])],
   externals: List[ExternalAttr],
+  entry: Option[Name],
+  exports: List[ExternalAttr],
   ## `None` for an `@intrinsic` or `@external` function.
   body: Option[Expr],
   is_pub: Bool,
@@ -129,6 +144,7 @@ pub type TraitMethod(
   returns: Option[TypeExpr],
   fails: List[Name],
   uses: List[Name],
+  effect_arguments: List[(Name, List[TypeExpr])],
   body: Option[Expr],
   at: Int,
 )
@@ -164,12 +180,36 @@ pub type ImplDeclData(
 ## segment of the path in the source. `module` becomes the name in the whole program.
 pub type Import(module: String, items: List[String], at: Int, name: String)
 
+## A provider may have an alias (with x = H), a label (E by H), or arguments.
+pub type Provider(
+  alias: String, label: Option[Name], name: Name, arguments: List[Arg], types: List[TypeExpr], at: Int,
+)
+
+pub type Interface(
+  name: String, type_params: List[TypeParam], operations: List[TraitMethod], alias: Option[(Name, List[TypeExpr])],
+  is_pub: Bool, at: Int,
+)
+
+pub type Handler(
+  name: String, type_params: List[TypeParam], effect_name: Name, effect_args: List[TypeExpr],
+  fields: List[Param], params: List[Param],
+  init: Option[Expr], release: Option[Expr], methods: List[ImplMethod], members: List[Handler],
+  dynamic: Bool, is_pub: Bool, at: Int,
+)
+
+pub type Layer(
+  name: String, params: List[Param], providers: List[Provider], is_pub: Bool, at: Int,
+)
+
 pub enum Decl {
   FunctionDecl(Function)
   DataDecl(Data)
   ConstantDecl(Constant)
   TraitDecl(TraitDeclData)
   ImplDecl(ImplDeclData)
+  EffectDecl(Interface)
+  HandlerDecl(Handler)
+  LayerDecl(Layer)
 }
 
 pub type Module(name: String, imports: List[Import], decls: List[Decl])
@@ -184,6 +224,107 @@ pub fn given(decl: Decl) -> Given {
     ConstantDecl(c) -> Given([c.name], [], None)
     TraitDecl(t)    -> Given([t.name], [], None)
     DataDecl(d)     -> Given([d.name], List.map(d.variants, |v| v.name), None)
+    EffectDecl(i)  -> Given([i.name], [], None)
+    HandlerDecl(h) -> Given([h.name], [], None)
+    LayerDecl(l)   -> Given([l.name], [], None)
     ImplDecl(i)     -> Given([], [], Some((i.target_type, i.trait_name)))
+  }
+}
+
+## Expressions in source order, one level deep. Function bodies form a separate scope:
+## callers may choose to descend into them or use local_functions to visit each separately.
+pub fn children(e: Expr, nested: Bool) -> List[Expr] {
+  fn arguments(args: List[Arg]) -> List[Expr] { List.map(args, |a| a.value) }
+  fn branches(arms: List[Arm]) -> List[Expr] {
+    List.flat_map(arms, |arm| {
+      arm.guard match {
+        Some(guard) -> [guard, arm.body]
+        None        -> [arm.body]
+      }
+    })
+  }
+
+  e.node match {
+    Interpolate(parts)  -> parts
+    Call(callee, args)  -> [callee, ..arguments(args)]
+    Update(_, args, b)  -> List.append(arguments(args), [b])
+    Method(r, _, args)  -> [r, ..arguments(args)]
+    Field(r, _)         -> [r]
+    Binary(_, a, b)     -> [a, b]
+    Negate(a)           -> [a]
+    Not(a)              -> [a]
+    If(c, a, Some(b))   -> [c, a, b]
+    If(c, a, None)      -> [c, a]
+    Match(v, arms)      -> [v, ..branches(arms)]
+    Escape(v, arms)     -> [v, ..branches(arms)]
+    Divert(v)           -> [v]
+    Rejoin(v, _)        -> [v]
+    Fail(v)             -> [v]
+    Assert(v)           -> [v]
+    Block(statements)   -> List.filter_map(statements, |s| {
+      s match {
+        Bind(_, _, v)           -> Some(v)
+        Do(v)                   -> Some(v)
+        LocalFn(f) where nested -> f.body
+        _                       -> None
+      }
+    })
+    Lambda(_, body) where nested -> [body]
+    For(_, seq, body)            -> [seq, body]
+    Loop(_, args, body)          -> List.append(arguments(args), [body])
+    Tuple(items)                 -> items
+    ListOf(items, None)          -> items
+    ListOf(items, Some(tail))    -> List.append(items, [tail])
+    WithItems(items, body) -> List.append(List.flat_map(items, |p| arguments(p.arguments)), [body])
+    Finally(body, finish, _) -> [body, finish]
+    Provide(methods, release) -> {
+      bodies = List.map(methods, |m| {
+        m.kind match {
+          ImplBody(_, _, b) -> b
+          ImplBy(e) -> e
+        }
+      })
+      release match { Some(b) -> [b, ..bodies]
+        None -> bodies }
+    }
+    With(_, body)                -> [body]
+    _                            -> []
+  }
+}
+
+## Pre-order traversal with an explicit work list. Includes the root.
+pub fn walk(root: Expr, nested: Bool) -> List[Expr] {
+  loop go(todo: [root], rev: []) {
+    todo match {
+      []           -> List.reverse(rev)
+      [e, ..later] -> go(List.append(children(e, nested), later), [e, ..rev])
+    }
+  }
+}
+
+pub fn local_functions(root: Expr) -> List[Function] {
+  List.flat_map(walk(root, True), |e| {
+    e.node match {
+      Block(stmts) -> List.filter_map(stmts, |s| {
+        s match {
+          LocalFn(f) -> Some(f)
+          _          -> None
+        }
+      })
+      _ -> []
+    }
+  })
+}
+
+## Names bound by a pattern, including abbreviated constructor fields.
+pub fn bindings(p: Pattern) -> List[(String, Int)] {
+  p match {
+    Binder(name, at)               -> [(name, at)]
+    Scoped(name, at, _)             -> [(name, at)]
+    ConstructorPattern(_, args, _, _) -> List.flat_map(args, |(_, v)| bindings(v))
+    TuplePattern(ps)               -> List.flat_map(ps, bindings)
+    ListPattern(ps, None)          -> List.flat_map(ps, bindings)
+    ListPattern(ps, Some(tail))    -> List.append(List.flat_map(ps, bindings), bindings(tail))
+    _                              -> []
   }
 }

@@ -1,5 +1,7 @@
 # Name resolution and type checking of function bodies (`[type]`), from the syntax tree to Core.
 
+import Capabilities.{Direct, Need, Reference}
+import CaptureCheck
 import Core.{
   Again,
   Any,
@@ -93,12 +95,12 @@ import Infer.{
   record_io_inst,
   replace,
   satisfies,
-  start_with_effects,
   subst_effects,
   trait_implies,
   unify,
   widen_effects,
 }
+import Iteration
 import Lexer.{CompileError}
 import Scope.{
   BOOL,
@@ -199,6 +201,10 @@ import Syntax.{
   Update,
   Variable,
   Wildcard,
+  Finally,
+  WithItems,
+  Provide,
+  CapabilityOf,
   With,
 }
 import Table.{Table}
@@ -259,16 +265,23 @@ fn home_type_of(home: Home, st: State, t: TypeExpr, at: Int) -> (Ty, State) fail
 }
 
 type Env(
+  ## Float patterns use numeric equality, including the two signed zeros.
+  pattern_tests: Option[List[Core]],
   home: Home,
   locals: Table[String, Meaning],
   ## The innermost loop, when the expression is in its tail position, or -1.
   tail_of: Int,
   ## The effects that the `with` around the expression handle.
   provided: List[String],
+  ## The function to which a missing process effect belongs, or "" at an explicit boundary.
+  infer_for: String,
   ## The Io effect variable representing the current eager execution context.
   current_io: Int,
   ## The fail-set variable representing errors raised in the current execution context.
   current_fail: Int,
+  ## Identities of implicit dictionary parameters, distinct from a concrete
+  ## implementation bound in this frame even if they share a spelling.
+  dictionaries: List[Int],
 )
 
 fn inner(env: Env) -> Env {
@@ -276,7 +289,48 @@ fn inner(env: Env) -> Env {
 }
 
 fn define(env: Env, name: String, id: Int, ty: Ty) -> Env {
-  Env(locals: Table.insert(env.locals, name, Value(id, ty, [])), ..env)
+  # Two instances with different type arguments can share a name.
+  # Preserve lexical order until the expected type is known.
+  locals = if String.starts_with(name, "$effect:") {
+    Table.get(env.locals, name) match {
+      Some(prior) -> Table.insert(env.locals, "$provider-before:#{id}", prior)
+      None        -> env.locals
+    }
+  } else {
+    env.locals
+  }
+  Env(locals: Table.insert(locals, name, Value(id, ty, [])), ..env)
+}
+
+fn matching_capability(env: Env, st: State, want: Ty, at: Int, top: Meaning) -> Option[Meaning] {
+  top match {
+    Value(id:, ty:, ..) -> {
+      # Speculative unification is immutable. Only commit the chosen slot
+      # below in check_variable so an unsuccessful probe leaves no edges.
+      {
+        trial = unify(st, want, ty, at)
+        if Table.contains(env.locals, "$provider-before:#{id}") {
+          # Do not pick a State[String] for a number that is still waiting
+          # for the caller to select its numeric type. Leave all unrelated
+          # open types alone until the normal end-of-group defaulting pass.
+          settled = List.filter(st.nums, |d| {
+            (head_of(st.types, d.ty), head_of(trial.types, d.ty)) match {
+              (Open(_), Con(..)) -> True
+              _ -> False
+            }
+          })
+          Infer.check_nums(State(nums: settled, ..trial))
+        }
+        Some(top)
+      } escape {
+        CompileError(..) -> Table.get(env.locals, "$provider-before:#{id}") match {
+          Some(prior) -> matching_capability(env, st, want, at, prior)
+          None        -> None
+        }
+      }
+    }
+    _ -> None
+  }
 }
 
 # ---- Top level ----
@@ -594,7 +648,7 @@ fn keep_uses(
   body_io: Int,
   module: String,
 ) -> State {
-  if f.has_uses && List.is_empty(effects) {
+  if f.has_uses && List.is_empty(effects) && !List.any(f.uses, Scope.host_io) {
     st = List.fold(ios, from: st, f: |s, io| add_io_flow(s, io, body_io))
     clause = if List.is_empty(f.uses) {
       "{}"
@@ -624,7 +678,7 @@ pub fn check_function(
   bounds = List.fold(info.type_params, from: Table.empty(), f: |m, p| {
     Table.insert(m, "'#{p.name}", p.bounds)
   })
-  st0 = start_with_effects(0, io_graph.next_io, fail_graph.next_fail)
+  st0 = Infer.start_body(0, io_graph, fail_graph.next_fail)
   (formal_ios, st0) = fresh_ios(st0, info.io_param_count)
   (body_io, st0) = fresh_io(st0)
   (formal_fails, st0) = fresh_fails(st0, info.fail_param_count)
@@ -646,7 +700,10 @@ pub fn check_function(
   })
   st0 = List.fold(decl_fail_vars, from: st0, f: |s, dv| add_fail_flow(s, dv, body_fail))
   st0 = keep_uses(st0, f, info.effects, List.append(decl_ios, positive_ios), body_io, scope.module)
-  st0 = if info.has_return_annotation || !List.is_empty(info.fails) {
+  # A handler factory constrains the dictionary returned by provide.
+  # Its synthetic annotation leaves the initializer's failures inferred.
+  explicit_result = info.has_return_annotation && !String.starts_with(f.name, "$open_")
+  st0 = if explicit_result || !List.is_empty(info.fails) {
     s_fl = if info.has_return_annotation && !info.ret_has_omitted_fails {
       List.fold(positive_fails, from: st0, f: |s, pf| add_fail_flow(s, pf, body_fail))
     } else {
@@ -655,6 +712,7 @@ pub fn check_function(
     add_fail_sink(
       s_fl,
       FailSinkSpec(
+        None,
         body_fail,
         info.fails,
         List.append(positive_fails, decl_fail_vars),
@@ -671,6 +729,7 @@ pub fn check_function(
   inst_params = List.map(info.params, |(l, t)| (l, subst_effects(formal_ios, formal_fails, t)))
   inst_returns = subst_effects(formal_ios, formal_fails, info.returns)
   env = Env(
+    None,
     Home(
       g,
       scope,
@@ -688,13 +747,19 @@ pub fn check_function(
     Table.empty(),
     -1,
     info.effects,
+    inference_owner(info, f),
     body_io,
     body_fail,
+    [],
   )
   (ids, env, st) = define_params(env, st0, inst_params, [])
+  st = parameter_sites(env, st, f.params)
   body = f.body |> Option.or(Expr(Block([]), f.at))
   (core, st) = check(env, st, body, inst_returns) escape {
     NeedsPromote(..) -> fail CompileError(f.at, "internal error: unexpected promotion")
+  }
+  if CaptureCheck.impure_callback(g, env.dictionaries, core) {
+    fail CompileError(f.at, "an effect is used by a callback with `uses {}`")
   }
   st = default_nums(st)
   check_nums(st)
@@ -708,12 +773,14 @@ pub fn check_function(
     IoDef(info.name, scope.module, f.at, formal_ios, rigid_ios, body_io),
   )
   sinks1 = List.append(st.pure_sinks, io_graph.pure_sinks)
+  io_graph = IoGraph(observations: Infer.collect(io_graph, st, info.name), ..io_graph)
   io_graph1 = if is_pure_defect_fn(info.name) {
     IoGraph(next_io: st.next_io, defs: defs1, pure_sinks: sinks1, ..io_graph)
   } else {
     IoGraph(
       next_io: st.next_io,
       edges: List.append(st.io_edges, io_graph.edges),
+      needs: List.append(st.needs, io_graph.needs),
       insts: List.append(st.io_insts, io_graph.insts),
       defs: defs1,
       pure_sinks: sinks1,
@@ -770,7 +837,7 @@ pub fn check_trait_defaults(
             bounds = List.fold(tm.type_params, from: bounds0, f: |m, p| {
               Table.insert(m, "'#{p.name}", p.bounds)
             })
-            st0 = start_with_effects(0, iog.next_io, fg.next_fail)
+            st0 = Infer.start_body(0, iog, fg.next_fail)
             (body_io, st0) = fresh_io(st0)
             st0 = add_pure_sink(
               st0,
@@ -790,6 +857,7 @@ pub fn check_trait_defaults(
             st0 = add_fail_sink(
               st0,
               FailSinkSpec(
+                None,
                 body_fail,
                 tm.fails,
                 [],
@@ -801,6 +869,7 @@ pub fn check_trait_defaults(
               ),
             )
             env = Env(
+              None,
               Home(
                 g,
                 scope,
@@ -818,8 +887,10 @@ pub fn check_trait_defaults(
               Table.empty(),
               -1,
               [],
+              "",
               body_io,
               body_fail,
+              [],
             )
             (ids, env1, st1) = define_params(env, st0, tm.params, [])
             (core, st2) = check(env1, st1, body, tm.returns) escape {
@@ -833,8 +904,10 @@ pub fn check_trait_defaults(
             def_key = "#{tr.name}::#{tm.name}"
             cfn = CoreFn(def_key, tp_names, ids, resolved, can_fail, st2.types)
             iog1 = IoGraph(
+              observations: Infer.collect(iog, st2, def_key),
               next_io: st2.next_io,
               edges: List.append(st2.io_edges, iog.edges),
+              needs: List.append(st2.needs, iog.needs),
               insts: List.append(st2.io_insts, iog.insts),
               pure_sinks: List.append(st2.pure_sinks, iog.pure_sinks),
               ..iog
@@ -992,7 +1065,7 @@ pub fn check_impl(
   if !List.is_empty(missing) {
     fail CompileError(
       imp_decl.at,
-      "missing required method(s) in `impl #{Scope.last_segment(ty.name)}: #{Scope.last_segment(tr.name)}`: #{List.join(missing, ", ")}",
+      "incomplete impl: missing #{if List.length(missing) == 1 { "method" } else { "methods" }} #{List.join(missing, ", ")}",
     )
   }
   self_ty = Con(ty.name, List.map(imp.type_params, |p| Con("'#{p.name}", [])))
@@ -1082,7 +1155,7 @@ fn check_impl_method(
   fg: FailGraph,
 ) -> (CoreFn, IoGraph, FailGraph) fails CompileError {
   scope = me.scope
-  st0 = start_with_effects(0, iog.next_io, fg.next_fail)
+  st0 = Infer.start_body(0, iog, fg.next_fail)
   (body_io, st0) = fresh_io(st0)
   st0 = add_pure_sink(
     st0,
@@ -1092,11 +1165,12 @@ fn check_impl_method(
   st0 = List.fold(tm.fails, from: st0, f: |s, tg| add_fail_tag(s, body_fail, tg, scope.module, im.at))
   st0 = add_fail_sink(
     st0,
-    FailSinkSpec(body_fail, tm.fails, [], [], True, scope.module, im.at, "unhandled error in `#{im.name}`"),
+    FailSinkSpec(None, body_fail, tm.fails, [], [], True, scope.module, im.at, "unhandled error in `#{im.name}`"),
   )
   # Inside impl method bodies, impl head type params are writable (spec 10.2).
   impl_tp_names = List.map(imp.type_params, |p| p.name)
   base_env = Env(
+    None,
     Home(
       me.g,
       scope,
@@ -1114,8 +1188,10 @@ fn check_impl_method(
     Table.empty(),
     -1,
     [],
+    "",
     body_io,
     body_fail,
+    [],
   )
   (ids, core, env_final, st_final) = im.kind match {
     ImplBody(takes_self:, params: pat_params, body:) -> {
@@ -1181,8 +1257,10 @@ fn check_impl_method(
   resolved = resolve_nums(st_final.types, core)
   can_fail = !List.is_empty(tm.fails)
   iog1 = IoGraph(
+    observations: Infer.collect(iog, st_final, me.fname),
     next_io: st_final.next_io,
     edges: List.append(st_final.io_edges, iog.edges),
+    needs: List.append(st_final.needs, iog.needs),
     insts: List.append(st_final.io_insts, iog.insts),
     defs: Table.insert(iog.defs, me.fname, IoDef(me.fname, scope.module, im.at, [], [], body_io)),
     pure_sinks: List.append(st_final.pure_sinks, iog.pure_sinks),
@@ -1206,6 +1284,7 @@ fn check_impl_method(
 fn pat_binders(p: Pattern, acc: List[String]) -> List[String] {
   p match {
     Binder(name:, ..)            -> [name, ..acc]
+    Syntax.Scoped(name:, ..)    -> [name, ..acc]
     ConstructorPattern(args:, ..) -> List.fold(args, from: acc, f: |a, (_, ap)| pat_binders(ap, a))
     TuplePattern(ps)             -> List.fold(ps, from: acc, f: |a, ap| pat_binders(ap, a))
     ListPattern(ps, rest) -> {
@@ -1252,7 +1331,8 @@ fn impl_pat_params_bind(
       }
       (id, st) = fresh(st)
       pattern match {
-        Binder(name:, ..) -> {
+        Binder(name:, at: site) -> {
+          st = binding_site(env, st, site, name, id, ty)
           impl_pat_params_bind(define(env, name, id, ty), st, rest, at, [id, ..ids], cases, seen1)
         }
         Wildcard -> impl_pat_params_bind(env, st, rest, at, [id, ..ids], cases, seen1)
@@ -1300,6 +1380,8 @@ fn expr_contains_self(e: Expr) -> Bool {
         })
       })
     }
+    Syntax.Divert(x)   -> expr_contains_self(x)
+    Syntax.Rejoin(x, _)   -> expr_contains_self(x)
     Fail(x)   -> expr_contains_self(x)
     Assert(x) -> expr_contains_self(x)
     Block(stmts) -> List.any(stmts, |st| {
@@ -1322,6 +1404,7 @@ fn expr_contains_self(e: Expr) -> Bool {
         None    -> False
       })
     }
+    Finally(b, cleanup, _) -> expr_contains_self(b) || expr_contains_self(cleanup)
     With(_, b) -> expr_contains_self(b)
     _          -> False
   }
@@ -1368,7 +1451,7 @@ fn check_delegation(
         _ -> fail CompileError(target.at, "the type of the receiver of `#{fname}` is not known here")
       }
       cap = capability_prefix(type_name)
-      if cap != "" {
+      if cap != "" && Option.is_none(single_constructor(base_env, type_name)) {
         if expr_contains_self(recv) {
           fail CompileError(target.at, "`self` cannot be used in `by` delegation to an operation")
         }
@@ -1482,7 +1565,7 @@ fn call_function_cores(
   at: Int,
   want: Ty,
 ) -> (Core, State) fails CompileError {
-  visible(env, f, at)
+  st = visible(env, st, f, at)
   st = record_call_def(st, f.name)
   if List.length(arg_cores) != List.length(f.params) {
     fail CompileError(at, "expected #{List.length(f.params)} arguments")
@@ -1659,6 +1742,8 @@ fn eager_const_refs(g: Globals, scope: Scope, e: Expr, acc: List[String]) -> Lis
     If(cond, _, _)  -> eager_const_refs(g, scope, cond, acc)
     Match(s, _)     -> eager_const_refs(g, scope, s, acc)
     Escape(body, _) -> eager_const_refs(g, scope, body, acc)
+    Syntax.Divert(x)         -> eager_const_refs(g, scope, x, acc)
+    Syntax.Rejoin(x, _)         -> eager_const_refs(g, scope, x, acc)
     Fail(x)         -> eager_const_refs(g, scope, x, acc)
     Assert(x)       -> eager_const_refs(g, scope, x, acc)
     Block(stmts) -> List.fold(stmts, from: acc, f: |a, stmt| {
@@ -1680,6 +1765,7 @@ fn eager_const_refs(g: Globals, scope: Scope, e: Expr, acc: List[String]) -> Lis
         None    -> a1
       }
     }
+    Finally(b, c, _) -> eager_const_refs(g, scope, c, eager_const_refs(g, scope, b, acc))
     With(_, body) -> eager_const_refs(g, scope, body, acc)
     _             -> acc
   }
@@ -1751,6 +1837,8 @@ fn all_value_refs(
         all_value_refs(g, fn_by_short, scope, arm.body, a3)
       })
     }
+    Syntax.Divert(x)   -> all_value_refs(g, fn_by_short, scope, x, acc)
+    Syntax.Rejoin(x, _)   -> all_value_refs(g, fn_by_short, scope, x, acc)
     Fail(x)   -> all_value_refs(g, fn_by_short, scope, x, acc)
     Assert(x) -> all_value_refs(g, fn_by_short, scope, x, acc)
     Block(stmts) -> List.fold(stmts, from: acc, f: |a, stmt| {
@@ -1777,6 +1865,7 @@ fn all_value_refs(
         None    -> a1
       }
     }
+    Finally(b, c, _) -> all_value_refs(g, fn_by_short, scope, c, all_value_refs(g, fn_by_short, scope, b, acc))
     With(_, body) -> all_value_refs(g, fn_by_short, scope, body, acc)
     _             -> acc
   }
@@ -2146,6 +2235,46 @@ fn check_rigid_params(
   }
 }
 
+# A result can have free type variables even when every parameter is annotated.
+# Quantify them at a non-recursive declaration. E.g. empty() { [] } is usable at
+# List[Int] and List[String] independently. Do not change monomorphic local fns.
+fn result_scheme(
+  cf: CheckedFn, types: Table[Int, Ty], g: Globals, recursive: Bool,
+) -> (Table[Int, Ty], List[ResolvedTypeParam], Table[String, List[String]]) fails ConstCompileError {
+  open = List.reverse(collect_open_vars(types, cf.ret_open, []))
+  if List.is_empty(open) {
+    (types, [], cf.bounds)
+  } else {
+    if recursive {
+      fail ConstCompileError(
+        cf.scope.module,
+        cf.func.at,
+        "cannot infer return type of `#{cf.func.name}`; add a return type annotation",
+      )
+    }
+    obligations = List.fold(cf.debts, from: [], f: |all, d| {
+      extract_open_bounds(types, g, d.trait_name, d.ty, all)
+    })
+    (resolved, rev, bounds) = List.fold(
+      open, from: (types, [], cf.bounds), f: |(ts, params, env), oid| {
+        name = loop choose(i: List.length(params)) {
+          candidate = if i < 26 {
+            String.from_code_point(65 + i) |> Option.or("A")
+          } else { "T#{i}" }
+          if Table.contains(env, "'#{candidate}") { choose(i + 1) } else { candidate }
+        }
+        required = List.fold(obligations, from: [], f: |acc, (id, bound)| {
+          if id == oid && !List.any(acc, |old| old == bound) { [bound, ..acc] } else { acc }
+        })
+        full = "'#{name}"
+        (Table.set(ts, oid, Con(full, [])), [ResolvedTypeParam(name, required), ..params],
+          Table.insert(env, full, required))
+      },
+    )
+    (resolved, List.reverse(rev), bounds)
+  }
+}
+
 ## Typechecks, detects compile-time cycles, infers, and generalizes all consts AND functions with
 ## omitted return types in reverse-topological SCC order.
 pub fn check_all_inferred(
@@ -2289,7 +2418,7 @@ fn check_inferred_scc(
       Table.empty(),
       Table.empty(),
       Table.empty(),
-      start_with_effects(next_open, io_graph.next_io, fail_graph.next_fail),
+      Infer.start_body(next_open, io_graph, fail_graph.next_fail),
     ),
     f: |(g_acc, r_acc, po_acc, sfo_acc, sfe_acc, op_acc, s_acc), FnItem(scope, f)| {
       name = "#{scope.module}.#{f.name}"
@@ -2316,6 +2445,7 @@ fn check_inferred_scc(
             add_fail_sink(
               s_f,
               FailSinkSpec(
+                None,
                 b_fail,
                 old.fails,
                 List.append(p_pos_fls, d_fls),
@@ -2376,7 +2506,7 @@ fn check_inferred_scc(
       (c_body_fail, s2) = fresh_fail(s1)
       s3 = add_fail_sink(
         s2,
-        FailSinkSpec(c_body_fail, [], [], [], True, scope.module, c.at, "constant values cannot fail"),
+        FailSinkSpec(None, c_body_fail, [], [], [], True, scope.module, c.at, "constant values cannot fail"),
       )
       (Table.insert(cbe_acc, name, (c_body_io, c_body_fail)), s3)
     },
@@ -2394,6 +2524,7 @@ fn check_inferred_scc(
         }
         (c_body_io, c_body_fail) = Table.get(const_body_effects, name) |> Option.or((0, 0))
         env = Env(
+          None,
           Home(
             g_scc,
             scope,
@@ -2411,10 +2542,13 @@ fn check_inferred_scc(
           Table.empty(),
           -1,
           [],
+          "",
           c_body_io,
           c_body_fail,
+          [],
         )
         st_in = State(
+          reads: st.reads,
           types: st.types,
           next: st.next,
           debts: [],
@@ -2424,6 +2558,7 @@ fn check_inferred_scc(
           called_defs: [],
           next_io: st.next_io,
           io_edges: st.io_edges,
+          needs: st.needs,
           io_insts: st.io_insts,
           pure_sinks: st.pure_sinks,
           next_fail: st.next_fail,
@@ -2449,6 +2584,7 @@ fn check_inferred_scc(
         go_c(
           more,
           State(
+            reads: st_out.reads,
             types: st_out.types,
             next: st_out.next,
             debts: [],
@@ -2458,6 +2594,7 @@ fn check_inferred_scc(
             called_defs: [],
             next_io: st_out.next_io,
             io_edges: st_out.io_edges,
+            needs: st_out.needs,
             io_insts: st_out.io_insts,
             pure_sinks: st_out.pure_sinks,
             next_fail: st_out.next_fail,
@@ -2494,6 +2631,7 @@ fn check_inferred_scc(
           Table.insert(m, "'#{p.name}", p.bounds)
         })
         env0 = Env(
+          None,
           Home(
             g_scc,
             scope,
@@ -2511,10 +2649,13 @@ fn check_inferred_scc(
           Table.empty(),
           -1,
           info.effects,
+          inference_owner(info, f),
           fn_body_io,
           fn_body_fail,
+          [],
         )
         st_in = State(
+          reads: st.reads,
           types: st.types,
           next: st.next,
           debts: [],
@@ -2524,6 +2665,7 @@ fn check_inferred_scc(
           called_defs: [],
           next_io: st.next_io,
           io_edges: st.io_edges,
+          needs: st.needs,
           io_insts: st.io_insts,
           pure_sinks: st.pure_sinks,
           next_fail: st.next_fail,
@@ -2534,6 +2676,7 @@ fn check_inferred_scc(
           ambiguous_selfs: [],
         )
         (ids, env1, st_p) = define_params(env0, st_in, mono_params, [])
+        st_p = parameter_sites(env1, st_p, f.params)
         body = f.body |> Option.or(Expr(Block([]), f.at))
         want = Table.get(ret_opens, name) |> Option.or(UNIT)
         (core, st_out) = check(env1, st_p, body, want) escape {
@@ -2562,6 +2705,7 @@ fn check_inferred_scc(
         go_f(
           more,
           State(
+            reads: st_out.reads,
             types: st_out.types,
             next: st_out.next,
             debts: [],
@@ -2571,6 +2715,7 @@ fn check_inferred_scc(
             called_defs: [],
             next_io: st_out.next_io,
             io_edges: st_out.io_edges,
+            needs: st_out.needs,
             io_insts: st_out.io_insts,
             pure_sinks: st_out.pure_sinks,
             next_fail: st_out.next_fail,
@@ -2593,6 +2738,7 @@ fn check_inferred_scc(
   )
   st_def = default_nums(
     State(
+      reads: st2.reads,
       types: st2.types,
       next: st2.next,
       debts: [],
@@ -2602,6 +2748,7 @@ fn check_inferred_scc(
       called_defs: [],
       next_io: st2.next_io,
       io_edges: st2.io_edges,
+      needs: st2.needs,
       io_insts: st2.io_insts,
       pure_sinks: st2.pure_sinks,
       next_fail: st2.next_fail,
@@ -2629,8 +2776,10 @@ fn check_inferred_scc(
     }
   })
   io_base = IoGraph(
+    observations: Infer.collect(io_graph, st_def, ""),
     next_io: st2.next_io,
     edges: List.append(st2.io_edges, io_graph.edges),
+    needs: List.append(st2.needs, io_graph.needs),
     insts: List.append(st2.io_insts, io_graph.insts),
     pure_sinks: List.append(st2.pure_sinks, io_graph.pure_sinks),
     ..io_graph
@@ -2660,6 +2809,7 @@ fn check_inferred_scc(
           None       -> ConstInfo(name, cc.scope.module, [], UNIT, 0, 0, None, cc.constant.is_pub)
         }
         st_nums = State(
+          reads: None,
           types:,
           next: st_def.next,
           debts: cc.debts,
@@ -2669,6 +2819,7 @@ fn check_inferred_scc(
           called_defs: [],
           next_io: iog.next_io,
           io_edges: [],
+          needs: [],
           io_insts: [],
           pure_sinks: [],
           next_fail: fg.next_fail,
@@ -2707,6 +2858,7 @@ fn check_inferred_scc(
         tparams_ord = List.reverse(tparams)
         pnames = List.map(tparams_ord, |p| p.name)
         env = Env(
+          None,
           Home(
             g,
             cc.scope,
@@ -2724,10 +2876,13 @@ fn check_inferred_scc(
           Table.empty(),
           -1,
           [],
+          "",
           cc.body_io,
           cc.body_fail,
+          [],
         )
         st_settle = State(
+          reads: None,
           types: types_gen,
           next: st_def.next,
           debts: cc.debts,
@@ -2737,6 +2892,7 @@ fn check_inferred_scc(
           called_defs: [],
           next_io: iog.next_io,
           io_edges: [],
+          needs: [],
           io_insts: [],
           pure_sinks: [],
           next_fail: fg.next_fail,
@@ -2795,8 +2951,12 @@ fn check_inferred_scc(
       [] -> SccAcc(g, ft, consts_out, st_def.next, iog, fg)
       [cf, ..more] -> {
         name = "#{cf.scope.module}.#{cf.func.name}"
-        types_f = check_rigid_params(cf.scope.module, cf.func.at, types, cf.param_opens)
+        fixed = check_rigid_params(cf.scope.module, cf.func.at, types, cf.param_opens)
+        recursive = is_rec || List.any(cf.called_defs, |callee| callee == name)
+        (types_f, inferred, bounds) = result_scheme(cf, fixed, g, recursive)
+        parameters = List.append(cf.type_params, List.map(inferred, |param| param.name))
         st_nums = State(
+          reads: None,
           types: types_f,
           next: st_def.next,
           debts: cf.debts,
@@ -2806,6 +2966,7 @@ fn check_inferred_scc(
           called_defs: [],
           next_io: iog.next_io,
           io_edges: [],
+          needs: [],
           io_insts: [],
           pure_sinks: [],
           next_fail: fg.next_fail,
@@ -2819,11 +2980,12 @@ fn check_inferred_scc(
           CompileError(at:, message:) -> fail ConstCompileError(cf.scope.module, at, message)
         }
         env = Env(
+          None,
           Home(
             g,
             cf.scope,
-            cf.type_params,
-            cf.bounds,
+            parameters,
+            bounds,
             Table.empty(),
             Table.empty(),
             Table.empty(),
@@ -2836,10 +2998,13 @@ fn check_inferred_scc(
           Table.empty(),
           -1,
           [],
+          "",
           cf.body_io,
           cf.body_fail,
+          [],
         )
         st_settle = State(
+          reads: None,
           types: types_f,
           next: st_def.next,
           debts: cf.debts,
@@ -2849,6 +3014,7 @@ fn check_inferred_scc(
           called_defs: [],
           next_io: iog.next_io,
           io_edges: [],
+          needs: [],
           io_insts: [],
           pure_sinks: [],
           next_fail: fg.next_fail,
@@ -2861,23 +3027,7 @@ fn check_inferred_scc(
         () = settle(env, st_settle) escape {
           CompileError(at:, message:) -> fail ConstCompileError(cf.scope.module, at, message)
         }
-        raw_ret = Core.resolve(types_f, cf.ret_open)
-        open_in_ret = collect_open_vars(types_f, raw_ret, [])
-        is_rec_fn = is_rec || List.any(cf.called_defs, |callee| callee == name)
-        final_ret = if List.is_empty(open_in_ret) {
-          raw_ret
-        } else if !is_rec_fn && (raw_ret match {
-          Open(_) -> True
-          _       -> False
-        }) {
-          Con("Prelude.Never", [])
-        } else {
-          fail ConstCompileError(
-            cf.scope.module,
-            cf.func.at,
-            "cannot infer return type of `#{cf.func.name}`; add a return type annotation",
-          )
-        }
+        final_ret = Core.resolve(types_f, cf.ret_open)
         (quant_ret, total_param_ios, total_param_fails) = quantify_live_effects_from(
           cf.formal_ios,
           cf.formal_fails,
@@ -2897,6 +3047,7 @@ fn check_inferred_scc(
                   g.functions,
                   name,
                   FnInfo(
+                    type_params: List.append(old.type_params, inferred),
                     params: orig_p,
                     returns: quant_ret,
                     io_param_count: List.length(total_param_ios),
@@ -2916,7 +3067,7 @@ fn check_inferred_scc(
         patched = if Table.is_empty(scc_opens) { cf.core } else { patch_scc_core(scc_opens, cf.core) }
         resolved = resolve_nums(types_f, patched)
         can_fail = !List.is_empty(cf.fails)
-        cfn = CoreFn(name, cf.type_params, cf.param_ids, resolved, can_fail, types_f)
+        cfn = CoreFn(name, parameters, cf.param_ids, resolved, can_fail, types_f)
         iog1 = IoGraph(
           defs: Table.insert(
             iog.defs,
@@ -2976,6 +3127,30 @@ pub fn check_poly_rec(
   }
 }
 
+# A parameter used only in a fails or uses row has no value type.
+# Its constraint travels in the set graph, leaving an open placeholder
+# in the positional list. Do not mistake it for growing recursion.
+fn regular_call(params: List[String], own: Bool, actual: List[Ty]) -> Bool {
+  if own {
+    List.length(params) == List.length(actual)
+      && List.all(List.zip(params, actual), |(p, t)| {
+        t match {
+          Open(_) -> True
+          _       -> t == Con("'#{p}", [])
+        }
+      })
+  } else {
+    concrete = List.filter_map(
+      actual,
+      |t| t match {
+        Open(_) -> None
+        _       -> Some(t)
+      },
+    )
+    is_valid_scc_targs(params, False, concrete)
+  }
+}
+
 fn check_scc_poly_rec(
   def_map: Table[String, CoreFn],
   fn_locs: Table[String, (String, Int)],
@@ -2997,7 +3172,7 @@ fn check_scc_poly_rec(
                     Table.get(def_map, vname) match {
                       Some(v) where !List.is_empty(v.type_params) -> {
                         resolved = List.map(targs, |t| Core.resolve(u.types, t))
-                        if !is_valid_scc_targs(u.type_params, vname == uname, resolved) {
+                        if !regular_call(u.type_params, vname == uname, resolved) {
                           (mod_name, at) = Table.get(fn_locs, uname) |> Option.or(("", 0))
                           fail ConstCompileError(
                             mod_name,
@@ -3034,13 +3209,22 @@ fn is_pure_defect_fn(name: String) -> Bool {
   )
 }
 
+# Lexical State reads and writes affect the local slot, not the host.
+# They still have ordered effects in the back ends and must never be
+# folded away, even when State.run has discharged its effect.
 fn is_io_intrinsic(name: String) -> Bool {
   (
     name == "Prelude.dbg" ||
       name == "Prelude.write" ||
       name == "Prelude.exit" ||
+      name == "Std.Random.random_int" ||
+      name == "Std.Clock.microseconds" ||
+      name == "Std.Clock.delay" ||
       name == "Std.Process.write" ||
       name == "Std.Process.run" ||
+      name == "Std.Process.read_input" ||
+      name == "Std.Process.env_at" ||
+      name == "Std.Process.cwd" ||
       name == "Std.Process.arg_count" ||
       name == "Std.Process.arg_at" ||
       name == "Std.Process.program_path" ||
@@ -3682,6 +3866,14 @@ fn run_fail_fixpoint(
 ## and Spec §9.2 rigid hidden error-set soundness. Returns `fail_active[fail_id] == True` for
 ## every fail-set variable that can raise a concrete error or opaque parameter error at runtime.
 pub fn solve_fails(fail_graph: FailGraph) -> Table[Int, Bool] fails ConstCompileError {
+  (active, _) = solve_and_describe(fail_graph, False)
+  active
+}
+
+## Project tools need the concrete tags at each definition as well as the ABI bit.
+## Reuse the fixed point with all handler exclusions already applied.
+pub fn solve_and_describe(fail_graph: FailGraph, describe: Bool)
+  -> (Table[Int, Bool], Table[String, List[String]]) fails ConstCompileError {
   all_defs = Table.values(fail_graph.defs)
   sinks_ordered = List.reverse(fail_graph.sinks)
   persistent_sinks = List.filter(sinks_ordered, |sk| !sk.is_body_sink)
@@ -3690,6 +3882,11 @@ pub fn solve_fails(fail_graph: FailGraph) -> Table[Int, Bool] fails ConstCompile
   () = loop check_sinks(rest: sinks_ordered) {
     rest match {
       [] -> ()
+      [FailSinkSpec(fail_id:, required_tag: Some(tag), module:, at:, message:, ..), ..more] -> {
+        fv = Table.at(vals_final, fail_id) |> Option.or(empty_fail_val())
+        if !List.any(fv.tags, |t| t == tag) { fail ConstCompileError(module, at, message) }
+        check_sinks(more)
+      }
       [FailSinkSpec(fail_id:, allowed_tags:, allowed_vars:, blocked_vars:, module:, at:, message:, ..), ..more] -> {
         fv = if List.is_empty(blocked_vars) {
           Table.at(vals_final, fail_id) |> Option.or(empty_fail_val())
@@ -3748,7 +3945,7 @@ pub fn solve_fails(fail_graph: FailGraph) -> Table[Int, Bool] fails ConstCompile
             [] -> ()
             [r, ..rmore] -> {
               fv = Table.at(vals_final, r) |> Option.or(empty_fail_val())
-              if !List.is_empty(fv.tags) {
+              if List.any(fv.tags, |tag| !Iteration.internal_stop(tag)) {
                 fail ConstCompileError(
                   def.module,
                   def.at,
@@ -3780,10 +3977,17 @@ pub fn solve_fails(fail_graph: FailGraph) -> Table[Int, Bool] fails ConstCompile
     }
   }
   # Compute fail_active map for Core IR patching.
-  List.fold(Table.keys(vals_final), from: Table.empty(), f: |m, fid| {
+  active = List.fold(Table.keys(vals_final), from: Table.empty(), f: |m, fid| {
     fv = Table.at(vals_final, fid) |> Option.or(empty_fail_val())
     if List.is_empty(fv.tags) && List.is_empty(fv.markers) { m } else { Table.set(m, fid, True) }
   })
+  tags = if !describe { Table.empty() } else {
+    List.fold(all_defs, from: Table.empty(), f: |out, d| {
+      fv = Table.at(vals_final, d.body_fail) |> Option.or(empty_fail_val())
+      if List.is_empty(fv.tags) { out } else { Table.insert(out, d.name, List.sort(fv.tags)) }
+    })
+  }
+  (active, tags)
 }
 
 ## Strips transient `FailSite` wrappers and updates `can_fail` on `CallFn`, `CallTrait`, `Apply`,
@@ -4128,6 +4332,19 @@ fn resolve_pat(types: Table[Int, Ty], p: Pat) -> Pat {
   }
 }
 
+# Both named functions and callbacks receive hidden effect dictionaries.
+# Calling an operation through one of these parameters contributes the
+# declared effect. The provider accounts for any host I/O.
+fn define_parameter(env: Env, name: String, id: Int, ty: Ty) -> Env {
+  if String.starts_with(name, "$effect:") {
+    bare = String.split(name, "@") |> List.head() |> Option.or(name)
+    next = define(env, bare, id, ty)
+    Env(dictionaries: [id, ..next.dictionaries], ..next)
+  } else {
+    define(env, name, id, ty)
+  }
+}
+
 fn define_params(
   env: Env,
   st: State,
@@ -4138,7 +4355,8 @@ fn define_params(
     [] -> (List.reverse(acc), env, st)
     [(name, ty), ..rest] -> {
       (id, st) = fresh(st)
-      define_params(define(env, name, id, ty), st, rest, [id, ..acc])
+      next = define_parameter(env, name, id, ty)
+      define_params(next, st, rest, [id, ..acc])
     }
   }
 }
@@ -4222,11 +4440,32 @@ fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State)
     If(condition, yes, no)       -> check_if(env, st, condition, yes, no, e.at, want)
     Match(scrutinee, arms)       -> check_match(env, st, scrutinee, arms, e.at, want)
     Escape(body, arms)           -> check_escape(env, st, body, arms, e.at, want)
+    Syntax.Divert(value)         -> check_divert(env, st, value, e.at, want)
+    Syntax.Rejoin(value, err_name)  -> check_rejoin(env, st, value, err_name, e.at, want)
     Fail(value)                  -> check_fail(env, st, value, e.at)
     Assert(value) -> {
       (core, st) = check(inner(env), st, value, BOOL)
-      failed = CallFn("Prelude.panic", [], [Str("assertion failed")], False)
-      (Branch(core, Num(0), failed), unify(st, want, UNIT, e.at))
+      (spelling, location) = Table.at(env.home.scope.assertions, e.at) |> Option.or(("", ""))
+      message = if spelling == "" { "assertion failed" } else { "assertion failed: #{spelling}" }
+      on_false = |detail: Core| {
+        text = if location == "" { detail } else {
+          CallFn("String.remember_assertion", [], [Str(location), detail], False)
+        }
+        CallFn("Prelude.panic", [], [text], False)
+      }
+      st = unify(st, want, UNIT, e.at)
+      core match {
+        Compare(op, ty, x, y) -> {
+          # Save each operand once, in order. Inspection is confined to the
+          # failure branch, after monomorphization determines Show support.
+          (a, st) = fresh(st)
+          (b, st) = fresh(st)
+          detail = Join([Str(message), ShowOf(3, ty, Local(a)), ShowOf(4, ty, Local(b))])
+          branch = Branch(Compare(op, ty, Local(a), Local(b)), Num(0), on_false(detail))
+          (Let(a, x, Let(b, y, branch)), st)
+        }
+        _ -> (Branch(core, Num(0), on_false(Str(message))), st)
+      }
     }
     Block(statements)            -> check_block(env, st, statements, e.at, want)
     Lambda(params, body)         -> check_lambda(env, st, params, body, e.at, want)
@@ -4234,8 +4473,44 @@ fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State)
     Tuple([])                    -> (Num(0), unify(st, want, UNIT, e.at))
     Tuple(es)                    -> check_tuple(env, st, es, e.at, want)
     ListOf(es, tail)             -> check_list(env, st, es, tail, e.at, want)
+    Finally(body, cleanup, owner) -> {
+      # A handler's release runs after both an ordinary result and a typed failure.
+      # Re-raise the very same error. Each branch gets distinct local identifiers.
+      (value, st) = fresh(st)
+      (caught, st) = fresh(st)
+      (done, st) = fresh(st)
+      (failed, st) = fresh(st)
+      (result, st) = check(inner(env), st, body, want)
+      (normal, st) = check(inner(env), st, cleanup, UNIT)
+      (on_error, st) = check(inner(env), st, cleanup, UNIT)
+      again = Let(failed, on_error, Raise(Local(caught)))
+      (defect, st) = fresh(st)
+      (closed, st) = fresh(st)
+      (on_defect, st) = check(inner(env), st, cleanup, UNIT)
+      # A cleanup can itself raise a defect. Save the primary kind before
+      # running any user code, so a constant cycle remains retryable.
+      (cycle, st) = fresh(st)
+      (secondary, st) = fresh(st)
+      note = if owner == "$tasks" {
+        Str("$tasks")
+      } else {
+        Str("\nnote: the release of handler #{owner} also failed: ")
+      }
+      combined = Join([Local(defect), note, Local(secondary)])
+      message = RescueDefect(Seq(on_defect, Local(defect)), secondary, combined)
+      resume = Prim("$defect.resume", [Local(closed), Local(cycle)])
+      preserve = Let(cycle, Prim("$defect.cycle", []), Let(closed, message, resume))
+      protected = RescueDefect(result, defect, preserve)
+      guarded = Rescue(protected, caught, [Case(Any, None, again)])
+      (Let(value, guarded, Let(done, normal, Local(value))), st)
+    }
+    Syntax.For(..) -> fail CompileError(e.at, "unresolved iteration")
+    Syntax.Break -> fail CompileError(e.at, "break outside a for expression")
+    WithItems(..) -> fail CompileError(e.at, "unresolved with block")
+    Provide(..) -> fail CompileError(e.at, "`provide` is only valid in a dynamic handler")
+    CapabilityOf(..) -> fail CompileError(e.at, "unresolved parameterized capability")
     With(handlers, body) -> {
-      provided = provide(env, handlers, e.at, env.provided)
+      provided = ambient_effects(env, handlers, e.at, env.provided)
       st = mark_io(st, env.current_io)
       check(Env(provided:, ..inner(env)), st, body, want)
     }
@@ -4266,6 +4541,80 @@ fn check_if(
   }
 }
 
+## Use the resolved constructors even when the source shadows their short names.
+fn shape_of(env: Env, key: String, at: Int) -> Shape fails CompileError {
+  Table.get(env.home.globals.constructors, key) match {
+    Some(ctor) -> ctor.shape
+    None -> fail CompileError(at, "the library does not provide `#{key}`")
+  }
+}
+
+fn check_divert(env: Env, st: State, value: Expr, at: Int, want: Ty) -> (Core, State)
+  fails CompileError | NeedsPromote {
+  (ty, st) = fresh_type(st)
+  (x, st) = check(inner(env), st, value, ty)
+  (id, st) = fresh(st)
+  (payload, st) = fresh(st)
+  head_of(st.types, ty) match {
+    Con("Option.Option", [a]) -> {
+      some = shape_of(env, "Option.Some", at)
+      missing = shape_of(env, "Option.Missing", at)
+      st = add_fail_tag(st, env.current_fail, "Option.Missing", env.home.scope.module, at)
+      hit = Case(Tagged(some, [Bound(payload)]), None, Local(payload))
+      none = Case(Any, None, Raise(Make(missing, [])))
+      (Let(id, x, Select(id, [hit, none])), unify(st, a, want, at))
+    }
+    Con("Result.Result", [a, err_ty]) -> {
+      ok = shape_of(env, "Result.Ok", at)
+      err = shape_of(env, "Result.Err", at)
+      (cause, st) = fresh(st)
+      st = add_error(env, st, err_ty, env.current_fail, at)
+        |> Option.or_fail(CompileError(at, "the second type of Result must be an error"))
+      hit = Case(Tagged(ok, [Bound(payload)]), None, Local(payload))
+      miss = Case(Tagged(err, [Bound(cause)]), None, Raise(Local(cause)))
+      (Let(id, x, Select(id, [hit, miss])), unify(st, a, want, at))
+    }
+    other where Scope.is_never(other) -> (x, st)
+    _ -> fail CompileError(at, "postfix `!` takes an Option or Result")
+  }
+}
+
+fn check_rejoin(
+  env: Env, st: State, value: Expr, name: Option[Name], at: Int, want: Ty,
+) -> (Core, State) fails CompileError | NeedsPromote {
+  g = env.home.globals
+  scope = env.home.scope
+  (key, result) = name match {
+    None -> ("Option.Missing", False)
+    Some(n) -> {
+      ctor = find_constructor(g, scope, n, at)
+      if Option.is_none(error_name(env, st, ty_of(ctor.type_name))) {
+        fail CompileError(at, "postfix `?T?` takes an error type")
+      }
+      (ctor.type_name, True)
+    }
+  }
+  shape = shape_of(env, key, at)
+  (a, st) = fresh_type(st)
+  output = if result { Con("Result.Result", [a, ty_of(key)]) } else { Con("Option.Option", [a]) }
+  st = unify(st, output, want, at)
+  (caught, st) = fresh(st)
+  (errors, st) = fresh_fail(st)
+  (body, st) = check(Env(current_fail: errors, ..inner(env)), st, value, a)
+  st = add_fail_flow_excl(st, errors, env.current_fail, [key])
+  st = if result { st } else {
+    add_fail_sink(st, FailSinkSpec(
+      Some(key), errors, [], [], [], True, scope.module, at, "postfix `?` needs Option.Missing",
+    ))
+  }
+  success = shape_of(env, if result { "Result.Ok" } else { "Option.Some" }, at)
+  miss = if result { Make(shape_of(env, "Result.Err", at), [Local(caught)]) }
+    else { Make(shape_of(env, "Option.None", at), []) }
+  fields = List.map(List.range(0, shape.arity), |_| Any)
+  arm = Case(Tagged(shape, fields), None, miss)
+  (Rescue(Make(success, [body]), caught, [arm]), st)
+}
+
 fn check_fail(env: Env, st: State, value: Expr, at: Int) -> (Core, State)
   fails CompileError | NeedsPromote {
   (ty, st) = fresh_type(st)
@@ -4289,7 +4638,20 @@ fn add_error(env: Env, st: State, ty: Ty, errors: Int, at: Int) -> Option[State]
     Some(name) -> Some(add_fail_tag(st, errors, name, env.home.scope.module, at))
     None -> List.find(env.home.named_fails, |(name, _)| param == Some("'#{name}")) match {
       Some((_, id)) -> Some(add_fail_flow(st, id, errors))
-      None          -> None
+      None -> head_of(st.types, ty) match {
+        Open(id) -> {
+          sources = List.flat_map(st.fail_insts, |call| List.filter_map(call.carried, |(t, source)| {
+            head_of(st.types, t) match {
+              Open(other) where id == other && source != errors -> Some(source)
+              _ -> None
+            }
+          }))
+          if List.is_empty(sources) { None } else {
+            Some(List.fold(sources, from: st, f: |s, source| add_fail_flow(s, source, errors)))
+          }
+        }
+        _ -> None
+      }
     }
   }
 }
@@ -4339,11 +4701,31 @@ fn has_type(ty: Ty, name: String) -> Bool {
   }
 }
 
+# A tuple synthesizes each element before the tuple is checked against its
+# context. A direct non-returning call contributes Never at that position.
+fn tuple_bottom(g: Globals, e: Core) -> Bool {
+  e match {
+    FailSite(_, call) -> tuple_bottom(g, call)
+    Let(_, _, body) -> tuple_bottom(g, body)
+    CallFn(name, ..) -> Table.get(g.functions, name) match {
+      Some(info) -> is_never(info.returns)
+      None -> False
+    }
+    Raise(_) -> True
+    _ -> False
+  }
+}
+
 fn check_tuple(env: Env, st: State, es: List[Expr], at: Int, want: Ty) -> (Core, State)
   fails CompileError | NeedsPromote {
   (types, st) = fresh_types(st, List.length(es))
   st = unify(st, want, tuple_of(types), at)
   (cores, st) = check_each(inner(env), st, List.zip(es, types), [])
+  st = List.fold(List.zip(cores, types), from: st, f: |s, (core, ty)| {
+    if tuple_bottom(env.home.globals, core) {
+      unify(s, ty, Con("Prelude.Never", []), at)
+    } else { s }
+  })
   (Make(tuple_shape(List.length(es)), cores), st)
 }
 
@@ -4404,10 +4786,53 @@ fn error_name(env: Env, st: State, ty: Ty) -> Option[String] {
   }
 }
 
+# Compiler-generated parameters have no source location. Observe only bindings
+# whose source names and byte offsets are known to the parser.
+fn binding_site(env: Env, st: State, at: Int, name: String, slot: Int, ty: Ty) -> State {
+  st.reads match {
+    Some(reads) where at >= 0 -> {
+      site = Infer.PendingRead(env.home.scope.module, env.home.current_def, at, slot, name, ty, True)
+      State(reads: Some([site, ..reads]), ..st)
+    }
+    _ -> st
+  }
+}
+
+fn parameter_sites(env: Env, st: State, params: List[Syntax.Param]) -> State {
+  if Option.is_none(st.reads) {
+    st
+  } else {
+    List.fold(params, from: st, f: |acc, p| {
+      Table.get(env.locals, p.name) match {
+        Some(Value(id, ty, _)) -> binding_site(env, acc, p.at, p.name, id, ty)
+        _ -> acc
+      }
+    })
+  }
+}
+
+fn local_use(env: Env, st: State, at: Int, name: Name, slot: Int, ty: Ty) -> State {
+  st.reads match {
+    None -> st
+    Some(reads) -> {
+      r = Infer.PendingRead(env.home.scope.module, env.home.current_def, at, slot, name.name, ty, False)
+      State(reads: Some([r, ..reads]), ..st)
+    }
+  }
+}
+
 fn check_variable(env: Env, st: State, name: Name, at: Int, want: Ty) -> (Core, State)
   fails CompileError | NeedsPromote {
-  local_meaning(env, name) match {
+  meaning = local_meaning(env, name)
+  selected = meaning match {
+    Some(top) where String.starts_with(name.name, "$effect:") -> {
+      Some(matching_capability(env, st, want, at, top) |> Option.or(top))
+    }
+    _ -> meaning
+  }
+  selected match {
     Some(Value(id:, ty:, ..)) -> {
+      st = local_use(env, st, at, name, id, ty)
       (w_ty, st) = widen_effects(st, ty, True)
       (Local(id), unify(st, want, w_ty, at))
     }
@@ -4518,7 +4943,7 @@ fn function_value(env: Env, st: State, f: FnInfo, at: Int, want: Ty) -> (Core, S
   if Table.get(env.home.unchecked_inferred, f.name) |> Option.or(False) {
     fail NeedsPromote(env.home.current_def, f.name)
   }
-  visible(env, f, at)
+  st = visible(env, st, f, at)
   st = record_call_def(st, f.name)
   (type_args, params, returns, body_io, body_fail, st) = instantiate_for(env, st, f, at)
   st = unify(st, want, Fun(params, returns, body_io, body_fail), at)
@@ -4548,19 +4973,35 @@ fn fresh_ids(st: State, count: Int) -> (List[Int], State) {
   (List.range(st.next, st.next + count), State(next: st.next + count, ..st))
 }
 
-## Refuses a use of `f` where it cannot be seen or does not get its effects.
-fn visible(env: Env, f: FnInfo, at: Int) -> () fails CompileError {
+fn inference_owner(info: FnInfo, f: Function) -> String {
+  if f.has_uses || f.is_test || info.name == "Main.main" { "" } else { info.name }
+}
+
+## Record resolved references before Core lowering erases the surrounding handlers.
+fn visible(env: Env, st: State, f: FnInfo, at: Int) -> State fails CompileError {
   if !f.is_pub && f.module != env.home.scope.module {
     fail CompileError(at, "`#{Scope.last_segment(f.name)}` is private")
   }
-  provided(env, f.effects, at)
+  st = provided(env, st, f.effects, at)
+  if f.is_intrinsic || !List.is_empty(f.effects) {
+    st
+  } else {
+    edge = Need(env.infer_for, env.home.scope.module, at, Reference(f.name), env.provided)
+    State(needs: [edge, ..st.needs], ..st)
+  }
 }
 
-fn provided(env: Env, effects: List[String], at: Int) -> () fails CompileError {
-  List.find(effects, |e| !List.any(env.provided, |p| p == e)) match {
-    Some(e) -> fail CompileError(at, "no `with` around handles #{e}")
-    None    -> ()
-  }
+fn provided(env: Env, st: State, effects: List[String], at: Int) -> State fails CompileError {
+  List.fold(effects, from: st, f: |s, capability| {
+    if List.any(env.provided, |p| p == capability) {
+      s
+    } else if env.infer_for == "" {
+      fail CompileError(at, "no `with` around handles #{capability}")
+    } else {
+      need = Need(env.infer_for, env.home.scope.module, at, Direct(capability), [])
+      State(needs: [need, ..s.needs], ..s)
+    }
+  })
 }
 
 ## The type arguments, parameter types, return type, body Io var, and body Fail var for one use
@@ -4576,8 +5017,28 @@ fn instantiate_for(
       st1 = List.fold(List.zip(f.type_params, opens), from: st, f: |s, (p, ty)| {
         List.fold(p.bounds, from: s, f: |s0, b| owe(s0, b, ty, at))
       })
-      (_, body_io, _, body_fail) = Table.get(env.home.scc_fn_effects, f.name) |> Option.or(([], 0, [], 0))
-      (opens, List.map(f.params, |(_, ty)| ty), f.returns, body_io, body_fail, st1)
+      (ios, body_io, errors, body_fail) = Table.get(env.home.scc_fn_effects, f.name)
+        |> Option.or(([], 0, [], 0))
+      if List.is_empty(ios) && List.is_empty(errors) {
+        (opens, List.map(f.params, |(_, ty)| ty), f.returns, body_io, body_fail, st1)
+      } else {
+        # Within a recursive group the ordinary types and the result stay monomorphic.
+        # Passing a callback to another member must not unify their rigid hidden sets.
+        # Instantiate these sets as at a call from outside the group. The graphs propagate
+        # the call's actual errors and effects after the group has been checked.
+        (actual_ios, st) = fresh_ios(st1, List.length(ios))
+        (call_io, st) = fresh_io(st)
+        (actual_errors, st) = fresh_fails(st, List.length(errors))
+        (call_fail, st) = fresh_fail(st)
+        st = wire_fail_links_call(st, actual_errors, f.fail_links)
+        st = record_io_inst(st, f.name, actual_ios, call_io)
+        st = record_fail_inst(st, f.name, actual_errors, call_fail)
+        params = List.map(f.params, |(_, ty)| {
+          (scheme, _, _) = quantify_live_effects_from(ios, errors, ty)
+          subst_effects(actual_ios, actual_errors, scheme)
+        })
+        (opens, params, f.returns, call_io, call_fail, st)
+      }
     }
     None -> instantiate(env.home.scope.module, st, f, at)
   }
@@ -4608,7 +5069,16 @@ fn instantiate(
     st
   } else {
     st1 = record_io_inst(st, f.name, p_ios, body_io)
-    record_fail_inst(st1, f.name, p_fails, body_fail)
+    carried = List.filter_map(f.named_fail_params, |(name, index)| {
+      if has_type(f.returns, "'#{name}") {
+        (Table.get(given, "'#{name}"), List.get(p_fails, index)) match {
+          (Some(ty), Some(id)) -> Some((ty, id))
+          _ -> None
+        }
+      } else { None }
+    })
+    call = Infer.FailInst(f.name, p_fails, body_fail, carried)
+    State(fail_insts: [call, ..st1.fail_insts], ..st1)
   }
   inst_params = List.map(f.params, |(_, ty)| subst_effects(p_ios, p_fails, replace(given, ty)))
   inst_ret = subst_effects(p_ios, p_fails, replace(given, f.returns))
@@ -4778,6 +5248,7 @@ fn check_call(
     }
     Variable(name) -> local_meaning(env, name) match {
       Some(Value(id:, ty:, labels: [label, ..labels])) -> {
+        st = local_use(env, st, callee.at, name, id, ty)
         (types, st) = fresh_types(st, List.length(labels) + 1)
         (ret_ty, st) = fresh_type(st)
         (w_ty, st) = widen_effects(st, ty, True)
@@ -4868,7 +5339,7 @@ fn call_function(
   if Table.get(env.home.unchecked_inferred, f.name) |> Option.or(False) {
     fail NeedsPromote(env.home.current_def, f.name)
   }
-  visible(env, f, at)
+  st = visible(env, st, f, at)
   st = record_call_def(st, f.name)
   (type_args, types, returns, body_io, body_fail, st) = instantiate_for(env, st, f, at)
   st = add_io_flow(st, body_io, env.current_io)
@@ -5097,7 +5568,7 @@ fn check_method(
   functions = env.home.globals.functions
   # The operations of a capability are functions named after its effect.
   capability = capability_prefix(type_name)
-  if capability != "" {
+  if capability != "" && Option.is_none(single_constructor(env, type_name)) {
     Table.get(functions, "#{capability}_#{name}") match {
       Some(f) -> {
         (call, st) = call_function(env, st, f, [], [], args, at, want)
@@ -5129,7 +5600,13 @@ fn check_method(
         (ret_ty, st) = fresh_type(st)
         (e_call, st) = fresh_io(st)
         (f_call, st) = fresh_fail(st)
-        st = add_io_flow(st, e_call, env.current_io)
+        # The operation of a dictionary parameter is already in the
+        # function's declared effect set. Host Io belongs to its provider.
+        delegated = core match {
+          Local(id) -> List.any(env.dictionaries, |n| n == id)
+          _ -> False
+        }
+        st = if delegated { st } else { add_io_flow(st, e_call, env.current_io) }
         st = add_fail_flow(st, f_call, env.current_fail)
         (w_fty, st) = widen_effects(st, fty, True)
         st = unify(st, Fun(arg_tys, ret_ty, e_call, f_call), w_fty, at)
@@ -5153,25 +5630,31 @@ fn check_method(
 }
 
 ## `acc` and the effects that the handlers of a `with` handle.
-fn provide(env: Env, handlers: List[Name], at: Int, acc: List[String]) -> List[String]
+fn ambient_effects(env: Env, handlers: List[Name], at: Int, acc: List[String]) -> List[String]
   fails CompileError {
   handlers match {
     [] -> acc
     [h, ..rest] -> {
       effects = qualify(env.home.scope, h) match {
         Some("Std.Process.Process") -> {
-          ["Std.Process.Args", "Std.Process.Stdout", "Std.Process.Stderr", "Std.Console.Console"]
+          [
+            "Std.Process.Args", "Std.Process.Stdout", "Std.Process.Stderr",
+            "Std.Console.Console", "Std.FileSystem.FileSystem", "Std.Process.Stdin", "Std.Env.Env",
+          ]
         }
         Some("Std.Process.SystemArgs") -> ["Std.Process.Args"]
+        Some("Std.Process.SystemStdin") -> ["Std.Process.Stdin"]
+        Some("Std.Env.SystemEnv") -> ["Std.Env.Env"]
         Some("Std.Process.SystemStdout") -> ["Std.Process.Stdout"]
         Some("Std.Process.SystemStderr") -> ["Std.Process.Stderr"]
+        Some("Std.FileSystem.SystemFileSystem") -> ["Std.FileSystem.FileSystem"]
         Some("Std.Console.SystemConsole") -> ["Std.Console.Console"]
         _ -> {
           Scope.refuse_left_out(env.home.scope, h, at)
           fail CompileError(at, "only the handlers of the process are in the supported subset")
         }
       }
-      provide(env, rest, at, List.append(effects, acc))
+      ambient_effects(env, rest, at, List.append(effects, acc))
     }
   }
 }
@@ -5272,7 +5755,21 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
       (core, st) = check(inner(env), st, value, ty)
       (id, st) = fresh(st)
       pattern match {
-        Binder(name:, ..) -> {
+        Syntax.Scoped(name, site, provider) -> {
+          st = binding_site(env, st, site, name, id, ty)
+          (after, st) = check_block(define(env, name, id, ty), st, rest, at, want)
+          if CaptureCheck.impure_callback(env.home.globals, [id], after) {
+            label = if String.starts_with(name, "$") { provider } else { name }
+            fail CompileError(site, "capability `#{label}` used by a callback with `uses {}`")
+          }
+          if CaptureCheck.leaves(env.home.globals, id, after) {
+            label = if String.starts_with(name, "$") { provider } else { name }
+            fail CompileError(site, "capability `#{label}` leaves the `with` that made it")
+          }
+          (Let(id, core, after), st)
+        }
+        Binder(name:, at: site) -> {
+          st = binding_site(env, st, site, name, id, ty)
           (after, st) = check_block(define(env, name, id, ty), st, rest, at, want)
           (Let(id, core, after), st)
         }
@@ -5338,7 +5835,7 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
       } else {
         st
       }
-      provided(env, info.effects, f.at)
+      st = provided(env, st, info.effects, f.at)
       st = List.fold(info.fails, from: st, f: |s, tg| {
         add_fail_tag(s, f_local, tg, env.home.scope.module, f.at)
       })
@@ -5352,6 +5849,7 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
         add_fail_sink(
           s_fl,
           FailSinkSpec(
+            None,
             f_local,
             info.fails,
             info.declared_fail_vars,
@@ -5378,6 +5876,7 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
           current_fail: f_local,
           tail_of: -1,
           provided: if f.has_uses { info.effects } else { env.provided },
+          infer_for: if f.has_uses { "" } else { env.infer_for },
           ..env,
         ),
         st,
@@ -5385,6 +5884,7 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
         [],
       )
       body = f.body |> Option.or(Expr(Block([]), f.at))
+      st = parameter_sites(body_env, st, f.params)
       (core, st) = check(body_env, st, body, ret_live)
       # Inside the closure, own denotes the recursive self-reference. Outside
       # it the let binding has a separate lifetime and needs its own number.
@@ -5399,8 +5899,9 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
         Scope.refuse_left_out(env.home.scope, effect_name, alias_at)
         fail CompileError(alias_at, "the effect is outside the supported subset")
       }
-      provided(env, [q], alias_at)
+      st = provided(env, st, [q], alias_at)
       (id, st) = fresh(st)
+      st = binding_site(env, st, alias_at, name, id, ty_of(q))
       (after, st) = check_block(define(env, name, id, ty_of(q)), st, rest, at, want)
       (Let(id, Num(0), after), st)
     }
@@ -5461,8 +5962,9 @@ fn lambda_params(
       }
       (id, st) = fresh(st)
       pattern match {
-        Binder(name:, ..) -> {
-          lambda_params(define(env, name, id, param_ty), st, rest, at, [id, ..ids], cases)
+        Binder(name:, at: site) -> {
+          st = binding_site(env, st, site, name, id, param_ty)
+          lambda_params(define_parameter(env, name, id, param_ty), st, rest, at, [id, ..ids], cases)
         }
         Wildcard -> lambda_params(env, st, rest, at, [id, ..ids], cases)
         _ -> {
@@ -5545,7 +6047,10 @@ fn check_arms(
 
 fn check_arm(env: Env, st: State, arm: Arm, ty: Ty, want: Ty) -> (Case, State)
   fails CompileError | NeedsPromote {
-  (pat, bound, st) = check_pattern(env, st, arm.pattern, ty, arm.body.at)
+  entering = Env(pattern_tests: Some([]), ..env)
+  (pat, bound, st) = check_pattern(entering, st, arm.pattern, ty, arm.body.at)
+  tests = Option.or(bound.pattern_tests, [])
+  bound = Env(pattern_tests: None, ..bound)
   (guard, st) = arm.guard match {
     Some(g) -> {
       (core, st) = check(inner(bound), st, g, BOOL)
@@ -5553,6 +6058,10 @@ fn check_arm(env: Env, st: State, arm: Arm, ty: Ty, want: Ty) -> (Case, State)
     }
     None -> (None, st)
   }
+  guard = List.fold(tests, from: guard, f: |rest, test| rest match {
+    None -> Some(test)
+    Some(other) -> Some(Branch(test, other, Num(0)))
+  })
   (body, st) = check(bound, st, arm.body, want)
   (Case(pat, guard, body), st)
 }
@@ -5639,9 +6148,18 @@ fn check_pattern(env: Env, st: State, pattern: Pattern, ty: Ty, at: Int) -> (Pat
   fails CompileError {
   pattern match {
     Wildcard       -> (Any, env, st)
-    Binder(name:, ..) -> {
+    Binder(name:, at: site) -> {
       (id, st) = fresh(st)
+      st = binding_site(env, st, site, name, id, ty)
       (Bound(id), define(env, name, id, ty), st)
+    }
+    Syntax.Scoped(..) -> fail CompileError(at, "a capability binding needs a with")
+    Syntax.FloatPattern(raw, site) -> {
+      tests = env.pattern_tests |> Option.or_fail(CompileError(site, "a Float literal is a refutable pattern"))
+      (hi, lo) = Ieee754.parse_f64_bits(raw) |> Option.or_fail(CompileError(site, "malformed Float literal `#{raw}`"))
+      (id, st) = fresh(st)
+      check = Compare("==", FLOAT, Local(id), FloatVal(hi, lo))
+      (Bound(id), Env(pattern_tests: Some([check, ..tests]), ..env), unify(st, ty, FLOAT, site))
     }
     IntPattern(raw, neg) -> (
       IntPat(ty, raw, neg),

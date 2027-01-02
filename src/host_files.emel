@@ -1,0 +1,317 @@
+# [ext.decl] Resolve a binding relative to its declaring module, never to the
+# current directory of the compiler. Only a reachable local JS binding starts a
+# copy. A root may have many imports, but contributes its tree just once.
+import CHost.{COMMON}
+import CEvents
+import FileUri
+import JsCode
+import JsExports
+import JsEvents
+import JsImports
+import Pome.{ModuleFile, join_path, normalize_path, parent_dir}
+import Scope.{FnInfo}
+import SourceFile.{NotMade}
+import Std.Bytes
+import Std.Dynamic.{Text}
+import Std.Fs
+import Std.Json
+import Std.Process
+
+pub type Context(
+  dir: Option[String],
+  files: List[ModuleFile],
+  packages: List[(String, String)],
+  destination: String,
+  distribution: Bool,
+)
+
+pub type Request(info: FnInfo, source: String, member: String)
+
+pub type Artifacts(
+  files: List[String],
+  inputs: List[String],
+  dirs: List[String],
+  packages: List[String],
+  c_sources: List[String],
+)
+
+pub const EMPTY = Artifacts([], [], [], [], [])
+
+type Root(base: String, folder: String, all: Bool) derive Eq
+type Copy(input: String, output: String) derive Eq
+pub type Plan(code: String, copies: List[Copy], artifacts: Artifacts)
+pub const NONE = Plan("", [], EMPTY)
+
+fn absolute(cwd: String, path: String) -> String {
+  normalize_path(join_path(cwd, path))
+}
+
+fn under(base: String, path: String) -> Bool {
+  base == "/" || String.starts_with(path, "#{base}/")
+}
+
+fn unique(paths: List[String]) -> List[String] {
+  sorted = List.fold(List.sort(paths), from: [], f: |acc, path| {
+    if List.head(acc) == Some(path) { acc } else { [path, ..acc] }
+  })
+  List.reverse(sorted)
+}
+
+fn safe(path: String) -> Bool {
+  List.all(String.split(path, "/"), |p| {
+    p != "" && p != "." && p != ".." && !String.contains(p, "\\") && !String.contains(p, "\u{0}")
+  })
+}
+
+# A caller may provide bundled modules as read-only dependency documents.
+# Use their source root for relative host bindings. An unrelated file next
+# to a bundled host implementation must not become an output or input.
+fn library_roots(cwd: String, context: Context) -> List[Root] {
+  dirs = List.filter_map(context.files, |file| {
+    if file.is_dependency && Scope.is_std(file.name) {
+      levels = String.split(file.name, ".")
+      path = absolute(cwd, file.path)
+      Some(List.fold(levels, from: path, f: |p, _| parent_dir(p)))
+    } else {
+      None
+    }
+  })
+  List.map(unique(dirs), |dir| Root(dir, "emela_core", False))
+}
+
+fn roots(cwd: String, context: Context) -> List[Root] fails NotMade {
+  deps = List.map(context.packages, |(dir, name)| {
+    if !safe(name) { fail NotMade("error: invalid host output root `#{name}`") }
+    Root(absolute(cwd, join_path(dir, "src")), "emela_pomes/#{name}", True)
+  })
+  local = context.dir match {
+    Some(dir) -> [
+      Root(absolute(cwd, join_path(dir, "src")), "emela_project", True),
+      Root(absolute(cwd, join_path(dir, "test")), "emela_tests", True),
+      ..deps,
+    ]
+    None -> context.files match {
+      [file, ..] -> [Root(parent_dir(absolute(cwd, file.path)), "emela_project", False)]
+      _          -> []
+    }
+  }
+  List.append(library_roots(cwd, context), local)
+}
+
+fn output(root: Root, path: String) -> String {
+  b = Bytes.encode_utf8(path)
+  start = if root.base == "/" { 1 } else { String.byte_size(root.base) + 1 }
+  join_path(root.folder, Bytes.text_between(b, start, Bytes.size(b)))
+}
+
+fn scan(root: Root, path: String, destination: String, depth: Int) -> (List[Copy], List[String])
+  fails NotMade {
+  if depth > 128 { fail NotMade("error: too many subdirectories in `#{root.base}`") }
+  names = Fs.list_dir(path) |> Option.or_fail(NotMade("error: cannot list `#{path}`"))
+  List.fold(names, from: ([], [path]), f: |(copies, dirs), name| {
+    child = join_path(path, name)
+    if child == destination || SourceFile.is_link(child) {
+      (copies, dirs)
+    } else if Fs.is_dir(child) {
+      (xs, ds) = scan(root, child, destination, depth + 1)
+      (List.append(xs, copies), List.append(ds, dirs))
+    } else if String.ends_with(name, ".emel") || String.ends_with(name, ".emelx") {
+      (copies, dirs)
+    } else {
+      ([Copy(child, output(root, child)), ..copies], dirs)
+    }
+  })
+}
+
+fn resolved(cwd: String, context: Option[Context], request: Request) -> String fails NotMade {
+  home = request.info.module
+  why = NotMade("error[E9002]: a file is required for `#{home}` to import `#{request.source}`")
+  inputs = context |> Option.or_fail(why)
+  module = List.find(inputs.files, |f| f.name == home) |> Option.or_fail(why)
+  path = absolute(cwd, join_path(parent_dir(module.path), request.source))
+  if !Fs.exists(path) || Fs.is_dir(path) {
+    fail NotMade("error[E9002]: cannot read host file `#{path}`")
+  }
+  path
+}
+
+# Only follow static import and re-export edges between copied files. An unrelated
+# neighbour can be an input to the copy without adding a package to the output.
+fn imports(start: List[String], copies: List[Copy]) -> List[String] {
+  loop go(work: start, seen: [], found: []) {
+    work match {
+      [] -> unique(found)
+      [path, ..more] -> {
+        if List.any(seen, |s| s == path) || !List.any(copies, |c: Copy| c.input == path) {
+          go(more, seen, found)
+        } else {
+          specs = Fs.read_text(path) |> Option.map(JsImports.sources) |> Option.or([])
+          packages = List.filter_map(specs, JsImports.package_name)
+          next = List.filter_map(specs, |s| {
+            if JsImports.local(s) { Some(absolute(parent_dir(path), s)) } else { None }
+          })
+          go(List.append(next, more), [path, ..seen], List.append(packages, found))
+        }
+      }
+    }
+  }
+}
+
+fn relative(name: String) -> String {
+  # A JS import is a URL even for relative paths. Keep the Pome separator
+  # legible while escaping literal '#', '%' and '?' in filenames.
+  encoded = FileUri.uri(name)
+  rest = Bytes.text_between(Bytes.encode_utf8(encoded), 7, String.byte_size(encoded))
+  "./#{String.join(String.split(rest, "%40"), "@")}"
+}
+
+fn js(context: Option[Context], requests: List[Request], cwd: String) -> Plan fails NotMade {
+  (bases, dir) = context match {
+    None    -> ([], "")
+    Some(c) -> (roots(cwd, c), absolute(cwd, c.destination))
+  }
+  bindings = List.map(requests, |r| {
+    if !JsImports.local(r.source) {
+      (r, r.source, "", None)
+    } else {
+      path = resolved(cwd, context, r)
+      root = List.find(bases, |b| under(b.base, path))
+      root match {
+        None    -> (r, FileUri.uri(path), path, None)
+        Some(b) -> (r, relative(output(b, path)), path, Some(b))
+      }
+    }
+  })
+  code = List.map(List.enumerate(bindings), |(i, (r, spec, _, _))| {
+    label = JsCode.string_literal(r.info.name)
+    (header, callee) = if spec == "" {
+      global = List.fold(String.split(r.member, "."), from: "globalThis", f: |s, part| {
+        "#{s}[#{Json.to_string(Text(part))}]"
+      })
+      ("", global)
+    } else {
+      h = "import * as $module_#{i} from #{Json.to_string(Text(spec))};\n"
+      (h, "$module_#{i}[#{Json.to_string(Text(r.member))}]")
+    }
+    args = List.map(List.enumerate(r.info.params), |(n, (_, ty))| {
+      JsExports.outgoing(ty, "$args[#{n}]", 0)
+    })
+    result = JsExports.incoming(r.info.returns, "$v", label, 0)
+    if List.any(r.info.externals, |a| a.suspends) {
+      passed = String.join(List.append(args, ["$signal"]), ",")
+      "#{header}$host[#{label}]=(...$args)=>$begin(#{JsCode.string_literal(Scope.last_segment(r.info.name))},$signal=>#{callee}(#{passed}),$v=>#{result});\n"
+    } else {
+      "#{header}$host[#{label}]=(...$args)=>{try{const $v=#{callee}(#{String.join(args, ",")});return #{result};}catch(e){$panic($text(e instanceof Error?String(e):'uncaught exception: '+String(e)));}};\n"
+    }
+  })
+  (copies, dirs, _) = List.fold(
+    bindings,
+    from: ([], [], []),
+    f: |(copies, dirs, seen), (_, _, path, root)| {
+      root match {
+        None                                          -> (copies, dirs, seen)
+        Some(b) where !b.all -> {
+          if List.any(copies, |c: Copy| c.input == path) {
+            (copies, dirs, seen)
+          } else {
+            ([Copy(path, output(b, path)), ..copies], dirs, seen)
+          }
+        }
+        Some(b) where List.any(seen, |s| s == b.base) -> (copies, dirs, seen)
+        Some(b) -> {
+          if b.base == dir || under(dir, b.base) {
+            fail NotMade("error: host output overlaps source root `#{b.base}`")
+          }
+          (xs, ds) = scan(b, b.base, dir, 0)
+          (List.append(xs, copies), List.append(ds, dirs), [b.base, ..seen])
+        }
+      }
+    },
+  )
+  local = List.filter_map(bindings, |(_, _, path, root)| {
+    if Option.is_some(root) { Some(path) } else { None }
+  })
+  List.each(local, |path| {
+    if !List.any(copies, |c: Copy| c.input == path) {
+      fail NotMade("error[E9002]: cannot copy `#{path}` as a host file")
+    }
+  })
+  external = List.filter_map(bindings, |(_, _, path, _)| if path == "" { None } else { Some(path) })
+  packages = List.filter_map(requests, |r| JsImports.package_name(r.source))
+  deps = unique(List.append(packages, imports(local, copies)))
+  files = unique(List.map(copies, |c| c.output))
+  inputs = unique(List.append(external, List.map(copies, |c: Copy| c.input)))
+  waits = List.any(requests, |r| List.any(r.info.externals, |a| a.suspends))
+  events = if waits { JsEvents.SOURCE } else { "" }
+  Plan(
+    "const $host=Object.create(null);\n#{events}\n#{String.concat(code)}",
+    copies,
+    Artifacts(files, inputs, unique(dirs), deps, []),
+  )
+}
+
+pub fn plan(context: Option[Context], requests: List[Request], native: Bool) -> Plan fails NotMade {
+  if List.is_empty(requests) {
+    if native && (context |> Option.map(|c| c.distribution) |> Option.or(False)) {
+      Plan("", [], Artifacts(files: ["emela.h"], ..EMPTY))
+    } else {
+      NONE
+    }
+  } else {
+    cwd = Process.working_directory() |> Option.or(".")
+    if native {
+      inputs = List.filter_map(requests, |r| {
+        if r.source == "" { None } else { Some(resolved(cwd, context, r)) }
+      }) |> unique()
+      bridges = List.map(requests, |r| CHost.bridge(r.info, r.member))
+      waits = List.any(requests, |r| List.any(r.info.externals, |a| a.suspends))
+      events = if waits { CEvents.SOURCE } else { "" }
+      Plan(
+        "\n#{COMMON}\n#{events}\n#{String.concat(bridges)}\n",
+        [],
+        Artifacts(["emela.h"], inputs, [], [], inputs),
+      )
+    } else {
+      js(context, requests, cwd)
+    }
+  }
+}
+
+# Never open a destination through a link, and never truncate a file shared by
+# hard links. Rename a completed copy in the same directory instead.
+const INSTALL = """
+  set -eu
+  PATH=/usr/bin:/bin
+  cd "$1"
+  input=$2
+  mode=$3
+  shift 3
+  while [ "$#" -gt 1 ]; do
+    [ ! -L "$1" ] || exit 1
+    [ -d "$1" ] || mkdir "./$1"
+    cd "./$1"
+    shift
+  done
+  [ -f "$input" ] && [ ! -L "$input" ] || exit 1
+  [ ! -d "$1" ] && [ ! -L "$1" ] || exit 1
+  tmp=$(mktemp .emela-copy.XXXXXXXX)
+  trap 'rm -f "$tmp"' EXIT
+  cp "$input" "$tmp"
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "./$1"
+  """
+
+pub fn copy_file(input: String, dir: String, name: String, executable: Bool) -> () fails NotMade {
+  mode = if executable { "755" } else { "644" }
+  if (
+    !safe(name)
+      || SourceFile.run(INSTALL, [SourceFile.as_path(dir), input, mode, ..String.split(name, "/")])
+        != 0
+  ) {
+    fail NotMade("error: cannot copy `#{input}` to `#{name}`")
+  }
+}
+
+pub fn install(plan: Plan, dir: String) -> () fails NotMade {
+  List.each(plan.copies, |c| copy_file(c.input, dir, c.output, False))
+}

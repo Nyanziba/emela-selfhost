@@ -100,6 +100,10 @@ import WasmCode.{
   FN_BOX,
   FN_COMPARE,
   FN_CONCAT,
+  FN_MICROSECONDS,
+  FN_DELAY,
+  FN_RANDOM_INT,
+  FN_ENV_AT,
   FN_ARRAY_APPEND,
   FN_CONCAT_PARTS,
   FN_CONST_FAILED,
@@ -120,6 +124,7 @@ import WasmCode.{
   G_DEPTH,
   G_END,
   G_FAILED,
+  G_CYCLE,
   G_NEXT,
   G_TOP,
   G_WHAT,
@@ -172,6 +177,10 @@ import WasmModule.{
 import WasmOps
 import WasmOps.{WASM}
 import WasmRuntime
+import WasiComponent
+import WasiHttp
+import JsService
+import WasmHost
 import WasmRuntime.{TEXTS}
 
 # ---- The function that is made ----
@@ -621,6 +630,8 @@ fn gen_rescue(
   g = end(g, caught)
   g = codes(g, [WasmCode.global_get(G_FAILED), WasmCode.i32_const(1), passes])
   g = ins(g, BrIf(env.caught))
+  # Values 2, 3 and 4 encode a defect, a const cycle and a closed pipe.
+  g = codes(g, [WasmCode.global_get(G_FAILED), WasmCode.i32_const(2), [0x6B], WasmCode.global_set(G_CYCLE)])
   g = codes(g, [WasmCode.i32_const(0), WasmCode.global_set(G_FAILED)])
   g = if g.tape.dead { g } else { handle(g, done) }
   if last { g } else { end(g, done) }
@@ -1661,10 +1672,11 @@ fn gen_special(env: Env, g: Gen, name: String, args: List[Core], want: Kind, las
     give(runtime_call(env, g, index), s.result, want, last)
   }
   (name, args) match {
-    ("Std.Array.item_at", [_, _]) -> {
+    (op, [_, _]) where op == "Std.Array.item_at" || op == "Std.State.read_slot" -> {
       g = push(env, g, List.zip(args, s.params))
       give(load(code(g, INDEXED), 8, want), want, want, last)
     }
+    ("Std.State.write_slot", [a, i, x]) -> give_unit(gen_put(env, g, a, i, x), want, last)
     ("$ir.array_put", [a, i, x]) -> give_unit(gen_put(env, g, a, i, x), want, last)
     ("$ir.array_set", [_, _, _]) -> {
       g = push(env, g, List.zip(args, s.params))
@@ -1747,6 +1759,15 @@ fn gen_special(env: Env, g: Gen, name: String, args: List[Core], want: Kind, las
       g = gen(env, g, a, Nothing, False)
       give(constant(g, Num(127), want), want, want, last)
     }
+    ("Std.Process.read_input", [size]) -> {
+      g = gen(env, g, size, Nothing, False)
+      give(constant(g, Num(0), want), want, want, last)
+    }
+    ("Std.Process.env_at", [_]) -> by_runtime(FN_ENV_AT)
+    ("Std.Random.random_int", []) -> by_runtime(FN_RANDOM_INT)
+    ("Std.Clock.microseconds", []) -> by_runtime(FN_MICROSECONDS)
+    ("Std.Clock.delay", [_, _, _]) -> by_runtime(FN_DELAY)
+    ("Std.Process.cwd", _) -> give(constant(g, Str(""), want), want, want, last)
     ("Std.Process.own_path", _) -> give(constant(g, Str(""), want), want, want, last)
     ("Prelude.exit", [a]) -> {
       ins(gen(env, g, a, Small, False), Leave([0x10, FN_EXIT, 0], False, False))
@@ -1754,6 +1775,12 @@ fn gen_special(env: Env, g: Gen, name: String, args: List[Core], want: Kind, las
     # The consts put their own names before a defect.
     ("Prelude.current_const", _) -> give(constant(g, Str(""), want), want, want, last)
     ("Prelude.clear_const", _) -> give_unit(g, want, last)
+    ("$defect.cycle", []) -> give(code(g, WasmCode.global_get(G_CYCLE)), Small, want, last)
+    ("$defect.resume", [msg, cycle]) -> {
+      g = push(env, g, [(msg, Word), (cycle, Small)])
+      g = codes(g, [WasmCode.i32_const(2), [0x6A], WasmCode.global_set(G_FAILED), WasmCode.global_set(G_WHAT)])
+      ins(g, Br(env.caught))
+    }
     # Of `Std.Fs`: there are no files.
     _ -> give_unit(push(env, g, List.zip(args, s.params)), want, last)
   }
@@ -1785,7 +1812,8 @@ const HAS_MARK = [0xA7, 0x2D, 0, 2]
 
 fn gen_write(env: Env, g: Gen, args: List[Core], want: Kind, last: Bool) -> Gen {
   g = push(env, g, List.zip(args, [Small, Word]))
-  give_unit(code(g, WasmCode.call(FN_WRITE)), want, last)
+  g = codes(g, [WasmCode.call(FN_WRITE), WasmCode.global_get(G_FAILED)])
+  give_unit(ins(g, BrIf(env.caught)), want, last)
 }
 
 fn gen_put(env: Env, g: Gen, a: Core, i: Core, x: Core) -> Gen {
@@ -2687,6 +2715,10 @@ fn gen_getter(m: Mod, c: CoreFn) -> Mod {
 
 ## The module for the program. `returns_code` is whether the main function gives an `ExitCode`.
 pub fn generate(program: Program, entry_name: String, returns_code: Bool) -> Bytes {
+  emit(program, entry_name, returns_code, False)
+}
+
+pub fn emit(program: Program, entry_name: String, returns_code: Bool, component: Bool) -> Bytes {
   roots = List.filter(["Prelude.panic", "Prelude.panic_neg_shift", entry_name], |name| {
     Table.contains(program.functions, name)
   })
@@ -2700,7 +2732,18 @@ pub fn generate(program: Program, entry_name: String, returns_code: Bool) -> Byt
   m = List.fold(needed.functions, from: m, f: |m, f| gen_function(m, f, needed.circles))
   m = List.fold(needed.consts, from: m, f: gen_getter)
   main = callee_of(empty_gen(m, 0), entry_name)
-  finish_code = if returns_code {
+  service = component && entry_name == JsService.ENTRY
+  invoke = if service {
+    List.flatten([
+      WasmCode.i32_const(4616), WasmCode.i32_const(4608), WasmCode.i64_load(0),
+      WasmCode.call(main.index), WasmCode.i64_store(0),
+    ])
+  } else {
+    WasmCode.call(main.index)
+  }
+  finish_code = if service {
+    []
+  } else if returns_code {
     List.flatten([[0xA7], WasmCode.i32_load(8), [0x10, FN_EXIT]])
   } else {
     [0x1A]
@@ -2712,8 +2755,9 @@ pub fn generate(program: Program, entry_name: String, returns_code: Bool) -> Byt
   p = WasmRuntime.Program(
     List.length(needed.consts),
     List.reverse(rev),
-    WasmCode.call(main.index),
+    invoke,
     finish_code,
+    service,
   )
   (rev, m) = List.fold(WasmRuntime.routines(p), from: ([], m), f: |(acc, m), r| {
     (ty, m) = WasmModule.type_index(m, r.params, r.results)
@@ -2722,6 +2766,16 @@ pub fn generate(program: Program, entry_name: String, returns_code: Bool) -> Byt
   (four, m) = WasmModule.type_index(m, [I32, I32, I32, I32], [I32])
   (two, m) = WasmModule.type_index(m, [I32, I32], [I32])
   (one, m) = WasmModule.type_index(m, [I32], [])
-  imports = [("fd_write", four), ("args_sizes_get", two), ("args_get", two), ("proc_exit", one)]
-  WasmModule.bytes(m, imports, List.reverse(rev), WasmRuntime.globals(m.statics.end))
+  (time, m) = WasmModule.type_index(m, [I32, I64, I32], [I32])
+  imports = [
+    ("fd_write", four), ("args_sizes_get", two), ("args_get", two), ("proc_exit", one),
+    ("clock_time_get", time), ("poll_oneoff", four), ("random_get", two),
+  ]
+  core = WasmModule.bytes(m, imports, List.reverse(rev), WasmRuntime.globals(m.statics.end), component)
+  if component {
+    needs = WasmHost.features(needed, entry_name != "$test_runner.main")
+    if service { WasiHttp.service(core, m.statics.end, needs) } else {
+      WasiComponent.command(core, m.statics.end, needs)
+    }
+  } else { core }
 }

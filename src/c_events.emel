@@ -1,0 +1,620 @@
+# POSIX implementation of the Emela host task ABI. Emela code owns the
+# ready queue and the order of jobs. This layer owns only host resources.
+pub const SOURCE = """
+/* The caller never dereferences em_task. A worker may publish a result
+   under the registry lock. Only the runtime thread calls the callbacks,
+   owns registrations and allocates in the managed heap. */
+#include <poll.h>
+#include <limits.h>
+
+int32_t em_arg_count(void) { return (int32_t)em_cli_arg_count(); }
+const char *em_arg_at(int32_t i) { return (uint32_t)i < em_cli_arg_count() ? em_argv[i+1] : ""; }
+void em_flush_stdout_before_wait(void) { (void)fflush(stdout); }
+void em_set_exit_code(int32_t code) { em_exit((uint32_t)code); }
+
+typedef struct em_input {
+  struct em_input *next;
+  void *data;
+} em_input;
+typedef struct em_event {
+  struct em_event *next;
+  int fd;
+  short flags;
+  int64_t due;
+  em_task *id;
+  em_callback fn;
+  void *ctx;
+  uint64_t sequence;
+} em_event;
+enum em_result_kind { EM_PENDING, EM_INT, EM_UINT, EM_BYTE, EM_BOOL, EM_UNIT,
+  EM_LONG, EM_UINT64, EM_HANDLE, EM_REAL, EM_STRING, EM_BYTES, EM_DEFECT };
+typedef struct {
+  enum em_result_kind kind;
+  uint64_t bits;
+  void *data;
+  size_t len;
+} em_result;
+typedef struct em_io_task {
+  struct em_io_task *next;
+  em_task *id;
+  const char *name;
+  em_input *inputs;
+  em_callback cancel;
+  void *context;
+  int discarded, starting;
+  enum em_result_kind expected;
+  uint64_t order;
+  em_result result;
+} em_io_task;
+
+static em_io_task *em_tasks;
+static em_event *em_events;
+static uintptr_t em_serial;
+static uint64_t em_delivery, em_issued, em_late_after;
+static int em_in_callback;
+static int em_in_launch;
+static int64_t em_iteration = -1;
+static char *em_outside;
+static int em_delivered;
+static int em_stalled;
+/* A bounded set of retired labels gives useful diagnostics for a stale
+   completion. Handles themselves are never storage pointers. */
+#define EM_HISTORY 2048
+static struct { em_task *id; const char *name; } em_history[EM_HISTORY];
+static pthread_mutex_t em_task_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int em_pipe[2] = {-1, -1};
+static pthread_t em_owner;
+
+static void *em_io_alloc(size_t bytes) {
+  void *r = calloc(1, bytes ? bytes : 1);
+  if (!r) em_oom();
+  return r;
+}
+static em_io_task **em_io_slot(em_task *id) {
+  em_io_task **p = &em_tasks;
+  while (*p && (*p)->id != id) p = &(*p)->next;
+  return p;
+}
+static em_io_task **em_io_token(Word token) {
+  em_io_task **p = &em_tasks;
+  while (*p && (uint32_t)(uintptr_t)(*p)->id != (uint32_t)token) p = &(*p)->next;
+  return p;
+}
+static void em_io_free_inputs(em_input *p) {
+  while (p) {
+    em_input *next = p->next;
+    free(p->data);
+    free(p);
+    p = next;
+  }
+}
+static void em_io_cleanup(em_io_task **p) {
+  em_io_task *t = *p;
+  *p = t->next;
+  size_t slot = (uintptr_t)t->id % EM_HISTORY;
+  em_history[slot].id = t->id;
+  em_history[slot].name = t->name;
+  em_io_free_inputs(t->inputs);
+  free(t->result.data);
+  free(t);
+}
+static void em_io_unregister(em_task *id) {
+  em_event **p = &em_events;
+  while (*p) {
+    em_event *e = *p;
+    if (e->id != id) { p = &e->next; continue; }
+    *p = e->next;
+    free(e);
+  }
+}
+static void em_io_init(void) {
+  if (em_pipe[0] != -1) return;
+  em_owner = pthread_self();
+  if (pipe(em_pipe)) em_oom();
+  for (int i = 0; i < 2; ++i) {
+    if (fcntl(em_pipe[i], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(em_pipe[i], F_SETFL, O_NONBLOCK) < 0) em_oom();
+  }
+}
+EM_LOCAL em_task *em_io_begin(const char *name, enum em_result_kind expected) {
+  em_io_init();
+  em_in_launch = 1;
+  em_io_task *t = em_io_alloc(sizeof *t);
+  pthread_mutex_lock(&em_task_mutex);
+  do {
+    if ((uint32_t)++em_serial == 0) ++em_serial;
+    t->id = (em_task *)(uintptr_t)em_serial;
+  } while (*em_io_token((uint32_t)em_serial));
+  t->expected = expected;
+  t->starting = 1;
+  t->name = name;
+  t->next = em_tasks;
+  em_tasks = t;
+  pthread_mutex_unlock(&em_task_mutex);
+  return t->id;
+}
+EM_LOCAL void em_io_keep(em_task *id, void *data) {
+  em_input *in = em_io_alloc(sizeof *in);
+  pthread_mutex_lock(&em_task_mutex);
+  em_io_task *t = *em_io_slot(id);
+  in->data = data;
+  in->next = t->inputs;
+  t->inputs = in;
+  pthread_mutex_unlock(&em_task_mutex);
+}
+EM_LOCAL const uint8_t *em_io_copy(em_task *id, const void *data, size_t n) {
+  void *copy = em_io_alloc(n);
+  if (n) memcpy(copy, data, n);
+  em_io_keep(id, copy);
+  return copy;
+}
+static const char *em_completion_name(enum em_result_kind kind) {
+  switch (kind) {
+    case EM_INT: return "em_complete_int";
+    case EM_UINT: return "em_complete_uint";
+    case EM_BYTE: return "em_complete_uint8";
+    case EM_BOOL: return "em_complete_bool";
+    case EM_UNIT: return "em_complete_unit";
+    case EM_LONG: return "em_complete_int64";
+    case EM_UINT64: return "em_complete_uint64";
+    case EM_HANDLE: return "em_complete_handle";
+    case EM_REAL: return "em_complete_float";
+    case EM_STRING: return "em_complete_string";
+    case EM_BYTES: return "em_complete_bytes";
+    default: return "em_complete_defect";
+  }
+}
+static void em_io_bad_task(em_task *id, const char *operation) {
+  if ((uintptr_t)id && (uintptr_t)id <= em_serial) return;
+  fprintf(stderr,"emela: %s was given %p, which is not a task\\n",operation,(void *)id);
+  abort();
+}
+static void em_io_on_owner(const char *operation) {
+  if (em_pipe[0] != -1 && !pthread_equal(pthread_self(),em_owner)) {
+    fprintf(stderr,"emela: %s was called outside the runtime's thread\\n",operation);
+    abort();
+  }
+}
+static em_result em_io_problem(const char *msg) {
+  char *copy = strdup(msg ? msg : "");
+  if (!copy) em_oom();
+  return (em_result){EM_DEFECT, 0, copy, 0};
+}
+static em_result em_io_named(const char *name, const char *issue) {
+  size_t len = strlen(name) + strlen(issue) + 32;
+  char *message = em_io_alloc(len);
+  snprintf(message,len,"external function `%s` %s",name,issue);
+  return (em_result){EM_DEFECT,0,message,0};
+}
+static em_result em_io_twice(const char *name) {
+  if (!name) return em_io_problem("the task of an external function was completed twice");
+  size_t len = strlen(name)+64;
+  char *message = em_io_alloc(len);
+  snprintf(message,len,"the task of external function `%s` was completed twice",name);
+  return (em_result){EM_DEFECT,0,message,0};
+}
+static void em_io_late(const char *name) {
+  if (!em_outside) {
+    em_outside = em_io_twice(name).data;
+    em_late_after = em_delivery;
+  }
+}
+static em_result em_io_validate(em_io_task *t, em_result value) {
+  if (value.kind == EM_DEFECT) return value;
+  if (value.kind != t->expected) {
+    char issue[160];
+    snprintf(issue,sizeof issue,"was completed with `%s`, which does not match its return type",
+             em_completion_name(value.kind));
+    free(value.data);
+    return em_io_named(t->name,issue);
+  }
+  if (value.kind == EM_BYTES && value.len > INT32_MAX) {
+    free(value.data);
+    return em_io_named(t->name,"returned more bytes than a Bytes can hold");
+  }
+  if (!value.data && (value.kind == EM_STRING || (value.kind == EM_BYTES && value.len)))
+    return em_io_named(t->name,"returned NULL");
+  return value;
+}
+static void em_io_publish(em_task *id, em_result r) {
+  pthread_mutex_lock(&em_task_mutex);
+  em_io_bad_task(id,em_completion_name(r.kind));
+  em_io_task **p = em_io_slot(id);
+  em_io_task *t = *p;
+  if (!t) {
+    free(r.data);
+    size_t slot = (uintptr_t)id % EM_HISTORY;
+    em_io_late(em_history[slot].id == id ? em_history[slot].name : NULL);
+  } else if (t->result.kind != EM_PENDING) {
+    free(r.data);
+    if (t->starting && pthread_equal(em_owner,pthread_self())) {
+      free(t->result.data);
+      t->result = em_io_twice(t->name);
+    } else {
+      em_io_late(t->name);
+    }
+  } else {
+    t->result = em_io_validate(t,r);
+    t->order = ++em_delivery;
+    if (t->discarded) em_io_cleanup(p);
+  }
+  if (!pthread_equal(em_owner, pthread_self())) {
+    char b = 1;
+    while (write(em_pipe[1], &b, 1) == -1 && errno == EINTR) {}
+  }
+  pthread_mutex_unlock(&em_task_mutex);
+}
+void em_complete_int(em_task *id, int32_t v) { em_io_publish(id,(em_result){EM_INT,(uint32_t)v,NULL,0}); }
+void em_complete_uint(em_task *id, uint32_t v) { em_io_publish(id,(em_result){EM_UINT,v,NULL,0}); }
+void em_complete_bool(em_task *id, bool v) { em_io_publish(id,(em_result){EM_BOOL,v,NULL,0}); }
+void em_complete_uint8(em_task *id, uint8_t v) { em_io_publish(id,(em_result){EM_BYTE,v,NULL,0}); }
+void em_complete_unit(em_task *id) { em_io_publish(id,(em_result){EM_UNIT,0,NULL,0}); }
+void em_complete_int64(em_task *id, int64_t v) { em_io_publish(id,(em_result){EM_LONG,(uint64_t)v,NULL,0}); }
+void em_complete_uint64(em_task *id, uint64_t v) { em_io_publish(id,(em_result){EM_UINT64,v,NULL,0}); }
+void em_complete_handle(em_task *id, void *v) { em_io_publish(id,(em_result){EM_HANDLE,(uintptr_t)v,NULL,0}); }
+void em_complete_float(em_task *id, double v) { em_io_publish(id,(em_result){EM_REAL,em_bits(v),NULL,0}); }
+void em_complete_defect(em_task *id, const char *msg) { em_io_publish(id,em_io_problem(msg)); }
+void em_complete_string(em_task *id, char *v) { em_io_publish(id,(em_result){EM_STRING,0,v,0}); }
+void em_complete_bytes(em_task *id, uint8_t *data, size_t n) {
+  em_io_publish(id,(em_result){EM_BYTES,0,data,n});
+}
+EM_LOCAL Word em_io_started(em_task *id) {
+  pthread_mutex_lock(&em_task_mutex);
+  em_io_task *t = *em_io_slot(id);
+  t->starting = 0;
+  pthread_mutex_unlock(&em_task_mutex);
+  return em_small((uint32_t)(uintptr_t)id);
+}
+EM_LOCAL Word em_io_pending(Word *sp) {
+  (void)sp;
+  pthread_mutex_lock(&em_task_mutex);
+  int pending = em_outside && !em_delivered;
+  /* Deliver a valid first completion before a later exception. */
+  if (pending) for (em_io_task *t=em_tasks; t; t=t->next) {
+    if (t->order && t->order <= em_late_after) { pending = 0; break; }
+  }
+  pthread_mutex_unlock(&em_task_mutex);
+  return em_small(pending);
+}
+EM_LOCAL Word em_io_interrupt(Word *sp) {
+  pthread_mutex_lock(&em_task_mutex);
+  char *message = strdup(em_outside ? em_outside : "");
+  em_delivered = 1;
+  pthread_mutex_unlock(&em_task_mutex);
+  if (!message) em_oom();
+  return em_host_string(sp,message,"suspend");
+}
+EM_LOCAL Word em_io_clear(Word *sp) {
+  (void)sp;
+  pthread_mutex_lock(&em_task_mutex);
+  /* End this test's registrations. A worker may still be holding
+     copied arguments until it acknowledges cancellation. */
+  for (em_io_task *t=em_tasks; t; t=t->next) {
+    if (t->discarded) em_io_unregister(t->id);
+  }
+  free(em_outside);
+  em_outside = NULL;
+  em_delivered = 0;
+  pthread_mutex_unlock(&em_task_mutex);
+  return em_small(0);
+}
+EM_LOCAL Word em_io_exhausted(Word *sp) {
+  (void)sp;
+  int flag = em_stalled;
+  em_stalled = 0;
+  return em_small(flag);
+}
+EM_LOCAL Word em_io_label(Word *sp, Word token) {
+  pthread_mutex_lock(&em_task_mutex);
+  em_io_task *t = *em_io_token(token);
+  char *label = strdup(t ? t->name : "");
+  pthread_mutex_unlock(&em_task_mutex);
+  if (!label) em_oom();
+  return em_host_string(sp,label,"suspend");
+}
+EM_LOCAL Word em_io_failed(Word *sp, Word token) {
+  (void)sp;
+  pthread_mutex_lock(&em_task_mutex);
+  em_io_task *t = *em_io_token(token);
+  int failed = !t || t->result.kind == EM_DEFECT;
+  pthread_mutex_unlock(&em_task_mutex);
+  return em_small(failed);
+}
+static int64_t em_now_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts)) em_oom();
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static void em_io_watch(int fd, short flags, int64_t due, em_task *id, em_callback fn, void *ctx) {
+  pthread_mutex_lock(&em_task_mutex);
+  em_io_task *t = *em_io_slot(id);
+  if (t && t->result.kind == EM_PENDING) {
+    em_event **at = &em_events;
+    while (*at) at = &(*at)->next;
+    *at = em_io_alloc(sizeof **at);
+    **at = (em_event){NULL, fd, flags, due, id, fn, ctx, ++em_issued};
+  }
+  pthread_mutex_unlock(&em_task_mutex);
+}
+void em_after(int64_t ms, em_task *id, em_callback fn, void *ctx) {
+  em_io_on_owner("em_after");
+  em_io_bad_task(id,"em_after");
+  int64_t now = em_iteration < 0 ? em_now_ms() : em_iteration;
+  int64_t due = ms <= 0 ? now : (ms > INT64_MAX - now ? INT64_MAX : now + ms);
+  em_io_watch(-1, 0, due, id, fn, ctx);
+}
+void em_on_readable(int fd, em_task *id, em_callback fn, void *ctx) {
+  em_io_on_owner("em_on_readable");
+  em_io_bad_task(id,"em_on_readable");
+  em_io_watch(fd, POLLIN, 0, id, fn, ctx);
+}
+void em_on_writable(int fd, em_task *id, em_callback fn, void *ctx) {
+  em_io_on_owner("em_on_writable");
+  em_io_bad_task(id,"em_on_writable");
+  em_io_watch(fd, POLLOUT, 0, id, fn, ctx);
+}
+void em_on_cancel(em_task *id, em_callback fn, void *ctx) {
+  em_io_on_owner("em_on_cancel");
+  em_io_bad_task(id,"em_on_cancel");
+  pthread_mutex_lock(&em_task_mutex);
+  em_io_task *t = *em_io_slot(id);
+  int pending = t && t->result.kind == EM_PENDING;
+  int cancelled = pending && t->discarded;
+  if (pending && !cancelled) { t->cancel = fn; t->context = ctx; }
+  pthread_mutex_unlock(&em_task_mutex);
+  if (cancelled) {
+    int saved = em_in_callback;
+    em_in_callback = 0;
+    fn(id,ctx);
+    em_in_callback = saved;
+  }
+}
+
+/* The top-level result is either a completed Step or an idle request
+   carrying the only continuation that may resume the Emela scheduler.
+   Store it on the managed stack while a host callback owns the thread. */
+static Word *em_active;
+static int64_t em_deadline = -1;
+static int em_running(void) {
+  return em_active && em_is_object(*em_active) && em_tag(*em_active) == 4;
+}
+static void em_arm(void) {
+  em_deadline = -1;
+  if (!em_running()) return;
+  int32_t ms = (int32_t)em_field(em_field(*em_active,0),0);
+  if (ms >= 0) em_deadline = em_now_ms()+ms;
+}
+static int64_t em_remaining(void) {
+  if (em_deadline < 0) return -1;
+  int64_t now = em_now_ms();
+  return now < em_deadline ? em_deadline-now : 0;
+}
+static void em_resume_jobs(void) {
+  if (!em_running()) return;
+  int saved = em_in_callback;
+  em_in_callback = 0;
+  Word next = em_field(*em_active,1);
+  Word *sp = em_active + 1;
+  typedef RWord (*em_resume_fn)(Word *,Word,Word);
+  RWord out;
+  EM_CIRCLE(out,RWord,((em_resume_fn)em_field(next,0))(sp,next,em_small(0)),sp);
+  if (out.e) abort();
+  *em_active = out.v;
+  em_arm();
+  em_in_callback = saved;
+}
+static int em_io_loop(const char *name) {
+  em_io_on_owner(name);
+  if (em_in_launch && !em_in_callback) {
+    fprintf(stderr,"emela: %s was called while Emela code is running\\n",name);
+    abort();
+  }
+  return em_running();
+}
+
+/* Registrations are inspected under the same lock as cross-thread
+   completions. A snapshot stores serial numbers, never pointers to
+   registrations a callback might remove. */
+static int em_io_has_ready(void) {
+  if (em_outside && !em_delivered) return 1;
+  for (em_io_task *j=em_tasks; j; j=j->next)
+    if (j->result.kind != EM_PENDING) return 1;
+  return 0;
+}
+static size_t em_io_collect(em_wait *to, size_t cap, int64_t *ms) {
+  size_t count = 1;
+  int64_t now = em_now_ms();
+  if (cap) to[0] = (em_wait){em_pipe[0],false};
+  if (em_io_has_ready()) *ms = 0;
+  for (em_event **p=&em_events; *p;) {
+    em_event *e = *p;
+    em_io_task *t = *em_io_slot(e->id);
+    if (!t || t->result.kind != EM_PENDING) {
+      *p = e->next;
+      free(e);
+      continue;
+    }
+    if (e->fd < 0) {
+      int64_t d = e->due > now ? e->due - now : 0;
+      if (*ms < 0 || *ms > d) *ms = d;
+    } else {
+      if (count < cap) to[count] = (em_wait){e->fd,e->flags==POLLOUT};
+      ++count;
+    }
+    p = &e->next;
+  }
+  return count;
+}
+size_t em_waits(em_wait *to, size_t cap, int64_t *ms) {
+  *ms = -1;
+  if (!em_io_loop("em_waits")) return 0;
+  *ms = em_remaining();
+  pthread_mutex_lock(&em_task_mutex);
+  size_t n = em_io_collect(to,cap,ms);
+  pthread_mutex_unlock(&em_task_mutex);
+  return n;
+}
+static void em_io_dispatch(em_event *run) {
+  int saved = em_in_callback;
+  em_in_callback = 1;
+  run->fn(run->id,run->ctx);
+  em_in_callback = saved;
+  free(run);
+}
+static void em_io_turn(int wait) {
+  int64_t ms = wait ? em_remaining() : 0;
+  pthread_mutex_lock(&em_task_mutex);
+  size_t n = em_io_collect(NULL,0,&ms);
+  if (ms < 0 && n == 1) {
+    pthread_mutex_unlock(&em_task_mutex);
+    em_stalled = 1;
+    em_resume_jobs();
+    return;
+  }
+  struct pollfd *fds = em_io_alloc(sizeof(struct pollfd)*n);
+  uint64_t *keys = em_io_alloc(sizeof(uint64_t)*n);
+  fds[0] = (struct pollfd){em_pipe[0],POLLIN,0};
+  size_t i = 1;
+  for (em_event *e=em_events; e; e=e->next) {
+    if (e->fd < 0) continue;
+    keys[i] = e->sequence;
+    fds[i++] = (struct pollfd){e->fd,e->flags,0};
+  }
+  uint64_t cutoff = em_issued;
+  pthread_mutex_unlock(&em_task_mutex);
+  int count = poll(fds,n,ms > INT_MAX ? INT_MAX : (int)ms);
+  if (count < 0) {
+    int interrupted = errno == EINTR;
+    free(fds);
+    free(keys);
+    if (!interrupted) em_oom();
+    return;
+  }
+  int64_t saved = em_iteration;
+  em_iteration = em_now_ms();
+  pthread_mutex_lock(&em_task_mutex);
+  char buf[128];
+  while (read(em_pipe[0],buf,sizeof buf) > 0) {}
+  int ready = em_io_has_ready();
+  pthread_mutex_unlock(&em_task_mutex);
+  if (ready || em_remaining() == 0) em_resume_jobs();
+  while (em_running()) {
+    em_event **selected = NULL;
+    pthread_mutex_lock(&em_task_mutex);
+    for (em_event **p=&em_events; *p; p=&(*p)->next) {
+      em_event *e = *p;
+      if (e->sequence > cutoff) break;
+      em_io_task *t = *em_io_slot(e->id);
+      if (!t || t->result.kind != EM_PENDING) continue;
+      if (e->fd < 0) {
+        if (e->due <= em_iteration &&
+            (!selected || ((*selected)->fd < 0 && e->due < (*selected)->due))) selected = p;
+      } else if (!selected || (*selected)->fd < 0) {
+        for (size_t j=1; j<n; ++j) {
+          if (keys[j] == e->sequence && fds[j].revents) { selected = p; break; }
+        }
+      }
+    }
+    em_event *run = selected ? *selected : NULL;
+    if (selected) *selected = run->next;
+    pthread_mutex_unlock(&em_task_mutex);
+    if (!run) break;
+    em_io_dispatch(run);
+    pthread_mutex_lock(&em_task_mutex);
+    ready = em_io_has_ready();
+    pthread_mutex_unlock(&em_task_mutex);
+    if (ready) em_resume_jobs();
+  }
+  em_iteration = saved;
+  free(fds);
+  free(keys);
+}
+bool em_run_ready(void) {
+  if (!em_io_loop("em_run_ready")) return false;
+  em_io_turn(0);
+  return em_running();
+}
+EM_LOCAL Word em_io_drive(Word *sp, Word step) {
+  if (sp >= em_stack_end) em_oom();
+  em_io_init();
+  *sp = step;
+  em_active = sp;
+  em_arm();
+  while (em_running()) em_io_turn(1);
+  em_active = NULL;
+  em_in_launch = 0;
+  return *sp;
+}
+EM_LOCAL Word em_io_idle(Word *sp, Word ms) {
+  (void)sp;
+  em_io_init();
+  (void)ms;
+  if (em_running()) em_io_turn(1);
+  return em_small(0);
+}
+EM_LOCAL Word em_io_ready(Word *sp, Word token) {
+  (void)sp;
+  pthread_mutex_lock(&em_task_mutex);
+  em_io_task *t = *em_io_token(token);
+  int ready = !t || t->result.kind != EM_PENDING;
+  if (t && ready) {
+    for (em_io_task *x = em_tasks; x; x = x->next)
+      if (x->order && x->order < t->order && !x->discarded) { ready = 0; break; }
+  }
+  pthread_mutex_unlock(&em_task_mutex);
+  return em_small(ready);
+}
+EM_LOCAL Word em_io_cancel(Word *sp, Word token) {
+  (void)sp;
+  pthread_mutex_lock(&em_task_mutex);
+  em_io_task **p = em_io_token(token);
+  em_task *id = *p ? (*p)->id : NULL;
+  em_callback cancel = NULL;
+  void *ctx = NULL;
+  if (*p) {
+    em_io_task *t = *p;
+    if (t->result.kind != EM_PENDING) {
+      em_io_unregister(id);
+      em_io_cleanup(p);
+    } else {
+      t->discarded = 1;
+      cancel = t->cancel;
+      ctx = t->context;
+      if (cancel) em_io_unregister(id);
+    }
+  }
+  pthread_mutex_unlock(&em_task_mutex);
+  if (cancel) cancel(id,ctx);
+  return em_small(0);
+}
+EM_LOCAL Word em_io_error(Word *sp, Word token) {
+  pthread_mutex_lock(&em_task_mutex);
+  em_io_task *t = *em_io_token(token);
+  const char *msg = !t ? "unknown host task" : t->result.kind == EM_DEFECT ? t->result.data : "";
+  char *copy = strdup(msg);
+  pthread_mutex_unlock(&em_task_mutex);
+  if (!copy) em_oom();
+  return em_host_string(sp, copy, "suspend");
+}
+EM_LOCAL Word em_io_take(Word *sp, Word token) {
+  pthread_mutex_lock(&em_task_mutex);
+  em_io_task **p = em_io_token(token);
+  em_task *id = *p ? (*p)->id : NULL;
+  if (!*p) abort();
+  em_result r = (*p)->result;
+  (*p)->result.data = NULL;
+  em_io_unregister(id);
+  em_io_cleanup(p);
+  pthread_mutex_unlock(&em_task_mutex);
+  switch (r.kind) {
+    case EM_UNIT: case EM_BOOL: case EM_BYTE: case EM_UINT:
+    case EM_INT: return em_small((uint32_t)r.bits);
+    case EM_LONG: return em_int64(r.bits);
+    case EM_HANDLE: case EM_UINT64: return em_uint64(r.bits);
+    case EM_REAL: return em_of_real(em_from_bits(r.bits));
+    case EM_STRING: return em_host_string(sp,r.data,"suspend");
+    case EM_BYTES: return em_host_bytes(sp,(em_bytes){r.data,r.len},"suspend");
+    default: abort();
+  }
+}
+"""

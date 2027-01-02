@@ -24,7 +24,7 @@ file, and `machine` stands for one of the first three.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/emela-lang/emelac/main/install.sh | sh
 ```
 
 Installs the newest release as `~/.local/bin/emelac` and `~/.local/lib/emelac/`, verifying SHA-256
@@ -33,7 +33,7 @@ checksums against the GitHub Release. Run it again to put the newest version in 
 The channel `nightly` has the newest build of `develop`, which is there some minutes after every merge:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Nyanziba/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
+curl -fsSL https://raw.githubusercontent.com/emela-lang/emelac/main/install.sh | EMELAC_CHANNEL=nightly sh
 ```
 
 `EMELAC_VERSION` (the tag of a release, whatever the channel is), `EMELAC_PREFIX`, and `EMELAC_TARGET`
@@ -63,6 +63,7 @@ cmp build/stage1 build/stage2        # 0 diff — bit-identical fixed point
 ## Usage
 
 ```sh
+emelac check .                                           # type check, including test/, without emitting
 emelac build                                             # build current Pome.toml project
 emelac build . -o build/stage3                           # self-host to explicit output
 emelac build . --target linux-arm64 -o build/emelac-linux-arm64
@@ -111,8 +112,8 @@ Options:
 
 `Pome.toml` names a dependency by the path of its source, as for the official compiler, and
 `[replace]` has its directory: nothing is fetched. `bench/linalg/Pome.toml` is an example with six
-libraries. A dependency may also have parts that this compiler cannot build, such as effects, as long
-as the program does not reach them. `docs/subset.md` has the rules.
+libraries. A dependency may also have parts that this compiler cannot build, such as bindings for another
+target, as long as the program does not reach them. `docs/subset.md` has the rules.
 
 ## Benchmarks
 
@@ -192,7 +193,14 @@ program of it.
 
 ## Bootstrap & Verification
 
+`bin/bootstrap` defaults to the checked-in JavaScript seed. Use `--host-only` to
+build all outputs locally and omit the additional Docker comparison. The older
+`--macos-only` spelling still works. An explicit Stage-0 path selects the legacy
+reference build. To compare a conformance run against a reference compiler,
+pass its executable as the second argument to `bin/conformance`.
+
 ```sh
+bin/bootstrap --host-only                # no Rust toolchain or Docker required
 bin/bootstrap --seed                     # bootstrap from seed/emelac.mjs across all targets
 bin/bootstrap --selfhost build/stage2    # pure self-hosted bootstrap on macOS and Linux (Docker)
 bin/conformance --linux build/stage2-linux-arm64 build/stage2
@@ -234,7 +242,139 @@ The native runtime implements macOS ARM64, Linux ARM64, and Linux x86_64 file sy
 `[dev-dependencies]` and `[replace]`), recursively discovers `src/**/*.emel` and `lib/**/*.emel`, and
 maps relative file paths to Emela module names.
 
+## Embedding the compiler
+
+Emela tools can import `Emelac.Driver` directly. Give `github.com/emela-lang/emelac` a
+`[replace]` path in the tool's manifest and use the matching `lib/` when building it.
+[The test consumer](tests/host/driver) is a complete project. Its entry point is separate
+from the compiler's command-line entry point.
+
+- `Driver.load` resolves the project and dependencies. A `Project` holds the text of each
+  `Document`, so an editor can replace a buffer without writing to disk.
+- `Driver.check` runs parsing, name resolution, type, effect and error checking without
+  specializing, generating code or requiring a main function. It returns only the
+  project's own documents and syntax trees. `emelac check` uses this entry point.
+- `Driver.analyze` additionally retains resolved result and parameter types, propagated error
+  tags and effects, and the owner, binding slot and inferred type at local declarations and references.
+  A handler that consumes an error removes that error from the caller's inferred set.
+- `Pome.discover` accepts readers for directories, manifests and module lists so tools can
+  inspect a previous revision with the same module visibility as a filesystem project.
+- `Driver.emit` builds from the snapshot. `Driver.tests` and `Driver.emit_tests` select by
+  substring and give a tool the ordered names and the runner of `[cmd.test.events]`.
+  The stream ends with the `done` event even after a failed test. `emelac test` retains
+  its direct runner and exit codes. An assertion in a test event reports its source
+  location and the text of the expression. For a failed comparison with a Show
+  implementation it also reports the two values, evaluated once.
+- `Driver.emit_report` takes the entry module, an optional test filter and the
+  directories and output names of resolved packages. Its report identifies copied
+  host files, input files and directories, JS package imports and native C sources.
+
+Run `node tests/host/check.mjs build/stage2` after the bootstrap. It checks an in-memory
+change, a library without a main function, streaming input while the pipe is still open,
+and the generated test protocol on the machine, JS, C and Wasm targets. It needs Node.js,
+a C compiler and Wasmtime 49+.
+
+### Tasks and generators
+
+Programs that need to suspend use an Emela scheduler on all four backends.
+`FiberLower` transforms calls that may wait into continuations after specialization.
+The entry point runs the ready queue in `Std.Scheduler`. Ordinary programs retain the
+direct calling convention. This is single-threaded cooperative execution.
+
+`Std.Task` implements groups, background tasks, join, both, all, map, race and timeout.
+`Std.Queue` hands a value to the first waiting receiver and `Std.Semaphore` hands out
+counted permits in order. `Std.Generator` starts on the first `next` and resumes a
+suspended `yield` with the next input. Releases run on interruption, including when a
+producer is closed. The host tests exercise these cases on each backend.
+
+A `TestClock` wait advances the virtual clock when the scheduler has no other
+runnable jobs or pending host work. Equal deadlines resume in registration order.
+A handler release can wait, even during cancellation. The JS and C host adapters
+report late errors after releases and let the next test start with a fresh boundary.
+
+Capability lifetime checks are incomplete. The standalone `SystemCommand` and
+`SystemHttp` implementations still use blocking calls. A distribution driver can
+supply its own asynchronous handlers through the host modules below.
+
+### Standard streams and test state
+
+System and test streams implement the same `Std.Process` effects. A scope
+can bind `State(StdinLines(...)), TestStdin`, `State(StdoutText(...)), TestStdout`
+and `State(StderrText(...)), TestStderr` together. Each typed alias sees the
+nearest matching slot. Reading a line and reading the remaining text share
+one cursor. See [typed_state.emel](tests/programs/typed_state.emel).
+A broken stdout interrupts the program and exits with status 141 after
+releases run. Further writes to a broken stderr are discarded. An interrupted
+write passes through `Exit.attempt`.
+
+### WASI components
+
+For a distribution build, `Driver.emit_report` emits a WASI 0.3 component
+directly in Emela. Run a command with `wasmtime run -S p3=y main.wasm`.
+The ordinary `emelac build --target wasm` path still emits a preview1 core
+module. The component encoder, canonical ABI shims and the core share one
+memory. The component imports only the optional clock, timer, argument,
+environment and random functions used by the program.
+
+A single-argument `@entry(Http.serve)` can be run with
+`wasmtime serve -S p3=y,cli=y --addr 127.0.0.1:8080 main.wasm`.
+The adapter consumes the input stream, checks text and query encoding,
+normalizes fields, runs the handler and returns the response resource
+before streaming the body. The component resets the managed heap, const
+cache and standard streams for each request. The host owns the listener.
+The service currently accepts handlers with no outstanding capabilities.
+
+### Host modules
+
+`Driver.javascript(project, module)` returns the JS source and optional HTTP launcher as
+strings. For a fully in-memory project provide standard library files as dependency
+documents and leave `library` empty. A JS module can expose typed functions with
+`@export(js, "name")` or properties with `@export(js, "default", "name")`. A function used
+as the first parameter of a custom adapter is supplied by `@entry`. Importing the output
+leaves `main` idle. The single-argument form of `@entry(Http.serve)` produces a Fetch
+handler. Building it to a directory also produces `serve.mjs` for Node.js. The distribution's Wasm adapter is described above. Support for a per-request background
+capability is pending.
+
+File-backed JS builds resolve `@external(js, "./path.mjs", "name")` from its declaring
+module. The output includes neighbouring resources under `emela_project/`, `emela_tests/`
+or `emela_pomes/`. Move the entire output directory together. Single-file builds copy
+only the files named explicitly. A file outside the roots keeps an absolute file URL.
+Local host files need a file-backed build. Package imports are discovered from direct
+bindings and static imports and re-exports, without evaluating JS during compilation.
+
+Native builds link `@external(c, "./path.c", "name")` sources and accept
+system symbols via `@external(c, "name")`. The generated `emela.h` declares
+the byte buffer, output functions and task callbacks. The bridge copies malloc-owned
+results, rejects NULs in input strings and repairs invalid UTF-8 from the host.
+
+Declare a host function as `suspend fn` to wait for an asynchronous result.
+JS passes an `AbortSignal` as the final argument. A C function instead receives
+an opaque `em_task *` and reports one completion using the result type's
+`em_complete_*` function. Register timers, descriptor readiness and cancellation
+on the runtime thread. A worker thread may report completion if the host keeps
+a registration alive while the worker runs. Hosts with their own event loops
+can call `em_run_ready` and `em_waits` from a callback. See
+[the executable examples](tests/host/async.mjs) and the generated header.
+Asynchronous host bindings are available for JS and native builds. They do
+not provide a general C array interface or asynchronous exports.
+
+`Std.Command` transports binary input and output via private files on POSIX hosts. It
+distinguishes signals from an explicit exit status and observes the configured combined
+output bound. It waits synchronously and does not yet provide process-group cancellation.
+`Std.Http.SystemHttp` uses curl (with `header_json`) on those hosts. The value-level HTTP
+modules and test handlers are also available on Wasm. `Std.Random.SystemRandom` uses
+the host random source on each backend.
+
+Run `node tests/host/check.mjs build/stage2` to check host interoperability and run
+typed effect, task, queue, generator and error propagation programs on all four backends.
+The suite also checks invalid uses of handlers, applied labels and pure callbacks.
+Run `node tests/host/exports.mjs build/stage2` for the JS boundary and
+`node tests/host/http.mjs build/stage2` for a loopback client test on the three
+process-enabled targets.
+
 ## Source
+
+`Main` is the command-line entry point. `Driver` owns the compilation pipeline.
 
 `Lexer`, `Parser` (to `Syntax`), `Scope` (names), `Check`, `Infer` and `Coverage` (to `Core`),
 `Mono` with `Holders` (copies of generic functions for the types that need one), `ShowLower`,
@@ -257,7 +397,9 @@ code needs), `Pome` (`Pome.toml` manifest & module tree loader), `Target`, and `
 | JavaScript | `JsCodegen`, `JsBody`, `JsMatch`, `JsPrims`, `JsUses` (how locals are used), `JsMachine` (deep recursion), `JsCode`, `JsOutput`, `JsRuntime` |
 | C | `CCodegen`, `CModule`, `CFunction`, `CBody`, `CMatch`, `CPrims`, `CFrame` (what the collector sees), `CCode`, `CRuntime`, `COutput` (starts the C compiler) |
 
-Smaller parts of the front: `Derive` makes the `impl`s of `derive Encode` and the like, `LeftOut` takes
+`Effects` passes user capabilities through the call graph. `Providers` builds the records and
+factories for handlers. `Transform` shares lexical-name traversal across these passes.
+`Derive` makes the `impl`s of `derive Encode` and the like, `LeftOut` takes
 out of a dependency what cannot be built, `Attempt` makes the body of `Exit.attempt`, and `WideCalls`
 packs the arguments of a call that has more than there are registers.
 

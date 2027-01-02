@@ -1,0 +1,229 @@
+# Lower a named or default JS export to a checked function. A custom
+# entry adapter binds its first argument once per host invocation.
+import Core.{CoreFn, Program, Ty, Con, Fun, Local, CallFn, FnValue, Make, Shape}
+import Infer
+import JsBody.{Names}
+import JsCode
+import JsService
+import Providers
+import Scope.{FnInfo, Globals}
+import Syntax.{Module, Function, FunctionDecl, ExternalAttr}
+import Table.{Table}
+
+pub error Invalid(message: String)
+pub type Binding(name: String, member: Bool, function: String, params: List[Ty], returns: Ty)
+pub type Exports(program: Program, bindings: List[Binding])
+pub const ROOT = "$exports.root"
+
+pub fn is_http(m: Module, f: Function) -> Bool {
+  f.entry |> Option.map(|n| Providers.qualify(m, n) == "Std.Http.serve") |> Option.or(False)
+}
+
+pub fn exposes(m: Module) -> Bool {
+  List.any(m.decls, |d| {
+    d match {
+      FunctionDecl(f) -> Option.is_some(f.entry) || List.any(f.exports, |attr| attr.target == "js")
+      _ -> False
+    }
+  })
+}
+
+fn scalar(name: String) -> Bool {
+  List.any([
+    "Int.Int", "UInt.UInt", "Int64.Int64", "UInt64.UInt64", "UInt8.UInt8",
+    "Float.Float", "Bool.Bool", "String.String", "Std.Bytes.Bytes", "()",
+  ], |n| n == name)
+}
+
+pub fn boundary(g: Globals, ty: Ty) -> Bool {
+  ty match {
+    Con("Std.Array.Array", [t]) -> boundary(g, t)
+    Con(name, []) -> {
+      scalar(name) || (Table.get(g.types, name)
+        |> Option.map(|t| t.is_opaque && List.is_empty(t.constructors))
+        |> Option.or(False))
+    }
+    _ -> False
+  }
+}
+
+fn expose(
+  g: Globals,
+  state: Exports,
+  function: String,
+  info: FnInfo,
+  params: List[Ty],
+  marks: List[ExternalAttr],
+) -> Exports fails Invalid {
+  List.fold(marks, from: state, f: |out, attr| {
+    (name, member) = attr.args match {
+      [n] where n != "default" -> (n, False)
+      ["default", n] -> (n, True)
+      _ -> fail Invalid("error[E1301]: expected a JS export name or default property")
+    }
+    if name == "" || String.contains(name, "\u{0}") {
+      fail Invalid("error[E1301]: expected a non-empty export name")
+    }
+    if List.any(out.bindings, |b| b.name == name && b.member == member) {
+      fail Invalid("error[E5103]: `#{name}` is exported twice for target `js`")
+    }
+    if !List.is_empty(info.type_params) || !List.is_empty(info.fails) || !List.is_empty(info.effects) {
+      fail Invalid("error[E5101]: `#{info.name}` needs a concrete, non-failing host signature")
+    }
+    List.each([info.returns, ..params], |ty| {
+      if !boundary(g, ty) {
+        fail Invalid("error[E5101]: `#{info.name}` cannot exchange `#{Infer.show(ty)}` with JS")
+      }
+    })
+    binding = Binding(name, member, function, params, info.returns)
+    Exports(bindings: [binding, ..out.bindings], ..out)
+  })
+}
+
+fn types(info: FnInfo) -> List[Ty] { List.map(info.params, |(_, t)| t) }
+
+fn adapter(
+  state: Exports, g: Globals, marked: Table[String, List[ExternalAttr]],
+  name: String, key: String, info: FnInfo,
+) -> Exports fails Invalid {
+  missing = Invalid("error[E5104]: `#{key}` is not an entry adapter")
+  attrs = Table.get(marked, key) |> Option.or_fail(missing)
+  target = Table.get(g.functions, key) |> Option.or_fail(missing)
+  rest = types(target) match {
+    [Fun(args, ret, _, _), ..tail] -> {
+      if args != types(info) || ret != info.returns || !List.is_empty(info.type_params) {
+        fail Invalid("error[E5105]: `#{info.name}` does not fit `#{key}`")
+      }
+      tail
+    }
+    _ -> fail missing
+  }
+  params = List.range(0, List.length(rest))
+  values = [FnValue(name, []), ..List.map(params, |id| Local(id))]
+  wrapper = "$entry.#{name}"
+  body = CallFn(key, [], values, False)
+  fn_ = CoreFn(wrapper, [], params, body, False, Table.empty())
+  functions = Table.insert(state.program.functions, wrapper, fn_)
+  out = Exports(program: Program(functions:, ..state.program), ..state)
+  expose(g, out, wrapper, target, rest, attrs)
+}
+
+pub fn prepare(g: Globals, program: Program, modules: List[Module], home: String) -> Exports
+  fails Invalid {
+  items = List.flat_map(modules, |m| {
+    List.filter_map(m.decls, |d| {
+      d match {
+        FunctionDecl(f) where !List.is_empty(f.exports) || Option.is_some(f.entry) -> Some((m, f))
+        _ -> None
+      }
+    })
+  })
+  marked = List.fold(items, from: Table.empty(), f: |t, (m, f)| {
+    attrs = List.filter(f.exports, |a| a.target == "js")
+    if List.is_empty(attrs) { t } else { Table.insert(t, "#{m.name}.#{f.name}", attrs) }
+  })
+  List.fold(items, from: Exports(program, []), f: |out, (m, f)| {
+    name = "#{m.name}.#{f.name}"
+    err = Invalid("error[E5101]: missing checked export `#{name}`")
+    info = Table.get(g.functions, name) |> Option.or_fail(err)
+    is_adapter = types(info) match {
+      [Fun(..), ..] -> True
+      _ -> False
+    }
+    attrs = Table.get(marked, name) |> Option.or([])
+    if m.name != home && (Option.is_some(f.entry) || (!is_adapter && !List.is_empty(attrs))) {
+      fail Invalid("error[E5102]: `#{name}` is exported outside the entry module")
+    }
+    next = if is_adapter { out } else { expose(g, out, name, info, types(info), attrs) }
+    f.entry match {
+      Some(n) where !is_http(m, f) -> adapter(next, g, marked, name, Providers.qualify(m, n), info)
+      _ -> next
+    }
+  })
+}
+
+## Give whole-program transforms one root containing every public function.
+## This record is for reachability only and is never emitted or constructed.
+pub fn anchor(out: Exports, entry: String) -> Program {
+  if List.is_empty(out.bindings) {
+    out.program
+  } else {
+    names = List.map(out.bindings, |binding| binding.function)
+    roots = if entry == "" { names } else { [entry, ..names] }
+    n = List.length(roots)
+    body = Make(Shape(0, n, [(0, n)]), List.map(roots, |name| FnValue(name, [])))
+    root = CoreFn(ROOT, [], [], body, False, Table.empty())
+    Program(functions: Table.insert(out.program.functions, ROOT, root), ..out.program)
+  }
+}
+
+pub fn incoming(ty: Ty, raw: String, label: String, depth: Int) -> String {
+  ty match {
+    Con("Std.Array.Array", [t]) -> {
+      item = "$a#{depth}"
+      converted = incoming(t, item, label, depth + 1)
+      "({t:0,f:$apiArray(#{raw},#{label}).map(#{item}=>#{converted})})"
+    }
+    Con("Std.Bytes.Bytes", []) -> "$apiBytes(#{raw},#{label})"
+    Con("String.String", []) -> "$text(#{raw})"
+    Con("Bool.Bool", []) -> "Number(#{raw})"
+    Con("UInt.UInt", []) -> "$apiUInt(#{raw},4294967295,#{label})"
+    Con("UInt8.UInt8", []) -> "$apiUInt(#{raw},255,#{label})"
+    Con("UInt64.UInt64", []) -> "$apiUInt(#{raw},18446744073709551615n,#{label})"
+    Con("()", []) -> "0"
+    _ -> raw
+  }
+}
+
+pub fn outgoing(ty: Ty, raw: String, depth: Int) -> String {
+  ty match {
+    Con("Std.Array.Array", [t]) -> {
+      item = "$b#{depth}"
+      converted = outgoing(t, item, depth + 1)
+      "#{raw}.f.map(#{item}=>#{converted})"
+    }
+    Con("Std.Bytes.Bytes", []) -> "Uint8Array.from(#{raw},c=>c.charCodeAt(0))"
+    Con("String.String", []) -> "$externalString(#{raw})"
+    Con("Bool.Bool", []) -> "Boolean(#{raw})"
+    Con("()", []) -> "undefined"
+    _ -> raw
+  }
+}
+
+pub const CHECKS = """
+function $apiArray(value, name) {
+  if (!Array.isArray(value)) throw new TypeError("expected an Array in " + name);
+  return value;
+}
+function $apiBytes(value, name) {
+  if (!(value instanceof Uint8Array)) throw new TypeError("expected Uint8Array in " + name);
+  let bytes = "";
+  for (let i = 0; i < value.length; i += 8192) bytes += String.fromCharCode(...value.subarray(i, i + 8192));
+  return bytes;
+}
+function $apiUInt(value, limit, name) {
+  if (typeof value !== typeof limit || (typeof limit === "number" && !Number.isInteger(value))
+      || value < 0 || value > limit) throw new TypeError("expected unsigned integer in " + name);
+  return value;
+}
+"""
+
+pub fn glue(names: Names, bindings: List[Binding], is_service: Bool) -> String {
+  code = List.map(List.enumerate(bindings), |(n, b)| {
+    label = JsCode.string_literal(b.name)
+    entry = JsBody.function_name(names, b.function)
+    args = List.map(List.enumerate(b.params), |(i, t)| incoming(t, "$params[#{i}]", label, 0))
+    output = outgoing(b.returns, "$v", 0)
+    line = if b.member { "" } else { "export { $export_#{n} as #{label} };\n" }
+    "function $export_#{n}(...$params){const $v=$run(#{entry}(#{String.join(args, ",")}));return #{output};}\n#{line}"
+  })
+  members = List.filter_map(List.enumerate(bindings), |(n, b)| {
+    if b.member { Some("[#{JsCode.string_literal(b.name)}]:$export_#{n}") } else { None }
+  })
+  fields = if is_service { ["fetch:$fetch", ..members] } else { members }
+  export_default = if List.is_empty(fields) { "" } else {
+    "export default {#{String.join(fields, ",")}};\n"
+  }
+  checks = if List.is_empty(bindings) { "" } else { CHECKS }
+  "#{checks}#{String.concat(code)}#{export_default}"
+}

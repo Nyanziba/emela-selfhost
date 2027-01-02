@@ -246,7 +246,7 @@ static void caught(Word *sp, int i, const char *message) {
     assert(0);
   }
   assert(em_guard == g.before && em_turns == g.turns);
-  assert(em_size(em_what) == strlen(message) && !memcmp(em_bytes(em_what), message, strlen(message)));
+  assert(em_size(em_what) == strlen(message) && !memcmp(em_octets(em_what), message, strlen(message)));
   em_collect(sp);
 }
 
@@ -301,23 +301,26 @@ static void defects(Word *sp) {
 }
 
 static void process(Word *sp) {
-  assert(em_arg_count() == 3);
+  assert(em_cli_arg_count() == 3);
   SAME(em_program_path(sp), "./test");
   Word path = em_own_path(sp);
   uint32_t n = em_size(path);
   assert(n > 5 && em_byte(path, 0) == '/' && em_exists(path));
   SAME(em_slice(sp, path, n - 5, n), "/test");
-  SAME(em_arg_at(sp, 0), "unit");
-  SAME(em_arg_at(sp, 1), "");
-  SAME(em_arg_at(sp, 2), "a b");
-  SAME(em_arg_at(sp, 3), "");
-  SAME(em_arg_at(sp, -1), "");
+  SAME(em_cli_arg_at(sp, 0), "unit");
+  SAME(em_cli_arg_at(sp, 1), "");
+  SAME(em_cli_arg_at(sp, 2), "a b");
+  SAME(em_cli_arg_at(sp, 3), "");
+  SAME(em_cli_arg_at(sp, -1), "");
   em_write(UINT32_MAX, TEXT("ignored"));
   em_write(1, TEXT(""));
   signal(SIGCHLD, SIG_IGN);
   assert(em_run(TEXT("/bin/sh\0-c\0exit 37\0")) == 37);
   assert(em_run(TEXT("/bin/sh\0-c\0read line && test \"$line\" = input && printf child && printf err >&2\0")) == 0);
-  assert(em_run(TEXT("/bin/sh\0-c\0kill -TERM $$\0")) == 128 + SIGTERM);
+  /* Std.Process.run_program maps both to 143. The lower-level wait status
+     preserves the distinction needed by Std.Command. */
+  assert(em_run(TEXT("/bin/sh\0-c\0exit 143\0")) == 143);
+  assert(em_run(TEXT("/bin/sh\0-c\0kill -TERM $$\0")) == 256 + SIGTERM);
   assert(em_run(TEXT("sh\0-c\0exit 1\0")) == 127);
   assert(em_run(TEXT("/no/such/file\0")) == 127);
   assert(em_run(TEXT("")) == 127 && em_run(TEXT("/bin/sh")) == 127);
@@ -349,7 +352,7 @@ static void files(Word *sp) {
     Word data = em_field(c, 0);
     assert(n >= em_size(data));
     n -= em_size(data);
-    assert(!memcmp(em_bytes(sp[0]) + n, em_bytes(data), em_size(data)));
+    assert(!memcmp(em_octets(sp[0]) + n, em_octets(data), em_size(data)));
     ++chunks;
   }
   assert(!n && chunks > 1);
@@ -359,7 +362,7 @@ static void files(Word *sp) {
   EM_FOR_LIST(c, em_field(opt, 0)) {
     Word data = em_field(c, 0);
     for (size_t i = 0; i < em_size(data);) {
-      const unsigned char *p = em_bytes(data) + i;
+      const unsigned char *p = em_octets(data) + i;
       size_t len = p[16] + 256u * p[17];
       assert(len >= 20 && i + len <= em_size(data) && p[0]);
       if (!strcmp((const char *)p + (em_is_linux() ? 19 : 21), "a b")) {
@@ -581,7 +584,7 @@ static void bench(Word *sp) {
 }
 
 static int em_main(Word *sp) {
-  assert(em_arg_count());
+  assert(em_cli_arg_count());
   const char *mode = em_argv[1];
   if (!strcmp(mode, "unit")) {
     holes(sp);
