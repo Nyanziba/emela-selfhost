@@ -1,0 +1,231 @@
+# IR v2 layout and representation optimization decisions.
+#
+# Pure, target-independent decisions over `Ir2Layout.FullTypeLayout`:
+# 1. Inline / unboxed array element plans.
+# 2. Niche tag consumption for enum-like values.
+# 3. Scalar (by-value) record eligibility.
+# 4. RC representation plans (none, counted, cyclic).
+
+import Ir2Arena
+import Ir2Layout
+import Ir2Types
+
+# ---- 1. Array element inlining / unboxed arrays ----
+
+pub enum ArrayPlan {
+  Inline(Ir2Layout.FullTypeLayout, Int, Int)
+  Boxed
+}
+  derive Eq
+
+# Conservative element eligibility: only valid, non-RC, non-external,
+# non-recursive, scalar or unboxed-value layouts with a positive size and no
+# padding or inactive payload bytes. Padding is rejected so inline array
+# copies never move uninitialized padding bytes; MixedUnboxed is excluded
+# even when `has_rc` is somehow false.
+pub fn inline_element(x: Ir2Layout.FullTypeLayout) -> Bool {
+  kind_ok = x.kind == Ir2Types.Scalar || x.kind == Ir2Types.UnboxedValue
+  Ir2Layout.valid(x) && !x.has_rc && !x.is_external && !x.is_recursive_scc
+    && x.size > 0 && kind_ok && !x.has_padding && !x.has_inactive_payload
+}
+
+# Inline plan carries the element layout, element stride, and total bytes for
+# `count` elements. Any ineligible element, negative count, or byte overflow
+# falls back to Boxed.
+pub fn array_plan(element: Ir2Layout.FullTypeLayout, count: Int) -> ArrayPlan {
+  if count < 0 || !inline_element(element) {
+    Boxed
+  } else {
+    Ir2Layout.array_bytes(element, element.size, count) match {
+      Some(bytes) -> Inline(element, element.size, bytes)
+      None -> Boxed
+    }
+  }
+}
+
+# ---- 2. Niche / tag packing for enum-like values ----
+
+# If `slot` carries a niche range, use its first value as the enum tag and
+# return the remaining niche range. `None` means there is no niche to pack a
+# tag into and the caller must box or add an explicit tag field.
+pub fn niche_payload(slot: Ir2Layout.FullTypeLayout) -> Option[(Int, Option[Ir2Types.NicheRange])] {
+  slot.niche match {
+    Some(r) -> Some((r.first, Ir2Types.consume(r)))
+    None -> None
+  }
+}
+
+# Convenience: the tag value a slot's niche would consume, if any.
+pub fn tag_in_niche(slot: Ir2Layout.FullTypeLayout) -> Option[Int] {
+  niche_payload(slot) match {
+    Some((tag, _)) -> Some(tag)
+    None -> None
+  }
+}
+
+# ---- 3. Scalar / by-value record decision ----
+
+# A scalar record is a valid aggregate of fields that are each valid,
+# non-RC, and non-external, and whose `aos` layout is a non-external
+# UnboxedValue. Empty field lists are the unit record and are accepted.
+pub fn scalar_record(fields: List[Ir2Layout.FullTypeLayout]) -> Bool {
+  fields_ok = List.all(fields, |f| {
+    Ir2Layout.valid(f) && !f.has_rc && !f.is_external
+  })
+  if !fields_ok {
+    False
+  } else {
+    Ir2Layout.aos("Record", fields) match {
+      Some(layout) -> !layout.has_rc && !layout.is_external && layout.kind == Ir2Types.UnboxedValue
+      None -> False
+    }
+  }
+}
+
+# ---- 4. RC / cycle representation decision ----
+
+pub enum RcPlan {
+  NoRc
+  Counted
+  Cyclic
+}
+  derive Eq
+
+# Conservative RC plan:
+# - A layout without RC needs no representation.
+# - Any layout that can participate in a cycle uses the cyclic plan, even if
+#   immutable and region-owned.
+# - Only acyclic, immutable, region-owned values can drop RC: the region
+#   bulk-frees the value, so identity and escape must stay within the region.
+# - Everything else is counted.
+pub fn rc_plan(
+  x: Ir2Layout.FullTypeLayout,
+  can_cycle: Bool,
+  immutable: Bool,
+  region_owned: Bool,
+) -> RcPlan {
+  if !x.has_rc {
+    NoRc
+  } else if can_cycle {
+    Cyclic
+  } else if immutable && region_owned {
+    NoRc
+  } else {
+    Counted
+  }
+}
+
+# ---- 5. Tests ----
+
+@test
+fn layout_opt_array_inline() {
+  int = Ir2Layout.scalar("Int", Ir2Arena.IntSlot)
+  assert inline_element(int)
+  assert array_plan(int, 3) == Inline(int, 4, 12)
+  assert array_plan(int, 1) == Inline(int, 4, 4)
+  assert array_plan(int, 0) == Inline(int, 4, 0)
+}
+
+@test
+fn layout_opt_array_boundaries() {
+  int = Ir2Layout.scalar("Int", Ir2Arena.IntSlot)
+  assert array_plan(int, -1) == Boxed
+  assert array_plan(int, 2147483647) == Boxed
+  unit = Ir2Layout.scalar("Unit", Ir2Arena.UnitSlot)
+  assert !inline_element(unit)
+  assert array_plan(unit, 4) == Boxed
+}
+
+@test
+fn layout_opt_array_reject() {
+  sso_layout = Ir2Layout.sso()
+  assert sso_layout.has_rc
+  assert !inline_element(sso_layout)
+  assert array_plan(sso_layout, 2) == Boxed
+
+  external = Ir2Layout.FullTypeLayout("Opaque", Ir2Arena.BoxSlot, Ir2Types.OpaqueBoxed, 8, 8,
+    False, None, False, False, False, True, [])
+  assert Ir2Layout.valid(external)
+  assert !inline_element(external)
+  assert array_plan(external, 2) == Boxed
+
+  recursive = Ir2Layout.FullTypeLayout("Node", Ir2Arena.BoxSlot, Ir2Types.BoxedHeap, 8, 8,
+    False, None, False, False, True, False, [])
+  assert Ir2Layout.valid(recursive)
+  assert !inline_element(recursive)
+  assert array_plan(recursive, 2) == Boxed
+
+  byte = Ir2Layout.scalar("Byte", Ir2Arena.ByteSlot)
+  int = Ir2Layout.scalar("Int", Ir2Arena.IntSlot)
+  padded = Ir2Layout.aos("Padded", [byte, int])
+  assert padded != None
+  padded_layout = padded match {
+    Some(x) -> x
+    None -> panic("padded record missing")
+  }
+  assert padded_layout.has_padding && !padded_layout.has_rc
+  assert !inline_element(padded_layout)
+  assert array_plan(padded_layout, 2) == Boxed
+
+  rc_record = Ir2Layout.aos("HasString", [int, sso_layout])
+  assert rc_record != None
+  rc_layout = rc_record match {
+    Some(x) -> x
+    None -> panic("rc record missing")
+  }
+  assert rc_layout.has_rc
+  assert !inline_element(rc_layout)
+  assert array_plan(rc_layout, 2) == Boxed
+}
+
+@test
+fn layout_opt_niche() {
+  sso_layout = Ir2Layout.sso()
+  assert tag_in_niche(sso_layout) == Some(25)
+  assert niche_payload(sso_layout) == Some((25, Some(Ir2Types.NicheRange(26, 255))))
+
+  (_, _, nested) = Ir2Layout.nested_string()
+  assert nested.niche == Some(Ir2Types.NicheRange(27, 255))
+  assert tag_in_niche(nested) == Some(27)
+  assert niche_payload(nested) == Some((27, Some(Ir2Types.NicheRange(28, 255))))
+
+  int = Ir2Layout.scalar("Int", Ir2Arena.IntSlot)
+  assert tag_in_niche(int) == None
+  assert niche_payload(int) == None
+
+  single = Ir2Layout.FullTypeLayout(niche: Some(Ir2Types.NicheRange(5, 5)), ..int)
+  assert niche_payload(single) == Some((5, None))
+  assert tag_in_niche(single) == Some(5)
+}
+
+@test
+fn layout_opt_scalar_record() {
+  int = Ir2Layout.scalar("Int", Ir2Arena.IntSlot)
+  flag = Ir2Layout.scalar("Flag", Ir2Arena.BoolSlot)
+  assert scalar_record([int, flag])
+  assert scalar_record([])
+
+  sso_layout = Ir2Layout.sso()
+  assert !scalar_record([int, sso_layout])
+
+  external = Ir2Layout.FullTypeLayout("Opaque", Ir2Arena.BoxSlot, Ir2Types.OpaqueBoxed, 8, 8,
+    False, None, False, False, False, True, [])
+  assert !scalar_record([external])
+
+  invalid = Ir2Layout.FullTypeLayout("Bad", Ir2Arena.IntSlot, Ir2Types.Scalar, 3, 4,
+    False, None, False, False, False, False, [])
+  assert !Ir2Layout.valid(invalid)
+  assert !scalar_record([invalid])
+}
+
+@test
+fn layout_opt_rc_plan() {
+  int = Ir2Layout.scalar("Int", Ir2Arena.IntSlot)
+  sso_layout = Ir2Layout.sso()
+  assert rc_plan(int, True, True, True) == NoRc
+  assert rc_plan(sso_layout, True, True, True) == Cyclic
+  assert rc_plan(sso_layout, False, False, False) == Counted
+  assert rc_plan(sso_layout, False, True, False) == Counted
+  assert rc_plan(sso_layout, False, False, True) == Counted
+  assert rc_plan(sso_layout, False, True, True) == NoRc
+}
