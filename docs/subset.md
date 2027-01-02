@@ -179,11 +179,13 @@ When an executable uses the JS boundary, returning from `main` lets Node finish 
 work. A live interval keeps it running. Uncaught exceptions and unhandled rejections after
 `main` returns leave its status unchanged. On a defect the launcher matches the official
 0.30.0 launcher and `[cmd.build]`: it sets `process.exitCode = 101`, writes the diagnostic
-to stderr at once, and exits with 101 when `process.stderr.write("", ...)` completes (or at
-once if that call throws). Microtasks and `nextTick` callbacks that the host had queued
-before the defect run first, and a `process.exit(code)` in one of them, or an `exit`
-listener, chooses another code, while remaining timers and asynchronous host `stdout`
-buffers are not waited for (Emela's own `Std.Console` writes synchronously).
+to stderr at once, and exits with 101 when `process.stderr.write("", ...)` completes. If a host replaces
+`process.stderr.write` and it throws synchronously, the launcher exits with 101 immediately
+(official 0.30.0 lets the exception propagate so already queued host callbacks can still run).
+Otherwise, microtasks and `nextTick` callbacks queued before the defect run first, and a
+`process.exit(code)` in one of them, or an `exit` listener, chooses another code, while
+remaining timers and asynchronous host `stdout` buffers are not waited for (Emela's own
+`Std.Console` writes synchronously).
 
 The boundary accepts the numeric primitives, Bool, String, Bytes, unit, host objects,
 functions, and arrays of boundary values other than functions. Convert Option and records

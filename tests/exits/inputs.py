@@ -265,6 +265,7 @@ pub fn ok() -> Int { 1 }
     # Copy destination paths right at PATH_MAX (1021-1023 bytes) must still refuse symlinks and hardlinks.
     compiler = Path(sys.argv[1]).resolve()
     lib = Path('lib').resolve()
+    host_bytes = host.read_bytes()
     origin = Path.cwd()
     for size in (1021, 1022, 1023):
         for kind in ('symlink', 'hardlink', 'regular'):
@@ -278,7 +279,7 @@ pub fn ok() -> Int { 1 }
                     copied_src = Path('p') / rel
                     copied_src.parent.mkdir(parents=True)
                     dest.parent.mkdir(parents=True)
-                    copied_src.write_bytes(host.read_bytes())
+                    copied_src.write_bytes(host_bytes)
                     Path('p/main.emel').write_text(
                         '@external(js, "./' + rel + '", "answer")\npure fn fetch() -> Int\npub fn main() { assert fetch() == 73 }\n')
                     hand = Path('hand.mjs')
@@ -292,9 +293,76 @@ pub fn ok() -> Int { 1 }
                     p = sp.run([compiler, 'build', 'p/main.emel', '--lib', lib, '--target', 'js', '-o', 'x'],
                                capture_output=True, timeout=10)
                     if kind == 'regular':
-                        assert p.returncode == 0 and dest.read_bytes() == host.read_bytes(), (size, kind, p)
+                        assert p.returncode == 0 and dest.read_bytes() == host_bytes, (size, kind, p)
                     else:
                         assert p.returncode == 1 and hand.read_bytes() == b'// handwritten\n', (size, kind, p)
+                finally:
+                    os.chdir(origin)
+    # Output parents containing symlink/.. must resolve physically before checking copy destinations.
+    for out in ('via/../x', './via//..//./x', 'via/../../real/x'):
+        for kind in ('regular', 'symlink', 'hardlink', 'middle', 'dangling'):
+            with tempfile.TemporaryDirectory() as parent_case:
+                os.chdir(parent_case)
+                try:
+                    Path('p').mkdir()
+                    Path('p/main.emel').write_text(
+                        '@external(js, "./h.mjs", "answer")\npure fn fetch() -> Int\npub fn main() { assert fetch() == 73 }\n')
+                    Path('p/h.mjs').write_bytes(host_bytes)
+                    Path('real/sub').mkdir(parents=True)
+                    Path('via').symlink_to('real/sub')
+                    dest = Path('real/x.modules/emela_project/h.mjs')
+                    hand = Path('hand.mjs')
+                    missing = Path('missing')
+                    if kind == 'middle':
+                        Path('real/x.modules').mkdir()
+                        dest.parent.symlink_to('../..')
+                        hand = Path('h.mjs')
+                    else:
+                        dest.parent.mkdir(parents=True)
+                        if kind == 'symlink':
+                            dest.symlink_to(hand.resolve())
+                        elif kind == 'dangling':
+                            dest.symlink_to(missing.resolve())
+                    hand.write_bytes(b'// handwritten\n')
+                    if kind == 'hardlink':
+                        os.link(hand, dest)
+                    elif kind == 'regular':
+                        dest.write_bytes(b'// old copy\n')
+                    p = sp.run([compiler, 'build', 'p/main.emel', '--lib', lib, '--target', 'js', '-o', out],
+                               capture_output=True, timeout=10)
+                    if kind == 'regular':
+                        assert p.returncode == 0 and dest.read_bytes() == host_bytes, (out, kind, p)
+                    else:
+                        assert p.returncode == 1 and hand.read_bytes() == b'// handwritten\n' and not missing.exists(), (out, kind, p)
+                finally:
+                    os.chdir(origin)
+    for out_dir in ('via/..', 'via/../../real'):
+        for kind in ('tree', 'shadow', 'regular'):
+            with tempfile.TemporaryDirectory() as tree_case:
+                os.chdir(tree_case)
+                try:
+                    Path('p/src/empty').mkdir(parents=True)
+                    Path('p/Pome.toml').write_text('[pome]\nname = "example.org/app"\nversion = "1.0.0"\n')
+                    Path('p/src/main.emel').write_text(
+                        '@external(js, "./h.mjs", "answer")\npure fn fetch() -> Int\npub fn main() { assert fetch() == 73 }\n')
+                    Path('p/src/h.mjs').write_bytes(host_bytes)
+                    Path('real/sub').mkdir(parents=True)
+                    Path('via').symlink_to('real/sub')
+                    dest_dir = Path('real/main.mjs.modules/emela_project')
+                    dest_dir.parent.mkdir()
+                    if kind == 'tree':
+                        dest_dir.symlink_to(Path('p/src/empty').resolve())
+                    else:
+                        dest_dir.mkdir()
+                        (dest_dir / 'h.mjs').write_bytes(b'// old copy\n')
+                        if kind == 'shadow':
+                            Path('main.mjs.modules').symlink_to('real/sub')
+                    p = sp.run([compiler, 'build', 'p', '--lib', lib, '--target', 'js', '--out-dir', out_dir],
+                               capture_output=True, timeout=10)
+                    if kind == 'tree':
+                        assert p.returncode == 1 and not Path('p/src/empty/h.mjs').exists(), (out_dir, kind, p)
+                    else:
+                        assert p.returncode == 0 and (dest_dir / 'h.mjs').read_bytes() == host_bytes, (out_dir, kind, p)
                 finally:
                     os.chdir(origin)
 print('ok JS input protection')
