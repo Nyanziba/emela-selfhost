@@ -6,6 +6,8 @@ import IrFacts
 import IrFastPath
 import Ir2Effects
 import Ir2Facts
+import Ir2Arena
+import Ir2Types
 import Ir2Cfg
 import Ir2Cfg.{BlockRow, Invoke, UnwindEdge, Return, Propagate, Dispatch, Attempt, Fail, Normal, Number, Word, TypedError, FailureRecord, Cleanup}
 
@@ -130,6 +132,51 @@ pub enum Expr {
   Loop(Int, List[(Int, Expr)], Expr)
   ContinueAt(Int, List[Expr])
   Bind(Int, Expr, Expr)
+  ## A handler value (captures plus operation references). Its ids, captures and operation
+  ## references must satisfy Ir2Types.handler_value_ok.
+  Handler(Ir2Types.HandlerValue)
+  ## A `with` scope binding a handler value around its body. Evaluation enters the handler
+  ## scope and preserves the body's order, defects, effects, releases and suspension points;
+  ## lowering rejects malformed handler values.
+  With(Ir2Types.HandlerValue, Expr)
+  ## `use`/handler lookup of an effect operation with optional (possibly Unknown) evidence.
+  Use(Ir2Types.EffectId, Ir2Types.OperationId, Option[Ir2Types.HandlerEvidence])
+  ## Effect operation call: effect id, operation id, optional handler evidence, argument
+  ## expressions evaluated left-to-right, and the closed result type. `None` evidence and
+  ## `Some(Unknown)` are both conservative unresolved lookups and must be preserved.
+  Perform(
+    Ir2Types.EffectId,
+    Ir2Types.OperationId,
+    Option[Ir2Types.HandlerEvidence],
+    List[Expr],
+    Ir2Types.Ty,
+  )
+  ## Suspension point at an effect operation (suspension semantics match `Perform`).
+  Suspend(
+    Ir2Types.EffectId,
+    Ir2Types.OperationId,
+    Option[Ir2Types.HandlerEvidence],
+    List[Expr],
+    Ir2Types.Ty,
+  )
+  ## Create a continuation bound to a handler and effect.
+  ContinuationCreate(Ir2Types.ContinuationId, Ir2Types.HandlerId, Ir2Types.EffectId)
+  ## Resume a continuation with left-to-right argument expressions producing `result`.
+  ## `ContinuationResume` and `Resume` both lower through `resume_code` to the same CFG
+  ## `Ir2Cfg.Resume` terminator; the Expr distinction is kept only for later lowering passes.
+  ContinuationResume(Ir2Types.ContinuationId, List[Expr], Ir2Types.Ty)
+  ## Drop a continuation id (linear cleanup/control).
+  ContinuationDrop(Ir2Types.ContinuationId)
+  ## Resume control for a suspended computation (same safety/typing rules as
+  ## `ContinuationResume`; both collapse to the same CFG `Resume` terminator).
+  Resume(Ir2Types.ContinuationId, List[Expr], Ir2Types.Ty)
+  ## Handler cleanup/release control. The handler id must be valid.
+  CleanupControl(Ir2Types.HandlerId)
+  ## Typed failure control. The operand must lower to an integer error tag.
+  FailControl(Expr)
+  ## Defect control. A text operand supplies the panic message; other supported operands
+  ## produce a trap defect without changing evaluation crashes.
+  DefectControl(Expr)
   Invalid
 }
   derive Eq
@@ -165,13 +212,270 @@ fn prim(s: String, args: List[Expr]) -> Expr {
   }
 }
 
+fn lower_evidence_ok(e: Option[Ir2Types.HandlerEvidence]) -> Bool {
+  Option.or(Option.map(e, |x| Ir2Types.evidence_ok(x)), True)
+}
+
+fn lower_ids_ok(e: Int, o: Int, ev: Option[Ir2Types.HandlerEvidence]) -> Bool {
+  Ir2Types.effect_id_ok(Ir2Types.EffectId(e))
+    && Ir2Types.operation_id_ok(Ir2Types.OperationId(o)) && lower_evidence_ok(ev)
+}
+
+fn handler_parts(xs: List[Core.Core], cs: List[Ir2Types.Capture], ops: List[Ir2Types.OperationRef])
+  -> Option[(List[Ir2Types.Capture], List[Ir2Types.OperationRef])] {
+  xs match {
+    [] -> Some((List.reverse(cs), List.reverse(ops)))
+    [x, ..rest] -> x match {
+      Core.Prim("$ir.capture_value", [Core.Num(i)]) -> handler_parts(rest, [Ir2Types.CaptureValue(i), ..cs], ops)
+      Core.Prim("$ir.capture_storage", [Core.Num(i)]) -> handler_parts(rest, [Ir2Types.CaptureStorage(Ir2Types.StorageId(i)), ..cs], ops)
+      Core.Prim("$ir.capture_capability", [Core.Num(i)]) -> handler_parts(rest, [Ir2Types.CaptureCapability(Ir2Types.CapabilityId(i)), ..cs], ops)
+      Core.Prim("$ir.op_ref", [Core.Num(e), Core.Num(o)]) -> handler_parts(rest, cs, [Ir2Types.OperationRef(Ir2Types.EffectId(e), Ir2Types.OperationId(o)), ..ops])
+      _ -> None
+    }
+  }
+}
+
+fn handler_value(args: List[Core.Core]) -> Option[Ir2Types.HandlerValue] {
+  args match {
+    [Core.Num(h), Core.Num(e), ..rest] -> Option.and_then(handler_parts(rest, [], []), |(cs, ops)| {
+      hv = Ir2Types.HandlerValue(Ir2Types.HandlerId(h), Ir2Types.EffectId(e), cs, ops)
+      if Ir2Types.handler_value_ok(hv) { Some(hv) } else { None }
+    })
+    _ -> None
+  }
+}
+
+fn lower_type_name(s: String) -> Option[Ir2Types.Ty] {
+  if Ir2Types.closed_type_name(s) {
+    Some(Ir2Types.Con(s, []))
+  } else {
+    None
+  }
+}
+
+# Core has no surface type syntax at this point. Result types are encoded as a Core.Str with
+# a closed simple type name (for example "Int.Int"), or as $ir.type(Str(name)); unit is
+# $ir.unit_type(). Anything else is rejected by returning None.
+fn parse_result_type(x: Core.Core) -> Option[Ir2Types.Ty] {
+  x match {
+    Core.Str(s) -> lower_type_name(s)
+    Core.Prim("$ir.type", [Core.Str(s)]) -> lower_type_name(s)
+    Core.Prim("$ir.unit_type", []) -> Some(Ir2Types.Con("()", []))
+    _ -> None
+  }
+}
+
+fn call_from(e: Int, o: Int, ev: Option[Ir2Types.HandlerEvidence], ty_expr: Core.Core,
+  raw: List[Core.Core], suspends: Bool) -> Expr {
+  eid = Ir2Types.EffectId(e)
+  oid = Ir2Types.OperationId(o)
+  if !lower_ids_ok(e, o, ev) {
+    Invalid
+  } else {
+    Option.and_then(parse_result_type(ty_expr), |t| {
+      lowered = List.map(raw, lower)
+      if !Ir2Types.closed(t) || List.any(lowered, |a| a == Invalid) {
+        None
+      } else if suspends {
+        Some(Suspend(eid, oid, ev, lowered, t))
+      } else {
+        Some(Perform(eid, oid, ev, lowered, t))
+      }
+    }) match {
+      Some(x) -> x
+      None -> Invalid
+    }
+  }
+}
+
+fn perform_plain(args: List[Core.Core], ev: Option[Ir2Types.HandlerEvidence], suspends: Bool) -> Expr {
+  args match {
+    [Core.Num(e), Core.Num(o), ty_expr, ..raw] -> call_from(e, o, ev, ty_expr, raw, suspends)
+    _ -> Invalid
+  }
+}
+
+fn perform_known(args: List[Core.Core], suspends: Bool) -> Expr {
+  args match {
+    [Core.Num(e), Core.Num(o), Core.Num(h), Core.Num(c), Core.Num(s), ty_expr, ..raw] -> {
+      ev = Ir2Types.Known(Ir2Types.HandlerId(h), Ir2Types.CapabilityId(c), Ir2Types.StorageId(s))
+      call_from(e, o, Some(ev), ty_expr, raw, suspends)
+    }
+    _ -> Invalid
+  }
+}
+
+fn use_plain(args: List[Core.Core], ev: Option[Ir2Types.HandlerEvidence]) -> Expr {
+  args match {
+    [Core.Num(e), Core.Num(o)] -> if lower_ids_ok(e, o, ev) {
+      Use(Ir2Types.EffectId(e), Ir2Types.OperationId(o), ev)
+    } else { Invalid }
+    _ -> Invalid
+  }
+}
+
+fn use_known(args: List[Core.Core]) -> Expr {
+  args match {
+    [Core.Num(e), Core.Num(o), Core.Num(h), Core.Num(c), Core.Num(s)] -> {
+      ev = Ir2Types.Known(Ir2Types.HandlerId(h), Ir2Types.CapabilityId(c), Ir2Types.StorageId(s))
+      use_plain([Core.Num(e), Core.Num(o)], Some(ev))
+    }
+    _ -> Invalid
+  }
+}
+
+fn resume_from(c: Int, ty_expr: Core.Core, raw: List[Core.Core], resuming: Bool) -> Expr {
+  cid = Ir2Types.ContinuationId(c)
+  if !Ir2Types.continuation_id_ok(cid) {
+    Invalid
+  } else {
+    Option.and_then(parse_result_type(ty_expr), |t| {
+      lowered = List.map(raw, lower)
+      if !Ir2Types.closed(t) || List.any(lowered, |a| a == Invalid) {
+        None
+      } else if resuming {
+        Some(Resume(cid, lowered, t))
+      } else {
+        Some(ContinuationResume(cid, lowered, t))
+      }
+    }) match {
+      Some(x) -> x
+      None -> Invalid
+    }
+  }
+}
+
+# U11 Core primitive encodings for handler/effect forms. Existing Core has no surface
+# handler nodes, so these `$ir.*` primitives are the only Core shapes lowered here; all other
+# primitives keep their previous behavior. For these `$ir.*` forms, malformed ids, duplicate
+# operation refs, empty or open result type names, unknown capture forms, wrong arity and
+# Invalid operands or body return Invalid (and `code(Invalid)` returns None) without raising.
+# Other Core forms retain their previous lowering: an unsupported nested child can remain
+# inside Math/Buffer/etc. and `code` returns None rather than the outer Expr becoming Invalid.
+# Integer ids and capture slots must be Core.Num; Core.NumU32 in an id position is rejected
+# (while Core.NumU32 remains a valid value argument via lower).
+#
+#   $ir.handler(h, e, part...)              Handler; parts are capture_*/op_ref below
+#   $ir.capture_value(i)                    CaptureValue(i) (only inside $ir.handler)
+#   $ir.capture_storage(s)                  CaptureStorage(StorageId(s))
+#   $ir.capture_capability(c)               CaptureCapability(CapabilityId(c))
+#   $ir.op_ref(e, o)                        OperationRef(EffectId(e), OperationId(o))
+#   $ir.with(handler, body)                 With(hv, body); also with(h, e, body) with no captures
+#   $ir.use(e, o)                           Use(..., None)
+#   $ir.use_unknown(e, o)                   Use(..., Some(Unknown))
+#   $ir.use_known(e, o, h, c, s)            Use(..., Some(Known(h, c, s)))
+#   $ir.perform(e, o, type, args...)        Perform(..., None, args, type)
+#   $ir.perform_unknown(e, o, type, args...) Perform(..., Some(Unknown), args, type)
+#   $ir.perform_known(e, o, h, c, s, type, args...)
+#   $ir.suspend / $ir.suspend_unknown / $ir.suspend_known  same encodings as perform
+#   $ir.cont_new(c, h, e)                   ContinuationCreate(c, h, e)
+#   $ir.cont_resume(c, type, args...)       ContinuationResume(c, args, type)
+#   $ir.resume(c, type, args...)            Resume(c, args, type) (both collapse to CFG Resume)
+#   $ir.cont_drop(c)                        ContinuationDrop(c)
+#   $ir.cleanup(h)                          CleanupControl(h)
+#   $ir.fail(expr)                          FailControl(expr)
+#   $ir.defect(expr)                        DefectControl(expr)
+#
+# `type` is Core.Str("Name") or $ir.type(Core.Str("Name")) for a closed named type, or
+# $ir.unit_type() for "()". Handler/effect results and arguments preserve left-to-right order.
+fn lower_prim(s: String, args: List[Core.Core]) -> Expr {
+  s match {
+    "$ir.handler" -> Option.map(handler_value(args), |h| Handler(h)) match {
+      Some(x) -> x
+      None -> Invalid
+    }
+    "$ir.capture_value" -> Invalid
+    "$ir.capture_storage" -> Invalid
+    "$ir.capture_capability" -> Invalid
+    "$ir.op_ref" -> Invalid
+    "$ir.with" -> args match {
+      [a, b] -> {
+        hv_opt = lower(a) match {
+          Handler(hv) -> if Ir2Types.handler_value_ok(hv) { Some(hv) } else { None }
+          _ -> None
+        }
+        body = lower(b)
+        Option.and_then(hv_opt, |hv| if body == Invalid { None } else { Some(With(hv, body)) }) match {
+          Some(x) -> x
+          None -> Invalid
+        }
+      }
+      [Core.Num(h), Core.Num(e), b] -> {
+        hv = Ir2Types.HandlerValue(Ir2Types.HandlerId(h), Ir2Types.EffectId(e), [], [])
+        body = lower(b)
+        if Ir2Types.handler_value_ok(hv) && body != Invalid {
+          With(hv, body)
+        } else { Invalid }
+      }
+      _ -> Invalid
+    }
+    "$ir.use" -> use_plain(args, None)
+    "$ir.use_unknown" -> use_plain(args, Some(Ir2Types.Unknown))
+    "$ir.use_known" -> use_known(args)
+    "$ir.perform" -> perform_plain(args, None, False)
+    "$ir.perform_unknown" -> perform_plain(args, Some(Ir2Types.Unknown), False)
+    "$ir.perform_known" -> perform_known(args, False)
+    "$ir.suspend" -> perform_plain(args, None, True)
+    "$ir.suspend_unknown" -> perform_plain(args, Some(Ir2Types.Unknown), True)
+    "$ir.suspend_known" -> perform_known(args, True)
+    "$ir.cont_new" -> args match {
+      [Core.Num(c), Core.Num(h), Core.Num(e)] -> {
+        cid = Ir2Types.ContinuationId(c)
+        hid = Ir2Types.HandlerId(h)
+        eid = Ir2Types.EffectId(e)
+        if Ir2Types.continuation_id_ok(cid) && Ir2Types.handler_id_ok(hid) && Ir2Types.effect_id_ok(eid) {
+          ContinuationCreate(cid, hid, eid)
+        } else { Invalid }
+      }
+      _ -> Invalid
+    }
+    "$ir.cont_resume" -> args match {
+      [Core.Num(c), ty_expr, ..raw] -> resume_from(c, ty_expr, raw, False)
+      _ -> Invalid
+    }
+    "$ir.resume" -> args match {
+      [Core.Num(c), ty_expr, ..raw] -> resume_from(c, ty_expr, raw, True)
+      _ -> Invalid
+    }
+    "$ir.cont_drop" -> args match {
+      [Core.Num(c)] -> {
+        cid = Ir2Types.ContinuationId(c)
+        if Ir2Types.continuation_id_ok(cid) { ContinuationDrop(cid) } else { Invalid }
+      }
+      _ -> Invalid
+    }
+    "$ir.cleanup" -> args match {
+      [Core.Num(h)] -> {
+        hid = Ir2Types.HandlerId(h)
+        if Ir2Types.handler_id_ok(hid) { CleanupControl(hid) } else { Invalid }
+      }
+      _ -> Invalid
+    }
+    "$ir.fail" -> args match {
+      [x] -> {
+        y = lower(x)
+        if y == Invalid { Invalid } else { FailControl(y) }
+      }
+      _ -> Invalid
+    }
+    "$ir.defect" -> args match {
+      [x] -> {
+        y = lower(x)
+        if y == Invalid { Invalid } else { DefectControl(y) }
+      }
+      _ -> Invalid
+    }
+    _ -> prim(s, List.map(args, lower))
+  }
+}
+
 pub fn lower(e: Core.Core) -> Expr {
   e match {
     Core.Num(n) -> Literal(n)
     Core.NumU32(n) -> Literal(n)
     Core.Str(s) -> Text(s)
     Core.Local(i) -> Param(i)
-    Core.Prim(s, args) -> prim(s, List.map(args, lower))
+    Core.Prim(s, args) -> lower_prim(s, args)
     Core.Join(args) -> Buffer(Ir2Facts.StringConcatN, "$ir.string_concat", List.map(args, lower))
     Core.Raise(x) -> Throw(lower(x))
     Core.Rescue(x, _, [Core.Case(Core.Any, None, y)]) -> Catch(lower(x), lower(y))
@@ -181,6 +485,86 @@ pub fn lower(e: Core.Core) -> Expr {
     Core.Let(i, x, y) -> Bind(i, lower(x), lower(y))
     _ -> Invalid
   }
+}
+
+fn make_handler_value(handler_id: Int, effect_id: Int, captures: List[Ir2Types.Capture],
+  operations: List[Ir2Types.OperationRef]) -> Option[Ir2Types.HandlerValue] {
+  hv = Ir2Types.HandlerValue(Ir2Types.HandlerId(handler_id), Ir2Types.EffectId(effect_id), captures, operations)
+  if Ir2Types.handler_value_ok(hv) { Some(hv) } else { None }
+}
+
+pub fn handler_expr(handler_id: Int, effect_id: Int, captures: List[Ir2Types.Capture],
+  operations: List[Ir2Types.OperationRef]) -> Option[Expr] {
+  Option.map(make_handler_value(handler_id, effect_id, captures, operations), |hv| Handler(hv))
+}
+
+pub fn with_expr(handler_value: Ir2Types.HandlerValue, body: Expr) -> Option[Expr] {
+  if Ir2Types.handler_value_ok(handler_value) && body != Invalid { Some(With(handler_value, body)) } else { None }
+}
+
+pub fn use_expr(effect_id: Int, operation_id: Int, evidence: Option[Ir2Types.HandlerEvidence]) -> Option[Expr] {
+  if lower_ids_ok(effect_id, operation_id, evidence) {
+    Some(Use(Ir2Types.EffectId(effect_id), Ir2Types.OperationId(operation_id), evidence))
+  } else { None }
+}
+
+pub fn perform_expr(effect_id: Int, operation_id: Int, evidence: Option[Ir2Types.HandlerEvidence],
+  args: List[Expr], result: Ir2Types.Ty) -> Option[Expr] {
+  if lower_ids_ok(effect_id, operation_id, evidence) && Ir2Types.closed(result)
+    && List.all(args, |a| a != Invalid) {
+    Some(Perform(Ir2Types.EffectId(effect_id), Ir2Types.OperationId(operation_id), evidence, args, result))
+  } else { None }
+}
+
+pub fn suspend_expr(effect_id: Int, operation_id: Int, evidence: Option[Ir2Types.HandlerEvidence],
+  args: List[Expr], result: Ir2Types.Ty) -> Option[Expr] {
+  if lower_ids_ok(effect_id, operation_id, evidence) && Ir2Types.closed(result)
+    && List.all(args, |a| a != Invalid) {
+    Some(Suspend(Ir2Types.EffectId(effect_id), Ir2Types.OperationId(operation_id), evidence, args, result))
+  } else { None }
+}
+
+pub fn continuation_create_expr(continuation_id: Int, handler_id: Int, effect_id: Int) -> Option[Expr] {
+  cid = Ir2Types.ContinuationId(continuation_id)
+  hid = Ir2Types.HandlerId(handler_id)
+  eid = Ir2Types.EffectId(effect_id)
+  if Ir2Types.continuation_id_ok(cid) && Ir2Types.handler_id_ok(hid) && Ir2Types.effect_id_ok(eid) {
+    Some(ContinuationCreate(cid, hid, eid))
+  } else { None }
+}
+
+pub fn continuation_resume_expr(continuation: Int, args: List[Expr], result: Ir2Types.Ty) -> Option[Expr] {
+  cid = Ir2Types.ContinuationId(continuation)
+  if Ir2Types.continuation_id_ok(cid) && Ir2Types.closed(result)
+    && List.all(args, |a| a != Invalid) {
+    Some(ContinuationResume(cid, args, result))
+  } else { None }
+}
+
+pub fn continuation_drop_expr(continuation: Int) -> Option[Expr] {
+  cid = Ir2Types.ContinuationId(continuation)
+  if Ir2Types.continuation_id_ok(cid) { Some(ContinuationDrop(cid)) } else { None }
+}
+
+pub fn resume_expr(continuation: Int, args: List[Expr], result: Ir2Types.Ty) -> Option[Expr] {
+  cid = Ir2Types.ContinuationId(continuation)
+  if Ir2Types.continuation_id_ok(cid) && Ir2Types.closed(result)
+    && List.all(args, |a| a != Invalid) {
+    Some(Resume(cid, args, result))
+  } else { None }
+}
+
+pub fn cleanup_expr(handler_id: Int) -> Option[Expr] {
+  hid = Ir2Types.HandlerId(handler_id)
+  if Ir2Types.handler_id_ok(hid) { Some(CleanupControl(hid)) } else { None }
+}
+
+pub fn fail_control_expr(value: Expr) -> Option[Expr] {
+  if value == Invalid { None } else { Some(FailControl(value)) }
+}
+
+pub fn defect_control_expr(value: Expr) -> Option[Expr] {
+  if value == Invalid { None } else { Some(DefectControl(value)) }
 }
 
 fn calc(op: Ir2Effects.Op, k: Ir2Effects.Kind, a: Int, b: Int) -> Ir2Effects.Outcome[Int] {
@@ -308,10 +692,28 @@ fn payload(x: Expr) -> List[Int] {
   }
 }
 
+fn captures_bound(cs: List[Ir2Types.Capture], ps: List[Int]) -> Bool {
+  cs match {
+    [] -> True
+    [c, ..rest] -> (c match {
+      Ir2Types.CaptureValue(i) -> List.any(ps, |p| p == i)
+      _ -> True
+    }) && captures_bound(rest, ps)
+  }
+}
+
 pub fn bound(x: Expr, ps: List[Int]) -> Bool {
   x match {
     Param(i) -> List.any(ps, |p| p == i)
     Buffer(_, _, args) -> List.all(args, |a| bound(a, ps))
+    Handler(h) -> captures_bound(h.captures, ps)
+    With(h, body) -> captures_bound(h.captures, ps) && bound(body, ps)
+    Perform(_, _, _, args, _) -> List.all(args, |a| bound(a, ps))
+    Suspend(_, _, _, args, _) -> List.all(args, |a| bound(a, ps))
+    ContinuationResume(_, args, _) -> List.all(args, |a| bound(a, ps))
+    Resume(_, args, _) -> List.all(args, |a| bound(a, ps))
+    FailControl(v) -> bound(v, ps)
+    DefectControl(v) -> bound(v, ps)
     _ -> True
   }
 }
@@ -339,6 +741,134 @@ fn rescue(body: Expr, recovery: Expr, defect: Bool) -> Option[Code] {
   }
 }
 
+fn single_code(term: Ir2Cfg.Terminator, ts: List[Ir2Cfg.Ty], checks: List[Check]) -> Code {
+  Code([
+    BlockRow([], term),
+    BlockRow(ts, Return),
+    BlockRow([], Cleanup("ensure", None, UnwindEdge(3, []))),
+    BlockRow([], Propagate),
+  ], checks, [])
+}
+
+fn value_code(v: Ir2Cfg.Value, checks: List[Check]) -> Code {
+  ts = [Ir2Cfg.ty(v)]
+  term = Invoke(ts, Some(1), UnwindEdge(2, []), Normal([v]))
+  single_code(term, ts, checks)
+}
+
+fn arg_values(xs: List[Expr], vs: List[Ir2Cfg.Value], cs: List[Check])
+  -> Option[(List[Ir2Cfg.Value], List[Check])] {
+  xs match {
+    [] -> Some((List.reverse(vs), cs))
+    [x, ..rest] -> step(x) match {
+      Some(s) -> s.out match {
+        Normal([v]) -> arg_values(rest, [v, ..vs], List.append(cs, s.checks))
+        _ -> None
+      }
+      None -> None
+    }
+  }
+}
+
+fn resume_code(c: Ir2Types.ContinuationId, args: List[Expr], rt: Ir2Types.Ty) -> Option[Code] {
+  if !Ir2Types.continuation_id_ok(c) || !Ir2Types.closed(rt) {
+    None
+  } else {
+    Option.and_then(arg_values(args, [], []), |(vs, checks)| {
+      v = Ir2Cfg.Runtime(rt, c.id)
+      ts = [Ir2Cfg.ty(v)]
+      term = Ir2Cfg.Resume(c, vs, ts, Some(1), UnwindEdge(2, []), Normal([v]))
+      Some(single_code(term, ts, checks))
+    })
+  }
+}
+
+fn fail_record_from(x: Expr) -> Option[(FailureRecord, List[Check])] {
+  step(x) match {
+    Some(s) -> s.out match {
+      Normal([Number(n)]) -> Some((FailureRecord(TypedError(n, 0, 0), []), s.checks))
+      _ -> None
+    }
+    None -> None
+  }
+}
+
+fn defect_record_from(x: Expr) -> Option[(FailureRecord, List[Check])] {
+  x match {
+    Text(s) -> Some((FailureRecord(Ir2Cfg.Fault(Ir2Cfg.Panic, s), []), []))
+    _ -> step(x) match {
+      Some(s) -> s.out match {
+        Normal(_) -> Some((FailureRecord(Ir2Cfg.Fault(Ir2Cfg.Trap, "defect"), []), s.checks))
+        _ -> None
+      }
+      None -> None
+    }
+  }
+}
+
+fn shift_term(t: Ir2Cfg.Terminator, d: Int) -> Ir2Cfg.Terminator {
+  t match {
+    Invoke(ts, n, u, c) -> Invoke(ts, Option.map(n, |x| x + d), UnwindEdge(u.dest + d, u.unwind_args), c)
+    Dispatch(o, depth, n, u) -> Dispatch(o, depth, n + d, UnwindEdge(u.dest + d, u.unwind_args))
+    Cleanup(name, r, u) -> Cleanup(name, r, UnwindEdge(u.dest + d, u.unwind_args))
+    Return -> Return
+    Propagate -> Propagate
+    Ir2Cfg.EffectCall(e, o, ev, args, rs, n, u, c) -> Ir2Cfg.EffectCall(e, o, ev, args, rs, Option.map(n, |x| x + d), UnwindEdge(u.dest + d, u.unwind_args), c)
+    Ir2Cfg.Use(e, o, ev, rs, n, u, c) -> Ir2Cfg.Use(e, o, ev, rs, Option.map(n, |x| x + d), UnwindEdge(u.dest + d, u.unwind_args), c)
+    Ir2Cfg.With(h, body, cleanup, u) -> Ir2Cfg.With(h, body + d, cleanup + d, UnwindEdge(u.dest + d, u.unwind_args))
+    Ir2Cfg.Suspend(e, o, ev, args, rs, n, u, c) -> Ir2Cfg.Suspend(e, o, ev, args, rs, Option.map(n, |x| x + d), UnwindEdge(u.dest + d, u.unwind_args), c)
+    Ir2Cfg.Resume(cid, args, rs, n, u, c) -> Ir2Cfg.Resume(cid, args, rs, Option.map(n, |x| x + d), UnwindEdge(u.dest + d, u.unwind_args), c)
+    Ir2Cfg.DropContinuation(cid, u) -> Ir2Cfg.DropContinuation(cid, UnwindEdge(u.dest + d, u.unwind_args))
+    Ir2Cfg.HandlerCleanup(h, r, u) -> Ir2Cfg.HandlerCleanup(h, r, UnwindEdge(u.dest + d, u.unwind_args))
+    Ir2Cfg.FailControl(r, u) -> Ir2Cfg.FailControl(r, UnwindEdge(u.dest + d, u.unwind_args))
+    Ir2Cfg.DefectControl(r, u) -> Ir2Cfg.DefectControl(r, UnwindEdge(u.dest + d, u.unwind_args))
+  }
+}
+
+fn shift_code(c: Code, d: Int) -> Code {
+  Code(List.map(c.rows, |b| BlockRow(b.params, shift_term(b.term, d))), c.entry, c.recovery)
+}
+
+fn first_cleanup_index(rows: List[BlockRow], i: Int, found: Option[Int]) -> Option[Int] {
+  rows match {
+    [] -> found
+    [b, ..rest] -> if Option.is_some(found) {
+      found
+    } else if i > 0 && Ir2Cfg.pad(b) && b.params == [] && (b.term match {
+      Ir2Cfg.Propagate -> False
+      Ir2Cfg.HandlerCleanup(_, _, _) -> False
+      _ -> True
+    }) {
+      Some(i)
+    } else {
+      first_cleanup_index(rest, i + 1, found)
+    }
+  }
+}
+
+fn with_code(h: Ir2Types.HandlerValue, body: Expr) -> Option[Code] {
+  if !Ir2Types.handler_value_ok(h) {
+    None
+  } else {
+    Option.and_then(code(body), |c| {
+      shifted = shift_code(c, 1)
+      Option.and_then(List.get(shifted.rows, 0), |entry| {
+        Option.and_then(first_cleanup_index(shifted.rows, 0, None), |pick| {
+          Option.and_then(List.get(shifted.rows, pick), |tail| {
+            if entry.params != [] || Ir2Cfg.pad(entry) || !Ir2Cfg.pad(tail) || tail.params != [] {
+              None
+            } else {
+              cleanup = pick + 1
+              term = Ir2Cfg.With(h, 1, cleanup, UnwindEdge(cleanup, []))
+              Some(Code([BlockRow([], term), ..shifted.rows], shifted.entry, shifted.recovery))
+            }
+          })
+        })
+      })
+    })
+  }
+}
+
 pub fn code(x: Expr) -> Option[Code] {
   x match {
     Catch(a, b) -> rescue(a, b, False)
@@ -348,9 +878,59 @@ pub fn code(x: Expr) -> Option[Code] {
       ns -> {
         vs = List.map(ns, Number)
         ts = List.map(vs, Ir2Cfg.ty)
-        Some(Code([BlockRow([], Invoke(ts, Some(1), UnwindEdge(2, []), Normal(vs))), BlockRow(ts, Return), BlockRow([], Propagate)], [], []))
+        Some(single_code(Invoke(ts, Some(1), UnwindEdge(2, []), Normal(vs)), ts, []))
       }
     }
+    Handler(h) -> if Ir2Types.handler_value_ok(h) {
+      Some(value_code(Ir2Cfg.Handler(h), []))
+    } else { None }
+    With(h, body) -> with_code(h, body)
+    Use(e, o, ev) -> if Ir2Types.effect_id_ok(e) && Ir2Types.operation_id_ok(o) && lower_evidence_ok(ev) {
+      v = Ir2Cfg.OperationReference(e, o, ev)
+      ts = [Ir2Cfg.ty(v)]
+      term = Ir2Cfg.Use(e, o, ev, ts, Some(1), UnwindEdge(2, []), Normal([v]))
+      Some(single_code(term, ts, []))
+    } else { None }
+    Perform(e, o, ev, args, rt) -> if Ir2Types.effect_id_ok(e) && Ir2Types.operation_id_ok(o)
+      && lower_evidence_ok(ev) && Ir2Types.closed(rt) {
+      Option.and_then(arg_values(args, [], []), |(vs, checks)| {
+        v = Ir2Cfg.EffectResult(e, o, ev, vs, rt)
+        ts = [Ir2Cfg.ty(v)]
+        term = Ir2Cfg.EffectCall(e, o, ev, vs, ts, Some(1), UnwindEdge(2, []), Normal([v]))
+        Some(single_code(term, ts, checks))
+      })
+    } else { None }
+    Suspend(e, o, ev, args, rt) -> if Ir2Types.effect_id_ok(e) && Ir2Types.operation_id_ok(o)
+      && lower_evidence_ok(ev) && Ir2Types.closed(rt) {
+      Option.and_then(arg_values(args, [], []), |(vs, checks)| {
+        v = Ir2Cfg.EffectResult(e, o, ev, vs, rt)
+        ts = [Ir2Cfg.ty(v)]
+        term = Ir2Cfg.Suspend(e, o, ev, vs, ts, Some(1), UnwindEdge(2, []), Normal([v]))
+        Some(single_code(term, ts, checks))
+      })
+    } else { None }
+    ContinuationCreate(c, h, e) -> if Ir2Types.continuation_id_ok(c)
+      && Ir2Types.handler_id_ok(h) && Ir2Types.effect_id_ok(e) {
+      Some(value_code(Ir2Cfg.Continuation(c, h, e), []))
+    } else { None }
+    ContinuationResume(c, args, rt) -> resume_code(c, args, rt)
+    Resume(c, args, rt) -> resume_code(c, args, rt)
+    ContinuationDrop(c) -> if Ir2Types.continuation_id_ok(c) {
+      term = Ir2Cfg.DropContinuation(c, UnwindEdge(2, []))
+      Some(single_code(term, [], []))
+    } else { None }
+    CleanupControl(h) -> if Ir2Types.handler_id_ok(h) {
+      term = Ir2Cfg.HandlerCleanup(h, None, UnwindEdge(2, []))
+      Some(single_code(term, [], []))
+    } else { None }
+    FailControl(v) -> Option.map(fail_record_from(v), |(r, checks)| {
+      term = Ir2Cfg.FailControl(r, UnwindEdge(2, []))
+      single_code(term, [], checks)
+    })
+    DefectControl(v) -> Option.map(defect_record_from(v), |(r, checks)| {
+      term = Ir2Cfg.DefectControl(r, UnwindEdge(2, []))
+      single_code(term, [], checks)
+    })
     _ -> Option.map(step(x), |s| Code([invoke([], s, 1, 2), BlockRow([Word], Return),
       BlockRow([], Cleanup("ensure", None, UnwindEdge(3, []))), BlockRow([], Propagate)], s.checks, []))
   }
@@ -358,4 +938,381 @@ pub fn code(x: Expr) -> Option[Code] {
 
 pub fn blocks(x: Expr) -> List[BlockRow] {
   Option.or(Option.map(code(x), |c| c.rows), [])
+}
+
+fn u11_code(x: Expr) -> Code {
+  code(x) match {
+    Some(c) -> c
+    None -> panic("expected U11 code")
+  }
+}
+
+@test
+fn u11_minimal_with_perform_lowering() {
+  h = Core.Prim("$ir.handler", [
+    Core.Num(1), Core.Num(2),
+    Core.Prim("$ir.capture_value", [Core.Num(0)]),
+    Core.Prim("$ir.capture_storage", [Core.Num(3)]),
+    Core.Prim("$ir.op_ref", [Core.Num(2), Core.Num(7)]),
+  ])
+  body = Core.Prim("$ir.perform", [Core.Num(2), Core.Num(7), Core.Str("Int.Int"), Core.Num(9)])
+  e = lower(Core.Prim("$ir.with", [h, body]))
+  hv = Ir2Types.HandlerValue(
+    Ir2Types.HandlerId(1),
+    Ir2Types.EffectId(2),
+    [Ir2Types.CaptureValue(0), Ir2Types.CaptureStorage(Ir2Types.StorageId(3))],
+    [Ir2Types.OperationRef(Ir2Types.EffectId(2), Ir2Types.OperationId(7))],
+  )
+  rt = Ir2Types.Con("Int.Int", [])
+  assert e == With(hv, Perform(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None, [Literal(9)], rt))
+  c = u11_code(e)
+  assert Ir2Cfg.verify(c.rows)
+  res = Ir2Cfg.EffectResult(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None, [Number(9)], rt)
+  assert Ir2Cfg.run(c.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([res]))
+  assert Ir2Types.handler_value_ok(hv)
+  assert handler_expr(1, 2, [Ir2Types.CaptureValue(0), Ir2Types.CaptureStorage(Ir2Types.StorageId(3))],
+    [Ir2Types.OperationRef(Ir2Types.EffectId(2), Ir2Types.OperationId(7))]) == Some(Handler(hv))
+  assert with_expr(hv, Literal(1)) == Some(With(hv, Literal(1)))
+  assert perform_expr(2, 7, None, [Literal(9)], rt) == Some(Perform(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None, [Literal(9)], rt))
+  assert perform_expr(-1, 7, None, [Literal(9)], rt) == None
+  assert with_expr(hv, Invalid) == None
+}
+
+@test
+fn u11_unknown_evidence_lowering() {
+  h = Core.Prim("$ir.handler", [Core.Num(1), Core.Num(2)])
+  rt = Ir2Types.Con("Int.Int", [])
+  unknown = Core.Prim("$ir.perform_unknown", [Core.Num(2), Core.Num(7), Core.Str("Int.Int"), Core.Num(9)])
+  e = lower(Core.Prim("$ir.with", [h, unknown]))
+  assert e == With(
+    Ir2Types.HandlerValue(Ir2Types.HandlerId(1), Ir2Types.EffectId(2), [], []),
+    Perform(Ir2Types.EffectId(2), Ir2Types.OperationId(7), Some(Ir2Types.Unknown), [Literal(9)], rt),
+  )
+  c = u11_code(e)
+  assert Ir2Cfg.verify(c.rows)
+  res = Ir2Cfg.EffectResult(Ir2Types.EffectId(2), Ir2Types.OperationId(7), Some(Ir2Types.Unknown), [Number(9)], rt)
+  assert Ir2Cfg.run(c.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([res]))
+  known_core = Core.Prim("$ir.perform_known",
+    [Core.Num(2), Core.Num(7), Core.Num(1), Core.Num(4), Core.Num(5), Core.Str("Int.Int"), Core.Num(9)])
+  ke = lower(known_core)
+  ev = Ir2Types.Known(Ir2Types.HandlerId(1), Ir2Types.CapabilityId(4), Ir2Types.StorageId(5))
+  assert ke == Perform(Ir2Types.EffectId(2), Ir2Types.OperationId(7), Some(ev), [Literal(9)], rt)
+  kc = u11_code(ke)
+  assert Ir2Cfg.verify(kc.rows)
+  used = lower(Core.Prim("$ir.use", [Core.Num(2), Core.Num(7)]))
+  assert used == Use(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None)
+  uc = u11_code(used)
+  assert Ir2Cfg.verify(uc.rows)
+  assert Ir2Cfg.run(uc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([
+    Ir2Cfg.OperationReference(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None),
+  ]))
+  assert lower(Core.Prim("$ir.use_unknown", [Core.Num(2), Core.Num(7)]))
+    == Use(Ir2Types.EffectId(2), Ir2Types.OperationId(7), Some(Ir2Types.Unknown))
+  assert lower(Core.Prim("$ir.use_known", [Core.Num(2), Core.Num(7), Core.Num(1), Core.Num(4), Core.Num(5)]))
+    == Use(Ir2Types.EffectId(2), Ir2Types.OperationId(7), Some(ev))
+  assert use_expr(2, 7, Some(Ir2Types.Unknown)) == Some(Use(Ir2Types.EffectId(2), Ir2Types.OperationId(7), Some(Ir2Types.Unknown)))
+  assert use_expr(2, -7, None) == None
+}
+
+@test
+fn u11_control_and_continuation_lowering() {
+  rt = Ir2Types.Con("Int.Int", [])
+  susp = lower(Core.Prim("$ir.suspend", [Core.Num(2), Core.Num(7), Core.Str("Int.Int"), Core.Num(5)]))
+  assert susp == Suspend(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None, [Literal(5)], rt)
+  sc = u11_code(susp)
+  assert Ir2Cfg.verify(sc.rows)
+  assert Ir2Cfg.run(sc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([
+    Ir2Cfg.EffectResult(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None, [Number(5)], rt),
+  ]))
+  new = lower(Core.Prim("$ir.cont_new", [Core.Num(3), Core.Num(1), Core.Num(2)]))
+  assert new == ContinuationCreate(
+    Ir2Types.ContinuationId(3), Ir2Types.HandlerId(1), Ir2Types.EffectId(2))
+  nc = u11_code(new)
+  assert Ir2Cfg.verify(nc.rows)
+  assert Ir2Cfg.run(nc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([
+    Ir2Cfg.Continuation(Ir2Types.ContinuationId(3), Ir2Types.HandlerId(1), Ir2Types.EffectId(2)),
+  ]))
+  resumed = lower(Core.Prim("$ir.cont_resume", [Core.Num(3), Core.Str("Int.Int"), Core.Num(5)]))
+  assert resumed == ContinuationResume(Ir2Types.ContinuationId(3), [Literal(5)], rt)
+  rc = u11_code(resumed)
+  assert Ir2Cfg.verify(rc.rows)
+  assert Ir2Cfg.run(rc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, 3)]))
+  assert lower(Core.Prim("$ir.resume", [Core.Num(3), Core.Str("Int.Int"), Core.Num(5)]))
+    == Resume(Ir2Types.ContinuationId(3), [Literal(5)], rt)
+  drop = lower(Core.Prim("$ir.cont_drop", [Core.Num(3)]))
+  assert drop == ContinuationDrop(Ir2Types.ContinuationId(3))
+  dc = u11_code(drop)
+  assert Ir2Cfg.verify(dc.rows) && Ir2Cfg.run(dc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([]))
+  clean = lower(Core.Prim("$ir.cleanup", [Core.Num(1)]))
+  assert clean == CleanupControl(Ir2Types.HandlerId(1))
+  cc = u11_code(clean)
+  assert Ir2Cfg.verify(cc.rows) && Ir2Cfg.run(cc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([]))
+  failed = lower(Core.Prim("$ir.fail", [Core.Num(7)]))
+  assert failed == FailControl(Literal(7))
+  fc = u11_code(failed)
+  assert Ir2Cfg.verify(fc.rows)
+  assert Ir2Cfg.run(fc.rows) == Ir2Cfg.Done(Ir2Cfg.Fail(
+    Ir2Cfg.FailureRecord(Ir2Cfg.TypedError(7, 0, 0), []), None))
+  defect = lower(Core.Prim("$ir.defect", [Core.Str("boom")]))
+  assert defect == DefectControl(Text("boom"))
+  defc = u11_code(defect)
+  assert Ir2Cfg.verify(defc.rows)
+  assert Ir2Cfg.run(defc.rows) == Ir2Cfg.Done(Ir2Cfg.Defect(
+    Ir2Cfg.FailureRecord(Ir2Cfg.Fault(Ir2Cfg.Panic, "boom"), []), None))
+  assert continuation_create_expr(3, 1, 2) == Some(new)
+  assert continuation_resume_expr(3, [Literal(5)], rt) == Some(resumed)
+  assert continuation_drop_expr(3) == Some(drop)
+  assert resume_expr(3, [Literal(5)], rt) == Some(Resume(Ir2Types.ContinuationId(3), [Literal(5)], rt))
+  assert cleanup_expr(1) == Some(clean)
+  assert fail_control_expr(Literal(7)) == Some(failed)
+  assert defect_control_expr(Text("boom")) == Some(defect)
+}
+
+@test
+fn u11_reject_malformed_and_unsupported() {
+  bad = Core.Branch(Core.Num(1), Core.Num(2), Core.Num(3))
+  assert lower(Core.Prim("$ir.handler", [Core.Num(-1), Core.Num(2)])) == Invalid
+  assert lower(Core.Prim("$ir.handler", [Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.handler", [Core.Num(1), Core.Num(2),
+    Core.Prim("$ir.capture_value", [Core.Num(-1)])])) == Invalid
+  assert lower(Core.Prim("$ir.handler", [Core.Num(1), Core.Num(2), Core.Str("bad")])) == Invalid
+  assert lower(Core.Prim("$ir.handler", [Core.Num(1), Core.Num(2),
+    Core.Prim("$ir.op_ref", [Core.Num(2), Core.Num(7)]),
+    Core.Prim("$ir.op_ref", [Core.Num(2), Core.Num(7)])])) == Invalid
+  assert lower(Core.Prim("$ir.perform", [Core.Num(-1), Core.Num(7), Core.Str("Int.Int"), Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.perform", [Core.Num(2), Core.Num(7), Core.Str(""), Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.perform", [Core.Num(2), Core.Num(7), Core.Str("'A"), Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.perform", [Core.Num(2), Core.Num(7), Core.Str("Int.Int"), bad])) == Invalid
+  assert lower(Core.Prim("$ir.perform_known",
+    [Core.Num(2), Core.Num(7), Core.Num(-1), Core.Num(4), Core.Num(5), Core.Str("Int.Int")])) == Invalid
+  assert lower(Core.Prim("$ir.use", [Core.Num(2)])) == Invalid
+  assert lower(Core.Prim("$ir.use", [Core.Num(-2), Core.Num(7)])) == Invalid
+  assert lower(Core.Prim("$ir.with", [Core.Num(-1), Core.Num(2), Core.Num(3)])) == Invalid
+  assert lower(Core.Prim("$ir.with", [Core.Num(1), Core.Num(2), bad])) == Invalid
+  assert lower(Core.Prim("$ir.cont_new", [Core.Num(-1), Core.Num(1), Core.Num(2)])) == Invalid
+  assert lower(Core.Prim("$ir.cont_resume", [Core.Num(-1), Core.Str("Int.Int"), Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.resume", [Core.Num(3), Core.Str("'A"), Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.cont_resume", [Core.Num(3), Core.Str("Int.Int"), bad])) == Invalid
+  assert lower(Core.Prim("$ir.cont_drop", [Core.Num(-1)])) == Invalid
+  assert lower(Core.Prim("$ir.cleanup", [Core.Num(-1)])) == Invalid
+  assert lower(Core.Prim("$ir.fail", [])) == Invalid
+  assert lower(Core.Prim("$ir.defect", [bad])) == Invalid
+  assert lower(Core.Prim("$ir.capture_value", [Core.Num(0)])) == Invalid
+  assert lower(Core.Prim("$ir.unknown_handler_effect", [Core.Num(1)])) == Invalid
+  assert lower(Core.Closure(0, [], Core.Num(0), False)) == Invalid
+  assert !Option.is_some(code(Invalid))
+  assert List.is_empty(blocks(Invalid))
+  rt = Ir2Types.Con("Int.Int", [])
+  hv = Ir2Types.HandlerValue(Ir2Types.HandlerId(-1), Ir2Types.EffectId(2), [],
+    [Ir2Types.OperationRef(Ir2Types.EffectId(2), Ir2Types.OperationId(7))])
+  assert !Option.is_some(code(Handler(hv)))
+  assert !Option.is_some(code(With(hv, Literal(1))))
+  assert !Option.is_some(code(Perform(Ir2Types.EffectId(-1), Ir2Types.OperationId(7), None, [], rt)))
+  assert !Option.is_some(code(Perform(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None, [Param(0)], rt)))
+  assert !Option.is_some(code(Resume(Ir2Types.ContinuationId(-1), [], rt)))
+  assert !Option.is_some(code(ContinuationResume(Ir2Types.ContinuationId(3), [], Ir2Types.Open(0))))
+  assert !Option.is_some(code(Use(Ir2Types.EffectId(2), Ir2Types.OperationId(7),
+    Some(Ir2Types.Known(Ir2Types.HandlerId(-1), Ir2Types.CapabilityId(4), Ir2Types.StorageId(5))))))
+  assert continuation_create_expr(-1, 1, 2) == None
+  assert continuation_resume_expr(3, [], Ir2Types.Open(0)) == None
+  assert continuation_drop_expr(-1) == None
+  assert resume_expr(3, [], Ir2Types.Open(0)) == None
+  assert cleanup_expr(-1) == None
+  assert fail_control_expr(Invalid) == None
+  assert defect_control_expr(Invalid) == None
+}
+
+fn u11_resume_args(c: Code) -> List[Ir2Cfg.Value] {
+  List.get(c.rows, 0) match {
+    Some(BlockRow(_, Ir2Cfg.Resume(_, vs, _, _, _, _))) -> vs
+    _ -> []
+  }
+}
+
+@test
+fn u11_type_forms_limits_and_numu32() {
+  high = Ir2Arena.LIMIT
+  over = high + 1
+  rt = Ir2Types.Con("Int.Int", [])
+  unit = Ir2Types.Con("()", [])
+  typed = Core.Prim("$ir.perform",
+    [Core.Num(2), Core.Num(7), Core.Prim("$ir.type", [Core.Str("Int.Int")]), Core.Num(9)])
+  te = lower(typed)
+  assert te == Perform(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None, [Literal(9)], rt)
+  tc = u11_code(te)
+  assert Ir2Cfg.verify(tc.rows)
+  assert Ir2Cfg.run(tc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([
+    Ir2Cfg.EffectResult(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None, [Number(9)], rt),
+  ]))
+  unit_perf = Core.Prim("$ir.perform_unknown",
+    [Core.Num(2), Core.Num(7), Core.Prim("$ir.unit_type", []), Core.Num(1)])
+  ue = lower(unit_perf)
+  assert ue == Perform(Ir2Types.EffectId(2), Ir2Types.OperationId(7), Some(Ir2Types.Unknown), [Literal(1)], unit)
+  uc = u11_code(ue)
+  assert Ir2Cfg.verify(uc.rows)
+  assert Ir2Cfg.run(uc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([
+    Ir2Cfg.EffectResult(Ir2Types.EffectId(2), Ir2Types.OperationId(7), Some(Ir2Types.Unknown), [Number(1)], unit),
+  ]))
+  unit_susp = lower(Core.Prim("$ir.suspend_unknown",
+    [Core.Num(2), Core.Num(7), Core.Prim("$ir.type", [Core.Str("()")]), Core.Num(1)]))
+  assert unit_susp == Suspend(Ir2Types.EffectId(2), Ir2Types.OperationId(7), Some(Ir2Types.Unknown), [Literal(1)], unit)
+  usc = u11_code(unit_susp)
+  assert Ir2Cfg.verify(usc.rows)
+  resumed = lower(Core.Prim("$ir.resume",
+    [Core.Num(3), Core.Prim("$ir.type", [Core.Str("Int.Int")]), Core.Num(1)]))
+  assert resumed == Resume(Ir2Types.ContinuationId(3), [Literal(1)], rt)
+  rc = u11_code(resumed)
+  assert Ir2Cfg.verify(rc.rows)
+  assert Ir2Cfg.run(rc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, 3)]))
+  cont_res = lower(Core.Prim("$ir.cont_resume",
+    [Core.Num(3), Core.Prim("$ir.unit_type", []), Core.Num(2)]))
+  assert cont_res == ContinuationResume(Ir2Types.ContinuationId(3), [Literal(2)], unit)
+  assert Ir2Cfg.verify(u11_code(cont_res).rows)
+  assert lower(Core.Prim("$ir.perform", [Core.Num(2), Core.Num(7),
+    Core.Prim("$ir.type", [Core.Str("")]), Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.perform", [Core.Num(2), Core.Num(7),
+    Core.Prim("$ir.type", [Core.Str("Int Int")]), Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.perform", [Core.Num(2), Core.Num(7),
+    Core.Prim("$ir.type", [Core.Num(1)]), Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.perform", [Core.Num(2), Core.Num(7),
+    Core.Prim("$ir.type", [Core.Str("Int.Int"), Core.Str("Extra")]), Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.perform", [Core.Num(2), Core.Num(7),
+    Core.Prim("$ir.unit_type", [Core.Num(1)]), Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.use", [Core.Num(high), Core.Num(high)]))
+    == Use(Ir2Types.EffectId(high), Ir2Types.OperationId(high), None)
+  assert lower(Core.Prim("$ir.use", [Core.Num(over), Core.Num(1)])) == Invalid
+  assert lower(Core.Prim("$ir.use", [Core.Num(1), Core.Num(over)])) == Invalid
+  limit_handler = Core.Prim("$ir.handler", [Core.Num(high), Core.Num(high),
+    Core.Prim("$ir.capture_value", [Core.Num(high)])])
+  assert lower(limit_handler) == Handler(Ir2Types.HandlerValue(
+    Ir2Types.HandlerId(high), Ir2Types.EffectId(high),
+    [Ir2Types.CaptureValue(high)], []))
+  assert lower(Core.Prim("$ir.handler", [Core.Num(high), Core.Num(high),
+    Core.Prim("$ir.capture_value", [Core.Num(over)])])) == Invalid
+  assert lower(Core.Prim("$ir.handler", [Core.Num(high), Core.Num(high),
+    Core.Prim("$ir.capture_storage", [Core.Num(over)])])) == Invalid
+  assert lower(Core.Prim("$ir.handler", [Core.Num(high), Core.Num(high),
+    Core.Prim("$ir.capture_capability", [Core.Num(over)])])) == Invalid
+  assert lower(Core.Prim("$ir.cont_new", [Core.Num(high), Core.Num(high), Core.Num(high)]))
+    == ContinuationCreate(Ir2Types.ContinuationId(high), Ir2Types.HandlerId(high), Ir2Types.EffectId(high))
+  assert lower(Core.Prim("$ir.cont_new", [Core.Num(over), Core.Num(1), Core.Num(2)])) == Invalid
+  assert lower(Core.Prim("$ir.perform_known",
+    [Core.Num(1), Core.Num(2), Core.Num(over), Core.Num(4), Core.Num(5), Core.Str("Int.Int")])) == Invalid
+  assert lower(Core.Prim("$ir.use", [Core.NumU32(2), Core.Num(7)])) == Invalid
+  assert lower(Core.Prim("$ir.perform", [Core.NumU32(2), Core.Num(7), Core.Str("Int.Int")])) == Invalid
+  assert lower(Core.Prim("$ir.handler", [Core.NumU32(1), Core.Num(2)])) == Invalid
+  assert lower(Core.Prim("$ir.cont_new", [Core.Num(1), Core.NumU32(2), Core.Num(3)])) == Invalid
+  assert lower(Core.Prim("$ir.cleanup", [Core.NumU32(1)])) == Invalid
+  num_arg = lower(Core.Prim("$ir.perform", [Core.Num(2), Core.Num(7), Core.Str("Int.Int"), Core.NumU32(4)]))
+  assert num_arg == Perform(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None, [Literal(4)], rt)
+  ref_ts = [Ir2Cfg.OperationRefTy(Ir2Types.EffectId(high), Ir2Types.OperationId(high))]
+  ref = Ir2Cfg.OperationReference(Ir2Types.EffectId(high), Ir2Types.OperationId(high), None)
+  limit_rows = [
+    BlockRow([], Ir2Cfg.Use(Ir2Types.EffectId(high), Ir2Types.OperationId(high), None, ref_ts,
+      Some(1), UnwindEdge(2, []), Normal([ref]))),
+    BlockRow(ref_ts, Return),
+    BlockRow([], Cleanup("ensure", None, UnwindEdge(3, []))),
+    BlockRow([], Propagate),
+  ]
+  assert Ir2Cfg.verify(limit_rows)
+  over_rows = [
+    BlockRow([], Ir2Cfg.Use(Ir2Types.EffectId(over), Ir2Types.OperationId(high), None, ref_ts,
+      Some(1), UnwindEdge(2, []), Normal([ref]))),
+    BlockRow(ref_ts, Return),
+    BlockRow([], Cleanup("ensure", None, UnwindEdge(3, []))),
+    BlockRow([], Propagate),
+  ]
+  assert !Ir2Cfg.verify(over_rows)
+  assert Ir2Cfg.valid_ty(Ir2Cfg.HandlerTy(Ir2Types.HandlerId(high), Ir2Types.EffectId(high)))
+  assert !Ir2Cfg.valid_ty(Ir2Cfg.HandlerTy(Ir2Types.HandlerId(high), Ir2Types.EffectId(over)))
+}
+
+@test
+fn u11_argument_order_nested_with_and_bound() {
+  rt = Ir2Types.Con("Int.Int", [])
+  multi = Core.Prim("$ir.perform", [Core.Num(2), Core.Num(7), Core.Str("Int.Int"),
+    Core.Num(1), Core.Prim("+", [Core.Num(2), Core.Num(3)]), Core.Num(4)])
+  me = lower(multi)
+  assert me == Perform(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None,
+    [Literal(1), Math("+", Literal(2), Literal(3)), Literal(4)], rt)
+  mc = u11_code(me)
+  assert Ir2Cfg.verify(mc.rows)
+  assert Ir2Cfg.run(mc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([
+    Ir2Cfg.EffectResult(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None,
+      [Number(1), Number(5), Number(4)], rt),
+  ]))
+  smulti = Core.Prim("$ir.suspend", [Core.Num(2), Core.Num(7), Core.Str("Int.Int"),
+    Core.Num(3), Core.Num(1), Core.Num(2)])
+  se = lower(smulti)
+  assert se == Suspend(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None,
+    [Literal(3), Literal(1), Literal(2)], rt)
+  sc = u11_code(se)
+  assert Ir2Cfg.verify(sc.rows)
+  assert Ir2Cfg.run(sc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([
+    Ir2Cfg.EffectResult(Ir2Types.EffectId(2), Ir2Types.OperationId(7), None,
+      [Number(3), Number(1), Number(2)], rt),
+  ]))
+  rmulti = Core.Prim("$ir.resume", [Core.Num(3), Core.Str("Int.Int"), Core.Num(3), Core.Num(1), Core.Num(2)])
+  re = lower(rmulti)
+  assert re == Resume(Ir2Types.ContinuationId(3), [Literal(3), Literal(1), Literal(2)], rt)
+  rc = u11_code(re)
+  assert Ir2Cfg.verify(rc.rows)
+  assert u11_resume_args(rc) == [Number(3), Number(1), Number(2)]
+  assert Ir2Cfg.run(rc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([Ir2Cfg.Runtime(rt, 3)]))
+  cmulti = Core.Prim("$ir.cont_resume", [Core.Num(3), Core.Str("Int.Int"), Core.Num(3), Core.Num(1), Core.Num(2)])
+  ce = lower(cmulti)
+  assert ce == ContinuationResume(Ir2Types.ContinuationId(3), [Literal(3), Literal(1), Literal(2)], rt)
+  cc = u11_code(ce)
+  assert Ir2Cfg.verify(cc.rows)
+  assert u11_resume_args(cc) == [Number(3), Number(1), Number(2)]
+
+  hv1 = Ir2Types.HandlerValue(Ir2Types.HandlerId(1), Ir2Types.EffectId(2), [], [])
+  hv2 = Ir2Types.HandlerValue(Ir2Types.HandlerId(4), Ir2Types.EffectId(5), [], [])
+  nested = With(hv1, With(hv2, Literal(1)))
+  nc = u11_code(nested)
+  assert Ir2Cfg.verify(nc.rows)
+  assert Ir2Cfg.run(nc.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([Number(1)]))
+  core_nested = Core.Prim("$ir.with", [
+    Core.Prim("$ir.handler", [Core.Num(1), Core.Num(2)]),
+    Core.Prim("$ir.with", [Core.Prim("$ir.handler", [Core.Num(4), Core.Num(5)]), Core.Num(1)]),
+  ])
+  assert lower(core_nested) == nested
+  assert Ir2Cfg.verify(u11_code(lower(core_nested)).rows)
+  rescue_body = Catch(Literal(1), Literal(2))
+  with_rescue = With(hv1, rescue_body)
+  rcode = u11_code(with_rescue)
+  assert Ir2Cfg.verify(rcode.rows)
+  assert Ir2Cfg.run(rcode.rows) == Ir2Cfg.Done(Ir2Cfg.Normal([Number(1)]))
+  buf_body = lower(Core.Prim("$ir.string_concat", [Core.Str("ab"), Core.Str("cd")]))
+  assert buf_body == Buffer(Ir2Facts.StringConcatN, "$ir.string_concat", [Text("ab"), Text("cd")])
+  with_buf = With(hv1, buf_body)
+  bcode = u11_code(with_buf)
+  assert Ir2Cfg.verify(bcode.rows)
+  assert Ir2Cfg.run(bcode.rows) == Ir2Cfg.Done(Ir2Cfg.Normal(
+    List.map(payload(buf_body), |n| Number(n))))
+  assert Ir2Cfg.run(bcode.rows) == Ir2Cfg.run(u11_code(buf_body).rows)
+
+  hv_bound = Ir2Types.HandlerValue(Ir2Types.HandlerId(1), Ir2Types.EffectId(2),
+    [Ir2Types.CaptureValue(0), Ir2Types.CaptureStorage(Ir2Types.StorageId(3))], [])
+  assert bound(Handler(hv_bound), [0])
+  assert !bound(Handler(hv_bound), [1])
+  assert bound(With(hv_bound, Param(2)), [0, 2])
+  assert !bound(With(hv_bound, Param(2)), [2])
+  assert !bound(With(hv_bound, Param(2)), [0])
+  assert bound(Handler(Ir2Types.HandlerValue(handler_id: Ir2Types.HandlerId(1), ..hv_bound)), [0])
+  hv_two = Ir2Types.HandlerValue(Ir2Types.HandlerId(1), Ir2Types.EffectId(2),
+    [Ir2Types.CaptureValue(0), Ir2Types.CaptureValue(1)], [])
+  assert bound(With(hv_two, Param(2)), [0, 1, 2])
+  assert !bound(With(hv_two, Param(2)), [0, 2])
+}
+
+@test
+fn u11_nested_invalid_lowering_documented() {
+  nested = Core.Prim("+", [Core.Num(1), Core.Prim("$ir.capture_value", [Core.Num(0)])])
+  lowered = lower(nested)
+  assert lowered == Math("+", Literal(1), Invalid)
+  assert !Option.is_some(code(lowered))
+  joined = lower(Core.Join([Core.Str("a"), Core.Prim("$ir.capture_value", [Core.Num(0)])]))
+  assert joined == Buffer(Ir2Facts.StringConcatN, "$ir.string_concat", [Text("a"), Invalid])
+  assert !Option.is_some(code(joined))
 }
