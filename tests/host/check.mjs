@@ -84,6 +84,24 @@ try {
       assert.equal(result.status, 0, result.stderr || result.stdout);
       assert.equal(result.stdout, "ok\n");
     }
+    for (const file of ["tests/programs/user_effects.emel", "tests/programs/rejoin.emel",
+      "tests/host/release.emel"]) {
+      run(compiler, ["build", file, "--lib", lib, "--target", target, "--out-dir", dir]);
+      const [programPath, ...options] = program(dir, target);
+      const result = run(programPath, options);
+      if (file.endsWith("release.emel")) {
+        assert.equal(result.stdout, [
+          "open outer", "ready one", "open inner", "ready two", "close inner", "caught",
+          "ready three", "close outer", "",
+        ].join("\n"));
+        run(compiler, ["test", file, "--lib", lib, "--target", target, "--out-dir", dir]);
+        const failed = run(programPath, options, 1);
+        assert.equal(failed.stdout, [
+          "open outer", "close outer", "Main.runs_after_the_defect ... ok", "",
+        ].join("\n"));
+        assert.equal(failed.stderr, "Main.cleans_up_a_defect ... FAILED: defect: broken\n");
+      }
+    }
     run(driver, [source, lib, dir, target]);
     const [exe, ...args] = program(dir, target);
     const { stdout, stderr } = run(exe, args);

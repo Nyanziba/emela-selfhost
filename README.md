@@ -112,7 +112,7 @@ Options:
 
 `Pome.toml` names a dependency by the path of its source, as for the official compiler, and
 `[replace]` has its directory: nothing is fetched. `bench/linalg/Pome.toml` is an example with six
-libraries. A dependency may also have parts that this compiler cannot build, such as effects, as long
+libraries. A dependency may also have parts that this compiler cannot build, such as suspending operations, as long
 as the program does not reach them. `docs/subset.md` has the rules.
 
 ## Benchmarks

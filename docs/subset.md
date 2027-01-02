@@ -16,6 +16,14 @@ an error (`Module:line:column: message`) and exit code 1. The subset is the same
   be in a `with` that gives them, or have them in its own `uses`. When a function omits `uses`,
   the compiler infers its process effects from resolved references, including recursive groups.
   `main`, tests and trait methods must handle the effects they use.
+- Non-generic user effects, their aliases and labels, static handlers, `dyn handler` with
+  `provide`, and layers. The compiler checks operation results and typed failures in the
+  handlers. It infers requirements of top-level functions through calls, including recursive
+  groups. An item without a name provides its effect to the body. A named item only binds the
+  capability. Later providers override earlier ones. Initializers run in dependency order.
+  The compiler closes handlers in reverse order after a result, a typed error or a defect.
+- Postfix `!` on `Option` and `Result`, `?` to catch `Option.Missing` and `?T?` to catch just
+  the error T. A plain `?` needs a concrete `Option.Missing` in the operand's error set.
 - `trait` declarations (`[pub] trait Name [: Super1 + Super2] { ... }`) with `self` methods,
   associated functions, optional default bodies, supertraits (with cycle detection and transitive
   satisfaction), and `fails` / `uses` clauses.
@@ -147,8 +155,7 @@ only a dependency needs. The version does not matter.
 - `{ path = ".." }` in `[dependencies]` takes the modules of a directory by their own names, as if
   they were in the project. Only this compiler reads that.
 
-A dependency may have declarations that this compiler cannot build: `effect`, `handler`, `layer`,
-`suspend fn`, `@external`, and what uses them or a missing module. They are taken out of its module,
+A dependency may have declarations that this compiler cannot build: `suspend fn`, `@external`, and what uses them or a missing module. They are taken out of its module,
 and the error comes only where the program reaches one:
 
 ```
@@ -157,13 +164,16 @@ error: Main:3:13: `Dep.now` cannot be used: Dep:6:23: there is no module `Std.Cl
 
 ## Left out
 
-In the program itself: `effect`, `handler`, `layer`, other names in `uses`, `suspend` and fibers,
+In the program itself: generic effect declarations, higher-order user effect sets, `suspend` and fibers,
 general FFI `@external` beyond the test print hook, and `derive` rules inside `trait` bodies. Also
-`x?`, `x!`, `ensure`, Float patterns, and `Record(field: v, ..base)` that changes a type parameter.
+`ensure`, Float patterns, and `Record(field: v, ..base)` that changes a type parameter.
 
 ## Differences
 
 - A closure that has the output of a `with` can be called after the end of that `with`.
+  User effects of local functions and lambdas are captured at creation. The self-hosted
+  checker does not yet enforce all lifetime, identity and visibility restrictions of a
+  capability. It is not a substitute for the reference checker in those cases.
 - Words that Emela keeps for later (`mod`, ..) can be names, and what is experimental in the library (the
   bits of a Float, in `Float` and `Std.Bytes`) needs no `[experimental]` in `Pome.toml`.
 - A failed `assert` writes `defect: assertion failed`, without the expression and its values.

@@ -1,0 +1,390 @@
+# Turn user-defined effects into typed, lexically scoped arguments before
+# ordinary inference. Process capabilities keep their target-specific lowering.
+import Capabilities.{Direct, Missing, Need, Reference}
+import Lexer.{CompileError}
+import Providers.{
+  World,
+  actual,
+  factory,
+  is_interface,
+  local,
+  provided_key,
+  qualify,
+  slot,
+  variable,
+}
+import Scope
+import Syntax.{
+  Alias,
+  Arg,
+  Bind,
+  Binder,
+  Block,
+  Call,
+  CapabilityOf,
+  Decl,
+  Do,
+  Expr,
+  Finally,
+  Function,
+  FunctionDecl,
+  Lambda,
+  Method,
+  Module,
+  Name,
+  Named,
+  Param,
+  Provider,
+  Statement,
+  Variable,
+  With,
+  WithItems,
+}
+import Table.{Table}
+import Transform
+
+pub error Problem(module: String, at: Int, message: String)
+pub type Expanded(modules: List[Module], required: Table[String, List[String]])
+
+type Context(
+  world: World,
+  module: Module,
+  functions: Table[String, Function],
+  required: Table[String, List[String]],
+)
+
+fn contains(names: List[String], name: String) -> Bool {
+  List.any(names, |n| n == name)
+}
+
+fn open_name(m: Module, p: Provider) -> String {
+  "#{Scope.module_of(qualify(m, p.name))}.#{factory(p.name.name)}"
+}
+
+fn user_alias(w: World, m: Module, s: Statement) -> Statement {
+  s match {
+    Alias(name:, effect_name:, at:) where is_interface(w, m, effect_name) -> {
+      Bind(Binder(name, at), None, Expr(CapabilityOf(effect_name, []), at))
+    }
+    _ -> s
+  }
+}
+
+## Resolve lexical shadowing before constructing the graph. The synthetic
+## qualifier disappears when hidden arguments are inserted.
+fn prepare(w: World, m: Module, e: Expr, locals: List[String]) -> Expr fails CompileError {
+  e.node match {
+    Variable(Name("", n)) where contains(locals, n) -> Expr(Variable(Name("$local", n)), e.at)
+    With(ns, b) -> prepare(w, m, Expr(WithItems(Providers.simple(ns, e.at), b), e.at), locals)
+    WithItems(items, b) -> {
+      (before, ps) = Providers.flatten(w, m, items)
+      providers = List.map(ps, |p| {
+        args = List.map(p.arguments, |a| Arg(a.label, prepare(w, m, a.value, locals)))
+        Provider(arguments: args, ..p)
+      })
+      inner = List.append(List.map(ps, |p| p.alias), locals)
+      body = Expr(WithItems(providers, prepare(w, m, b, inner)), e.at)
+      if List.is_empty(before) {
+        body
+      } else {
+        h = prepare(w, m, Expr(Block(before), e.at), locals)
+        h.node match {
+          Block(stmts) -> Expr(Block(List.append(stmts, [Do(body)])), e.at)
+          _            -> body
+        }
+      }
+    }
+    _ -> {
+      seen = Transform.children(e, |child, bound| prepare(w, m, child, List.append(bound, locals)))
+      seen.node match {
+        Block(xs) -> Expr(Block(List.map(xs, |s| user_alias(w, m, s))), e.at)
+        _         -> seen
+      }
+    }
+  }
+}
+
+fn prepare_module(w: World, m: Module) -> Module fails Problem {
+  {
+    first = Providers.prepare(w, m)
+    decls = List.map(first.decls, |d| {
+      d match {
+        FunctionDecl(f) -> {
+          body = Option.map(f.body, |e| prepare(w, m, e, Transform.parameters(f)))
+          FunctionDecl(Function(body:, ..f))
+        }
+        _ -> d
+      }
+    })
+    Module(decls:, ..m)
+  } escape {
+    CompileError(at:, message:) -> fail Problem(m.name, at, message)
+  }
+}
+
+fn declared(w: World, m: Module, f: Function) -> List[String] {
+  List.filter_map(f.uses, |n| if is_interface(w, m, n) { Some(qualify(m, n)) } else { None })
+}
+
+fn scan(c: Context, caller: String, e: Expr, handled: List[String]) -> List[Need] {
+  m = c.module
+  fn require(n: Name, at: Int) -> List[Need] {
+    key = qualify(m, n)
+    if !is_interface(c.world, m, n) || contains(handled, key) {
+      []
+    } else {
+      [Need(caller, m.name, at, Direct(key), [])]
+    }
+  }
+  e.node match {
+    Variable(n) -> {
+      key = qualify(m, n)
+      if n.module != "$local" && Table.contains(c.functions, key) {
+        [Need(caller, m.name, e.at, Reference(key), handled)]
+      } else {
+        []
+      }
+    }
+    CapabilityOf(n, _) -> require(n, e.at)
+    WithItems(ps, b) -> {
+      keys = List.filter_map(ps, |p| {
+        if p.alias == "" { provided_key(c.world, m, p) } else { None }
+      })
+      inner = List.append(keys, handled)
+      opens = List.flat_map(ps, |p| {
+        params = List.flat_map(p.arguments, |a| scan(c, caller, a.value, handled))
+        more = if Table.contains(c.world.handlers, qualify(m, p.name)) {
+          [Need(caller, m.name, p.at, Reference(open_name(m, p)), inner)]
+        } else {
+          require(p.name, p.at)
+        }
+        List.append(params, more)
+      })
+      List.append(opens, scan(c, caller, b, inner))
+    }
+    _                  -> List.flat_map(Syntax.children(e, True), |x| scan(c, caller, x, handled))
+  }
+}
+
+fn dependencies(c: Context) -> List[Need] {
+  m = c.module
+  List.flat_map(m.decls, |d| {
+    d match {
+      FunctionDecl(f) -> {
+        caller = "#{m.name}.#{f.name}"
+        explicit = List.map(
+          declared(c.world, m, f),
+          |key| Need(caller, m.name, f.at, Direct(key), []),
+        )
+        body = f.body |> Option.map(|b| scan(c, caller, b, [])) |> Option.or([])
+        List.append(explicit, body)
+      }
+      _ -> []
+    }
+  })
+}
+
+fn required(c: Context, name: String) -> List[String] {
+  Table.get(c.required, name) |> Option.or([])
+}
+
+fn hidden(c: Context, key: String, at: Int) -> List[Arg] {
+  List.map(required(c, key), |name| Arg(slot(name), variable(slot(name), at)))
+}
+
+## A function captured as a value closes over precisely its own requirements.
+fn close_over(c: Context, e: Expr, n: Name) -> Expr {
+  key = qualify(c.module, n)
+  (Table.get(c.functions, key), hidden(c, key, e.at)) match {
+    (_, []) -> e
+    (Some(f), extra) -> {
+      params = List.map(f.params, |p| (Binder("$arg:#{p.name}", e.at), None))
+      args = List.map(f.params, |p| Arg("", variable("$arg:#{p.name}", e.at)))
+      call = Expr(Call(e, List.append(args, extra)), e.at)
+      Expr(Lambda(params, call), e.at)
+    }
+    _       -> e
+  }
+}
+
+## Choose the earliest remaining factory whose prerequisites are ready.
+fn ordered(c: Context, ps: List[Provider], at: Int) -> List[Provider] fails CompileError {
+  loop go(rest: ps, rev: []) {
+    rest match {
+      [] -> List.reverse(rev)
+      _ -> {
+        pending = List.filter_map(rest, |p| {
+          if p.alias == "" { provided_key(c.world, c.module, p) } else { None }
+        })
+        next = List.find(List.enumerate(rest), |(_, p)| {
+          !List.any(required(c, open_name(c.module, p)), |n| contains(pending, n))
+        })
+        next match {
+          None -> fail CompileError(at, "cyclic handler initializers")
+          Some((i, p)) -> {
+            others = List.append(List.take(rest, i), List.drop(rest, i + 1))
+            go(others, [p, ..rev])
+          }
+        }
+      }
+    }
+  }
+}
+
+fn member(p: Provider) -> Bool {
+  n = p.name.module
+  n != "" && String.starts_with(n, "$") == False && String.to_ascii_lowercase(n) == n
+}
+
+fn bind_capability(c: Context, p: Provider, body: Expr) -> Expr fails CompileError {
+  m = c.module
+  at = p.at
+  key = qualify(m, p.name)
+  if is_interface(c.world, m, p.name) {
+    if p.alias == "" || !List.is_empty(p.arguments) {
+      fail CompileError(at, "expected a named effect capability")
+    }
+    v = variable(slot(key), at)
+    Expr(Block([Bind(Binder(p.alias, at), None, v), Do(body)]), at)
+  } else if member(p) || Table.contains(c.world.handlers, key) {
+    (name, value) = if member(p) {
+      if p.alias == "" { fail CompileError(at, "a handler member needs a capability name") }
+      call = Method(variable(p.name.module, at), p.name.name, p.arguments)
+      (p.alias, Expr(call, at))
+    } else {
+      provided = provided_key(c.world, m, p) |> Option.or_fail(CompileError(at, "missing provider"))
+      original = provided_key(c.world, m, Provider(label: None, ..p)) |> Option.or(provided)
+      if actual(c.world, provided) != actual(c.world, original) {
+        fail CompileError(at, "the handler does not provide `#{provided}`")
+      }
+      open = open_name(m, p)
+      target = Expr(Variable(local(m, open)), at)
+      args = List.append(p.arguments, hidden(c, open, at))
+      binding = if p.alias == "" { slot(provided) } else { p.alias }
+      (binding, Expr(Call(target, args), at))
+    }
+    finish = Expr(Method(variable(name, at), "$release", []), at)
+    inside = Expr(Finally(body, finish), at)
+    Expr(Block([Bind(Binder(name, at), None, value), Do(inside)]), at)
+  } else if p.alias != "" && List.is_empty(p.arguments) {
+    Expr(Block([Alias(p.alias, p.name, at), Do(body)]), at)
+  } else {
+    fail CompileError(at, "unknown handler `#{Scope.written(p.name)}`")
+  }
+}
+
+fn provide_items(c: Context, ps: List[Provider], b: Expr, at: Int) -> Expr fails CompileError {
+  (builtins, rest) = List.partition(ps, |p| {
+    p.alias == ""
+      && Option.is_none(p.label)
+      && List.is_empty(p.arguments)
+      && !Table.contains(c.world.handlers, qualify(c.module, p.name))
+      && !is_interface(c.world, c.module, p.name)
+      && !member(p)
+  })
+  # Evaluate item arguments once in source order, even if the factories
+  # themselves have to run in a different order.
+  (before, prepared) = List.fold(List.enumerate(rest), from: ([], []), f: |(setup, rev), (i, p)| {
+    args = List.map(List.enumerate(p.arguments), |(j, a)| {
+      name = "$item:#{at}:#{i}:#{j}"
+      (Bind(Binder(name, p.at), None, lower(c, a.value)), Arg(a.label, variable(name, p.at)))
+    })
+    saved = List.map(args, |(s, _)| s)
+    item = Provider(arguments: List.map(args, |(_, a)| a), ..p)
+    ([saved, ..setup], [item, ..rev])
+  })
+  order = ordered(c, List.reverse(prepared), at)
+  inner = List.fold(
+    List.reverse(order),
+    from: lower(c, b),
+    f: |body, p| bind_capability(c, p, body),
+  )
+  core = if List.is_empty(builtins) {
+    inner
+  } else {
+    Expr(With(List.map(builtins, |p| p.name), inner), at)
+  }
+  if List.is_empty(before) {
+    core
+  } else {
+    Expr(Block(List.append(List.flatten(List.reverse(before)), [Do(core)])), at)
+  }
+}
+
+fn lower(c: Context, e: Expr) -> Expr fails CompileError {
+  e.node match {
+    WithItems(items, b)         -> provide_items(c, items, b, e.at)
+    CapabilityOf(n, []) where is_interface(c.world, c.module, n) -> variable(
+      slot(qualify(c.module, n)),
+      e.at,
+    )
+    Variable(Name("$local", n)) -> variable(n, e.at)
+    Variable(n)                 -> close_over(c, e, n)
+    Call(Expr(Variable(n), at), args) where n.module != "$local" -> {
+      more = hidden(c, qualify(c.module, n), e.at)
+      supplied = List.map(args, |a| Arg(a.label, lower(c, a.value)))
+      Expr(Call(Expr(Variable(n), at), List.append(supplied, more)), e.at)
+    }
+    _                           -> Transform.children(e, |child, _| lower(c, child))
+  }
+}
+
+fn lower_function(c: Context, f: Function) -> Function fails CompileError {
+  m = c.module
+  keys = required(c, "#{m.name}.#{f.name}")
+  explicit = declared(c.world, m, f)
+  extra = List.map(keys, |key| {
+    if (f.name == "main" && m.name == "Main") || f.is_test {
+      fail CompileError(f.at, "no `with` around handles #{key}")
+    }
+    if f.is_pure || (f.has_uses && !contains(explicit, key)) {
+      fail CompileError(f.at, "the uses clause is missing #{key}")
+    }
+    ty = Named(local(m, actual(c.world, key)), [], f.at)
+    Param(slot(key), ty)
+  })
+  ordinary = List.filter(f.uses, |n| !is_interface(c.world, m, n))
+  body = Option.map(f.body, |b| lower(c, b))
+  Function(params: List.append(f.params, extra), uses: ordinary, body:, ..f)
+}
+
+fn lower_module(c: Context) -> Module fails Problem {
+  {
+    decls = List.map(c.module.decls, |d| {
+      d match {
+        FunctionDecl(f) -> FunctionDecl(lower_function(c, f))
+        _               -> d
+      }
+    })
+    Module(decls:, ..c.module)
+  } escape {
+    CompileError(at:, message:) -> fail Problem(c.module.name, at, message)
+  }
+}
+
+pub fn expand(modules: List[Module]) -> Expanded fails Problem {
+  w = Providers.world(modules)
+  if Table.is_empty(w.interfaces) && Table.is_empty(w.handlers) && Table.is_empty(w.layers) {
+    Expanded(modules, Table.empty())
+  } else {
+    prepared = List.map(modules, |m| prepare_module(w, m))
+    functions = List.fold(prepared, from: Table.empty(), f: |t, m| {
+      List.fold(m.decls, from: t, f: |t, d| {
+        d match {
+          FunctionDecl(f) -> Table.insert(t, "#{m.name}.#{f.name}", f)
+          _               -> t
+        }
+      })
+    })
+    needs = List.flat_map(prepared, |m| dependencies(Context(w, m, functions, Table.empty())))
+    known = Capabilities.solve(needs) escape {
+      Missing(module:, at:, capability:) -> fail Problem(
+        module,
+        at,
+        "unhandled effect #{capability}",
+      )
+    }
+    result = List.map(prepared, |m| lower_module(Context(w, m, functions, known)))
+    Expanded(result, known)
+  }
+}

@@ -1,0 +1,351 @@
+# User effects are passed as typed records of closures. A handler constructs a
+# record, so operation parameters, results and failures use the ordinary checker.
+# Neither a process-global handler table nor a special back end is needed.
+
+import Lexer.{CompileError}
+import Scope
+import Syntax.{
+  Alias,
+  Arg,
+  Arrow,
+  Bind,
+  Binder,
+  Block,
+  Call,
+  Constructor,
+  Data,
+  DataDecl,
+  Decl,
+  Do,
+  EffectDecl,
+  Expr,
+  FieldSpec,
+  Function,
+  FunctionDecl,
+  Handler,
+  HandlerDecl,
+  ImplBody,
+  ImplBy,
+  ImplMethod,
+  Interface,
+  Lambda,
+  Layer,
+  LayerDecl,
+  Method,
+  Module,
+  Name,
+  Named,
+  Param,
+  Provider,
+  RecordKind,
+  Statement,
+  TraitMethod,
+  Tuple,
+  TupleOf,
+  TypeExpr,
+  Uses,
+  Variable,
+  Variant,
+}
+import Transform
+import Table.{Table}
+
+pub type World(
+  modules: Table[String, Module],
+  interfaces: Table[String, Interface],
+  handlers: Table[String, Handler],
+  layers: Table[String, Layer],
+)
+
+pub fn world(modules: List[Module]) -> World {
+  initial = World(Table.empty(), Table.empty(), Table.empty(), Table.empty())
+  List.fold(modules, from: initial, f: |w, m| {
+    w = World(modules: Table.insert(w.modules, m.name, m), ..w)
+    List.fold(m.decls, from: w, f: |t, d| {
+      d match {
+        EffectDecl(i) -> World(
+          interfaces: Table.insert(t.interfaces, "#{m.name}.#{i.name}", i),
+          ..t,
+        )
+        HandlerDecl(h) -> World(handlers: Table.insert(t.handlers, "#{m.name}.#{h.name}", h), ..t)
+        LayerDecl(l)   -> World(layers: Table.insert(t.layers, "#{m.name}.#{l.name}", l), ..t)
+        _              -> t
+      }
+    })
+  })
+}
+
+pub fn qualify(m: Module, name: Name) -> String {
+  imp = if name.module == "" {
+    List.find(m.imports, |i| List.any(i.items, |item| item == name.name))
+  } else {
+    List.find(m.imports, |i| i.name == name.module)
+  }
+  home = imp
+    |> Option.map(|i| i.module)
+    |> Option.or(if name.module == "" { m.name } else { name.module })
+  "#{home}.#{name.name}"
+}
+
+## Write a resolved type back into the scope of the caller.
+pub fn local(m: Module, key: String) -> Name {
+  home = Scope.module_of(key)
+  alias = if home == m.name {
+    ""
+  } else {
+    List.find(m.imports, |i| i.module == home) |> Option.map(|i| i.name) |> Option.or(home)
+  }
+  Name(alias, Scope.last_segment(key))
+}
+
+pub fn actual(world: World, key: String) -> String {
+  (Table.get(world.interfaces, key), Table.get(world.modules, Scope.module_of(key))) match {
+    (Some(Interface(alias: Some(name), ..)), Some(m)) -> qualify(m, name)
+    _                                                 -> key
+  }
+}
+
+pub fn is_interface(world: World, m: Module, name: Name) -> Bool {
+  Table.contains(world.interfaces, qualify(m, name))
+}
+
+pub fn slot(key: String) -> String { "$effect:#{key}" }
+pub fn factory(name: String) -> String { "$open_#{name}" }
+pub fn variable(name: String, at: Int) -> Expr { Expr(Variable(Name("", name)), at) }
+
+pub fn simple(names: List[Name], at: Int) -> List[Provider] {
+  List.map(names, |n| Provider("", None, n, [], at))
+}
+
+pub fn provided_key(world: World, m: Module, p: Provider) -> Option[String] {
+  key = qualify(m, p.name)
+  Table.get(world.handlers, key) match {
+    Some(h) -> p.label match {
+      Some(name) -> Some(qualify(m, name))
+      None -> Table.get(world.modules, Scope.module_of(key))
+        |> Option.map(|home| qualify(home, h.effect_name))
+    }
+    None -> None
+  }
+}
+
+fn supplied(params: List[Param], arguments: List[Arg], at: Int) -> List[(String, Expr)]
+  fails CompileError {
+  if List.length(params) != List.length(arguments) {
+    fail CompileError(at, "wrong number of layer arguments")
+  }
+  List.map(List.zip(params, arguments), |(param, arg)| {
+    if arg.label != "" && arg.label != param.name {
+      fail CompileError(at, "expected layer argument `#{param.name}`")
+    }
+    (param.name, arg.value)
+  })
+}
+
+## Expand layers before deciding which providers win. Evaluate layer arguments once.
+pub fn flatten(world: World, m: Module, items: List[Provider]) -> (List[Statement], List[Provider])
+  fails CompileError {
+  fn expand(
+    m: Module,
+    items: List[Provider],
+    stack: List[String],
+  ) -> (List[Statement], List[Provider])
+    fails CompileError {
+    loop go(rest: items, setup: [], rev: []) {
+      rest match {
+        [] -> (List.flatten(List.reverse(setup)), List.flatten(List.reverse(rev)))
+        [p, ..more] -> {
+          key = qualify(m, p.name)
+          Table.get(world.layers, key) match {
+            None -> go(more, setup, [[p], ..rev])
+            Some(l) -> {
+              if List.any(stack, |s| s == key) {
+                fail CompileError(p.at, "cyclic layer `#{p.name.name}`")
+              }
+              args = supplied(l.params, p.arguments, p.at)
+              let_args = List.map(
+                args,
+                |(name, e)| Bind(Binder("$layer:#{p.at}:#{name}", p.at), None, e),
+              )
+              providers = List.map(l.providers, |item| {
+                arguments = List.map(item.arguments, |a| {
+                  v = a.value.node match {
+                    Variable(n) where n.module == ""
+                      && List.any(args, |(k, _)| k == n.name) -> variable(
+                      "$layer:#{p.at}:#{n.name}",
+                      p.at,
+                    )
+                    _ -> a.value
+                  }
+                  Arg(a.label, v)
+                })
+                Provider(arguments:, ..item)
+              })
+              (before, inner) = expand(m, providers, [key, ..stack])
+              go(more, [List.append(let_args, before), ..setup], [inner, ..rev])
+            }
+          }
+        }
+      }
+    }
+  }
+  (before, expanded) = expand(m, items, [])
+  winners = List.fold(List.reverse(expanded), from: [], f: |acc: List[Provider], p| {
+    key = provided_key(world, m, p)
+    if p.alias == ""
+      && Option.is_some(key)
+      && List.any(acc, |other| other.alias == "" && provided_key(world, m, other) == key) {
+      acc
+    } else {
+      [p, ..acc]
+    }
+  })
+  (before, winners)
+}
+
+fn operation(method: TraitMethod) -> FieldSpec fails CompileError {
+  if !List.is_empty(method.type_params) {
+    fail CompileError(method.at, "generic operations require a polymorphic handler")
+  }
+  ret = method.returns |> Option.or(TupleOf([]))
+  args = List.map(method.params, |p| p.ty)
+  use_set = if List.is_empty(method.uses) { None } else { Some(Uses(method.uses, method.at)) }
+  FieldSpec(method.name, Arrow(args, ret, use_set, Some(method.fails)), None)
+}
+
+fn record(name: String, fields: List[FieldSpec], public: Bool, at: Int) -> Decl {
+  DataDecl(Data(name, RecordKind, [], [Variant(name, fields, None)], [], public, False, at))
+}
+
+fn dictionary(i: Interface) -> Decl fails CompileError {
+  fields = List.map(i.operations, operation)
+  release = FieldSpec("$release", Arrow([], TupleOf([]), None, None), None)
+  record(i.name, List.append(fields, [release]), i.is_pub, i.at)
+}
+
+fn operation_value(method: ImplMethod) -> Expr fails CompileError {
+  method.kind match {
+    ImplBy(target) -> target
+    ImplBody(takes_self, params, body) -> {
+      if takes_self { fail CompileError(method.at, "an operation cannot take a self argument") }
+      Expr(Lambda(params, body), method.at)
+    }
+  }
+}
+
+## The record constructor checks parameter and result compatibility even for
+## handlers that are never used. A release closure captures the same environment.
+pub fn provided(
+  w: World,
+  m: Module,
+  h: Handler,
+  methods: List[ImplMethod],
+  release: Option[Expr],
+  at: Int,
+) -> Expr fails CompileError {
+  key = actual(w, qualify(m, h.effect_name))
+  interface = Table.get(w.interfaces, key) match {
+    None    -> fail CompileError(h.at, "unknown effect `#{h.effect_name.name}`")
+    Some(i) -> i
+  }
+  args = List.map(interface.operations, |op| {
+    value = List.find(methods, |method| method.name == op.name) match {
+      Some(method) -> operation_value(method)
+      None -> List.find(h.members, |child| child.name == op.name) match {
+        Some(member) -> {
+          inputs = List.map(member.params, |p| (Syntax.Binder(p.name, at), Some(p.ty)))
+          Expr(Lambda(inputs, create(w, m, member)), at)
+        }
+        None -> fail CompileError(h.at, "handler `#{h.name}` is missing `#{op.name}`")
+      }
+    }
+    Arg("", value)
+  })
+  List.each(methods, |method| {
+    if !List.any(interface.operations, |op| op.name == method.name) {
+      fail CompileError(method.at, "no operation `#{method.name}` in `#{interface.name}`")
+    }
+  })
+  finish = release |> Option.or(Expr(Tuple([]), at))
+  last = Arg("", Expr(Lambda([], finish), at))
+  constructor = Expr(Constructor(local(m, key)), at)
+  Expr(Call(constructor, List.append(args, [last])), at)
+}
+
+fn replace_self(e: Expr, name: String) -> Expr fails CompileError {
+  e.node match {
+    Constructor(Name("", "Self")) -> Expr(Constructor(Name("", name)), e.at)
+    _                             -> Transform.children(e, |child, _| replace_self(child, name))
+  }
+}
+
+fn dynamic_body(w: World, m: Module, h: Handler, e: Expr) -> Expr fails CompileError {
+  e.node match {
+    Syntax.Provide(ops, release) -> provided(w, m, h, ops, release, e.at)
+    _                            -> Transform.children(e, |child, _| dynamic_body(w, m, h, child))
+  }
+}
+
+fn create(w: World, m: Module, h: Handler) -> Expr fails CompileError {
+  if h.dynamic {
+    dynamic_body(w, m, h, h.init |> Option.or(Expr(Block([]), h.at)))
+  } else {
+    value = provided(w, m, h, h.methods, h.release, h.at)
+    before = h.init match {
+      Some(body) -> [
+        Bind(
+          Binder("self", h.at),
+          Some(Named(Name("", h.name), [], h.at)),
+          replace_self(body, h.name),
+        ),
+      ]
+      None where List.is_empty(h.fields) -> []
+      None -> {
+        fields = List.map(h.fields, |p| Arg("", variable(p.name, h.at)))
+        make = Expr(Call(Expr(Constructor(Name("", h.name)), h.at), fields), h.at)
+        [Bind(Binder("self", h.at), None, make)]
+      }
+    }
+    Expr(Block(List.append(before, [Do(value)])), h.at)
+  }
+}
+
+fn make(w: World, m: Module, h: Handler) -> List[Decl] fails CompileError {
+  fields = List.map(h.fields, |p| FieldSpec(p.name, p.ty, None))
+  data = record(h.name, fields, h.is_pub, h.at)
+  params = if Option.is_none(h.init) { h.fields } else { h.params }
+  ret = Named(local(m, actual(w, qualify(m, h.effect_name))), [], h.at)
+  func = Function(
+    factory(h.name),
+    [],
+    params,
+    Some(ret),
+    [],
+    [],
+    [],
+    Some(create(w, m, h)),
+    h.is_pub,
+    False,
+    False,
+    False,
+    h.at,
+  )
+  children = List.map(h.members, |child| {
+    fs = List.map(child.fields, |p| FieldSpec(p.name, p.ty, None))
+    record(child.name, fs, False, child.at)
+  })
+  [data, FunctionDecl(func), ..children]
+}
+
+pub fn prepare(world: World, m: Module) -> Module fails CompileError {
+  decls = List.flat_map(m.decls, |d| {
+    d match {
+      EffectDecl(i) where Option.is_none(i.alias) -> [dictionary(i)]
+      EffectDecl(i)                               -> [record(i.name, [], i.is_pub, i.at)]
+      HandlerDecl(h)                              -> make(world, m, h)
+      LayerDecl(l)                                -> [record(l.name, [], l.is_pub, l.at)]
+      _                                           -> [d]
+    }
+  })
+  Module(decls:, ..m)
+}
