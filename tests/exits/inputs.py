@@ -137,9 +137,16 @@ export const answer = () => a + b + 1;
         sp.run(['node', src / 'app.mjs'], check=True, timeout=5)
     notes = root / 'notes.jsonl'
     os.link(host, notes)
-    for specifier in ['./main.mjs', str(host.resolve()), host.resolve().as_uri() + '?v=1']:
+    uri = host.resolve().as_uri()
+    for specifier in ['./main.mjs', str(host.resolve()), uri + '?v=1', uri.replace('file://', 'FILE://LocalHost'),
+                      str(host.resolve()).replace('main', r'ma\tin')]:
+        # There is no file with the other two names, which nothing else may care about.
         main.write_text(f'''@external(js, "{specifier}", "answer")
 pure fn unused() -> Int
+@external(js, "./bad\\u{{0}}.mjs", "answer")
+pure fn no_name() -> Int
+@external(js, "./{'a' * 5000}", "answer")
+pure fn too_long() -> Int
 pub fn main() {{ () }}
 @test
 fn check() {{ assert True }}
@@ -149,4 +156,41 @@ fn check() {{ assert True }}
             reject(main, host, command=command)
             reject(project, root / 'output.mjs', '--opt-remarks', notes, command=command)
             reject(project, host, command=command, target='linux-arm64')
+    # A link decides where the `..` after it leads to, and `new` is there only later.
+    (root / 'jump').symlink_to((src / 'out').resolve())
+    reject(project, str(root / 'jump') + '/../new/../main.mjs', target='linux-arm64')
+    reject(project, str(root / 'jump') + '/../new/../main.mjs')
+    (root / 'other' / 'nested').mkdir(parents=True)
+    (src / 'via').symlink_to((root / 'other' / 'nested').resolve())
+    for target in ['js', 'linux-arm64']:
+        sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', target, '-o', str(src / 'via') + '/../main.mjs'],
+               check=True, timeout=5)
+        (root / 'other' / 'main.mjs').unlink()
+    (src / 'via').unlink()
+    # The path of a folder deep in the copied tree, with a `..` for each of its parents, is too long for the system.
+    use('./main.mjs')
+    deep = src.joinpath(*['a-folder-in-a-row'] * 50)
+    deep.mkdir(parents=True)
+    reject(project, deep / 'app.mjs')
+    reject(project, root / 'output.mjs', '--opt-remarks', deep / 'r.jsonl')
+    # A function of a dependency that this target cannot call names a file as well.
+    user = root / 'user'
+    (user / 'src').mkdir(parents=True)
+    (user / 'Pome.toml').write_text('''[pome]
+name = "example.org/user"
+version = "1.0.0"
+[dependencies]
+"example.org/test" = "v1.0.0"
+[replace]
+"example.org/test" = { path = "../emela_project" }
+''')
+    (src / 'lib.emel').write_text('''@external(js, "./main.mjs", "answer")
+pub pure fn unused() -> Int
+pub fn ok() -> Int { 1 }
+''')
+    main.unlink()
+    (user / 'src' / 'main.emel').write_text('import Test\npub fn main() { assert Test.ok() == 1 }\n')
+    for target in ['js', 'linux-arm64', 'native']:
+        reject(user, host, target=target)
+    sp.run([sys.argv[1], 'build', user, '--lib', 'lib', '--target', 'js', '-o', root / 'user.mjs'], check=True, timeout=5)
 print('ok JS input protection')

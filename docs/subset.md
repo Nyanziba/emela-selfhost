@@ -159,6 +159,9 @@ For an output `DIR/NAME`, the compiler manages copies in `DIR/NAME.modules/` und
 changed regular files. It refuses to write through links or replace directories or input
 files. Keep hand-written files out of these copy directories. A project build rejects
 outputs or remarks inside a source tree it copies and refuses overlapping copy directories.
+For every target, no output replaces a file that an `@external(js, ..)` of the program or of a
+dependency names, also if nothing uses the function. The files are compared, not their names, so
+a link to one counts as well.
 Dependency directories currently use the resolved module root as their name. Files outside
 the source root may still depend on their original location.
 
