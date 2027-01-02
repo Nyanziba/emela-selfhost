@@ -1,5 +1,6 @@
 import Ir2Handlers.{LinearClosure}
-import Ir2RcFrame.{ReleaseCutOff, Life, ResumePoint, Row, verify_frame, Exit, distinct, contains, linear}
+import Ir2Facts
+import Ir2RcFrame.{Normal, ReleaseCutOff, Life, ResumePoint, Row, verify_frame, Exit, distinct, contains, linear}
 
 pub type BindId(n: Int)
   derive Eq
@@ -177,6 +178,11 @@ pub fn project(g: Graph, ms: List[Mapping], reproved: List[Int], small: Bool, co
     Some(Graph(shared, gen, edges, transfer(g.table, edges, ms, reproved), Some(rebuild(gen, cfg(edges, shared)))))
   }
 }
+# Legacy flatten publish path: this carries only `Graph` state and does not audit
+# an `OptTable`. Do not use `project`, `publish` or `publish_bracket` for
+# opt-carrying graphs; use `opt_project` / `opt_publish` on `OptGraph` instead.
+# U20 (publish unification) must unify canonical publishing through `OptGraph`
+# or make this legacy path unavailable for opt-carrying graphs.
 pub fn publish(old: Graph, ms: List[Mapping], reproved: List[Int], small: Bool, cold: Bool, candidate: Graph) -> Graph {
   if consistent(candidate) && project(old, ms, reproved, small, cold) == Some(candidate) { candidate } else { old }
 }
@@ -254,4 +260,320 @@ pub fn publish_bracket(old: Graph, ms: List[Mapping], proofs: List[Int], candida
   if exit_parity(candidate.edges, f) && linear(provided, events) && verify_frame(f.outward, f.internal, f.lives, f.expected, f.actual, f.table) {
     publish(old, ms, proofs, small, cold, candidate)
   } else { old }
+}
+
+# ---- U13: bridge optimization facts into the flatten graph projection ----
+#
+# Rule ID: U13.FLATTEN.1
+# IR pattern: a flatten `Graph` paired with the optimization fact table whose
+#   `site` identifiers are lowered-operation ids (`Keys.op.n`), projected through
+#   the same `Mapping` list that relocates the graph.
+# Preconditions: `consistent(graph)` and `Ir2Facts.opt_audit(facts)` must both hold;
+#   every optimization fact site, dependency site (`dep_versions[].site`) and
+#   site-version entry must belong to the graph's lowered-operation id set
+#   `{e.ids.op.n}` (phantom opt sites are rejected); every mapped optimization site
+#   has exactly one mapping and every audit/reproved id is current and Proved when
+#   used as proof. Only Proved facts are accepted. Warning: `Ir2Facts.Proved`
+#   (`ProofStatus`) and `Ir2Effects.Proved` (`Verdict`) are distinct types; both
+#   checks must hold independently and must never be substituted for each other.
+# Postconditions: accepted projections increment both graph and fact-table generations,
+#   apply the existing graph `project` / `transfer` and the optimization `opt_project`,
+#   update site and dependency versions, rebuild reverse dependencies and recompute
+#   canonical provenance and fingerprints over the new generation. Rejected candidate
+#   graphs are never published.
+# Parallel-publish contract (U20 obligation): the legacy flatten `project`, `publish`
+#   and `publish_bracket` entry points operate on `Graph` alone and neither carry nor
+#   audit an `OptTable`. They MUST NOT be used to publish any opt-carrying graph.
+#   Callers with optimization facts must use `opt_project` / `opt_publish` on
+#   `OptGraph` exclusively. U20 (publish unification) is required to unify canonical
+#   publishing through `OptGraph` (or otherwise make the legacy publish path
+#   unavailable for opt-carrying graphs) so there is exactly one audited publish
+#   path. Until U20 lands, `opt_publish` is the sole canonical publish path for
+#   graphs that carry optimization facts.
+# Preserves:
+#   - evaluation order: projection only relocates existing lowered edges and remaps
+#     proof sites; it never reorders edge evaluation, arguments or effects.
+#   - defects: `opt_publish` returns the old graph unchanged on any audit, mapping,
+#     proof, version or graph-projection failure, keeping defect locations and order.
+#   - effects: fact transfer is pure data movement; no handler, effect or cleanup
+#     operation is duplicated, removed or reordered by fact tracking.
+#   - releases: existing `project` relocation and release numbering are used unchanged;
+#     rejected candidates keep the old release edges and counts.
+#   - suspension: frame facts are moved and invalidated with their sites only; resume
+#     points and live values remain those of the accepted graph projection.
+#   - failures: unknown, refuted, stale, missing or duplicate fact state causes the
+#     old graph to be returned, preserving failure, cancellation and exit order.
+# Deopt conditions: inconsistent graph or fact table, missing/duplicate mapping,
+#   non-Proved proof for a transform, missing reproved id, stale/over-limit version or
+#   generation, tampered provenance, failed audit or candidate mismatch; return old.
+# Budget: projection performs deterministic linear indexing in the number of facts
+#   and edges; budget 0 at the caller means no rewrite and old graph is returned.
+# Measures: `opt_audit`, `opt_accept` and `opt_project` report acceptance; `opt_publish`
+#   returns either the verified candidate or the original graph, and version/rev-dep
+#   updates are observable in the returned `OptGraph` fact table.
+
+# Warning: Ir2Facts.Proved (the optimization ProofStatus variant) and
+# Ir2Effects.Proved (the effect/frame Verdict variant) are different types and
+# must never be interchanged. This bridge checks both families independently.
+pub type OptGraph(graph: Graph, facts: Ir2Facts.OptTable)
+  derive Eq
+
+# Sites in optimization facts are lowered-operation ids. Convert graph mappings to
+# optimization site mappings using `Keys.op.n`.
+pub fn opt_site_map(ms: List[Mapping]) -> List[Ir2Facts.OptMapping] {
+  List.map(ms, |m| Ir2Facts.OptMapping(m.src.op.n, m.dst.op.n, m.changed))
+}
+
+fn opt_graph_sites(g: Graph) -> List[Int] {
+  List.map(g.edges, |e| e.ids.op.n)
+}
+
+fn opt_site_known(sites: List[Int], site: Int) -> Bool {
+  List.any(sites, |s| s == site)
+}
+
+# Audit binds optimization sites to the graph: every fact site, every dependency
+# site and every site-version entry must be a lowered-operation id of an edge in
+# this graph. Phantom opt sites and dangling dependency edges are rejected.
+pub fn opt_audit(g: OptGraph) -> Bool {
+  sites = opt_graph_sites(g.graph)
+  consistent(g.graph)
+    && Ir2Facts.opt_audit(g.facts)
+    && List.all(g.facts.facts, |f| {
+      opt_site_known(sites, f.site)
+        && List.all(f.dep_versions, |d| opt_site_known(sites, d.site))
+    })
+    && List.all(g.facts.site_ver, |v| opt_site_known(sites, v.site))
+}
+
+# Accept a transform site only when the graph and fact table are both audited and
+# the fact is Proved (Unknown / Refuted / missing deopt).
+pub fn opt_accept(g: OptGraph, site: Int, kind: Ir2Facts.OptFactKind) -> Bool {
+  opt_audit(g) && Ir2Facts.opt_accept(g.facts, site, kind)
+}
+
+pub fn opt_decide(g: OptGraph, site: Int, kind: Ir2Facts.OptFactKind, preconditions: Bool) -> Ir2Facts.OptDecision {
+  if !opt_audit(g) { Ir2Facts.InvalidTable } else { Ir2Facts.opt_decide(g.facts, site, kind, preconditions) }
+}
+
+fn opt_pick_mapping(ms: List[Mapping], k: Keys) -> Option[Mapping] {
+  List.filter(ms, |m| m.src == k) match {
+    [m] -> Some(m)
+    _ -> None
+  }
+}
+
+# Canonicalize mappings to graph edge order. Each graph edge must have exactly one
+# mapping and no extra mappings are allowed, so permuting the input mapping list
+# produces the same projection deterministically.
+fn opt_order_mappings(ms: List[Mapping], edges: List[Edge]) -> Option[List[Mapping]] {
+  loop go(rest: edges, acc: List.filter(ms, |_| False)) {
+    rest match {
+      [] -> if List.length(acc) == List.length(ms) { Some(List.reverse(acc)) } else { None }
+      [e, ..tail] -> opt_pick_mapping(ms, e.ids) match {
+        None -> None
+        Some(m) -> go(tail, [m, ..acc])
+      }
+    }
+  }
+}
+
+# Project both the existing flatten graph and the optimization fact table through
+# the same mapping list. Mappings are canonically ordered by graph edge ids first,
+# so permuting independent mappings is deterministic. Both sides must succeed; any
+# failure returns None.
+pub fn opt_project(
+  old: OptGraph,
+  ms: List[Mapping],
+  reproved: List[Int],
+  opt_reproved: List[Int],
+  small: Bool,
+  cold: Bool
+) -> Option[OptGraph] {
+  if !opt_audit(old) {
+    None
+  } else {
+    opt_order_mappings(ms, old.graph.edges) match {
+      None -> None
+      Some(ordered) -> {
+        sites = List.map(old.facts.site_ver, |v| v.site)
+        derived = List.filter(opt_site_map(ordered), |m| List.any(sites, |s| s == m.src))
+        project(old.graph, ordered, reproved, small, cold) match {
+          None -> None
+          Some(g) -> Ir2Facts.opt_project(old.facts, derived, opt_reproved) match {
+            None -> None
+            Some(t) -> {
+              next = OptGraph(g, t)
+              if opt_audit(next) { Some(next) } else { None }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+# Publish a candidate only when it is the exact audited projection of old.
+pub fn opt_publish(
+  old: OptGraph,
+  ms: List[Mapping],
+  reproved: List[Int],
+  opt_reproved: List[Int],
+  small: Bool,
+  cold: Bool,
+  candidate: OptGraph
+) -> OptGraph {
+  if opt_audit(candidate) && opt_project(old, ms, reproved, opt_reproved, small, cold) == Some(candidate) {
+    candidate
+  } else {
+    old
+  }
+}
+
+fn opt_test_keys(i: Int) -> Keys {
+  Keys(BindId(i), RegionId(9), BlockId(i + 10), LoweredOpId(i + 20))
+}
+
+fn opt_test_edge(i: Int) -> Edge {
+  Edge(i, opt_test_keys(i), True, Normal, BlockId(80 + i), [i], 99, "release", 1, i, True)
+}
+
+fn opt_test_graph() -> Graph {
+  edges = [opt_test_edge(1)]
+  fs = [Fact(11, opt_test_keys(1), [Version(opt_test_keys(1), 4)], [], True)]
+  Graph(None, 1, edges, indexed(edges, fs, [], List.map(edges, |e| Version(e.ids, 4))), Some(rebuild(1, cfg(edges, None))))
+}
+
+fn opt_test_fact(id: Int, site: Int, kind: Ir2Facts.OptFactKind, version: Int, status: Ir2Facts.ProofStatus) -> Ir2Facts.OptFact {
+  Ir2Facts.opt_fact(id, site, kind, [], [], version, status)
+}
+
+fn opt_test_graph_state() -> OptGraph {
+  g = opt_test_graph()
+  pure = opt_test_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.Pure), 0, Ir2Facts.Proved)
+  OptGraph(g, Ir2Facts.opt_create([pure]))
+}
+
+fn opt_test_graph_pair() -> Graph {
+  edges = [opt_test_edge(1), opt_test_edge(2)]
+  fs = [
+    Fact(11, opt_test_keys(1), [Version(opt_test_keys(1), 4)], [], True),
+    Fact(12, opt_test_keys(2), [Version(opt_test_keys(2), 4)], [], True)
+  ]
+  Graph(None, 1, edges, indexed(edges, fs, [], List.map(edges, |e| Version(e.ids, 4))), Some(rebuild(1, cfg(edges, None))))
+}
+
+fn opt_test_pair_state() -> OptGraph {
+  g = opt_test_graph_pair()
+  f1 = opt_test_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.Pure), 0, Ir2Facts.Proved)
+  f2 = Ir2Facts.opt_fact(2, 22, Ir2Facts.FactEffect(Ir2Facts.Total), [1], [Ir2Facts.SiteVersion(21, 0)], 0, Ir2Facts.Proved)
+  OptGraph(g, Ir2Facts.opt_create([f1, f2]))
+}
+
+@test
+fn flatten_opt_bridge_tracks_projection() {
+  old = opt_test_graph_state()
+  assert opt_audit(old)
+  assert opt_accept(old, 21, Ir2Facts.FactEffect(Ir2Facts.Pure))
+  assert !opt_accept(old, 21, Ir2Facts.FactEffect(Ir2Facts.Total))
+  k = opt_test_keys(1)
+  dst = Keys(BindId(6), RegionId(9), BlockId(12), LoweredOpId(26))
+  ms = [Mapping(k, dst, True)]
+  projected = opt_project(old, ms, [11], [1], False, False) match {
+    Some(x) -> x
+    None -> panic("bridge projection failed")
+  }
+  assert opt_audit(projected)
+  assert projected.graph.generation == 2 && projected.facts.generation == 1
+  assert projected.facts.site_ver == [Ir2Facts.SiteVersion(26, 1)]
+  assert projected.facts.facts == [opt_test_fact(1, 26, Ir2Facts.FactEffect(Ir2Facts.Pure), 1, Ir2Facts.Proved)]
+  assert opt_accept(projected, 26, Ir2Facts.FactEffect(Ir2Facts.Pure))
+  assert !opt_accept(projected, 21, Ir2Facts.FactEffect(Ir2Facts.Pure))
+  assert opt_site_map(ms) == [Ir2Facts.OptMapping(21, 26, True)]
+  assert opt_publish(old, ms, [11], [1], False, False, projected) == projected
+  assert opt_publish(old, ms, [11], [1], False, False, old) == old
+  # Dropping the unreproved opt fact invalidates it: the projected state audits but
+  # no longer accepts the transform at the mapped site.
+  dropped_bridge = opt_project(old, ms, [11], [], False, False) match {
+    Some(x) -> x
+    None -> panic("projected drop missing")
+  }
+  assert opt_audit(dropped_bridge)
+  assert dropped_bridge.facts.facts == []
+  assert List.length(dropped_bridge.facts.dead) == 1
+  assert !opt_accept(dropped_bridge, 26, Ir2Facts.FactEffect(Ir2Facts.Pure))
+  assert opt_publish(old, ms, [11], [], False, False, projected) == old
+  # Tampered graph or fact provenance fails audit and keeps the old state.
+  bad = OptGraph(projected.graph, Ir2Facts.opt_table(projected.facts.facts, projected.facts.dead, projected.facts.site_ver, projected.facts.generation))
+  base_fact = opt_test_fact(1, 26, Ir2Facts.FactEffect(Ir2Facts.Pure), 1, Ir2Facts.Proved)
+  forged = OptGraph(projected.graph, Ir2Facts.OptTable(facts: [Ir2Facts.OptFact(provenance: "forge", ..base_fact)], ..projected.facts))
+  assert opt_audit(bad)
+  assert !opt_audit(forged)
+  assert opt_publish(old, ms, [11], [1], False, False, forged) == old
+  # Unknown / Refuted stored facts reject transforms and keep old graph.
+  unk = OptGraph(old.graph, Ir2Facts.opt_create([opt_test_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.Pure), 0, Ir2Facts.Unknown)]))
+  ref = OptGraph(old.graph, Ir2Facts.opt_create([opt_test_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.Pure), 0, Ir2Facts.Refuted)]))
+  assert opt_audit(unk) && opt_audit(ref)
+  assert opt_decide(unk, 21, Ir2Facts.FactEffect(Ir2Facts.Pure), True) == Ir2Facts.ProofUnknown
+  assert opt_decide(ref, 21, Ir2Facts.FactEffect(Ir2Facts.Pure), True) == Ir2Facts.ProofRefuted
+  assert !opt_accept(unk, 21, Ir2Facts.FactEffect(Ir2Facts.Pure))
+  assert !opt_accept(ref, 21, Ir2Facts.FactEffect(Ir2Facts.Pure))
+  # Determinism under repeated projection and permuted independent mappings.
+  assert opt_project(old, ms, [11], [1], False, False) == Some(projected)
+  assert opt_publish(old, ms, [11], [1], False, False, opt_publish(old, ms, [11], [1], False, False, projected)) == projected
+  # Empty fact table boundary still tracks graph projection.
+  empty_facts = Ir2Facts.opt_empty()
+  empty = OptGraph(old.graph, empty_facts)
+  assert opt_audit(empty)
+  projected_empty = opt_project(empty, ms, [11], [], False, False) match {
+    Some(x) -> x
+    None -> panic("empty fact projection failed")
+  }
+  assert projected_empty.facts.generation == 1 && Ir2Facts.opt_audit(projected_empty.facts)
+  # Phantom opt sites are rejected by OptGraph audit even when the OptTable itself
+  # audits; missing graph mapping also rejects bridge projection.
+  old_extra = OptGraph(old.graph, Ir2Facts.opt_create([Ir2Facts.opt_fact(1, 21, Ir2Facts.FactEffect(Ir2Facts.Pure), [], [], 0, Ir2Facts.Proved), Ir2Facts.opt_fact(2, 99, Ir2Facts.FactEffect(Ir2Facts.Total), [], [], 0, Ir2Facts.Proved)]))
+  assert Ir2Facts.opt_audit(old_extra.facts)
+  assert !opt_audit(old_extra)
+  assert opt_project(old_extra, ms, [11], [], False, False) == None
+  phantom_only = OptGraph(old.graph, Ir2Facts.opt_create([opt_test_fact(1, 99, Ir2Facts.FactEffect(Ir2Facts.Pure), 0, Ir2Facts.Proved)]))
+  assert Ir2Facts.opt_audit(phantom_only.facts)
+  assert !opt_audit(phantom_only)
+  phantom_version = OptGraph(old.graph, Ir2Facts.opt_table([], [], [Ir2Facts.SiteVersion(99, 0)], 0))
+  assert Ir2Facts.opt_audit(phantom_version.facts)
+  assert !opt_audit(phantom_version)
+  phantom_dep_edge = OptGraph(old.graph, Ir2Facts.opt_create([
+    opt_test_fact(1, 22, Ir2Facts.FactEffect(Ir2Facts.Pure), 0, Ir2Facts.Proved),
+    Ir2Facts.opt_fact(2, 21, Ir2Facts.FactEffect(Ir2Facts.Total), [1], [Ir2Facts.SiteVersion(22, 0)], 0, Ir2Facts.Proved)
+  ]))
+  assert Ir2Facts.opt_audit(phantom_dep_edge.facts)
+  assert !opt_audit(phantom_dep_edge)
+}
+
+@test
+fn flatten_opt_bridge_multi_mapping_determinism() {
+  old = opt_test_pair_state()
+  assert opt_audit(old)
+  assert opt_accept(old, 22, Ir2Facts.FactEffect(Ir2Facts.Total))
+  a = Keys(BindId(6), RegionId(9), BlockId(16), LoweredOpId(26))
+  b = Keys(BindId(7), RegionId(9), BlockId(17), LoweredOpId(27))
+  m1 = Mapping(opt_test_keys(1), a, True)
+  m2 = Mapping(opt_test_keys(2), b, True)
+  ms = [m1, m2]
+  perm = [m2, m1]
+  first = opt_project(old, ms, [11, 12], [1, 2], True, False)
+  second = opt_project(old, perm, [11, 12], [1, 2], True, False)
+  assert first == second
+  assert first != None
+  projected = first match {
+    Some(x) -> x
+    None -> panic("multi-mapping bridge projection failed")
+  }
+  assert opt_audit(projected)
+  assert projected.graph.generation == 2 && projected.facts.generation == 1
+  assert List.map(projected.facts.site_ver, |v| (v.site, v.number)) == [(26, 1), (27, 1)]
+  assert List.map(projected.facts.facts, |f| (f.id, f.site, f.version)) == [(1, 26, 1), (2, 27, 1)]
+  assert List.map(projected.facts.facts, |f| f.dep_versions) == [[], [Ir2Facts.SiteVersion(26, 1)]]
+  assert opt_accept(projected, 27, Ir2Facts.FactEffect(Ir2Facts.Total))
+  assert opt_publish(old, perm, [11, 12], [1, 2], True, False, projected) == projected
 }
