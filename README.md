@@ -63,6 +63,7 @@ cmp build/stage1 build/stage2        # 0 diff — bit-identical fixed point
 ## Usage
 
 ```sh
+emelac check .                                           # type check, including test/, without emitting
 emelac build                                             # build current Pome.toml project
 emelac build . -o build/stage3                           # self-host to explicit output
 emelac build . --target linux-arm64 -o build/emelac-linux-arm64
@@ -234,7 +235,31 @@ The native runtime implements macOS ARM64, Linux ARM64, and Linux x86_64 file sy
 `[dev-dependencies]` and `[replace]`), recursively discovers `src/**/*.emel` and `lib/**/*.emel`, and
 maps relative file paths to Emela module names.
 
+## Embedding the compiler
+
+Emela tools can import `Emelac.Driver` directly. Give `github.com/Nyanziba/emelac` a
+`[replace]` path in the tool's manifest and use the matching `lib/` when building it.
+[The test consumer](tests/host/driver) is a complete project. Its entry point is separate
+from the compiler's command-line entry point.
+
+- `Driver.load` resolves the project and dependencies. A `Project` holds the text of each
+  `Document`, so an editor can replace a buffer without writing to disk.
+- `Driver.check` runs parsing, name resolution, type, effect and error checking without
+  specializing, generating code or requiring a main function. It returns only the
+  project's own documents and syntax trees. `emelac check` uses this entry point.
+- `Driver.emit` builds from the snapshot. `Driver.tests` and `Driver.emit_tests` select by
+  substring and give a tool the ordered names and the runner of `[cmd.test.events]`.
+  The stream ends with the `done` event even after a failed test. `emelac test` retains
+  its direct runner and exit codes.
+
+Run `node tests/host/check.mjs build/stage2` after the bootstrap. It checks an in-memory
+change, a library without a main function, streaming input while the pipe is still open,
+and the generated test protocol on the machine, JS, C and Wasm targets. It needs Node.js,
+a C compiler and Wasmtime.
+
 ## Source
+
+`Main` is the command-line entry point. `Driver` owns the compilation pipeline.
 
 `Lexer`, `Parser` (to `Syntax`), `Scope` (names), `Check`, `Infer` and `Coverage` (to `Core`),
 `Mono` with `Holders` (copies of generic functions for the types that need one), `ShowLower`,

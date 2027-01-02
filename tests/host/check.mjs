@@ -1,0 +1,96 @@
+// Runs against an actual self-hosted executable. No access to the user's projects is needed.
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+
+const compiler = resolve(process.argv[2] || "build/stage2");
+const out = mkdtempSync(join(tmpdir(), "emelac driver "));
+const lib = resolve("lib");
+function run(command, args, expected = 0) {
+  const result = spawnSync(command, args, { encoding: "utf8", timeout: 120_000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, expected, result.stderr || result.stdout);
+  return result;
+}
+
+function program(dir, target) {
+  switch (target) {
+    case "js": return [process.execPath, join(dir, "main.mjs")];
+    case "wasm": return ["wasmtime", "run", join(dir, "main.wasm")];
+    default: return [join(dir, "main")];
+  }
+}
+
+async function input(dir, target) {
+  const [exe, ...args] = program(dir, target);
+  const env = { ...process.env, EMELAC_TEST_VALUE: "a=猫", EMELAC_TEST_EMPTY: "", PWD: "/wrong" };
+  delete env.EMELAC_TEST_ABSENT;
+  const child = spawn(exe, [...args, process.cwd()], {
+    env, stdio: ["pipe", "pipe", "inherit"], timeout: 15_000,
+  });
+  const ended = once(child, "exit");
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  try {
+    child.stdin.write("a猫");
+    // Observe output before sending more input or closing the pipe.
+    assert.equal((await lines.next()).value, "read 4");
+    child.stdin.end(Buffer.alloc(72_323, 0xff));
+    let bytes = 4;
+    for await (const line of lines) {
+      if (line.startsWith("end ")) {
+        assert.equal(line, "end 72327");
+        assert.equal(bytes, 72_327);
+        assert.deepEqual(await ended, [0, null]);
+        return;
+      }
+      assert.match(line, /^read [1-9][0-9]*$/);
+      bytes += Number(line.slice(5));
+    }
+    assert.fail("stream ended without an EOF marker");
+  } finally {
+    if (child.exitCode === null) child.kill();
+  }
+}
+
+try {
+  const example = join(out, "library.emel");
+  writeFileSync(example, "pub fn twice(n: Int) -> Int { n + n }\n");
+  run(compiler, ["check", example, "--lib", lib]);
+  run(compiler, ["check", example, "-o", join(out, "should-not-exist")], 1);
+  writeFileSync(example, "pub fn twice(n: Int) -> Int { False }\n");
+  assert.match(run(compiler, ["check", example, "--lib", lib], 1).stderr, /Main:1:/);
+  const driver = join(out, "driver");
+  run(compiler, ["build", "tests/host/driver", "--lib", lib, "-o", driver]);
+  const source = resolve("tests/host/events.emel");
+  const original = readFileSync(source, "utf8");
+  for (const target of ["asm", "js", "native", "wasm"]) {
+    const dir = join(out, target);
+    mkdirSync(dir);
+    if (target !== "wasm") {
+      run(compiler, ["build", "tests/host/io.emel", "--lib", lib, "--target", target, "--out-dir", dir]);
+      await input(dir, target);
+    }
+    run(driver, [source, lib, dir, target]);
+    const [exe, ...args] = program(dir, target);
+    const { stdout, stderr } = run(exe, args);
+    assert.equal(stderr, "");
+    const events = stdout.trimEnd().split("\n").map(line => {
+      assert.ok(line.startsWith("\x1eemela-test "));
+      return JSON.parse(line.slice(12));
+    });
+    assert.deepEqual(events, [
+      { event: "result", name: "run_pass", outcome: "ok" },
+      { event: "result", name: "run_defect", outcome: "defect", message: "oops\n\"猫\"\x1e" },
+      { event: "result", name: "run_error", outcome: "error", message: 'Invalid(message: "bad")' },
+      { event: "done" }
+    ]);
+    assert.equal(readFileSync(source, "utf8"), original);
+    console.log(target + " passed");
+  }
+} finally {
+  rmSync(out, { recursive: true, force: true });
+}

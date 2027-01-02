@@ -115,6 +115,13 @@ are evaluated, but no program runs and the result is always 127. On `--target js
 signal that Node.js has no name for, and a script that is named without a `/` finds `./` before its name
 in `$0`.
 
+The same module supplies three operations for tools. `read_stdin() -> Option[Bytes]`
+returns after one successful read, with empty bytes at EOF or `None` on error. It does
+not decode the chunk because a UTF-8 character can span reads. `variable(name)` returns
+`Some("")` for an empty environment variable and `None` for a missing name or non-UTF-8
+value. `working_directory()` asks the operating system for the directory. On WASI these
+three operations currently return `None`. They are extensions of this compiler's library.
+
 ## Dependencies
 
 A project (`Pome.toml`) can depend on others by the path of their source. The compiler does not

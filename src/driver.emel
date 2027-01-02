@@ -1,0 +1,1867 @@
+# The compiler and its in-process interface for Emela tools.
+
+import Attempt
+import CCodegen
+import COutput
+import Check.{ConstCompileError, ConstItem, FnItem}
+import Core.{
+  Any,
+  Branch,
+  CallFn,
+  Case,
+  Con,
+  Core,
+  CoreFn,
+  Join,
+  Let,
+  Local,
+  MOST_SLOTS,
+  Num,
+  Prim,
+  Program,
+  Rescue,
+  RescueDefect,
+  Seq,
+  ShowOf,
+  Str,
+  Tagged,
+  TooManyLocals,
+  Ty,
+}
+import Derive
+import Infer.{FailGraph, IoGraph}
+import Installed
+import Installed.{NotUpdated}
+import IrPipeline
+import IrFusion
+import IrHints
+import IrInline
+import IrMeta
+import IrMeta.{OptRemark}
+import IrOpt
+import IrShare
+import IrVerify
+import IrVerify.{VerifyError}
+import JsCodegen
+import LeftOut
+import Lexer.{CompileError}
+import MachineOutput
+import Mono
+import Mono.{MonoError}
+import OptPolicy
+import OptPolicy.{Policy}
+import Parser
+import Parser.{Unread}
+import Pome.{Manifest, ModuleFile, PomeError}
+import Runtime.{Routine}
+import Scope.{
+  Clash,
+  DeclCounters,
+  FnInfo,
+  Globals,
+  PureSink,
+  Scope,
+  TEXT,
+  TraitCycleError,
+  TypeInfo,
+  UNIT,
+  impl_key,
+  is_core,
+  is_std,
+}
+import ShowLower
+import ShowLower.{ShowError}
+import SourceFile
+import SourceFile.{NotMade}
+import Std.Bytes.{Bytes}
+import Std.Fs
+import Std.Process
+import Syntax
+import Syntax.{
+  ConstantDecl,
+  DataDecl,
+  Decl,
+  ErrorKind,
+  ExternalAttr,
+  Function,
+  FunctionDecl,
+  Given,
+  ImplDecl,
+  Import,
+  Module,
+  TraitDecl,
+}
+import Table.{Table}
+import Target.{CSource, Js, LinuxArm64, LinuxX86_64, MacOsArm64, Target, Wasm}
+import WasmCodegen
+
+## What the compiler tells the user when it does not make a program.
+pub error Failure(message: String)
+
+## `imports` and `is_dependency` are those of its `ModuleFile`.
+type Source(
+  name: String,
+  text: String,
+  imports: Option[Table[String, String]],
+  is_dependency: Bool,
+)
+
+## A module that has been read, with the names it can use.
+type Unit(source: Source, module: Module, scope: Scope)
+
+## `at` is a byte offset in `source`.
+type Mistake(source: Source, at: Int, message: String)
+
+## Mistakes in the declarations of the program or of its dependencies. A dependency only loses the
+## declarations that they are in.
+error Refused(mistakes: List[Mistake])
+
+fn refused(source: Source, at: Int, message: String) -> Refused {
+  Refused([Mistake(source, at, message)])
+}
+
+pub enum Outcome {
+  Done
+  Print(String)
+  Failed(String)
+}
+
+type Cli(
+  is_test: Bool,
+  hex_mode: Bool,
+  target: Option[String],
+  output: Option[String],
+  out_dir: Option[String],
+  lib_dir: Option[String],
+  positional: List[String],
+  opt_profile: Option[String],
+  opt_remarks: Option[String],
+)
+
+## What to make. `name` is that of its folder in a project. With `has_assembly` the program gets its
+## assembly next to it, as the target `native` has the C file.
+type Goal(target: Target, name: String, has_assembly: Bool)
+  derive Eq
+
+## `file` is the program, or its C file. `assembly` and `remarks` are empty if nobody asked for them.
+type Built(file: Bytes, assembly: Option[Bytes], remarks: List[OptRemark])
+
+pub fn run(args: List[String]) -> Outcome fails Failure {
+  args match {
+    ["check", ..more] -> {
+      cli = parse_cli(more, Cli(False, False, None, None, None, None, [], None, None))
+      writes = Option.is_some(cli.output) || Option.is_some(cli.out_dir)
+      opts = Option.is_some(cli.opt_profile) || Option.is_some(cli.opt_remarks)
+      if cli.hex_mode || writes || opts {
+        fail Failure("error: check takes only an input, --lib and --target")
+      }
+      project = load(input_path(cli), True, cli.lib_dir)
+      _ = check(project, cli.target)
+      Done
+    }
+    ["build", ..more] -> compile(False, more)
+    ["test", ..more]  -> compile(True, more)
+    ["update"] -> {
+      Installed.update(own_paths()) escape {
+        NotUpdated(message:) -> fail Failure(message)
+      }
+      Done
+    }
+    ["--version"] -> Print("#{Installed.shown(own_paths())}\n")
+    _ -> fail Failure(
+      "usage: check [INPUT] [--target NAME] [--lib DIR]\n       (build | test) [INPUT] [--target NAME] [-o FILE | --out-dir DIR] [--lib DIR] [--opt-profile NAME] [--opt-remarks FILE]\n       update | --version",
+    )
+  }
+}
+
+fn compile(is_test: Bool, args: List[String]) -> Outcome fails Failure {
+  cli = parse_cli(args, Cli(is_test, False, None, None, None, None, [], None, None))
+  use_hex = cli.hex_mode || is_legacy_hex(cli)
+  if use_hex {
+    target = cli.target match {
+      Some(name) -> parse_goal(name).target
+      None       -> MacOsArm64
+    }
+    if Option.is_some(cli.opt_remarks) {
+      fail Failure("error: --opt-remarks does not work with --hex")
+    }
+    built = build_bytes(target, pair_sources(cli.positional, []), cli, False, None)
+    Print(Bytes.to_hex(built.file))
+  } else {
+    run_direct(cli)
+    Done
+  }
+}
+
+fn parse_cli(args: List[String], cli: Cli) -> Cli fails Failure {
+  args match {
+    [] -> Cli(positional: List.reverse(cli.positional), ..cli)
+    ["--hex", ..more] -> parse_cli(more, Cli(hex_mode: True, ..cli))
+    ["--target", name, ..more] -> parse_cli(more, Cli(target: Some(name), ..cli))
+    ["--target"] -> fail Failure("error: --target requires a target name")
+    ["-o", path, ..more] where path != "" -> {
+      if is_source(path) {
+        fail Failure("error: -o would write over a source: `#{path}`")
+      }
+      parse_cli(more, Cli(output: Some(path), ..cli))
+    }
+    ["-o", .._] -> fail Failure("error: -o requires an output file path")
+    ["--out-dir", dir, ..more] -> parse_cli(more, Cli(out_dir: Some(dir), ..cli))
+    ["--out-dir"] -> fail Failure("error: --out-dir requires a directory path")
+    ["--lib", dir, ..more] -> parse_cli(more, Cli(lib_dir: Some(dir), ..cli))
+    ["--lib"] -> fail Failure("error: --lib requires a directory path")
+    ["--opt-profile", name, ..more] -> parse_cli(more, Cli(opt_profile: Some(name), ..cli))
+    ["--opt-profile"] -> fail Failure(
+      "error: --opt-profile requires a preset name (speed, balanced, size, low-memory, dev)",
+    )
+    ["--opt-remarks", path, ..more] -> {
+      # No source has such a name, so a forgotten path does not write over one.
+      if !String.ends_with(path, ".jsonl") {
+        fail Failure("error: --opt-remarks requires a path that ends in `.jsonl`, not `#{path}`")
+      }
+      parse_cli(more, Cli(opt_remarks: Some(path), ..cli))
+    }
+    ["--opt-remarks"] -> fail Failure("error: --opt-remarks requires an output file path")
+    [arg, ..more] -> {
+      if cli.hex_mode {
+        # In explicit --hex mode, everything from the first positional onward is module/source pairs.
+        Cli(positional: List.append(List.reverse(cli.positional), args), ..cli)
+      } else if !List.is_empty(cli.positional) && looks_like_legacy_module(cli) {
+        Cli(positional: List.append(List.reverse(cli.positional), args), ..cli)
+      } else if String.starts_with(arg, "-") {
+        fail Failure("error: unknown option `#{arg}`")
+      } else {
+        parse_cli(more, Cli(positional: [arg, ..cli.positional], ..cli))
+      }
+    }
+  }
+}
+
+fn has_direct_flag(cli: Cli) -> Bool {
+  Option.is_some(cli.output) || Option.is_some(cli.out_dir) || Option.is_some(cli.lib_dir)
+}
+
+fn looks_like_legacy_module(cli: Cli) -> Bool {
+  if has_direct_flag(cli) {
+    False
+  } else {
+    List.last(cli.positional) match {
+      Some(first) -> !is_path_input(first)
+      None        -> False
+    }
+  }
+}
+
+fn is_path_input(s: String) -> Bool {
+  is_source(s) || Fs.is_dir(s)
+}
+
+## Whether `path` is the name of something that programs are made from. For some file systems `A.EMEL` is
+## `a.emel`.
+fn is_source(path: String) -> Bool {
+  name = String.to_ascii_lowercase(path)
+  name == "pome.toml" || String.ends_with(name, "/pome.toml") || String.ends_with(name, ".emel")
+}
+
+fn is_legacy_hex(cli: Cli) -> Bool {
+  if has_direct_flag(cli) {
+    False
+  } else {
+    cli.positional match {
+      [first, _, ..] -> !is_path_input(first)
+      _              -> False
+    }
+  }
+}
+
+fn parse_goal(name: String) -> Goal fails Failure {
+  goal_of(name) match {
+    Some(goal) -> goal
+    None -> fail Failure(
+      "error: there is no target #{name}, only macos-arm64, linux-arm64, linux-x86_64, native, machine, js, and wasm",
+    )
+  }
+}
+
+## `asm` is the name that the manifests for Stage-0 have for the machine code of this computer.
+fn goal_of(name: String) -> Option[Goal] {
+  name match {
+    "machine" -> Some(Goal(host_target(), name, True))
+    "asm"     -> Some(plain(host_target()))
+    _         -> Target.from_name(name) |> Option.map(plain)
+  }
+}
+
+fn plain(target: Target) -> Goal {
+  Goal(target, Target.to_name(target), False)
+}
+
+fn host_target() -> Target {
+  if !Fs.is_linux() {
+    MacOsArm64
+  } else {
+    exe = Fs.read_bytes("/proc/self/exe") match {
+      Some(b) -> Some(b)
+      None    -> Fs.read_bytes(Process.program_path())
+    }
+    exe match {
+      Some(b) -> {
+        lo = Bytes.get(b, 18) |> Option.or(0)
+        hi = Bytes.get(b, 19) |> Option.or(0)
+        if lo + hi * 256 == 62 { LinuxX86_64 } else { LinuxArm64 }
+      }
+      None -> LinuxArm64
+    }
+  }
+}
+
+## The paths of this compiler, the best one first. The name that started it can be one without a folder,
+## which the shell found in `PATH`, or a link.
+fn own_paths() -> List[String] {
+  named = Process.program_path()
+  Process.executable_path() match {
+    Some(path) -> [path, named]
+    None       -> [named]
+  }
+}
+
+fn input_path(cli: Cli) -> String fails Failure {
+  cli.positional match {
+    []  -> "."
+    [p] -> p
+    _   -> fail Failure("error: expected at most one input path")
+  }
+}
+
+fn run_direct(cli: Cli) -> () fails Failure {
+  project = load(input_path(cli), cli.is_test, cli.lib_dir)
+  _ = emit(project, Output(
+    cli.is_test, cli.target, cli.output, cli.out_dir, cli.opt_profile, cli.opt_remarks,
+  ))
+}
+
+## A file of the project or one of its dependencies. Tools can replace its text in memory.
+pub type Document(file: ModuleFile, text: String)
+
+## A snapshot of the inputs. Only the library is read lazily, when checking or emitting.
+pub type Project(
+  dir: Option[String],
+  manifest: Option[Manifest],
+  documents: List[Document],
+  library: List[ModuleFile],
+)
+
+## Build options in direct file mode. A missing target selects the manifest or the host.
+pub type Output(
+  is_test: Bool,
+  target: Option[String],
+  output: Option[String],
+  out_dir: Option[String],
+  opt_profile: Option[String],
+  opt_remarks: Option[String],
+)
+
+## Resolves the project, reads its files and finds the modules of the library.
+pub fn load(input: String, tests: Bool, library: Option[String]) -> Project fails Failure {
+  is_pome_file = input == "Pome.toml" || String.ends_with(input, "/Pome.toml")
+  (project_dir, manifest, user_files) = if is_pome_file {
+    if !Fs.exists(input) {
+      fail Failure("error: manifest `#{input}` does not exist")
+    }
+    dir = Pome.parent_dir(input)
+    (m, files) = Pome.load_project(dir, tests) escape {
+      PomeError(message:) -> fail Failure("error: #{message}")
+    }
+    (Some(dir), m, files)
+  } else if Fs.is_dir(input) {
+    (m, files) = Pome.load_project(input, tests) escape {
+      PomeError(message:) -> fail Failure("error: #{message}")
+    }
+    (Some(input), m, files)
+  } else if String.ends_with(input, ".emel") {
+    if !Fs.exists(input) {
+      fail Failure("error: file `#{input}` does not exist")
+    }
+    (None, None, [ModuleFile("Main", input, None, False)])
+  } else {
+    fail Failure("error: `#{input}` is not a directory or .emel file")
+  }
+
+  lib_dir = Pome.find_lib_dir(library, project_dir, own_paths()) match {
+    Some(d) -> d
+    None    -> fail Failure("error: could not find lib/ directory (use --lib DIR)")
+  }
+  lib_files = Pome.collect_tree(lib_dir) escape {
+    PomeError(message:) -> fail Failure("error: #{message}")
+  }
+  documents = List.map(user_files, |f| Document(f, read_text(f.path)))
+  Project(project_dir, manifest, documents, lib_files)
+}
+
+fn sources(project: Project) -> List[Source] fails Failure {
+  library = read_module_files(project.library, [])
+  own = List.map(project.documents, |d| {
+    Source(d.file.name, d.text, d.file.imports, d.file.is_dependency)
+  })
+  List.append(library, own)
+}
+
+## Checks a project including imports, inference, effects and error types. No entry point is
+## required and no file is written. Returns the syntax of the project's own modules in file order.
+pub fn check(project: Project, target: Option[String]) -> List[(Document, Module)] fails Failure {
+  goal = resolve_goal(target, project.manifest)
+  (units, _, _) = check_program(goal.target, sources(project))
+  by_name = List.fold(units, from: Table.empty(), f: |t, u| Table.insert(t, u.source.name, u.module))
+  List.filter_map(project.documents, |doc| {
+    if doc.file.is_dependency {
+      None
+    } else {
+      Table.get(by_name, doc.file.name) |> Option.map(|m| (doc, m))
+    }
+  })
+}
+
+## Checks, builds and writes a program. Returns its path. On the native target the C compiler
+## runs here, just as for a direct build.
+pub fn emit(project: Project, options: Output) -> String fails Failure {
+  write_build(project, options, None)
+}
+
+## Writes the test runner of [cmd.test.events]. The caller reads the result stream, including
+## the final done event, and decides the exit status of the test command.
+pub fn emit_tests(project: Project, options: Output, filter: String) -> String fails Failure {
+  write_build(project, Output(is_test: True, ..options), Some(filter))
+}
+
+fn write_build(project: Project, options: Output, events: Option[String]) -> String fails Failure {
+  cli = Cli(options.is_test, False, options.target, options.output, options.out_dir, None,
+    [], options.opt_profile, options.opt_remarks)
+  goal = resolve_goal(cli.target, project.manifest)
+  modules = sources(project)
+  out_path = resolve_output(cli.output, cli.out_dir, project.dir, goal)
+  if is_source(out_path) {
+    fail Failure("error: output would write over a source: `#{out_path}`")
+  }
+  options.opt_remarks match {
+    Some(path) where !String.ends_with(path, ".jsonl") -> {
+      fail Failure("error: --opt-remarks requires a .jsonl path")
+    }
+    _ -> ()
+  }
+  ending = text_ending(goal, out_path)
+  check_name(out_path, ending)
+  built = build_bytes(goal.target, modules, cli, ending == Some(".s"), events)
+
+  out_parent = Pome.parent_dir(out_path)
+  if !Fs.mkdir_all(out_parent) {
+    fail Failure("error: could not create output directory `#{out_parent}`")
+  }
+  outputs = ending match {
+    None    -> [out_path]
+    Some(e) -> [out_path, SourceFile.name_of(out_path, e)]
+  }
+  cli.opt_remarks match {
+    None       -> ()
+    Some(path) -> check_remarks(path, outputs)
+  }
+  write_output(goal.target, out_path, built) escape {
+    NotMade(message:) -> fail Failure(message)
+  }
+  cli.opt_remarks match {
+    None       -> ()
+    Some(path) -> {
+      text = IrMeta.remarks_for_target(built.remarks, Some(goal.target))
+      write_remarks(path, text, outputs)
+    }
+  }
+  out_path
+}
+
+## Refuses a name for the remarks that is one of an output, or that something else has.
+fn check_remarks(path: String, outputs: List[String]) -> () fails Failure {
+  name = Pome.normalize_path(path)
+  if List.any(outputs, |o| Pome.normalize_path(o) == name || SourceFile.is_same(o, path)) {
+    fail Failure("error: --opt-remarks would write over the output: `#{path}`")
+  }
+  if SourceFile.is_link(path) || !SourceFile.is_free(path, IrMeta.REMARK_START) {
+    fail Failure("error: `#{path}` is not a file of remarks: use --opt-remarks with another name")
+  }
+}
+
+## Writes the remarks. They come after the outputs: only now every folder and file is there that their
+## name can lead to.
+fn write_remarks(path: String, text: String, outputs: List[String]) -> () fails Failure {
+  has_folder = Fs.mkdir_all(Pome.parent_dir(path))
+  check_remarks(path, outputs)
+  if !has_folder || !Fs.write_text(path, text) {
+    fail Failure("error: could not write remarks `#{path}`")
+  }
+}
+
+fn write_output(target: Target, path: String, built: Built) -> () fails NotMade {
+  (target, built.assembly) match {
+    (CSource, _) -> COutput.write(path, built.file)
+    (_, Some(text)) -> {
+      if SourceFile.write(path, ".s", text) != path { write_program(target, path, built.file) }
+    }
+    _ -> write_program(target, path, built.file)
+  }
+}
+
+## The start of every file for Wasm.
+const WASM_START = "\u{0}asm"
+
+## A program for a system takes the place of what has its name. A file for Wasm is written to where the name
+## leads, which can be a source.
+fn write_program(target: Target, path: String, file: Bytes) -> () fails NotMade {
+  wrote = if target == Wasm {
+    if !SourceFile.is_free(path, WASM_START) {
+      fail NotMade("error: `#{path}` is not a file for Wasm: use -o with another name")
+    }
+    Fs.write_bytes(path, file)
+  } else {
+    Fs.write_executable(path, file)
+  }
+  if !wrote {
+    fail NotMade("error: could not write output `#{path}`")
+  }
+}
+
+## The ending of the text that comes with the program, if there is one. An output with this ending is
+## the text alone.
+fn text_ending(goal: Goal, path: String) -> Option[String] {
+  goal.target match {
+    CSource -> Some(".c")
+    Js      -> None
+    Wasm    -> None
+    _       -> if goal.has_assembly || String.ends_with(path, ".s") { Some(".s") } else { None }
+  }
+}
+
+## Refuses a program with the name of a text: somebody has forgotten the target. For some file systems
+## `A.C` is `a.c`, but for a C compiler it is C++.
+fn check_name(path: String, ending: Option[String]) -> () fails Failure {
+  check_ending(path, ending, ".s", "assembly: use `.s` with --target machine")
+  check_ending(path, ending, ".c", "C: use `.c` with --target native")
+}
+
+fn check_ending(
+  path: String,
+  ending: Option[String],
+  reserved: String,
+  purpose: String,
+) -> () fails Failure {
+  is_text = ending == Some(reserved) && String.ends_with(path, reserved)
+  if !is_text && String.ends_with(String.to_ascii_lowercase(path), reserved) {
+    fail Failure("error: `#{path}` is a name for #{purpose}, or another name")
+  }
+}
+
+fn resolve_goal(cli_target: Option[String], manifest: Option[Manifest]) -> Goal fails Failure {
+  cli_target match {
+    Some(name) -> parse_goal(name)
+    None -> manifest |> Option.and_then(|m| m.target) match {
+      Some(name) -> goal_of(name) match {
+        Some(goal) -> goal
+        None       -> fail Failure("error: unsupported target `#{name}` in Pome.toml")
+      }
+      None -> plain(host_target())
+    }
+  }
+}
+
+fn default_filename(target: Target) -> String {
+  target match {
+    Js   -> "main.mjs"
+    Wasm -> "main.wasm"
+    _    -> "main"
+  }
+}
+
+fn resolve_output(
+  output: Option[String],
+  out_dir: Option[String],
+  project_dir: Option[String],
+  goal: Goal,
+) -> String {
+  fname = default_filename(goal.target)
+  output match {
+    Some(p) -> p
+    None -> out_dir match {
+      Some(d) -> Pome.join_path(d, fname)
+      None -> project_dir match {
+        Some(dir) -> Pome.join_path(dir, "target/emela/#{goal.name}/#{fname}")
+        None      -> fname
+      }
+    }
+  }
+}
+
+fn read_text(path: String) -> String fails Failure {
+  Fs.read_text(path) match {
+    Some(t) -> t
+    None    -> fail Failure("error: could not read `#{path}`")
+  }
+}
+
+fn read_module_files(files: List[ModuleFile], acc: List[Source]) -> List[Source] fails Failure {
+  files match {
+    [] -> List.reverse(acc)
+    [f, ..rest] -> {
+      text = read_text(f.path)
+      read_module_files(rest, [Source(f.name, text, f.imports, f.is_dependency), ..acc])
+    }
+  }
+}
+
+fn source_of(name: String, text: String) -> Source {
+  Source(name, text, None, False)
+}
+
+fn pair_sources(args: List[String], acc: List[Source]) -> List[Source] fails Failure {
+  args match {
+    []                   -> List.reverse(acc)
+    [name, text, ..rest] -> pair_sources(rest, [source_of(name, text), ..acc])
+    [name]               -> fail Failure("the module #{name} has no source")
+  }
+}
+
+fn build_bytes(
+  target: Target,
+  modules: List[Source],
+  cli: Cli,
+  wants_assembly: Bool,
+  events: Option[String],
+) -> Built fails Failure {
+  policy = policy_of(cli.opt_profile, target)
+  is_test = cli.is_test
+  (units, globals, checked) = check_program(target, modules)
+  checked = Attempt.complete(globals, checked)
+  entry_name = if is_test { "$test_runner.main" } else { "Main.main" }
+  raw_program = if is_test { with_tests(globals, checked, units, events) } else { checked }
+  mono_program = Mono.specialize(globals, raw_program) escape {
+    MonoError(message:) -> fail Failure("error: #{message}")
+  }
+  source = ShowLower.lower(globals, mono_program, !is_test) escape {
+    ShowError(message:) -> fail Failure("error: #{message}")
+  }
+  result = IrPipeline.run_with_globals(source, globals, policy, target, entry_name, Option.is_some(cli.opt_remarks)) escape {
+    VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
+  }
+  remarks = result.remarks
+  returns_code = !is_test && main_returns_code(globals)
+  program = result.program
+  program = target match {
+    Js      -> program
+    Wasm    -> program
+    CSource -> program
+    _       -> MachineOutput.prepared(program)
+  }
+  () = IrPipeline.verify_after_pack(result.program, program, target) escape {
+    VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
+  }
+  (file, assembly) = outputs_of(target, program, entry_name, returns_code, wants_assembly) escape {
+    TooManyLocals(function:) -> fail Failure(
+      "error: #{shown_function(function)} keeps too many values at the same time for #{Target.to_name(target)}, which has room for #{MOST_SLOTS}: move a part of it to another function",
+    )
+  }
+  Built(file, assembly, remarks)
+}
+
+## The file that runs `entry_name`, and its assembly.
+fn outputs_of(
+  target: Target,
+  program: Program,
+  entry_name: String,
+  returns_code: Bool,
+  wants_assembly: Bool,
+) -> (Bytes, Option[Bytes]) fails TooManyLocals {
+  target match {
+    Js      -> (Bytes.encode_utf8(JsCodegen.generate(program, entry_name, returns_code)), None)
+    Wasm    -> (WasmCodegen.generate(program, entry_name, returns_code), None)
+    CSource -> (Bytes.encode_utf8(CCodegen.generate(program, entry_name, returns_code)), None)
+    _       -> MachineOutput.files(target, program, entry_name, returns_code, wants_assembly)
+  }
+}
+
+## The name of a function of the source, for one that the compiler has made of a part of it.
+fn shown_function(name: String) -> String {
+  String.split(name, "$") match {
+    ["", ..]   -> name
+    [head, ..] -> head
+    []         -> name
+  }
+}
+
+## Reads and checks the modules. When a declaration of a dependency has a mistake, for example because
+## it needs an effect, everything is checked again without it.
+fn check_program(target: Target, modules: List[Source]) -> (List[Unit], Globals, Program)
+  fails Failure {
+  known = List.fold(modules, from: Table.empty(), f: |m, s| {
+    Table.insert(m, s.name, Option.is_none(s.imports))
+  })
+  loop go(units: read(modules, known)) {
+    result = Ok(check_modules(target, units)) escape {
+      Refused(mistakes:) -> Err(mistakes)
+    }
+    result match {
+      Ok((globals, program)) -> (units, globals, program)
+      Err(mistakes)          -> go(leave_out(units, mistakes))
+    }
+  }
+}
+
+## The modules without the declarations that have the mistakes. A mistake that is not in a
+## declaration of a dependency is for the user.
+fn leave_out(units: List[Unit], mistakes: List[Mistake]) -> List[Unit] fails Failure {
+  mistakes match {
+    [] -> units
+    [Mistake(source:, at:, message:), ..rest] -> {
+      unit = List.find(units, |u| source.is_dependency && u.source.name == source.name)
+      found = unit |> Option.and_then(|u| {
+        LeftOut.take_out(u.module.decls, at) |> Option.map(|(decl, others)| (u, decl, others))
+      })
+      found match {
+        None -> fail located(source, at, message)
+        Some((unit, decl, others)) -> {
+          left_out = without(unit.scope, decl, Mistake(source, at, message))
+          units = List.map(units, |u| {
+            module = if u.source.name == source.name {
+              Module(decls: others, ..u.module)
+            } else {
+              u.module
+            }
+            Unit(u.source, module, Scope(left_out:, ..u.scope))
+          })
+          leave_out(units, rest)
+        }
+      }
+    }
+  }
+}
+
+fn why_left_out(scope: Scope, given: Given, mistake: Mistake) -> String {
+  where_ = place(mistake.source, mistake.at)
+  "`#{LeftOut.title(scope, given)}` cannot be used: #{where_}: #{mistake.message}"
+}
+
+## `scope.left_out` with `decl` of the module, because of the mistake.
+fn without(scope: Scope, decl: Decl, mistake: Mistake) -> Table[String, String] {
+  given = Syntax.given(decl)
+  LeftOut.add(scope.left_out, scope, given, why_left_out(scope, given, mistake))
+}
+
+## Takes each declaration of the dependencies on its own through `step`, with `state` from one to the
+## next. One with a mistake changes nothing, and those after it cannot use it. If there is one, this
+## goes over the others until all that use it are found, in turns from the last to the first and from
+## the first to the last, because most functions come before or after those that they call.
+fn each_on_its_own[S, E](
+  units: List[Unit],
+  state: S,
+  step: fn(Unit, S) -> S fails CompileError | E,
+) -> S fails Refused | E {
+  left_out = List.head(units) |> Option.map(|u| u.scope.left_out) |> Option.or(Table.empty())
+  items = List.flat_map(units, |u| List.map(u.module.decls, |d| (u, d)))
+  first = one_round(items, left_out, state, step)
+  loop go(round: first, found: []) {
+    if !List.is_empty(round.mistakes) {
+      mistakes = List.append(round.mistakes, found)
+      go(one_round(round.good, round.left_out, state, step), mistakes)
+    } else if List.is_empty(found) {
+      round.state
+    } else {
+      fail Refused(List.reverse(found))
+    }
+  }
+}
+
+## `good` has the declarations without a mistake, the last one first.
+type Round[S](
+  state: S,
+  good: List[(Unit, Decl)],
+  mistakes: List[Mistake],
+  left_out: Table[String, String],
+)
+
+fn one_round[S, E](
+  items: List[(Unit, Decl)],
+  left_out: Table[String, String],
+  state: S,
+  step: fn(Unit, S) -> S fails CompileError | E,
+) -> Round[S] fails E {
+  loop go(items: items, round: Round(state, [], [], left_out)) {
+    items match {
+      [] -> round
+      [(unit, decl), ..rest] -> {
+        scope = Scope(left_out: round.left_out, ..unit.scope)
+        alone = Unit(unit.source, Module(decls: [decl], ..unit.module), scope)
+        result = Ok(step(alone, round.state)) escape {
+          CompileError(at:, message:) -> Err(Mistake(unit.source, at, message))
+        }
+        round = result match {
+          Ok(state) -> Round(state:, good: [(unit, decl), ..round.good], ..round)
+          Err(mistake) -> Round(
+            mistakes: [mistake, ..round.mistakes],
+            left_out: without(scope, decl, mistake),
+            ..round,
+          )
+        }
+        go(rest, round)
+      }
+    }
+  }
+}
+
+fn check_modules(target: Target, units: List[Unit]) -> (Globals, Program)
+  fails Refused | Failure {
+  (globals0, cnt) = declare(units)
+  validate_all_imports(units, globals0)
+  validate_all_derives(units, globals0)
+  io_graph0 = Infer.empty_io_graph(cnt.next_io, cnt.pure_sinks)
+  fail_graph0 = Infer.empty_fail_graph(cnt.next_fail, cnt.fail_sinks, cnt.fail_seeds)
+  (globals1, inferred_fns, const_fns, io_graph1, fail_graph1) = check_inferred(
+    units,
+    globals0,
+    cnt.next_open,
+    io_graph0,
+    fail_graph0,
+  )
+  (default_fns, io_graph1b, fail_graph1b) = check_all_trait_defaults(
+    units,
+    globals1,
+    io_graph1,
+    fail_graph1,
+  )
+  (checked0, globals, io_graph2, fail_graph2) = check_units(
+    target,
+    units,
+    default_fns,
+    globals1,
+    Program(inferred_fns, const_fns),
+    io_graph1b,
+    fail_graph1b,
+  )
+  check_poly_recursion(units, checked0)
+  check_consts_pure(units, io_graph2)
+  (globals, check_and_resolve_fails(units, fail_graph2, checked0))
+}
+
+fn policy_of(profile: Option[String], target: Target) -> Policy fails Failure {
+  profile match {
+    Some(name) -> OptPolicy.parse_preset(name) match {
+      Some(preset) -> OptPolicy.derive(preset, target)
+      None -> fail Failure(
+        "error: there is no profile #{name}, only speed, balanced, size, low-memory, and dev",
+      )
+    }
+    None -> OptPolicy.derive(OptPolicy.default_preset(target), target)
+  }
+}
+
+fn validate_all_imports(units: List[Unit], g: Globals) -> () fails Failure {
+  loop go(rest: units) {
+    rest match {
+      [] -> ()
+      # What a dependency imports in vain matters where it is used.
+      [u, ..more] where u.source.is_dependency -> go(more)
+      [u, ..more] -> {
+        () = Scope.validate_imports(g, u.scope, u.module) escape {
+          CompileError(at:, message:) -> fail located(u.source, at, message)
+        }
+        go(more)
+      }
+    }
+  }
+}
+
+fn check_all_trait_defaults(
+  units: List[Unit],
+  g: Globals,
+  io_graph: IoGraph,
+  fail_graph: FailGraph,
+) -> (Table[String, (CoreFn, Int, Int)], IoGraph, FailGraph) fails Refused {
+  loop go_u(rest: units, defs: Table.empty(), iog: io_graph, fg: fail_graph) {
+    rest match {
+      [] -> (defs, iog, fg)
+      [u, ..more] -> {
+        (defs1, iog1, fg1) = loop go_d(ds: u.module.decls, d_acc: defs, io_acc: iog, fl_acc: fg) {
+          ds match {
+            [] -> (d_acc, io_acc, fl_acc)
+            [TraitDecl(tr), ..dmore] -> {
+              (d_next, io_next, fl_next) = Check.check_trait_defaults(
+                g,
+                u.scope,
+                tr,
+                d_acc,
+                io_acc,
+                fl_acc,
+              ) escape {
+                CompileError(at:, message:) -> fail refused(u.source, at, message)
+              }
+              go_d(dmore, d_next, io_next, fl_next)
+            }
+            [_, ..dmore] -> go_d(dmore, d_acc, io_acc, fl_acc)
+          }
+        }
+        go_u(more, defs1, iog1, fg1)
+      }
+    }
+  }
+}
+
+fn validate_all_derives(units: List[Unit], g: Globals) -> () fails Refused {
+  () = loop go(rest: units) {
+    rest match {
+      [] -> ()
+      [u, ..] where u.source.is_dependency -> {
+        (dependencies, own) = List.partition(rest, |u| u.source.is_dependency)
+        each_on_its_own(dependencies, (), |u, _| {
+          Check.validate_derives(g, u.module.name, u.module.decls)
+        })
+        go(own)
+      }
+      [u, ..more] -> {
+        () = Check.validate_derives(g, u.module.name, u.module.decls) escape {
+          CompileError(at:, message:) -> fail refused(u.source, at, message)
+        }
+        go(more)
+      }
+    }
+  }
+  () = Check.validate_impl_supertraits(g) escape {
+    ConstCompileError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> source_of(module, "")
+      }
+      fail refused(src, at, message)
+    }
+  }
+  data_locs = List.fold(units, from: Table.empty(), f: |m, u| {
+    List.fold(u.module.decls, from: m, f: |m1, d| {
+      d match {
+        DataDecl(dt) -> Table.insert(m1, "#{u.module.name}.#{dt.name}", (u.source.name, dt.at))
+        _            -> m1
+      }
+    })
+  })
+  Check.validate_data_types(g, data_locs) escape {
+    ConstCompileError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> source_of(module, "")
+      }
+      fail refused(src, at, message)
+    }
+  }
+}
+
+fn check_poly_recursion(units: List[Unit], program: Program) -> () fails Refused {
+  fn_locs = List.fold(units, from: Table.empty(), f: |m, u| {
+    List.fold(u.module.decls, from: m, f: |m1, d| {
+      d match {
+        FunctionDecl(f) -> Table.insert(m1, "#{u.module.name}.#{f.name}", (u.source.name, f.at))
+        ConstantDecl(c) -> Table.insert(m1, "#{u.module.name}.#{c.name}", (u.source.name, c.at))
+        _               -> m1
+      }
+    })
+  })
+  Check.check_poly_rec(program, fn_locs) escape {
+    ConstCompileError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> source_of(module, "")
+      }
+      fail refused(src, at, message)
+    }
+  }
+}
+
+fn check_consts_pure(units: List[Unit], io_graph: IoGraph) -> () fails Failure {
+  Check.solve_const_io(io_graph) escape {
+    ConstCompileError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> source_of(module, "")
+      }
+      fail located(src, at, message)
+    }
+  }
+}
+
+fn check_and_resolve_fails(
+  units: List[Unit],
+  fail_graph: FailGraph,
+  program: Program,
+) -> Program fails Failure {
+  fail_active = Check.solve_fails(fail_graph) escape {
+    ConstCompileError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> source_of(module, "")
+      }
+      fail located(src, at, message)
+    }
+  }
+  Check.resolve_fails(fail_active, fail_graph, program)
+}
+
+## The message for a mistake, with its line and column.
+fn located(source: Source, at: Int, message: String) -> Failure {
+  Failure("error: #{place(source, at)}: #{message}")
+}
+
+fn place(source: Source, at: Int) -> String {
+  before = Bytes.slice(Bytes.encode_utf8(source.text), 0, at)
+  (line, column) = List.fold(Bytes.to_list(before), from: (1, 1), f: |(line, column), c| {
+    if c == 0x0A { (line + 1, 1) } else { (line, column + 1) }
+  })
+  "#{source.name}:#{line}:#{column}"
+}
+
+## A module after the parser. `unread` has the declarations of a dependency that this compiler cannot
+## read, `absent` the modules that it imports but the library does not have.
+type Parsed(source: Source, module: Module, unread: List[Unread], absent: List[String])
+
+## `known` has the modules of the program, with True for those that every module can import. Modules
+## under `Std` that nobody imports are left out.
+fn read(modules: List[Source], known: Table[String, Bool]) -> List[Unit] fails Failure {
+  (std, others) = List.partition(modules, |s| Option.is_none(s.imports) && is_std(s.name))
+  all = loop go(fresh: read_sources(others, known), waiting: std, done: Table.empty()) {
+    done = List.fold(fresh, from: done, f: |t, p| Table.insert(t, p.source.name, p))
+    imports = List.flat_map(fresh, |p| p.module.imports)
+    imported = List.fold(imports, from: Table.empty(), f: |t, i| Table.insert(t, i.module, True))
+    List.partition(waiting, |s| Table.contains(imported, s.name)) match {
+      ([], _)          -> done
+      (wanted, others) -> go(read_sources(wanted, known), others, done)
+    }
+  }
+  parsed = List.filter_map(modules, |s| Table.get(all, s.name))
+  importable = Scope.importable(List.map(parsed, |p| (p.module.name, gives(p))))
+  (units, left_out) = List.fold(parsed, from: ([], Table.empty()), f: |(units, left_out), p| {
+    scope = Scope.scope_of(p.module, gives(p), importable)
+    left_out = List.fold(p.absent, from: left_out, f: |t, m| {
+      Table.insert(t, m, "there is no module `#{m}`")
+    })
+    left_out = List.fold(p.unread, from: left_out, f: |t, u| {
+      LeftOut.add(
+        t,
+        scope,
+        u.given,
+        why_left_out(scope, u.given, Mistake(p.source, u.at, u.message)),
+      )
+    })
+    ([Unit(p.source, p.module, scope), ..units], left_out)
+  })
+  List.reverse(List.map(units, |u| Unit(scope: Scope(left_out:, ..u.scope), ..u)))
+}
+
+fn read_sources(sources: List[Source], known: Table[String, Bool]) -> List[Parsed] fails Failure {
+  List.map(sources, |source| {
+    parse(source, known) escape {
+      CompileError(at:, message:) -> fail located(source, at, message)
+    }
+  })
+}
+
+## What the declarations of the module give to it.
+fn gives(parsed: Parsed) -> List[Given] {
+  List.append(List.map(parsed.unread, |u| u.given), List.map(parsed.module.decls, Syntax.given))
+}
+
+fn parse(source: Source, known: Table[String, Bool]) -> Parsed fails CompileError {
+  (parsed, unread) = if source.is_dependency {
+    Parser.parse_dependency(source.name, source.text)
+  } else {
+    (Parser.parse(source.name, source.text), [])
+  }
+  parsed = Derive.expand(parsed)
+  absent = List.filter(List.map(parsed.imports, |i| i.module), |m| {
+    source.is_dependency && Scope.is_library("#{m}.") && !Table.contains(known, m)
+  })
+  known = List.fold(absent, from: known, f: |t, m| Table.insert(t, m, True))
+  module = source.imports match {
+    Some(names) -> Module(imports: full_imports(parsed.imports, names, known, []), ..parsed)
+    None        -> parsed
+  }
+  Scope.refuse_unknown(module.imports, known)
+  Parsed(source, module, unread, absent)
+}
+
+## The imports with the names that the modules have in the whole program.
+fn full_imports(
+  imports: List[Import],
+  names: Table[String, String],
+  known: Table[String, Bool],
+  acc: List[Import],
+) -> List[Import] fails CompileError {
+  imports match {
+    [] -> List.reverse(acc)
+    [i, ..rest] -> {
+      in_library = Table.get(known, i.module) |> Option.or(False)
+      full = Table.get(names, i.module) match {
+        Some(full)         -> full
+        None where in_library -> i.module
+        None               -> fail CompileError(i.at, "there is no module `#{i.module}`")
+      }
+      full_imports(rest, names, known, [Import(module: full, ..i), ..acc])
+    }
+  }
+}
+
+fn declare(units: List[Unit]) -> (Globals, DeclCounters) fails Refused | Failure {
+  # Pass 1: all data types across all modules.
+  types = loop go_t(rest: units, g: Scope.no_globals()) {
+    rest match {
+      [] -> g
+      [u, ..rest] -> {
+        g = Scope.declare_types(g, u.module) escape {
+          CompileError(at:, message:) -> fail located(u.source, at, message)
+        }
+        go_t(rest, g)
+      }
+    }
+  }
+  # Pass 2: all trait heads across all modules.
+  traits0 = loop go_th(rest: units, g: types) {
+    rest match {
+      [] -> g
+      [u, ..rest] -> {
+        g = Scope.declare_trait_heads(g, u.module) escape {
+          CompileError(at:, message:) -> fail located(u.source, at, message)
+        }
+        go_th(rest, g)
+      }
+    }
+  }
+  # Pass 3: trait supertraits, method signatures, supertrait cycle check & transitive closure.
+  cnt_init = DeclCounters(1, 0, 2, [], 1, [], [])
+  (traits1, cnt_after_tr) = loop go_tb(rest: units, g: traits0, cnt: cnt_init) {
+    rest match {
+      [] -> (g, cnt)
+      [u, ..] where u.source.is_dependency -> {
+        (dependencies, own) = List.partition(rest, |u| u.source.is_dependency)
+        (g1, cnt1) = each_on_its_own(dependencies, (g, cnt), |u, (g, cnt)| {
+          Scope.declare_trait_bodies(g, u.scope, u.module, cnt)
+        })
+        go_tb(own, g1, cnt1)
+      }
+      [u, ..rest] -> {
+        (g1, cnt1) = Scope.declare_trait_bodies(g, u.scope, u.module, cnt) escape {
+          CompileError(at:, message:) -> fail refused(u.source, at, message)
+        }
+        go_tb(rest, g1, cnt1)
+      }
+    }
+  }
+  traits2 = Scope.finalize_traits(traits1) escape {
+    TraitCycleError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> source_of(module, "")
+      }
+      fail located(src, at, message)
+    }
+  }
+  # Pass 4: constructors, functions, consts, and impls across all modules.
+  loop go_v(rest: units, g: traits2, cnt: cnt_after_tr) {
+    rest match {
+      [] -> (g, cnt)
+      [u, ..] where u.source.is_dependency -> {
+        (dependencies, own) = List.partition(rest, |u| u.source.is_dependency)
+        (g1, cnt1) = each_on_its_own(dependencies, (g, cnt), |u, (g, cnt)| {
+          Scope.declare_values(g, u.scope, u.module, cnt) escape {
+            Clash(at:, message:) -> fail located(u.source, at, message)
+          }
+        })
+        go_v(own, g1, cnt1)
+      }
+      [u, ..rest] -> {
+        (g1, cnt1) = Scope.declare_values(g, u.scope, u.module, cnt) escape {
+          CompileError(at:, message:) -> fail refused(u.source, at, message)
+          Clash(at:, message:)        -> fail located(u.source, at, message)
+        }
+        go_v(rest, g1, cnt1)
+      }
+    }
+  }
+}
+
+## Infers the functions without a written return type and the consts. Mistakes in dependencies come
+## all at once.
+fn check_inferred(
+  units: List[Unit],
+  g: Globals,
+  first_open: Int,
+  io_graph: IoGraph,
+  fail_graph: FailGraph,
+) -> (Globals, Table[String, CoreFn], Table[String, CoreFn], IoGraph, FailGraph)
+  fails Refused | Failure {
+  loop go(units: units, found: []) {
+    result = Ok(infer(units, g, first_open, io_graph, fail_graph)) escape {
+      Refused(mistakes:) -> Err(mistakes)
+    }
+    result match {
+      Ok(inferred) where List.is_empty(found)  -> inferred
+      Err(mistakes) where List.all(mistakes, |m| m.source.is_dependency) -> {
+        go(leave_out(units, mistakes), List.append(mistakes, found))
+      }
+      Err(mistakes) where List.is_empty(found) -> fail Refused(mistakes)
+      _                                        -> fail Refused(List.reverse(found))
+    }
+  }
+}
+
+fn infer(
+  units: List[Unit],
+  g: Globals,
+  first_open: Int,
+  io_graph: IoGraph,
+  fail_graph: FailGraph,
+) -> (Globals, Table[String, CoreFn], Table[String, CoreFn], IoGraph, FailGraph) fails Refused {
+  const_items = List.flat_map(units, |u| {
+    List.filter_map(u.module.decls, |d| {
+      d match {
+        ConstantDecl(c) -> Some(ConstItem(u.scope, c))
+        _               -> None
+      }
+    })
+  })
+  fn_items = List.flat_map(units, |u| {
+    List.filter_map(u.module.decls, |d| {
+      d match {
+        FunctionDecl(f) where Option.is_none(f.returns) && Option.is_some(f.body) && List.is_empty(f.externals) -> {
+          Some(FnItem(u.scope, f))
+        }
+        _ -> None
+      }
+    })
+  })
+  # Validate `@test` signature rules on unannotated functions before typechecking.
+  () = loop check_tests(rest: fn_items) {
+    rest match {
+      [] -> ()
+      [FnItem(scope, f), ..more] -> {
+        if f.is_test {
+          src = List.find(units, |u| u.source.name == scope.module) match {
+            Some(u) -> u.source
+            None    -> source_of(scope.module, "")
+          }
+          if !List.is_empty(f.params) {
+            fail refused(src, f.at, "a `@test` function takes no parameters")
+          }
+          if !List.is_empty(f.type_params) {
+            fail refused(src, f.at, "a `@test` function cannot have type parameters")
+          }
+        }
+        check_tests(more)
+      }
+    }
+  }
+  Check.check_all_inferred(g, const_items, fn_items, first_open, io_graph, fail_graph) escape {
+    ConstCompileError(module:, at:, message:) -> {
+      src = List.find(units, |u| u.source.name == module) match {
+        Some(u) -> u.source
+        None    -> source_of(module, "")
+      }
+      fail refused(src, at, message)
+    }
+  }
+}
+
+fn check_units(
+  target: Target,
+  units: List[Unit],
+  default_fns: Table[String, (CoreFn, Int, Int)],
+  g: Globals,
+  program: Program,
+  io_graph: IoGraph,
+  fail_graph: FailGraph,
+) -> (Program, Globals, IoGraph, FailGraph) fails Refused {
+  units match {
+    [] -> (program, g, io_graph, fail_graph)
+    [u, ..] where u.source.is_dependency -> {
+      (dependencies, own) = List.partition(units, |u| u.source.is_dependency)
+      start = (program, g, io_graph, fail_graph)
+      (program1, g1, io_graph1, fail_graph1) = each_on_its_own(
+        dependencies,
+        start,
+        |u, (p, g, io, fl)| {
+          check_decls(target, u.module.decls, u.scope, default_fns, g, p, io, fl)
+        },
+      )
+      check_units(target, own, default_fns, g1, program1, io_graph1, fail_graph1)
+    }
+    [u, ..rest] -> {
+      (program1, g1, io_graph1, fail_graph1) = check_decls(
+        target,
+        u.module.decls,
+        u.scope,
+        default_fns,
+        g,
+        program,
+        io_graph,
+        fail_graph,
+      ) escape {
+        CompileError(at:, message:) -> fail refused(u.source, at, message)
+      }
+      check_units(target, rest, default_fns, g1, program1, io_graph1, fail_graph1)
+    }
+  }
+}
+
+fn is_valid_external_print_attr(e: ExternalAttr) -> Bool {
+  is_js = e.target == "js" && e.args == ["console.log"]
+  is_c = e.target == "c" && (e.args match {
+    [_, "emela_test_print"] -> True
+    ["emela_test_print"]    -> True
+    _                       -> False
+  })
+  is_wasm = e.target == "wasm" && (e.args match {
+    ["env", "print"]        -> True
+    [_, "emela_test_print"] -> True
+    _                       -> False
+  })
+  is_js || is_c || is_wasm
+}
+
+fn validate_external_attrs(f: Function, needed_lang: String) -> () fails CompileError {
+  (has_needed, _) = loop go(rest: f.externals, seen: [], found: False) {
+    rest match {
+      [] -> (found, seen)
+      [e, ..more] -> {
+        if e.target != "js" && e.target != "c" && e.target != "wasm" {
+          fail CompileError(f.at, "unknown `@external` target language `#{e.target}`")
+        }
+        argc = List.length(e.args)
+        if argc != 1 && argc != 2 {
+          fail CompileError(f.at, "invalid `@external` arguments for `#{f.name}`")
+        }
+        if List.any(seen, |x| x == e.target) {
+          fail CompileError(f.at, "duplicate `@external` attribute for target `#{e.target}`")
+        }
+        if !is_valid_external_print_attr(e) {
+          fail CompileError(f.at, "unsupported `@external` declaration")
+        }
+        go(more, [e.target, ..seen], found || e.target == needed_lang)
+      }
+    }
+  }
+  if !has_needed {
+    fail CompileError(
+      f.at,
+      "`@external` function `#{f.name}` has no declaration for target `#{needed_lang}`",
+    )
+  }
+  ()
+}
+
+fn check_external(target: Target, g: Globals, scope: Scope, f: Function) -> CoreFn
+  fails CompileError {
+  if f.is_test {
+    fail CompileError(f.at, "`@test` cannot be used on an `@external` function")
+  }
+  info = Table.get(g.functions, "#{scope.module}.#{f.name}") match {
+    Some(found) -> found
+    None        -> fail CompileError(f.at, "internal error: missing external `#{f.name}`")
+  }
+  if !info.has_return_annotation {
+    fail CompileError(f.at, "`@external` function `#{f.name}` must declare a return type")
+  }
+  needed_lang = target match {
+    Js   -> "js"
+    Wasm -> "wasm"
+    _    -> "c"
+  }
+  validate_external_attrs(f, needed_lang)
+  valid_sig = List.is_empty(info.type_params)
+    && (info.params match {
+      [(_, pty)] -> pty == TEXT
+      _          -> False
+    })
+    && info.returns == UNIT
+    && List.is_empty(info.fails)
+  if valid_sig {
+    body = Prim("Std.Process.write", [Num(1), Join([Local(0), Str("\n")])])
+    CoreFn(info.name, [], [0], body, False, Table.empty())
+  } else {
+    fail CompileError(f.at, "unsupported `@external` declaration")
+  }
+}
+
+fn check_decls(
+  target: Target,
+  decls: List[Decl],
+  scope: Scope,
+  default_fns: Table[String, (CoreFn, Int, Int)],
+  g: Globals,
+  program: Program,
+  io_graph: IoGraph,
+  fail_graph: FailGraph,
+) -> (Program, Globals, IoGraph, FailGraph) fails CompileError {
+  decls match {
+    [] -> (program, g, io_graph, fail_graph)
+    [decl, ..rest] -> {
+      (next_prog, next_g, next_io, next_fail) = decl match {
+        DataDecl(_)     -> (program, g, io_graph, fail_graph)
+        ConstantDecl(_) -> (program, g, io_graph, fail_graph)
+        TraitDecl(_)    -> (program, g, io_graph, fail_graph)
+        ImplDecl(imp) -> {
+          (impl_fns, io1, fl1) = Check.check_impl(g, scope, default_fns, imp, io_graph, fail_graph)
+          fns1 = List.fold(impl_fns, from: program.functions, f: |m, cf| Table.insert(m, cf.name, cf))
+          (Program(functions: fns1, ..program), g, io1, fl1)
+        }
+        FunctionDecl(f) -> {
+          qname = "#{scope.module}.#{f.name}"
+          if !List.is_empty(f.externals) {
+            checked = check_external(target, g, scope, f)
+            io1 = Check.register_external_io(io_graph, checked.name, f.is_pure)
+            fl1 = Check.register_external_fail(fail_graph, checked.name)
+            (
+              Program(functions: Table.insert(program.functions, checked.name, checked), ..program),
+              g,
+              io1,
+              fl1,
+            )
+          } else if Option.is_none(f.body) {
+            if f.is_test {
+              fail CompileError(f.at, "`@test` cannot be used on an `@intrinsic` function")
+            }
+            if !is_core(scope.module) && !is_std(scope.module) {
+              fail CompileError(f.at, "`@intrinsic` is only for the modules of the library")
+            }
+            (program, g, io_graph, fail_graph)
+          } else if Table.contains(program.functions, qname) {
+            (program, g, io_graph, fail_graph)
+          } else {
+            if f.is_test {
+              if !List.is_empty(f.params) {
+                fail CompileError(f.at, "a `@test` function takes no parameters")
+              }
+              if !List.is_empty(f.type_params) {
+                fail CompileError(f.at, "a `@test` function cannot have type parameters")
+              }
+            }
+            (checked, _, io1, fl1) = Check.check_function(g, scope, f, io_graph, fail_graph)
+            (
+              Program(functions: Table.insert(program.functions, checked.name, checked), ..program),
+              g,
+              io1,
+              fl1,
+            )
+          }
+        }
+      }
+      check_decls(target, rest, scope, default_fns, next_g, next_prog, next_io, next_fail)
+    }
+  }
+}
+
+fn main_returns_code(g: Globals) -> Bool fails Failure {
+  Table.get(g.functions, "Main.main") match {
+    None -> fail Failure("error: there is no function `main` in the module Main")
+    Some(f) -> {
+      if !List.is_empty(f.params) {
+        fail Failure("error: `main` takes no parameters")
+      }
+      # Another value than an `ExitCode` is discarded.
+      f.returns == Con("Std.Process.ExitCode", [])
+    }
+  }
+}
+
+## The most tests in one function of the runner, since a frame has only so much room.
+const TESTS_AT_ONCE = 100
+
+pub const EVENT_PREFIX = "\u{1e}emela-test "
+
+fn test_name(full: String) -> String {
+  if String.starts_with(full, "Main.") { Scope.last_segment(full) } else { full }
+}
+
+fn module_tests(m: Module) -> List[String] {
+  List.filter_map(m.decls, |d| {
+    d match {
+      FunctionDecl(f) where f.is_test -> Some("#{m.name}.#{f.name}")
+      _                               -> None
+    }
+  })
+}
+
+## Selected test names and the number excluded by the filter. The input is returned by `check`.
+pub fn tests(checked: List[(Document, Module)], filter: String) -> (List[String], Int) {
+  all = List.flat_map(checked, |(_, m)| List.map(module_tests(m), test_name))
+  selected = List.filter(all, |name| String.contains(name, filter))
+  (selected, List.length(all) - List.length(selected))
+}
+
+fn event(name: String, outcome: String, detail: Option[Core]) -> Core {
+  head = "#{EVENT_PREFIX}{\"event\":\"result\",\"name\":\"#{test_name(name)}\",\"outcome\":\"#{outcome}\""
+  text = detail match {
+    None          -> Str("#{head}}\n")
+    Some(message) -> {
+      quoted = CallFn("String.quote_test_message", [], [message], False)
+      Join([Str("#{head},\"message\":"), quoted, Str("}\n")])
+    }
+  }
+  Prim("Std.Process.write", [Num(1), text])
+}
+
+## In direct mode errors give exit code 1. In event mode the generated program always emits
+## `done` after the last selected test, even when one of them failed.
+fn with_tests(g: Globals, program: Program, units: List[Unit], events: Option[String]) -> Program {
+  all = List.flat_map(units, |u| {
+    if u.source.is_dependency { [] } else { module_tests(u.module) }
+  })
+  tests = events match {
+    None         -> all
+    Some(filter) -> List.filter(all, |name| String.contains(test_name(name), filter))
+  }
+  stream = Option.is_some(events)
+  error_types = List.filter(Table.values(g.types), |t| t.kind == ErrorKind)
+  add = |functions: Table[String, CoreFn], name: String, body: Core| {
+    Table.insert(functions, name, CoreFn(name, [], [], body, False, Table.empty()))
+  }
+  (functions, parts) = loop go(rest: tests, functions: program.functions, parts: []) {
+    if List.is_empty(rest) {
+      (functions, List.reverse(parts))
+    } else {
+      name = "$test_runner.part#{List.length(parts)}"
+      body = build_test_body(g, program, error_types, List.take(rest, TESTS_AT_ONCE), stream, 0, 1)
+      functions = add(functions, name, Let(0, Num(0), body))
+      go(List.drop(rest, TESTS_AT_ONCE), functions, [name, ..parts])
+    }
+  }
+  # The local `n` tells whether something failed in the first `n` parts.
+  steps = List.reverse(List.enumerate(parts))
+  report = if stream {
+    Prim("Std.Process.write", [Num(1), Str("#{EVENT_PREFIX}{\"event\":\"done\"}\n")])
+  } else {
+    Branch(Local(List.length(parts)), Prim("Prelude.exit", [Num(1)]), Num(0))
+  }
+  main_body = List.fold(steps, from: report, f: |after, (n, name)| {
+    failed = Prim("Int.bit_or", [Local(n), CallFn(name, [], [], False)])
+    Let(n + 1, failed, after)
+  })
+  Program(functions: add(functions, "$test_runner.main", Let(0, Num(0), main_body)), ..program)
+}
+
+## Gives 1 if one of the tests fails, or if the local `failed_id` is 1.
+fn build_test_body(
+  g: Globals,
+  program: Program,
+  error_types: List[TypeInfo],
+  tests: List[String],
+  stream: Bool,
+  failed_id: Int,
+  next_id: Int,
+) -> Core {
+  tests match {
+    [] -> Local(failed_id)
+    [name, ..rest] -> {
+      can_fail = Table.get(program.functions, name) |> Option.map(|f| f.can_fail) |> Option.or(False)
+      ok_report = if stream {
+        event(name, "ok", None)
+      } else {
+        Prim("Std.Process.write", [Num(1), Str("#{name} ... ok\n")])
+      }
+      failed = |outcome: String, detail: Core, ordinary: Core| {
+        report = if stream {
+          event(name, outcome, Some(detail))
+        } else {
+          Prim("Std.Process.write", [Num(2), ordinary])
+        }
+        Seq(report, Num(1))
+      }
+      caught_id = next_id
+      defect_id = next_id + 1
+      res_id = next_id + 2
+      next_failed = next_id + 3
+      after = build_test_body(g, program, error_types, rest, stream, next_failed, next_id + 4)
+      try_inner = if !can_fail {
+        Seq(CallFn(name, [], [], False), Seq(ok_report, Num(0)))
+      } else {
+        cases = List.filter_map(error_types, |info| {
+          info.constructors match {
+            [ctor] -> {
+              has_show = (
+                List.any(info.derives, |d| d == "Show")
+                  || Table.contains(g.impls, impl_key(info.name, "Show.Show"))
+              )
+              shown = if has_show {
+                ShowOf(0, Con(info.name, []), Local(caught_id))
+              } else {
+                Str(Scope.last_segment(info.name))
+              }
+              wilds = List.map(ctor.fields, |_| Any)
+              fail_msg = Join([Str("#{name} ... FAILED: "), shown, Str("\n")])
+              case_body = failed("error", shown, fail_msg)
+              Some(Case(Tagged(ctor.shape, wilds), None, case_body))
+            }
+            _ -> None
+          }
+        })
+        fallback = Case(
+          Any,
+          None,
+          failed("error", Str("error"), Str("#{name} ... FAILED\n")),
+        )
+        try_body = Seq(CallFn(name, [], [], True), Seq(ok_report, Num(0)))
+        Rescue(try_body, caught_id, List.append(cases, [fallback]))
+      }
+      defect_msg = Join([Str("#{name} ... FAILED: defect: "), Local(defect_id), Str("\n")])
+      defect_handler = failed("defect", Local(defect_id), defect_msg)
+      rescued = RescueDefect(try_inner, defect_id, defect_handler)
+      Let(
+        res_id,
+        rescued,
+        Let(next_failed, Prim("Int.bit_or", [Local(failed_id), Local(res_id)]), after),
+      )
+    }
+  }
+}
+
+# ---- Tests ----
+
+const SMALL_LIBRARY: List[(String, String)] = [
+  ("Int", "@intrinsic\npub type Int derive Eq, Ord, Show\n"),
+  ("String", "@intrinsic\npub type String derive Eq, Ord, Show\n"),
+  (
+    "Std.Process",
+    """
+@intrinsic
+pub type SystemStdout
+
+@intrinsic
+pub type SystemArgs
+
+@intrinsic
+pub type Stdout
+
+@intrinsic
+pub type Args
+
+pub fn stdout_print(text: String) -> () { () }
+""",
+  ),
+]
+
+## What the compiler tells about the program `main` with the dependency `dep`, or `ok`.
+fn verdict(dep: String, main: String) -> String {
+  library = List.map(SMALL_LIBRARY, |(name, text)| source_of(name, text))
+  visible = Some(Table.insert(Table.empty(), "Dep", "Dep"))
+  own = [Source("Dep", dep, visible, True), Source("Main", main, visible, False)]
+  {
+    _ = check_program(Js, List.append(library, own))
+    "ok"
+  } escape {
+    Failure(message:) -> message
+  }
+}
+
+const DEPENDENCY = """
+import Std.Clock
+import Std.Clock.{Clock}
+
+pub type Point(x: Int, y: Int)
+
+pub effect Camera {
+  fn take(at: Point) -> Point
+}
+
+pub handler Still: Camera {
+  fn take(at) { at }
+}
+
+@external(c, "sum")
+pub fn sum(a: Int, b: Int) -> Int uses {}
+
+pub fn double(n: Int) -> Int { n + n }
+
+pub fn total(p: Point) -> Int { sum(p.x, p.y) }
+
+pub fn twice(p: Point) -> Int { double(total(p)) }
+
+pub fn shot() -> Point uses { Camera } { Camera.take(Point(1, 2)) }
+
+pub fn now() -> Int { Clock.now() }
+
+pub const ORIGIN: Point = Point(0, 0)
+
+impl Point: Show {
+  fn show(p) { if total(p) == 0 { "origin" } else { "point" } }
+}
+
+pub enum Choice {
+  First
+  Second(Clock)
+}
+"""
+
+@test
+fn a_dependency_can_have_effects() {
+  assert verdict(DEPENDENCY, "import Dep\n\nfn main() { Dep.double(2) }") == "ok"
+  assert verdict(DEPENDENCY, "import Dep.{Point, double}\n\nfn main() { double(Point(1, 2).x) }")
+    == "ok"
+  assert verdict(DEPENDENCY, "import Dep\n\nfn main() { Dep.ORIGIN.x }") == "ok"
+}
+
+@test
+fn what_needs_an_effect_cannot_be_used() {
+  external = "Dep:15:8: unsupported `@external` declaration"
+  total = "`Dep.total` cannot be used: Dep:19:33: `Dep.sum` cannot be used: #{external}"
+  uses = |expression| verdict(DEPENDENCY, "import Dep\n\nfn main() { #{expression} }")
+  assert uses("Dep.sum(1, 2)") == "error: Main:3:13: `Dep.sum` cannot be used: #{external}"
+  assert uses("Dep.sum(a: 1, b: 2)") == "error: Main:3:13: `Dep.sum` cannot be used: #{external}"
+  assert uses("Dep.sum") == "error: Main:3:13: `Dep.sum` cannot be used: #{external}"
+  assert uses("Dep.total(Dep.ORIGIN)") == "error: Main:3:13: #{total}"
+  assert uses("Dep.ORIGIN.total()") == "error: Main:3:24: #{total}"
+  assert uses("Dep.twice(Dep.ORIGIN)")
+    == "error: Main:3:13: `Dep.twice` cannot be used: Dep:21:40: #{total}"
+  assert uses("\"\#{Dep.ORIGIN}\"")
+    == "error: Main:3:16: `impl Point: Show` cannot be used: Dep:30:19: #{total}"
+}
+
+@test
+fn declarations_of_effects_cannot_be_used() {
+  effect_ = "`Dep.Camera` cannot be used: Dep:6:5: `effect` is outside the supported subset"
+  handler_ = "`Dep.Still` cannot be used: Dep:10:5: `handler` is outside the supported subset"
+  clock = "Dep:25:23: there is no module `Std.Clock`"
+  assert verdict(DEPENDENCY, "import Dep.{Camera}\n\nfn main() { 1 }")
+    == "error: Main:1:1: #{effect_}"
+  assert verdict(DEPENDENCY, "import Dep\n\nfn main() { with Dep.Still { 1 } }")
+    == "error: Main:3:13: #{handler_}"
+  assert verdict(DEPENDENCY, "import Dep\n\nfn main() { c <- Dep.Camera\n 1 }")
+    == "error: Main:3:13: #{effect_}"
+  assert verdict(DEPENDENCY, "import Dep\n\nfn main() { Dep.now() }")
+    == "error: Main:3:13: `Dep.now` cannot be used: #{clock}"
+  assert verdict(DEPENDENCY, "import Dep\n\nfn main() { Dep.First }")
+    == "error: Main:3:13: `Dep.Choice` cannot be used: Dep:35:10: there is no module `Std.Clock`"
+}
+
+@test
+fn mistakes_of_the_program_stay_what_they_are() {
+  in_program = |text| verdict("pub fn one() -> Int { 1 }", text)
+  assert in_program("import Dep\n\nfn main() { Dep.two() }")
+    == "error: Main:3:13: there is no `Dep.two`"
+  assert in_program("import Dep.{two}\n\nfn main() { 1 }")
+    == "error: Main:1:1: there is no `two` in `Dep`"
+  assert in_program("effect Camera {\n fn take() -> Int\n}\n\nfn main() { 1 }")
+    == "error: Main:1:1: expected a declaration of the supported subset, found `effect`"
+  assert in_program("import Std.Clock\n\nfn main() { 1 }")
+    == "error: Main:1:1: there is no module `Std.Clock`"
+}
+
+const SAYING: String = """
+import Std.Process.{Args, Stdout, SystemArgs, SystemStdout}
+
+fn say(text: String) -> () uses { Stdout } {
+  out <- Stdout
+  out.print(text)
+}
+
+fn both(run: fn() -> () uses {}) -> () uses { Stdout, Args } { say("both") }
+"""
+
+@test
+fn a_function_can_use_the_output_of_its_caller() {
+  told = |main| verdict("", "#{SAYING}\n#{main}")
+  assert told("fn main() { with SystemStdout { say(\"a\") } }") == "ok"
+  assert told("fn main() { with SystemStdout { with SystemArgs { both(|| ()) } } }") == "ok"
+  no_output = "no `with` around handles Std.Process.Stdout"
+  assert told("fn main() { say(\"a\") }") == "error: Main:9:13: #{no_output}"
+  assert told("fn main() { with SystemArgs { say(\"a\") } }") == "error: Main:9:31: #{no_output}"
+  assert told("fn main() { f = say\n with SystemStdout { f(\"a\") } }")
+    == "error: Main:9:17: #{no_output}"
+  assert told("const N: () = say(\"a\")\n\nfn main() { 1 }") == "error: Main:9:15: #{no_output}"
+  # Without `uses`, a function does not get the output from its caller.
+  greet = "fn greet() -> () {\n out <- Stdout\n out.print(\"a\")\n}"
+  assert told("#{greet}\n\nfn main() { with SystemStdout { greet() } }")
+    == "error: Main:10:2: #{no_output}"
+  assert told("fn main() -> () uses { Stdout } { () }")
+    == "error: Main:9:4: non-empty `uses` clauses are outside the supported subset"
+}
+
+@test
+fn a_second_declaration_in_a_dependency_is_refused() {
+  # Without one of them, the other would get a meaning that it does not have.
+  twice = "pub fn f() -> Int { 1 }\n\npub fn f() -> Int { 2 }"
+  assert verdict(twice, "import Dep\n\nfn main() { 1 }")
+    == "error: Dep:3:8: `f` is defined more than once"
+}
+
+@test
+fn a_pattern_can_take_the_place_of_self() {
+  shows = |method| verdict(
+    "",
+    "enum Light {\n Off\n On(Int)\n}\n\nimpl Light: Show {\n #{method}\n}\n\nfn main() { \"\#{Off}\" }",
+  )
+  assert shows("fn show(light) { light match { Off -> \"off\"\n On(_) -> \"on\" } }") == "ok"
+  assert shows("fn show(_) { \"light\" }") == "ok"
+  assert shows("fn show(Off) { \"off\" }")
+    == "error: Main:7:2: the pattern does not match every value"
+  assert shows("fn show(a, b) { \"light\" }")
+    == "error: Main:7:2: method `show` must take `self` as its first parameter"
+  assert shows("fn show(light) { \"\#{self}\" }")
+    == "error: Main:7:22: `self` can only be used inside a trait or impl method that takes `self`"
+}
+
+## Where the command line puts the remarks and the program, or the message that refuses it.
+fn files_of(args: List[String]) -> (String, String) {
+  none = Cli(False, False, None, None, None, None, [], None, None)
+  cli = parse_cli(args, none) escape {
+    Failure(message:) -> Cli(opt_remarks: Some(message), output: Some(message), ..none)
+  }
+  (Option.or(cli.opt_remarks, "none"), Option.or(cli.output, "none"))
+}
+
+fn remarks_of(args: List[String]) -> String {
+  (remarks, _) = files_of(args)
+  remarks
+}
+
+@test
+fn a_program_does_not_go_over_a_source() {
+  output_of = |path: String| {
+    (_, output) = files_of(["a.emel", "-o", path])
+    output
+  }
+  List.each(["a.emel", "./b/c.emel", "Pome.toml", "b/Pome.toml"], |path| {
+    assert output_of(path) == "error: -o would write over a source: `#{path}`"
+  })
+  List.each(["a", "a.emel.c", "b/a.emel/c", "MyPome.toml"], |path| {
+    assert output_of(path) == path
+  })
+}
+
+@test
+fn remarks_only_go_to_a_file_that_is_not_a_source() {
+  assert remarks_of(["a.emel", "--opt-remarks", "out/a.jsonl", "-o", "a"]) == "out/a.jsonl"
+  assert remarks_of(["a.emel", "-o", "a"]) == "none"
+  assert remarks_of(["--opt-remarks", "a.emel"])
+    == "error: --opt-remarks requires a path that ends in `.jsonl`, not `a.emel`"
+}
+
+@test
+fn native_is_c_and_machine_has_its_assembly() {
+  host = host_target()
+  assert goal_of("native") == Some(Goal(CSource, "native", False))
+  assert goal_of("machine") == Some(Goal(host, "machine", True))
+  assert goal_of("asm") == Some(Goal(host, Target.to_name(host), False))
+  assert goal_of("linux-x86_64") == Some(Goal(LinuxX86_64, "linux-x86_64", False))
+  assert goal_of("c") == None
+}
+
+@test
+fn the_text_of_a_program_is_next_to_it() {
+  ending = |name: String, path: String| goal_of(name) |> Option.and_then(|g| text_ending(g, path))
+  assert ending("native", "a") == Some(".c") && ending("machine", "a") == Some(".s")
+  # A name for the text is enough for the systems too.
+  assert ending("linux-arm64", "a.s") == Some(".s") && ending("linux-arm64", "a") == None
+  assert ending("js", "a.s") == None && ending("wasm", "a.s") == None
+  in_project = |name: String| {
+    goal_of(name) |> Option.map(|g| resolve_output(None, None, Some("p"), g)) |> Option.or("")
+  }
+  assert in_project("machine") == "p/target/emela/machine/main"
+  assert in_project("native") == "p/target/emela/native/main"
+}
