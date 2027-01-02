@@ -1,6 +1,6 @@
 # IR v2 Stack and C11 Runtime v2
 
-This repository includes the independent, additive Phase 2 IR v2 stack (`src/ir2_*.emel`, 34 modules) alongside the hardened ISO C11 runtime headers (`runtime/emela_rt.h`, `runtime/emela_conc_rt.h`, `runtime/emela_cycle_gc.h`). The default Phase 1 IR pipeline (`src/ir_pipeline.emel`) remains unchanged until an explicit switch-over, except for one part that the compiler uses already: `IrPipeline` calls `Ir2LiveNeon`, which plans vector code for arm64 with `Ir2Simd` and `Ir2Machine`. This does not go through the exits below.
+This repository includes the independent, additive Phase 2 IR v2 stack (`src/ir2_*.emel`, 37 modules) alongside the hardened ISO C11 runtime headers (`runtime/emela_rt.h`, `runtime/emela_conc_rt.h`, `runtime/emela_cycle_gc.h`). The default Phase 1 IR pipeline (`src/ir_pipeline.emel`) remains unchanged until an explicit switch-over, except for one part that the compiler uses already: `IrPipeline` calls `Ir2LiveNeon`, which plans vector code for arm64 with `Ir2Simd` and `Ir2Machine`. This does not go through the exits below.
 
 ## Modules (`src/ir2_*.emel`, 34 files)
 
@@ -12,8 +12,17 @@ This repository includes the independent, additive Phase 2 IR v2 stack (`src/ir2
 | Live NEON Kernel | `ir2_live_neon.emel`, `ir2_live_neon_tests.emel` |
 | M5 (Core Lowering, Driver, Exits, C11 Outline) | `ir2_core_lower.emel`, `ir2_driver.emel`, `ir2_js_exit.emel`, `ir2_c11_exit.emel`, `ir2_c11_outline.emel`, `ir2_machine_exit.emel`, `ir2_m5_tests.emel`, `ir2_exit_tests.emel` |
 | Harvest & General C11 | `ir2_harvest.emel`, `ir2_general_lower.emel`, `ir2_general_c11.emel`, `ir2_harvest_tests.emel` |
+| Optimization Plans (IR v2 only) | `ir2_handler_opt.emel`, `ir2_frame_opt.emel`, `ir2_layout_opt.emel` |
 | End-to-End | `ir2_complete_e2e_tests.emel` |
 | Cycle GC (Partial Mark-and-Sweep) | `ir2_cycle_gc.emel`, `ir2_cycle_gc_tests.emel` |
+
+## Optimization Plans (IR v2 only)
+
+Three pure, target-independent plan modules sit inside IR v2. They return conservative decisions and deopt on missing facts; none changes an exit or emits target code.
+
+- `Ir2HandlerOpt`: inlines a known handler operation's effect summary, classifies continuation use (`Unused`, `TailOnce`, `Once`, `Multi`, `Unknown`), and plans direct-style calls, frame-free tail-resumption, state-to-SSA promotion, stack closures, shared multi-shot continuations, removal of pure unused operations, CSE and hoisting.
+- `Ir2FrameOpt`: classifies each suspension-frame entry (`Keep`, `DropBeforeSuspend`, `Rematerialize`, `Omit`) from ownership, liveness, borrow, finalizer, view and rematerialization facts, and chooses `Stack`, `FiberFrame` or `HeapArena` placement with exported and cyclic values forced to the heap.
+- `Ir2LayoutOpt`: chooses inline/unboxed array elements and byte sizes, consumes a niche tag for enum-like payloads, accepts scalar records by value, and chooses `NoRc`, `Counted` or `Cyclic` from layout, cycle capability, immutability and region ownership.
 
 ## Stages and Exits
 
