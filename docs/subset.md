@@ -182,9 +182,10 @@ it prints the diagnostic at once, and ends with 101 when stderr has sent what th
 there. Microtasks and `nextTick` callbacks that the host had queued before run first, and a
 `process.exit(code)` in one of them, or an `exit` listener, chooses another code. What the host had
 written to stdout, and a slow reader has not taken yet, is lost with the official launcher. This one
-waits for it, and by then it is too late for the host to choose the code with `process.exit`. It does
-not wait for output that the host holds back with `cork`, or for a stream that the host has put in the
-place of one of Node.js.
+waits for it, and by then it is too late for the host to choose the code with `process.exit`. Neither
+`stdout` nor `stderr` is waited for when the host holds output back with `cork`, or when the host has
+put another stream in the place of one of Node.js (so a corked or replaced `stderr` still ends
+promptly with 101 without flushing held-back bytes, unlike the official launcher which can hang on it).
 
 The boundary accepts the numeric primitives, Bool, String, Bytes, unit, host objects,
 functions, and arrays of boundary values other than functions. Convert Option and records

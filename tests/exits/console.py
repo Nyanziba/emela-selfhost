@@ -106,6 +106,7 @@ pub fn main() {
         return f'Object.defineProperty(process, "stdout", {{ value: {stream} }}); setInterval(() => {{}}, 100);'
     for mode, status, action in [
         ('end', 101, 'process.stdout.end(); setInterval(() => {}, 100);'),
+        ('end-full', 101, 'process.stdout.end(); setInterval(() => {}, 100);'),
         ('mute', 101, 'process.stdout.write = () => true; setInterval(() => {}, 100);'),
         ('terminal', 101, 'process.stdout.end(); setInterval(() => {}, 100);'),
         ('promise', 3, 'Promise.resolve().then(() => process.exit(3));'),
@@ -126,8 +127,13 @@ pub fn main() {
         ('first-timer', 7, 'queueMicrotask(() => process.prependListener("exit", () => { process.exitCode = 7; }));'
             + 'setTimeout(() => process.exit(3), 1);'),
         ('first-drain', 101, 'let n = 0; setTimeout(() => process.prependListener("exit", () => writeSync(2, "exit:" + (++n) + "\\n")), 1);'),
-        ('cork', 3, 'process.stderr.cork(); process.stderr.write("!"); setTimeout(() => process.exit(3), 10);'
-            + 'setTimeout(() => process.stderr.uncork(), 50);'),
+        ('cork-interval', 101, 'process.stderr.cork(); process.stderr.write("!"); setInterval(() => {}, 100);'),
+        ('cork-tick', 3, 'process.stderr.cork(); process.stderr.write("!"); process.nextTick(() => process.exit(3));'),
+        ('drain-cleanup', 101, 'process.stdout.write("!", () => { process.removeAllListeners("exit"); process.exit(3); });'),
+        ('drain-remove', 101, 'process.on("removeListener", name => { if (name === "exit") process.exit(6); });'),
+        ('drain-twice', 101, 'let n = 0; process.stdout.write("!", () => { process.prependListener("exit", c => { writeSync(2, "e=" + c + ":" + (++n) + "\\n"); process.exitCode = 7; }); process.exit(3); });'),
+        ('limit', 101, 'process.setMaxListeners(2); process.on("beforeExit", () => {}); process.on("beforeExit", () => {});'
+            + 'process.on("exit", () => writeSync(2, "m=" + process.getMaxListeners() + "\\n"));'),
         ('refuse', 101, 'process.on("newListener", () => { throw Error("late"); });'),
         ('restored', 3, HOOK + 'queueMicrotask(() => { process.emit = emit; process.exit(3); });'),
         ('restored-late', 101, HOOK + 'setTimeout(() => { process.emit = emit; process.exit(3); }, 1);'),
@@ -136,7 +142,8 @@ pub fn main() {
         ('getter', 101, 'Object.defineProperty(process, "stdout", { get() { throw Error("late"); } });'),
     ]:
         log = 'console.log("x".repeat(320000));' if mode in (
-            'end', 'mute', 'timer', 'code', 'argument', 'many', 'unasked', 'saved', 'first-timer', 'first-drain', 'restored', 'restored-late') else ''
+            'end', 'end-full', 'mute', 'timer', 'code', 'argument', 'many', 'unasked', 'saved', 'first-timer', 'first-drain',
+            'drain-cleanup', 'drain-remove', 'drain-twice', 'limit', 'restored', 'restored-late') else ''
         (root / 'timer.mjs').write_text(
             'import { writeSync } from "node:fs"; import { PassThrough } from "node:stream"; export function start() {' + log + action + '}')
         sp.run([sys.argv[1], 'build', src, '--target', 'js', '--lib', 'lib', '-o', out],
@@ -156,11 +163,15 @@ pub fn main() {
                 if mode in ('end', 'mute'):
                     assert p.stdout.read(1000) == b'x' * 1000
                     p.stdout.close()
-                elif mode == 'first-drain':
+                elif mode in ('first-drain', 'drain-cleanup', 'drain-remove', 'drain-twice', 'limit', 'end-full'):
                     time.sleep(0.05)
-                    assert len(p.stdout.read()) == 320001
+                    assert len(p.stdout.read()) >= 320001
                 p.wait(timeout=3)
-                want_err = b'defect: stop\nexit:1\n' if mode == 'first-drain' else b'defect: stop\n'
+                want_err = {
+                    'first-drain': b'defect: stop\nexit:1\n',
+                    'drain-twice': b'defect: stop\ne=101:1\n',
+                    'limit': b'defect: stop\nm=2\n',
+                }.get(mode, b'defect: stop\n')
                 assert (p.returncode, p.stderr.read()) == (status, want_err), mode
             finally:
                 p.kill()

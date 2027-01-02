@@ -5,9 +5,9 @@ import subprocess as sp
 import sys
 import tempfile
 
-def compile_js(src, out, cwd=None):
+def compile_js(src, out, cwd=None, env=None):
     return sp.run([Path(sys.argv[1]).resolve(), 'build', src, '--lib', Path('lib').resolve(),
-                   '--target', 'js', '-o', out], cwd=cwd, capture_output=True, timeout=30)
+                   '--target', 'js', '-o', out], cwd=cwd, env=env, capture_output=True, timeout=30)
 
 with tempfile.TemporaryDirectory(dir='build/exits') as tmp:
     root = Path(tmp)
@@ -159,8 +159,39 @@ pub fn main() { assert fetch() + beside() == 146 }
                 p = compile_js(name, 'linked.mjs', cwd=root)
                 assert p.returncode == 0, p
                 sp.run(['node', root / 'linked.mjs'], check=True, timeout=10)
+            if not can_list:
+                # Minimal PATH (no /usr/bin/od) still resolves the real folder under an unlistable parent.
+                p = compile_js('deep/../alone.emel', 'linked.mjs', cwd=root, env={'PATH': '/bin'})
+                assert p.returncode == 0 and b'command not found' not in p.stderr, p
+                sp.run(['node', root / 'linked.mjs'], check=True, timeout=10)
         finally:
             place.chmod(mode)
+    # Long path whose naive `..` candidate exceeds 1024 bytes still resolves the real folder and protects its input.
+    with tempfile.TemporaryDirectory() as long_tmp:
+        lt = Path(long_tmp)
+        locked = lt / 'locked'
+        long_proj = locked / ('p' * 128) / 'src'
+        (long_proj / 'deep').mkdir(parents=True)
+        (long_proj / 'host.mjs').write_text('export const answer = () => 73;')
+        (long_proj / 'main.emel').write_text('''@external(js, "./host.mjs", "answer")
+pure fn fetch() -> Int
+pub fn main() { assert fetch() == 73 }
+''')
+        via_dir = lt / ('d' * 225) / ('d' * 225) / ('d' * 225) / ('d' * 225)
+        via_dir.mkdir(parents=True)
+        (via_dir / 'host.mjs').write_text('export const answer = () => 99;')
+        via_link = via_dir / 'via'
+        via_link.symlink_to(os.path.relpath(long_proj / 'deep', via_dir))
+        entry = os.path.relpath(via_link, lt) + '/../main.emel'
+        locked.chmod(0o311)
+        try:
+            p = compile_js(entry, lt / 'out.mjs', cwd=lt)
+            assert p.returncode == 0, p
+            sp.run(['node', lt / 'out.mjs'], check=True, timeout=10)
+            p = compile_js(entry, long_proj / 'host.mjs', cwd=lt)
+            assert p.returncode == 1 and (long_proj / 'host.mjs').read_text() == 'export const answer = () => 73;', p
+        finally:
+            locked.chmod(0o755)
     # A second executable must leave the first one's relative imports alone.
     for n in [73, 74, 75]:
         directory = root / str(n)
