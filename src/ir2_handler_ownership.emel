@@ -1,0 +1,2472 @@
+# U34: handler ownership, borrowing and host pinning.
+#
+# This module connects handler capture/state escape analysis to the U20
+# optimization pass driver and to the resource/ownership model in Ir2RcFrame.
+# It models values, handler captures, handler state and borrow intervals, uses
+# Ir2RcFrame.Need / Node / solve / freeze / place / pinned / Capture / Bill /
+# Path / balanced, and rewrites synthetic ownership marker blocks (effect
+# OWNERSHIP_EFFECT) only when the declared optimization fact is Proved.
+#
+# The IR vocabulary has no dedicated dup/drop/pin/state-placement terminator.
+# As with the U35 concurrency markers, ownership actions are represented by
+# EffectCall markers of OWNERSHIP_EFFECT.  Removing an unnecessary marker
+# replaces it with an Invoke that preserves result types, normal destination,
+# unwind edge and completion value exactly.  The markers are optimization
+# metadata and are not observable program effects.
+
+import Ir2Cfg
+import Ir2Effects
+import Ir2Effects.{ContinuationShape}
+import Ir2Facts
+import Ir2Flatten
+import Ir2Handlers
+import Ir2Opt
+import Ir2RcFrame
+import Ir2Types
+
+pub const U34_MAX = 2147483647
+pub const OWNERSHIP_EFFECT = 6000
+pub const OP_DUP = 1
+pub const OP_DROP = 2
+pub const OP_HOST_PIN = 3
+pub const OP_SAVE = 4
+pub const OP_STATE_PLACE = 5
+
+# ---- Ownership domain ----
+
+pub enum PathKind {
+  NormalPath
+  FailurePath
+  DefectPath
+  InterruptPath
+  UnwindPath
+}
+  derive Eq
+
+pub enum ValueKind {
+  Scalar
+  String
+  Bytes
+  Resource
+  HandlerValue
+  StateValue
+}
+  derive Eq
+
+pub enum StateKind {
+  Reader
+  Writer
+  Cell
+}
+  derive Eq
+
+# How a handler captures an environment value. Borrow is a non-owning caller
+# borrow; MoveUnique moves a unique environment; Shared retains a shared env.
+pub enum CaptureMode {
+  Borrow
+  MoveUnique
+  Shared
+}
+  derive Eq
+
+pub type ValueInfo(
+  id: Int,
+  kind: ValueKind,
+  uses: List[Int],
+  escapes: Bool,
+  retained: Bool,
+  o1: Bool,
+  owned: Bool,
+  consumes: Bool,
+  later: Bool,
+  crosses_suspend: Bool,
+  crosses_host: Bool
+)
+  derive Eq
+
+pub type StateInfo(
+  id: Int,
+  kind: StateKind,
+  escapes: Bool,
+  retained: Bool,
+  o1: Bool,
+  pinned: Bool,
+  crosses_suspend: Bool,
+  crosses_host: Bool,
+  borrowed: Bool,
+  owner: Option[Int]
+)
+  derive Eq
+
+pub type CaptureInfo(
+  handler_id: Ir2Types.HandlerId,
+  capture: Ir2Types.Capture,
+  kind: ValueKind,
+  mode: CaptureMode,
+  crosses_suspend: Bool,
+  crosses_host: Bool,
+  stores_into_result: Bool
+)
+  derive Eq
+
+pub type BorrowInfo(
+  borrower: Int,
+  owner: Int,
+  first: Int,
+  last: Int,
+  crosses_suspend: Bool,
+  crosses_host: Bool
+)
+  derive Eq
+
+pub type DropStep(value: Int, pc: Int)
+  derive Eq
+
+pub type PathDrops(kind: PathKind, drops: List[DropStep])
+  derive Eq
+
+pub type StorePath(kind: PathKind, stores: Int)
+  derive Eq
+
+pub type BalanceSpec(
+  capture: CaptureInfo,
+  env: Ir2RcFrame.Object,
+  path_stores: List[StorePath],
+  paths: List[Ir2RcFrame.Path]
+)
+  derive Eq
+
+pub type OwnershipSpec(
+  values: List[ValueInfo],
+  states: List[StateInfo],
+  captures: List[CaptureInfo],
+  borrows: List[BorrowInfo],
+  paths: List[PathDrops],
+  balance: Option[BalanceSpec]
+)
+  derive Eq
+
+pub type ValuePlan(
+  id: Int,
+  need: Ir2RcFrame.Need,
+  place: Ir2RcFrame.Place,
+  use_mode: Ir2RcFrame.Use,
+  dup: Bool,
+  drop: Bool,
+  save: Bool,
+  pin: Bool,
+  borrow: Bool,
+  crosses_suspend: Bool,
+  crosses_host: Bool
+)
+  derive Eq
+
+pub type StatePlan(
+  id: Int,
+  need: Ir2RcFrame.Need,
+  place: Ir2RcFrame.Place,
+  owned: Bool,
+  borrowed: Bool,
+  owner: Option[Int]
+)
+  derive Eq
+
+pub type CapturePlan(
+  info: CaptureInfo,
+  escapes: Bool,
+  borrowed: Bool,
+  pin: Bool,
+  save: Bool,
+  rc: Ir2RcFrame.Capture
+)
+  derive Eq
+
+pub type BorrowCheck(borrow: BorrowInfo, owner_live: Bool)
+  derive Eq
+
+pub type OwnershipAnalysis(
+  values: List[ValuePlan],
+  states: List[StatePlan],
+  captures: List[CapturePlan],
+  borrows: List[BorrowCheck],
+  nodes: List[Ir2RcFrame.Node],
+  balance_ok: Bool
+)
+  derive Eq
+
+# Aggregate ownership summary for one handler's captures and state. It exposes
+# whether the handler retains/escapes state or captures, whether a capture or
+# state is borrowed, and whether any HostPin/suspension crossing is required.
+pub type HandlerOwnership(
+  handler_id: Ir2Types.HandlerId,
+  captures: List[CapturePlan],
+  states: List[StatePlan],
+  captures_escape: Bool,
+  state_escapes: Bool,
+  borrowed_capture: Bool,
+  borrowed_state: Bool,
+  has_host_pin: Bool,
+  crosses_suspend: Bool,
+  crosses_host: Bool
+)
+  derive Eq
+
+pub fn empty_spec() -> OwnershipSpec {
+  OwnershipSpec([], [], [], [], [], None)
+}
+
+# ---- Small deterministic helpers ----
+
+fn cmp_ints(xs: List[Int], ys: List[Int]) -> Ordering {
+  (xs, ys) match {
+    ([], []) -> Equal
+    ([], _) -> Less
+    (_, []) -> Greater
+    ([x, ..xr], [y, ..yr]) -> {
+      c = Ord.compare(x, y)
+      if c != Equal { c } else { cmp_ints(xr, yr) }
+    }
+  }
+}
+
+fn bit(b: Bool) -> Int {
+  if b { 1 } else { 0 }
+}
+
+fn valid_id(x: Int) -> Bool {
+  Ir2Types.id_ok(x)
+}
+
+fn unique_ints(xs: List[Int]) -> Bool {
+  loop go(rest: xs, seen: []) {
+    rest match {
+      [] -> True
+      [x, ..tail] -> if List.any(seen, |y| y == x) { False } else { go(tail, [x, ..seen]) }
+    }
+  }
+}
+
+fn contains_int(xs: List[Int], x: Int) -> Bool {
+  List.any(xs, |y| y == x)
+}
+
+fn path_rank(k: PathKind) -> Int {
+  k match {
+    NormalPath -> 0
+    FailurePath -> 1
+    DefectPath -> 2
+    InterruptPath -> 3
+    UnwindPath -> 4
+  }
+}
+
+pub fn path_kinds() -> List[PathKind] {
+  [NormalPath, FailurePath, DefectPath, InterruptPath, UnwindPath]
+}
+
+pub fn rc_exit(kind: PathKind) -> Ir2RcFrame.Exit {
+  kind match {
+    NormalPath -> Ir2RcFrame.Normal
+    FailurePath -> Ir2RcFrame.Other(1)
+    DefectPath -> Ir2RcFrame.Other(2)
+    InterruptPath -> Ir2RcFrame.Other(3)
+    UnwindPath -> Ir2RcFrame.LaunchUnwind
+  }
+}
+
+fn value_kind_rank(k: ValueKind) -> Int {
+  k match {
+    Scalar -> 0
+    String -> 1
+    Bytes -> 2
+    Resource -> 3
+    HandlerValue -> 4
+    StateValue -> 5
+  }
+}
+
+fn state_kind_rank(k: StateKind) -> Int {
+  k match {
+    Reader -> 0
+    Writer -> 1
+    Cell -> 2
+  }
+}
+
+fn capture_mode_rank(m: CaptureMode) -> Int {
+  m match {
+    Borrow -> 0
+    MoveUnique -> 1
+    Shared -> 2
+  }
+}
+
+fn capture_tag(c: Ir2Types.Capture) -> Int {
+  c match {
+    Ir2Types.CaptureValue(_) -> 0
+    Ir2Types.CaptureStorage(_) -> 1
+    Ir2Types.CaptureCapability(_) -> 2
+  }
+}
+
+fn capture_payload(c: Ir2Types.Capture) -> Int {
+  c match {
+    Ir2Types.CaptureValue(i) -> i
+    Ir2Types.CaptureStorage(s) -> s.id
+    Ir2Types.CaptureCapability(k) -> k.id
+  }
+}
+
+fn capture_order(a: CaptureInfo, b: CaptureInfo) -> Ordering {
+  ka = [
+    a.handler_id.id,
+    capture_tag(a.capture),
+    capture_payload(a.capture),
+    capture_mode_rank(a.mode),
+    value_kind_rank(a.kind),
+    bit(a.crosses_suspend),
+    bit(a.crosses_host),
+    bit(a.stores_into_result)
+  ]
+  kb = [
+    b.handler_id.id,
+    capture_tag(b.capture),
+    capture_payload(b.capture),
+    capture_mode_rank(b.mode),
+    value_kind_rank(b.kind),
+    bit(b.crosses_suspend),
+    bit(b.crosses_host),
+    bit(b.stores_into_result)
+  ]
+  cmp_ints(ka, kb)
+}
+
+fn borrow_order(a: BorrowInfo, b: BorrowInfo) -> Ordering {
+  cmp_ints(
+    [a.owner, a.borrower, a.first, a.last, bit(a.crosses_suspend), bit(a.crosses_host)],
+    [b.owner, b.borrower, b.first, b.last, bit(b.crosses_suspend), bit(b.crosses_host)]
+  )
+}
+
+fn path_drops_order(a: PathDrops, b: PathDrops) -> Ordering {
+  Ord.compare(path_rank(a.kind), path_rank(b.kind))
+}
+
+fn sort_values(values: List[ValueInfo]) -> List[ValueInfo] {
+  List.sort_by(values, |a, b| Ord.compare(a.id, b.id))
+}
+
+fn sort_states(states: List[StateInfo]) -> List[StateInfo] {
+  List.sort_by(states, |a, b| Ord.compare(a.id, b.id))
+}
+
+fn sort_captures(captures: List[CaptureInfo]) -> List[CaptureInfo] {
+  List.sort_by(captures, capture_order)
+}
+
+fn sort_borrows(borrows: List[BorrowInfo]) -> List[BorrowInfo] {
+  List.sort_by(borrows, borrow_order)
+}
+
+fn sort_paths(paths: List[PathDrops]) -> List[PathDrops] {
+  List.sort_by(paths, path_drops_order)
+}
+
+# ---- Public shape constructors ----
+
+pub fn value_shape(id: Int, kind: ValueKind) -> ValueInfo {
+  ValueInfo(id, kind, [], False, False, False, False, False, False, False, False)
+}
+
+pub fn state_shape(id: Int, kind: StateKind) -> StateInfo {
+  StateInfo(id, kind, False, False, False, False, False, False, False, None)
+}
+
+pub fn capture_shape(
+  handler_id: Ir2Types.HandlerId,
+  capture: Ir2Types.Capture,
+  mode: CaptureMode
+) -> CaptureInfo {
+  CaptureInfo(handler_id, capture, Scalar, mode, False, False, False)
+}
+
+# ---- Need / placement / pin decisions ----
+
+# HostPin is required only for a host-pinned value (string/bytes) that actually
+# crosses a suspension or host boundary. Scalar/other values crossing the same
+# boundary are saved/referenced without a HostPin.
+pub fn needs_host_pin(kind: ValueKind, crosses_suspend: Bool, crosses_host: Bool) -> Bool {
+  Ir2Handlers.pin_required(
+    crosses_suspend || crosses_host,
+    kind == String,
+    kind == Bytes
+  )
+}
+
+fn value_crosses(v: ValueInfo) -> Bool {
+  v.crosses_suspend || v.crosses_host
+}
+
+fn value_pin(v: ValueInfo) -> Bool {
+  needs_host_pin(v.kind, v.crosses_suspend, v.crosses_host)
+}
+
+# The final HostPin decision uses the freeze-solved Need: a String/Bytes value
+# can inherit pin from a dependency even when its own raw crosses flag is false.
+fn value_pin_with_need(v: ValueInfo, need: Ir2RcFrame.Need) -> Bool {
+  Ir2Handlers.pin_required(
+    value_crosses(v) || need.pin,
+    v.kind == String,
+    v.kind == Bytes
+  )
+}
+
+pub fn value_need(v: ValueInfo) -> Ir2RcFrame.Need {
+  pin = value_pin(v)
+  Ir2RcFrame.Need(
+    escapes: v.escapes || pin,
+    retain: v.retained,
+    o1: v.o1,
+    pin: pin,
+    owned: v.owned
+  )
+}
+
+pub fn state_heap_required(s: StateInfo) -> Bool {
+  s.escapes || s.retained || s.pinned || s.o1
+}
+
+pub fn state_need(s: StateInfo) -> Ir2RcFrame.Need {
+  Ir2RcFrame.Need(
+    escapes: s.escapes || s.pinned,
+    retain: s.retained,
+    o1: s.o1,
+    pin: s.pinned,
+    owned: state_heap_required(s)
+  )
+}
+
+pub fn state_place(s: StateInfo, need: Ir2RcFrame.Need) -> Ir2RcFrame.Place {
+  stops = s.crosses_suspend || s.crosses_host
+  if s.o1 {
+    # Once-owned state is heap/owned even across a suspension boundary.
+    Ir2RcFrame.place(need, False)
+  } else {
+    Ir2RcFrame.place(need, stops)
+  }
+}
+
+fn use_mode_for(v: ValueInfo, need: Ir2RcFrame.Need) -> Ir2RcFrame.Use {
+  borrow = Ir2RcFrame.borrow_no_escape(need)
+  needs_rc = !borrow || v.consumes
+  if !needs_rc {
+    # Non-escaping borrow: pass without dup or drop.
+    Ir2RcFrame.Keep
+  } else {
+    Ir2RcFrame.perceus(v.consumes, borrow || v.later)
+  }
+}
+
+fn value_plan_with_need(v: ValueInfo, need: Ir2RcFrame.Need) -> ValuePlan {
+  crosses = value_crosses(v)
+  pin = value_pin_with_need(v, need)
+  mode = use_mode_for(v, need)
+  place = Ir2RcFrame.place(need, crosses)
+  ValuePlan(
+    id: v.id,
+    need: need,
+    place: place,
+    use_mode: mode,
+    dup: mode == Ir2RcFrame.Dup,
+    drop: mode == Ir2RcFrame.Drop,
+    save: crosses,
+    pin: pin,
+    borrow: Ir2RcFrame.borrow_no_escape(need),
+    crosses_suspend: v.crosses_suspend,
+    crosses_host: v.crosses_host
+  )
+}
+
+pub fn env_capture(mode: CaptureMode) -> Ir2RcFrame.EnvCapture {
+  mode match {
+    Borrow -> Ir2RcFrame.CallerBorrow
+    MoveUnique -> Ir2RcFrame.MoveUniqueEnv
+    Shared -> Ir2RcFrame.SharedEnv
+  }
+}
+
+pub fn capture_rc(c: CaptureInfo) -> Ir2RcFrame.Capture {
+  Ir2RcFrame.Capture(env_capture(c.mode), c.stores_into_result)
+}
+
+pub fn capture_escapes(c: CaptureInfo) -> Bool {
+  c.mode != Borrow
+}
+
+pub fn capture_borrows(c: CaptureInfo) -> Bool {
+  c.mode == Borrow
+}
+
+pub fn capture_pins(c: CaptureInfo) -> Bool {
+  needs_host_pin(c.kind, c.crosses_suspend, c.crosses_host)
+}
+
+fn capture_plan(c: CaptureInfo) -> CapturePlan {
+  CapturePlan(
+    info: c,
+    escapes: capture_escapes(c),
+    borrowed: capture_borrows(c),
+    pin: capture_pins(c),
+    save: c.crosses_suspend || c.crosses_host,
+    rc: capture_rc(c)
+  )
+}
+
+# ---- Validation ----
+
+fn capture_info_valid(c: CaptureInfo) -> Bool {
+  Ir2Types.handler_id_ok(c.handler_id) && Ir2Types.capture_ok(c.capture)
+}
+
+fn value_info_valid(v: ValueInfo, known_ids: List[Int]) -> Bool {
+  valid_id(v.id)
+    && List.all(v.uses, |u| valid_id(u) && contains_int(known_ids, u))
+}
+
+fn state_info_valid(s: StateInfo) -> Bool {
+  owner_ok = s.owner match {
+    None -> True
+    Some(o) -> valid_id(o)
+  }
+  valid_id(s.id) && owner_ok
+}
+
+fn find_value_info(values: List[ValueInfo], id: Int) -> Option[ValueInfo] {
+  values match {
+    [] -> None
+    [v, ..tail] -> if v.id == id { Some(v) } else { find_value_info(tail, id) }
+  }
+}
+
+fn borrow_crosses_ok(b: BorrowInfo, values: List[ValueInfo]) -> Bool {
+  find_value_info(values, b.owner) match {
+    None -> False
+    Some(o) -> (!b.crosses_suspend || o.crosses_suspend)
+      && (!b.crosses_host || o.crosses_host)
+  }
+}
+
+fn covering_state_borrows(
+  s: StateInfo,
+  borrows: List[BorrowInfo]
+) -> List[BorrowInfo] {
+  s.owner match {
+    None -> []
+    Some(o) -> List.filter(borrows, |b| b.borrower == s.id && b.owner == o)
+  }
+}
+
+fn state_crosses_ok(
+  s: StateInfo,
+  values: List[ValueInfo],
+  borrows: List[BorrowInfo]
+) -> Bool {
+  s.owner match {
+    None -> False
+    Some(o) -> find_value_info(values, o) match {
+      None -> False
+      Some(ov) -> {
+        covers = covering_state_borrows(s, borrows)
+        cross_s = s.crosses_suspend || List.any(covers, |b| b.crosses_suspend)
+        cross_h = s.crosses_host || List.any(covers, |b| b.crosses_host)
+        (!cross_s || ov.crosses_suspend) && (!cross_h || ov.crosses_host)
+      }
+    }
+  }
+}
+
+fn paths_valid(paths: List[PathDrops]) -> Bool {
+  kinds = List.map(paths, |p| p.kind)
+  unique_kinds = loop go(rest: kinds, seen: []) {
+    rest match {
+      [] -> True
+      [k, ..tail] -> if List.any(seen, |x| x == k) { False } else { go(tail, [k, ..seen]) }
+    }
+  }
+  unique_kinds && List.all(paths, |p| List.all(p.drops, |d| valid_id(d.value) && d.pc >= 0))
+}
+
+fn paths_complete(paths: List[PathDrops]) -> Bool {
+  List.length(paths) == 5 && List.all(path_kinds(), |k| List.any(paths, |p| p.kind == k))
+}
+
+fn store_paths_valid(ps: List[StorePath]) -> Bool {
+  kinds = List.map(ps, |p| p.kind)
+  !List.is_empty(ps) && List.all(ps, |p| p.stores >= 0)
+    && loop go(rest: kinds, seen: []) {
+      rest match {
+        [] -> True
+        [k, ..tail] -> if List.any(seen, |x| x == k) { False } else { go(tail, [k, ..seen]) }
+      }
+    }
+}
+
+fn store_paths_complete(ps: List[StorePath]) -> Bool {
+  List.length(ps) == 5 && List.all(path_kinds(), |k| List.any(ps, |p| p.kind == k))
+}
+
+fn balance_spec_valid(b: BalanceSpec) -> Bool {
+  capture_info_valid(b.capture) && store_paths_valid(b.path_stores)
+    && store_paths_complete(b.path_stores)
+}
+
+pub fn spec_valid(spec: OwnershipSpec) -> Bool {
+  vids = List.map(spec.values, |v| v.id)
+  sids = List.map(spec.states, |s| s.id)
+  values_ok = unique_ints(vids) && List.all(spec.values, |v| value_info_valid(v, vids))
+  states_ok = unique_ints(sids) && List.all(spec.states, |s| {
+    if !state_info_valid(s) {
+      False
+    } else if s.borrowed {
+      s.owner match {
+        None -> False
+        Some(o) -> contains_int(vids, o)
+          && state_crosses_ok(s, spec.values, spec.borrows)
+          && state_borrow_owner_live(s, spec.borrows, spec.paths)
+      }
+    } else {
+      s.owner match {
+        None -> True
+        Some(o) -> contains_int(vids, o)
+      }
+    }
+  })
+  captures_ok = List.all(spec.captures, capture_info_valid)
+  borrows_ok = List.all(spec.borrows, |b| {
+    known_borrower = contains_int(vids, b.borrower) || contains_int(sids, b.borrower)
+    valid_id(b.borrower) && valid_id(b.owner) && b.first >= 0 && b.last >= b.first
+      && b.borrower != b.owner && contains_int(vids, b.owner) && known_borrower
+      && borrow_crosses_ok(b, spec.values)
+  }) && (List.is_empty(spec.borrows) || paths_complete(spec.paths))
+  paths_ok = paths_valid(spec.paths)
+  balance_ok_flag = spec.balance match {
+    None -> True
+    Some(b) -> balance_spec_valid(b)
+  }
+  values_ok && states_ok && captures_ok && borrows_ok && paths_ok && balance_ok_flag
+}
+
+# ---- Balance and borrow liveness ----
+
+pub fn expected_balance_paths(
+  capture: CaptureInfo,
+  env: Ir2RcFrame.Object,
+  path_stores: List[StorePath]
+) -> Option[List[Ir2RcFrame.Path]] {
+  if !capture_info_valid(capture) || !store_paths_valid(path_stores) {
+    None
+  } else {
+    rc = capture_rc(capture)
+    loop go(rest: path_stores, acc: []) {
+      rest match {
+        [] -> Some(List.reverse(acc))
+        [sp, ..tail] -> Ir2RcFrame.bill(rc, env, sp.stores) match {
+          None -> None
+          Some(charge) -> {
+            p = Ir2RcFrame.Path(rc_exit(sp.kind), sp.stores, charge)
+            go(tail, [p, ..acc])
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn balance_ok(spec: BalanceSpec) -> Bool {
+  if !store_paths_complete(spec.path_stores) {
+    False
+  } else {
+    expected_balance_paths(spec.capture, spec.env, spec.path_stores) match {
+      None -> False
+      Some(expected) -> {
+        exits = List.map(spec.path_stores, |sp| rc_exit(sp.kind))
+        rc = capture_rc(spec.capture)
+        Ir2RcFrame.balanced(rc, spec.env, exits, spec.paths) && spec.paths == expected
+      }
+    }
+  }
+}
+
+pub fn borrow_owner_live_on(b: BorrowInfo, path: PathDrops) -> Bool {
+  List.all(path.drops, |d| d.value != b.owner || d.pc > b.last)
+}
+
+pub fn borrow_owner_live(b: BorrowInfo, paths: List[PathDrops]) -> Bool {
+  paths_complete(paths) && List.all(paths, |p| borrow_owner_live_on(b, p))
+}
+
+# A borrowed state has no explicit interval of its own.  If a BorrowInfo names
+# that state as borrower it supplies the interval; otherwise synthesize a
+# whole-path interval that requires the owner to remain undropped on all five
+# exit paths.  In both cases all five paths must be present.
+pub fn state_borrow_owner_live(
+  s: StateInfo,
+  borrows: List[BorrowInfo],
+  paths: List[PathDrops]
+) -> Bool {
+  s.owner match {
+    None -> False
+    Some(o) -> if !paths_complete(paths) {
+      False
+    } else {
+      covers = covering_state_borrows(s, borrows)
+      if List.is_empty(covers) {
+        List.all(paths, |p| List.all(p.drops, |d| d.value != o))
+      } else {
+        List.all(covers, |b| borrow_owner_live(b, paths))
+      }
+    }
+  }
+}
+
+# ---- Analysis ----
+
+fn plan_values_solved(
+  values: List[ValueInfo]
+) -> Option[(List[ValuePlan], List[Ir2RcFrame.Node])] {
+  vs = sort_values(values)
+  vids = List.map(vs, |v| v.id)
+  if !unique_ints(vids) || !List.all(vs, |v| value_info_valid(v, vids)) {
+    None
+  } else {
+    nodes = List.map(vs, |v| Ir2RcFrame.Node(v.id, v.uses, value_need(v)))
+    Ir2RcFrame.freeze(nodes) match {
+      None -> None
+      Some(solved) -> {
+        plans = List.map(vs, |v| {
+          need = List.fold(solved, from: value_need(v), f: |acc, n|
+            if n.key == v.id { n.need } else { acc })
+          value_plan_with_need(v, need)
+        })
+        Some((plans, solved))
+      }
+    }
+  }
+}
+
+pub fn plan_values(values: List[ValueInfo]) -> Option[List[ValuePlan]] {
+  plan_values_solved(values) match {
+    None -> None
+    Some((plans, _)) -> Some(plans)
+  }
+}
+
+pub fn plan_states(states: List[StateInfo]) -> Option[List[StatePlan]] {
+  ss = sort_states(states)
+  sids = List.map(ss, |s| s.id)
+  borrowed_ok = List.all(ss, |s| !s.borrowed || s.owner != None)
+  if !unique_ints(sids) || !List.all(ss, state_info_valid) || !borrowed_ok {
+    None
+  } else {
+    nodes = List.map(ss, |s| Ir2RcFrame.Node(s.id, [], state_need(s)))
+    Ir2RcFrame.freeze(nodes) match {
+      None -> None
+      Some(solved) -> {
+        plans = List.map(ss, |s| {
+          need = List.fold(solved, from: state_need(s), f: |acc, n|
+            if n.key == s.id { n.need } else { acc })
+          p = state_place(s, need)
+          StatePlan(
+            id: s.id,
+            need: need,
+            place: p,
+            owned: state_heap_required(s),
+            borrowed: s.borrowed,
+            owner: s.owner
+          )
+        })
+        Some(plans)
+      }
+    }
+  }
+}
+
+pub fn plan_captures(captures: List[CaptureInfo]) -> Option[List[CapturePlan]] {
+  cs = sort_captures(captures)
+  if !List.all(cs, capture_info_valid) {
+    None
+  } else {
+    Some(List.map(cs, capture_plan))
+  }
+}
+
+pub fn analyze_ownership(spec: OwnershipSpec) -> Option[OwnershipAnalysis] {
+  state_live_ok = List.all(spec.states, |s| {
+    !s.borrowed || state_borrow_owner_live(s, spec.borrows, spec.paths)
+  })
+  if !spec_valid(spec) || !state_live_ok {
+    None
+  } else {
+    plan_values_solved(spec.values) match {
+      None -> None
+      Some((value_plans, vnodes)) -> plan_states(spec.states) match {
+        None -> None
+        Some(state_plans) -> plan_captures(spec.captures) match {
+          None -> None
+          Some(capture_plans) -> {
+            checks = List.map(sort_borrows(spec.borrows), |b| {
+              BorrowCheck(b, borrow_owner_live(b, sort_paths(spec.paths)))
+            })
+            live_ok = List.all(checks, |c| c.owner_live)
+            bal_ok = spec.balance match {
+              None -> True
+              Some(b) -> balance_ok(b)
+            }
+            if live_ok && bal_ok {
+              Some(OwnershipAnalysis(value_plans, state_plans,
+                capture_plans, checks, vnodes, bal_ok))
+            } else {
+              None
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn analyze_handler(
+  handler_id: Ir2Types.HandlerId,
+  captures: List[CaptureInfo],
+  states: List[StateInfo]
+) -> Option[HandlerOwnership] {
+  if !Ir2Types.handler_id_ok(handler_id) || !List.all(captures, |c| {
+    capture_info_valid(c) && c.handler_id == handler_id
+  }) {
+    None
+  } else {
+    plan_captures(captures) match {
+      None -> None
+      Some(cps) -> plan_states(states) match {
+        None -> None
+        Some(sps) -> Some(HandlerOwnership(
+          handler_id: handler_id,
+          captures: cps,
+          states: sps,
+          captures_escape: List.any(cps, |c| c.escapes),
+          state_escapes: List.any(states, |s| state_heap_required(s)),
+          borrowed_capture: List.any(cps, |c| c.borrowed),
+          borrowed_state: List.any(sps, |s| s.borrowed),
+          has_host_pin: List.any(cps, |c| c.pin)
+            || List.any(sps, |s| s.need.pin),
+          crosses_suspend: List.any(cps, |c| c.info.crosses_suspend)
+            || List.any(states, |s| s.crosses_suspend),
+          crosses_host: List.any(cps, |c| c.info.crosses_host)
+            || List.any(states, |s| s.crosses_host)
+        ))
+      }
+    }
+  }
+}
+
+# ---- U20 pass adapter ----
+
+pub type OwnershipConfig(
+  gate: Ir2Facts.OptFactKind,
+  spec: OwnershipSpec
+)
+  derive Eq
+
+pub fn required_gate() -> Ir2Facts.OptFactKind {
+  Ir2Facts.FactMemory(Ir2Facts.NonEscaping)
+}
+
+pub fn default_config() -> OwnershipConfig {
+  OwnershipConfig(required_gate(), empty_spec())
+}
+
+pub fn config_for(spec: OwnershipSpec) -> OwnershipConfig {
+  OwnershipConfig(required_gate(), spec)
+}
+
+pub fn config_with_gate(
+  gate: Ir2Facts.OptFactKind,
+  spec: OwnershipSpec
+) -> OwnershipConfig {
+  OwnershipConfig(gate, spec)
+}
+
+pub fn pass_rule_id() -> String {
+  "U34.OWNERSHIP.1"
+}
+
+fn gate_reason(d: Ir2Facts.OptDecision) -> Ir2Opt.Reason {
+  d match {
+    Ir2Facts.Apply -> Ir2Opt.NoDeopt
+    Ir2Facts.MissingFact -> Ir2Opt.MissingFact
+    Ir2Facts.ProofUnknown -> Ir2Opt.ProofUnknown
+    Ir2Facts.ProofRefuted -> Ir2Opt.ProofRefuted
+    Ir2Facts.PreconditionFailed -> Ir2Opt.PreconditionFailed
+    Ir2Facts.InvalidTable -> Ir2Opt.InvalidTable
+  }
+}
+
+fn pass_unchanged(input: Ir2Opt.PassInput, reason: Ir2Opt.Reason) -> Ir2Opt.PassOutput {
+  Ir2Opt.PassOutput(
+    status: Ir2Opt.Unchanged,
+    reason: reason,
+    blocks: input.blocks,
+    graph: input.graph,
+    effects: input.effects,
+    cost: 0,
+    publication: Ir2Opt.empty_publication()
+  )
+}
+
+fn maximum_state(g: Ir2Flatten.OptGraph) -> Bool {
+  (g.graph.generation >= U34_MAX
+    || g.facts.generation >= U34_MAX
+    || List.any(g.graph.table.dep_ver, |v| v.number >= U34_MAX)
+    || List.any(g.facts.site_ver, |v| v.number >= U34_MAX)
+    || List.any(g.facts.facts, |f| f.version >= U34_MAX))
+}
+
+fn find_value_plan(plans: List[ValuePlan], id: Int) -> Option[ValuePlan] {
+  plans match {
+    [] -> None
+    [p, ..tail] -> if p.id == id { Some(p) } else { find_value_plan(tail, id) }
+  }
+}
+
+fn find_state_plan(plans: List[StatePlan], id: Int) -> Option[StatePlan] {
+  plans match {
+    [] -> None
+    [p, ..tail] -> if p.id == id { Some(p) } else { find_state_plan(tail, id) }
+  }
+}
+
+type MarkerResult(
+  term: Ir2Cfg.Terminator,
+  changed: Bool,
+  invalid: Bool
+)
+
+fn keep_marker(term: Ir2Cfg.Terminator) -> MarkerResult {
+  MarkerResult(term, False, False)
+}
+
+fn remove_marker(term: Ir2Cfg.Terminator, rs: List[Ir2Cfg.Ty],
+  n: Option[Int], u: Ir2Cfg.UnwindEdge, c: Ir2Cfg.Completion) -> MarkerResult {
+  MarkerResult(Ir2Cfg.Invoke(rs, n, u, c), True, False)
+}
+
+fn rewrite_marker_term(
+  term: Ir2Cfg.Terminator,
+  analysis: OwnershipAnalysis
+) -> MarkerResult {
+  term match {
+    Ir2Cfg.EffectCall(e, o, ev, args, rs, n, u, c) where e.id == OWNERSHIP_EFFECT -> {
+      args match {
+        [Ir2Cfg.Number(id)] -> if !valid_id(id) {
+          MarkerResult(term, False, True)
+        } else if o.id == OP_DUP {
+          find_value_plan(analysis.values, id) match {
+            Some(p) -> if p.dup { keep_marker(term) } else { remove_marker(term, rs, n, u, c) }
+            None -> MarkerResult(term, False, True)
+          }
+        } else if o.id == OP_DROP {
+          find_value_plan(analysis.values, id) match {
+            Some(p) -> if p.drop { keep_marker(term) } else { remove_marker(term, rs, n, u, c) }
+            None -> MarkerResult(term, False, True)
+          }
+        } else if o.id == OP_HOST_PIN {
+          find_value_plan(analysis.values, id) match {
+            Some(p) -> if p.pin { keep_marker(term) } else { remove_marker(term, rs, n, u, c) }
+            None -> MarkerResult(term, False, True)
+          }
+        } else if o.id == OP_SAVE {
+          find_value_plan(analysis.values, id) match {
+            Some(p) -> if p.save { keep_marker(term) } else { remove_marker(term, rs, n, u, c) }
+            None -> MarkerResult(term, False, True)
+          }
+        } else if o.id == OP_STATE_PLACE {
+          find_state_plan(analysis.states, id) match {
+            Some(p) -> if p.owned { keep_marker(term) } else { remove_marker(term, rs, n, u, c) }
+            None -> MarkerResult(term, False, True)
+          }
+        } else {
+          MarkerResult(term, False, True)
+        }
+        _ -> MarkerResult(term, False, True)
+      }
+    }
+    _ -> MarkerResult(term, False, False)
+  }
+}
+
+fn rewrite_marker_blocks(
+  blocks: List[Ir2Cfg.BlockRow],
+  analysis: OwnershipAnalysis
+) -> (List[Ir2Cfg.BlockRow], Int, Bool) {
+  loop go(rest: blocks, acc: [], count: 0, invalid: False) {
+    rest match {
+      [] -> (List.reverse(acc), count, invalid)
+      [b, ..tail] -> {
+        r = rewrite_marker_term(b.term, analysis)
+        next = Ir2Cfg.BlockRow(b.params, r.term)
+        go(tail, [next, ..acc], if r.changed { count + 1 } else { count }, invalid || r.invalid)
+      }
+    }
+  }
+}
+
+# Rule ID: U34.OWNERSHIP.1
+# IR pattern: an `Ir2Opt.PassInput` whose blocks contain ownership marker
+#   `EffectCall` terminators of effect `OWNERSHIP_EFFECT` with operation ids
+#   OP_DUP, OP_DROP, OP_HOST_PIN, OP_SAVE or OP_STATE_PLACE and one numeric
+#   `Number(id)` argument, a valid value/state/capture/borrow ownership spec,
+#   and an audited `Ir2Flatten.OptGraph` carrying a Proved
+#   `FactMemory(NonEscaping)` gate fact at `PassInput.site`.
+# Preconditions: `Config.budget > 0`; positive site <= 2147483647;
+#   `Ir2Cfg.verify(input.blocks)`; `Ir2Flatten.opt_audit(input.graph)`;
+#   `Ir2Flatten.opt_decide(input.graph, input.site,
+#   FactMemory(NonEscaping), True)` is Apply (the required gate is hardcoded;
+#   `OwnershipConfig.gate` cannot substitute another proof kind; only Proved
+#   current audited facts apply and MissingFact, ProofUnknown, ProofRefuted,
+#   PreconditionFailed and InvalidTable deopt, including on direct `run_pass`
+#   calls); structural `spec_valid(config.spec)` holds (unique valid ids,
+#   capture/handler validity, all uses resolved, known value/state borrowers
+#   with crossing flags matching the owner, borrowed state owners present and
+#   live over all five Normal/Failure/Defect/Interrupt/Unwind paths using a
+#   covering BorrowInfo or a synthesized whole-path interval, complete five-path
+#   rows when borrows or borrowed states exist, non-empty distinct balanced
+#   five-path stores); `Ir2Effects.row_known(input.effects)` and no observable
+#   finalizer/drop (`!observable_finalizer`); value graph `Ir2RcFrame.freeze`
+#   and state placement solve succeed; dup/drop/borrow decisions and
+#   String/Bytes HostPin use the solved Need; every borrow owner stays live past
+#   the borrow end on all five paths; any `BalanceSpec` matches
+#   `Ir2RcFrame.bill` and `Ir2RcFrame.balanced` over all five paths exactly;
+#   marker arguments reference an analyzed plan and graph generations/versions
+#   are below 2147483647.
+# Postconditions: on success unnecessary OP_DUP / OP_DROP / OP_HOST_PIN /
+#   OP_SAVE / non-escaping-state OP_STATE_PLACE markers are replaced by
+#   `Invoke` with identical result types, normal destination, unwind edge and
+#   completion; required markers (crossing HostPin, save, dup/drop, escaping /
+#   retained / pinned / o1 heap state) remain; candidate blocks verify; the
+#   candidate OptGraph is the exact `Ir2Opt.site_publication` /
+#   `project_opt` / `publish_opt` result with generation + 1 and bumped
+#   site/fact version; cost is 1. No-op/deopt returns exact original blocks,
+#   graph and effects with cost 0.
+# Preserves:
+#   - evaluation order: marker removal keeps each marker's result types, normal
+#     destination, unwind edge and completion value in the same position; no
+#     operation, argument or block is reordered.
+#   - defects: every completion and unwind edge is copied verbatim; malformed
+#     markers, invalid specs and failed analysis deopt to the original IR so
+#     defect presence, location and order are unchanged.
+#   - effects: only synthetic ownership metadata markers are removed; real
+#     effects, handler calls and their count/order are untouched, and finalizer/
+#     drop-observable rows deopt before any rewrite.
+#   - releases: crossing/pinned markers are kept, borrowed owners stay live
+#     through all five exit paths, and no With/Cleanup/HandlerCleanup/release
+#     edge is edited or reordered.
+#   - suspension: OP_SAVE markers are removed only for values proven not to
+#     cross a suspend or host boundary; crossing values stay saved and only
+#     required string/bytes crossings (including solved Need pin propagated
+#     from dependencies) keep HostPin; Suspend terminators are never changed.
+#   - failures: failure, defect, interrupt and unwind paths are balanced by
+#     `Ir2RcFrame.balanced` with borrow owners not dropped early; rejected
+#     candidates preserve the original failure/cancellation/exit order.
+# Deopt conditions: budget 0/negative/exhausted, invalid site/blocks/spec,
+#   non-audited graph, missing/Unknown/Refuted gate fact, unknown/malformed
+#   marker or missing plan, unknown/finalizer/drop-observable effect row,
+#   failed freeze/placement, borrow owner dropped early, unbalanced capture
+#   bill/path, stale/maximum generation or version, failed post-verification or
+#   rejected publication mapping; original IR/facts returned unchanged.
+# Budget: one accepted ownership rewrite costs 1 from `Ir2Opt.Config.budget`
+#   even when several unnecessary markers are removed; unchanged/deopt costs 0;
+#   budget 0 or negative returns original IR unchanged with BudgetExhausted.
+# Measures: `PassOutput.status` is Changed only on verified candidates, with
+#   `reason` NoDeopt and cost 1; deopts report BudgetExhausted/InvalidInput/
+#   InvalidTable/MissingFact/ProofUnknown/ProofRefuted/PreconditionFailed/
+#   NoChange/StaleVersion/MappingRejected/PostVerificationFailed; U20 exposes
+#   decisions, counters, budget, verification and updated graph/fact versions;
+#   `OwnershipAnalysis` exposes deterministic sorted value/state/capture plans,
+#   borrow checks, solved nodes and balance status.
+pub fn run_pass(input: Ir2Opt.PassInput, config: OwnershipConfig) -> Ir2Opt.PassOutput fails {} uses {} {
+  if input.config.budget <= 0 {
+    pass_unchanged(input, Ir2Opt.BudgetExhausted)
+  } else if input.site <= 0 || input.site > U34_MAX || !Ir2Cfg.verify(input.blocks) {
+    pass_unchanged(input, Ir2Opt.InvalidInput)
+  } else if !Ir2Flatten.opt_audit(input.graph) {
+    pass_unchanged(input, Ir2Opt.InvalidTable)
+  } else if !spec_valid(config.spec) {
+    pass_unchanged(input, Ir2Opt.InvalidInput)
+  } else {
+    d = Ir2Flatten.opt_decide(input.graph, input.site, required_gate(), True)
+    if d != Ir2Facts.Apply {
+      pass_unchanged(input, gate_reason(d))
+    } else if (!Ir2Effects.row_known(input.effects)
+      || Ir2Effects.observable_finalizer(input.effects)) {
+      pass_unchanged(input, Ir2Opt.PreconditionFailed)
+    } else {
+      analysis = analyze_ownership(config.spec) match {
+        None -> None
+        Some(a) -> Some(a)
+      }
+      analysis match {
+        None -> pass_unchanged(input, Ir2Opt.PreconditionFailed)
+        Some(a) -> {
+          (next_blocks, removed, invalid_marker) = rewrite_marker_blocks(input.blocks, a)
+          if invalid_marker {
+            pass_unchanged(input, Ir2Opt.PreconditionFailed)
+          } else if removed == 0 {
+            pass_unchanged(input, Ir2Opt.NoChange)
+          } else if !Ir2Cfg.verify(next_blocks) {
+            pass_unchanged(input, Ir2Opt.PostVerificationFailed)
+          } else if maximum_state(input.graph) {
+            pass_unchanged(input, Ir2Opt.StaleVersion)
+          } else {
+            plan = Ir2Opt.site_publication(input.graph, input.site)
+            Ir2Opt.project_opt(input.graph, plan) match {
+              None -> pass_unchanged(input, Ir2Opt.MappingRejected)
+              Some(candidate) -> {
+                published = Ir2Opt.publish_opt(input.graph, plan, candidate)
+                if published != candidate || !Ir2Flatten.opt_audit(published) {
+                  pass_unchanged(input, Ir2Opt.PostVerificationFailed)
+                } else {
+                  Ir2Opt.PassOutput(
+                    status: Ir2Opt.Changed,
+                    reason: Ir2Opt.NoDeopt,
+                    blocks: next_blocks,
+                    graph: published,
+                    effects: input.effects,
+                    cost: 1,
+                    publication: plan
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn pass_for(config: OwnershipConfig) -> Ir2Opt.Pass {
+  run = |input: Ir2Opt.PassInput| run_pass(input, config)
+  Ir2Opt.Pass(
+    name: "handler-ownership",
+    rule_id: pass_rule_id(),
+    run: run,
+    gate: [required_gate()]
+  )
+}
+
+pub fn ownership_pass() -> Ir2Opt.Pass {
+  pass_for(default_config())
+}
+
+pub fn pass() -> Ir2Opt.Pass {
+  ownership_pass()
+}
+
+# ---- Tests ----
+
+fn u34_one_value(plans: Option[List[ValuePlan]]) -> ValuePlan {
+  plans match {
+    Some([p, .._]) -> p
+    _ -> panic("expected a value plan")
+  }
+}
+
+fn u34_one_state(plans: Option[List[StatePlan]]) -> StatePlan {
+  plans match {
+    Some([p, .._]) -> p
+    _ -> panic("expected a state plan")
+  }
+}
+
+fn u34_one_capture(plans: Option[List[CapturePlan]]) -> CapturePlan {
+  plans match {
+    Some([p, .._]) -> p
+    _ -> panic("expected a capture plan")
+  }
+}
+
+fn u34_paths_with_drop(owner: Int, pc: Int) -> List[PathDrops] {
+  List.map(path_kinds(), |k| PathDrops(k, [DropStep(owner, pc)]))
+}
+
+fn u34_paths_empty_drops() -> List[PathDrops] {
+  List.map(path_kinds(), |k| PathDrops(k, []))
+}
+
+fn u34_balance_fixture(
+  cap: CaptureInfo,
+  env: Ir2RcFrame.Object,
+  stores: List[StorePath]
+) -> BalanceSpec {
+  expected = expected_balance_paths(cap, env, stores) match {
+    Some(xs) -> xs
+    None -> panic("expected balanced fixture")
+  }
+  BalanceSpec(cap, env, stores, expected)
+}
+
+fn u34_stores_by_index() -> List[StorePath] {
+  List.map(List.enumerate(path_kinds()), |(i, k)| StorePath(k, i + 1))
+}
+
+fn u34_normal_spec() -> OwnershipSpec {
+  v1 = value_shape(1, Scalar)
+  v2 = ValueInfo(later: True, ..value_shape(2, String))
+  v3 = value_shape(3, Scalar)
+  s10 = StateInfo(crosses_suspend: True, ..state_shape(10, Cell))
+  s11 = StateInfo(escapes: True, ..state_shape(11, Writer))
+  cap = capture_shape(Ir2Types.HandlerId(1), Ir2Types.CaptureValue(0), Borrow)
+  env = Ir2RcFrame.Object(1, [], True, 0, 0, 0)
+  stores = List.map(path_kinds(), |k| StorePath(k, 0))
+  bspec = u34_balance_fixture(cap, env, stores)
+  ps = u34_paths_with_drop(1, 9)
+  borrow = BorrowInfo(2, 1, 0, 2, False, False)
+  OwnershipSpec([v1, v2, v3], [s10, s11], [cap], [borrow], ps, Some(bspec))
+}
+
+fn u34_normal_markers() -> List[(Int, Int)] {
+  [
+    (OP_DUP, 1),
+    (OP_DROP, 1),
+    (OP_HOST_PIN, 2),
+    (OP_SAVE, 3),
+    (OP_STATE_PLACE, 10),
+    (OP_STATE_PLACE, 11),
+  ]
+}
+
+fn u34_marker_blocks(specs: List[(Int, Int)]) -> List[Ir2Cfg.BlockRow] {
+  e = Ir2Types.EffectId(OWNERSHIP_EFFECT)
+  rt = Ir2Types.Con("Int.Int", [])
+  n = List.length(specs)
+  cleanup_idx = n + 1
+  (markers, final_ts) = loop go(
+    rest: specs,
+    i: 0,
+    prev_ts: [],
+    acc: []
+  ) {
+    rest match {
+      [] -> (List.reverse(acc), prev_ts)
+      [(op, id), ..tail] -> {
+        o = Ir2Types.OperationId(op)
+        args = [Ir2Cfg.Number(id)]
+        ts = [Ir2Cfg.OperationTy(e, o, rt)]
+        res = Ir2Cfg.EffectResult(e, o, None, args, rt)
+        term = Ir2Cfg.EffectCall(
+          e,
+          o,
+          None,
+          args,
+          ts,
+          Some(i + 1),
+          Ir2Cfg.UnwindEdge(cleanup_idx, []),
+          Ir2Cfg.Normal([res])
+        )
+        b = Ir2Cfg.BlockRow(prev_ts, term)
+        go(tail, i + 1, ts, [b, ..acc])
+      }
+    }
+  }
+  List.append(
+    markers,
+    [
+      Ir2Cfg.BlockRow(final_ts, Ir2Cfg.Return),
+      Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(n + 2, []))),
+      Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+    ]
+  )
+}
+
+fn u34_bad_marker_blocks() -> List[Ir2Cfg.BlockRow] {
+  e = Ir2Types.EffectId(OWNERSHIP_EFFECT)
+  o = Ir2Types.OperationId(OP_DUP)
+  rt = Ir2Types.Con("Int.Int", [])
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  res = Ir2Cfg.EffectResult(e, o, None, [], rt)
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [], ts, Some(1),
+      Ir2Cfg.UnwindEdge(2, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u34_keys(site: Int) -> Ir2Flatten.Keys {
+  Ir2Flatten.Keys(
+    Ir2Flatten.BindId(1),
+    Ir2Flatten.RegionId(9),
+    Ir2Flatten.BlockId(11),
+    Ir2Flatten.LoweredOpId(site)
+  )
+}
+
+fn u34_edge(site: Int) -> Ir2Flatten.Edge {
+  Ir2Flatten.Edge(1, u34_keys(site), True, Ir2RcFrame.Normal, Ir2Flatten.BlockId(81),
+    [1], 99, "release", 1, 1, True)
+}
+
+fn u34_graph_gen(
+  site: Int,
+  kind: Ir2Facts.OptFactKind,
+  status: Ir2Facts.ProofStatus,
+  version: Int,
+  gen: Int
+) -> Ir2Flatten.OptGraph {
+  k = u34_keys(site)
+  es = [u34_edge(site)]
+  v = Ir2Flatten.Version(k, 4)
+  fs = [Ir2Flatten.Fact(11, k, [v], [], True)]
+  g = Ir2Flatten.Graph(None, gen, es, Ir2Flatten.indexed(es, fs, [], [v]),
+    Some(Ir2Flatten.rebuild(gen, Ir2Flatten.cfg(es, None))))
+  of = Ir2Facts.opt_fact(1, site, kind, [], [], version, status)
+  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create([of]))
+}
+
+fn u34_graph(
+  site: Int,
+  kind: Ir2Facts.OptFactKind,
+  status: Ir2Facts.ProofStatus,
+  version: Int
+) -> Ir2Flatten.OptGraph {
+  u34_graph_gen(site, kind, status, version, 1)
+}
+
+fn u34_keys_at(site: Int, n: Int) -> Ir2Flatten.Keys {
+  Ir2Flatten.Keys(
+    Ir2Flatten.BindId(n),
+    Ir2Flatten.RegionId(8 + n),
+    Ir2Flatten.BlockId(10 + n),
+    Ir2Flatten.LoweredOpId(site)
+  )
+}
+
+fn u34_edge_at(site: Int, n: Int) -> Ir2Flatten.Edge {
+  Ir2Flatten.Edge(n, u34_keys_at(site, n), True, Ir2RcFrame.Normal,
+    Ir2Flatten.BlockId(80 + n), [1], 99, "release", 1, n, True)
+}
+
+fn u34_graph_two_sites(
+  site1: Int,
+  site2: Int,
+  facts: List[Ir2Facts.OptFact],
+  gen: Int
+) -> Ir2Flatten.OptGraph {
+  k1 = u34_keys_at(site1, 1)
+  k2 = u34_keys_at(site2, 2)
+  es = [u34_edge_at(site1, 1), u34_edge_at(site2, 2)]
+  v1 = Ir2Flatten.Version(k1, 4)
+  v2 = Ir2Flatten.Version(k2, 4)
+  fs = [
+    Ir2Flatten.Fact(11, k1, [v1], [], True),
+    Ir2Flatten.Fact(12, k2, [v2], [], True),
+  ]
+  g = Ir2Flatten.Graph(None, gen, es, Ir2Flatten.indexed(es, fs, [], [v1, v2]),
+    Some(Ir2Flatten.rebuild(gen, Ir2Flatten.cfg(es, None))))
+  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create(facts))
+}
+
+fn u34_memory_graph(site: Int, status: Ir2Facts.ProofStatus, version: Int)
+  -> Ir2Flatten.OptGraph {
+  u34_graph(site, Ir2Facts.FactMemory(Ir2Facts.NonEscaping), status, version)
+}
+
+fn u34_input_with(
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  effects: Ir2Effects.EffectRow,
+  site: Int,
+  budget: Int
+) -> Ir2Opt.PassInput {
+  Ir2Opt.PassInput("U34.f", blocks, graph, effects, site, Ir2Opt.Config(budget))
+}
+
+fn u34_input(
+  blocks: List[Ir2Cfg.BlockRow],
+  graph: Ir2Flatten.OptGraph,
+  site: Int,
+  budget: Int
+) -> Ir2Opt.PassInput {
+  u34_input_with(blocks, graph, Ir2Effects.quiet_row(), site, budget)
+}
+
+fn u34_unchanged_result(r: Ir2Opt.Result, input: Ir2Opt.PassInput) -> Bool {
+  r.status == Ir2Opt.Unchanged
+    && Ir2Opt.same_blocks(r.blocks, input.blocks)
+    && r.graph == input.graph
+    && r.effects == input.effects
+    && r.counters.applied == 0
+    && r.counters.rewrites == 0
+}
+
+fn u34_unchanged_output(
+  out: Ir2Opt.PassOutput,
+  input: Ir2Opt.PassInput,
+  why: Ir2Opt.Reason
+) -> Bool {
+  out.status == Ir2Opt.Unchanged
+    && out.reason == why
+    && Ir2Opt.same_blocks(out.blocks, input.blocks)
+    && out.graph == input.graph
+    && out.effects == input.effects
+    && out.cost == 0
+    && out.publication == Ir2Opt.empty_publication()
+}
+
+fn u34_count_markers(blocks: List[Ir2Cfg.BlockRow]) -> Int {
+  List.length(List.filter(blocks, |b| b.term match {
+    Ir2Cfg.EffectCall(e, _, _, _, _, _, _, _) -> e.id == OWNERSHIP_EFFECT
+    _ -> False
+  }))
+}
+
+fn u34_count_invokes(blocks: List[Ir2Cfg.BlockRow]) -> Int {
+  List.length(List.filter(blocks, |b| b.term match {
+    Ir2Cfg.Invoke(_, _, _, _) -> True
+    _ -> False
+  }))
+}
+
+fn u34_term_is_invoke(blocks: List[Ir2Cfg.BlockRow], i: Int) -> Bool {
+  List.get(blocks, i) match {
+    Some(b) -> b.term match {
+      Ir2Cfg.Invoke(_, _, _, _) -> True
+      _ -> False
+    }
+    None -> False
+  }
+}
+
+fn u34_term_is_marker(blocks: List[Ir2Cfg.BlockRow], i: Int, op: Int, id: Int) -> Bool {
+  List.get(blocks, i) match {
+    Some(b) -> b.term match {
+      Ir2Cfg.EffectCall(e, o, _, args, _, _, _, _) -> e.id == OWNERSHIP_EFFECT
+        && o.id == op && args == [Ir2Cfg.Number(id)]
+      _ -> False
+    }
+    None -> False
+  }
+}
+
+fn u34_same_output(a: Ir2Opt.PassOutput, b: Ir2Opt.PassOutput) -> Bool {
+  a.status == b.status && a.reason == b.reason
+    && Ir2Opt.same_blocks(a.blocks, b.blocks)
+    && a.graph == b.graph && a.effects == b.effects
+    && a.cost == b.cost && a.publication == b.publication
+}
+
+@test
+fn u34_non_escaping_borrow_omits_dup_drop() {
+  base = value_shape(1, Scalar)
+  p0 = u34_one_value(plan_values([base]))
+  assert p0.borrow && !p0.dup && !p0.drop && p0.use_mode == Ir2RcFrame.Keep
+  assert !p0.save && !p0.pin && p0.place == Ir2RcFrame.Stack
+  assert Ir2RcFrame.borrow_no_escape(p0.need)
+
+  p_later = u34_one_value(plan_values([ValueInfo(later: True, ..base)]))
+  assert p_later.borrow && !p_later.dup && !p_later.drop
+  assert p_later.use_mode == Ir2RcFrame.Keep && p_later.place == Ir2RcFrame.Stack
+
+  p_owned = u34_one_value(plan_values([ValueInfo(owned: True, ..base)]))
+  assert !p_owned.borrow && !p_owned.dup && p_owned.drop
+  assert p_owned.use_mode == Ir2RcFrame.Drop
+  assert !Ir2RcFrame.borrow_no_escape(p_owned.need)
+  assert p_owned.place == Ir2RcFrame.HeapArena
+
+  p_owned_later = u34_one_value(plan_values([
+    ValueInfo(owned: True, later: True, ..base)
+  ]))
+  assert !p_owned_later.borrow && !p_owned_later.dup && !p_owned_later.drop
+  assert p_owned_later.use_mode == Ir2RcFrame.Keep
+
+  p_dup = u34_one_value(plan_values([ValueInfo(consumes: True, later: True, ..base)]))
+  assert p_dup.borrow && p_dup.dup && !p_dup.drop && p_dup.use_mode == Ir2RcFrame.Dup
+  # A consumed non-escaping borrow still needs a dup because the borrow is live.
+  p_xfer_borrow = u34_one_value(plan_values([ValueInfo(consumes: True, ..base)]))
+  assert p_xfer_borrow.borrow && p_xfer_borrow.use_mode == Ir2RcFrame.Dup
+  assert p_xfer_borrow.dup && !p_xfer_borrow.drop
+  # Transfer requires a non-borrowing value with a consuming, last use.
+  p_xfer = u34_one_value(plan_values([
+    ValueInfo(consumes: True, owned: True, ..base)
+  ]))
+  assert !p_xfer.borrow && p_xfer.use_mode == Ir2RcFrame.Transfer
+  assert !p_xfer.dup && !p_xfer.drop
+  p_drop = u34_one_value(plan_values([ValueInfo(escapes: True, ..base)]))
+  assert p_drop.drop && !p_drop.dup && p_drop.use_mode == Ir2RcFrame.Drop
+  assert !p_drop.borrow && p_drop.place == Ir2RcFrame.HeapArena
+
+  # Escape flows through the RcFrame use graph to the owner; the dependent
+  # keeps its required Drop even though its raw ValueInfo.escapes is false.
+  chain = [
+    ValueInfo(id: 1, uses: [2], ..base),
+    ValueInfo(id: 2, escapes: True, ..base),
+  ]
+  ps = plan_values(chain) match {
+    Some([a, b]) -> (a, b)
+    _ -> panic("expected two value plans")
+  }
+  (c1, c2) = ps
+  assert c1.need.escapes && c2.need.escapes
+  assert c1.drop && !c1.dup && c1.use_mode == Ir2RcFrame.Drop && !c1.borrow
+  assert c2.drop && !c2.dup && c2.use_mode == Ir2RcFrame.Drop && !c2.borrow
+  assert c1.place == Ir2RcFrame.HeapArena && c2.place == Ir2RcFrame.HeapArena
+  # Empty list and malformed duplicate/missing-use graphs are rejected.
+  assert plan_values([]) == Some([])
+  assert plan_values([base, base]) == None
+  assert plan_values([ValueInfo(uses: [99], ..base)]) == None
+}
+
+@test
+fn u34_suspend_crossing_saved_and_pin_only_boundaries() {
+  s = value_shape(1, String)
+  b = value_shape(2, Bytes)
+  n = value_shape(3, Scalar)
+  r = value_shape(4, Resource)
+
+  ps = u34_one_value(plan_values([ValueInfo(later: True, ..s)]))
+  assert !ps.save && !ps.pin && ps.place == Ir2RcFrame.Stack
+  assert !Ir2RcFrame.pinned(ps.need, ps.place)
+
+  pss = u34_one_value(plan_values([ValueInfo(later: True, crosses_suspend: True, ..s)]))
+  assert pss.save && pss.pin && pss.place == Ir2RcFrame.HeapArena
+  assert pss.need.pin && pss.need.escapes && pss.need.owned
+  assert Ir2RcFrame.pinned(pss.need, pss.place)
+  assert pss.use_mode == Ir2RcFrame.Keep
+
+  pbh = u34_one_value(plan_values([ValueInfo(later: True, crosses_host: True, ..b)]))
+  assert pbh.save && pbh.pin && pbh.place == Ir2RcFrame.HeapArena
+  assert Ir2RcFrame.pinned(pbh.need, pbh.place)
+
+  pns = u34_one_value(plan_values([ValueInfo(later: True, crosses_suspend: True, ..n)]))
+  assert pns.save && !pns.pin && pns.place == Ir2RcFrame.FiberFrame
+  assert !pns.need.pin && !pns.need.escapes && !pns.need.owned
+
+  pnh = u34_one_value(plan_values([ValueInfo(later: True, crosses_host: True, ..n)]))
+  assert pnh.save && !pnh.pin && pnh.place == Ir2RcFrame.FiberFrame
+
+  prs = u34_one_value(plan_values([ValueInfo(later: True, crosses_suspend: True, ..r)]))
+  assert prs.save && !prs.pin && prs.place == Ir2RcFrame.FiberFrame
+
+  pdup = u34_one_value(plan_values([
+    ValueInfo(consumes: True, later: True, crosses_suspend: True, ..s)
+  ]))
+  assert pdup.save && pdup.pin && pdup.dup && !pdup.drop
+
+  # Uses propagation must not turn a non-crossing Scalar dependent into a HostPin.
+  dep = [
+    ValueInfo(id: 1, uses: [2], ..n),
+    ValueInfo(id: 2, uses: [2], later: True, crosses_suspend: True, ..s),
+  ]
+  plans = plan_values(dep) match {
+    Some([a, bb]) -> (a, bb)
+    _ -> panic("expected two plans")
+  }
+  (d1, d2) = plans
+  assert !d1.crosses_suspend && !d1.pin
+  assert d2.crosses_suspend && d2.pin && d2.save
+  # Need propagation is conservative for placement even when HostPin is false.
+  assert d1.need.pin && d1.place == Ir2RcFrame.HeapArena
+
+  # A String/Bytes dependent must derive HostPin from the solved need, even
+  # though its own raw crossing flags are false.
+  dep_s = [
+    ValueInfo(id: 1, uses: [2], later: True, ..s),
+    ValueInfo(id: 2, uses: [2], later: True, crosses_suspend: True, ..s),
+  ]
+  s_plans = plan_values(dep_s) match {
+    Some([a, bb]) -> (a, bb)
+    _ -> panic("expected two String plans")
+  }
+  (sd1, sd2) = s_plans
+  assert sd1.need.pin && sd1.need.escapes
+  assert !sd1.crosses_suspend && !sd1.save
+  assert sd1.pin && !sd1.borrow && sd1.place == Ir2RcFrame.HeapArena
+  assert !Ir2RcFrame.borrow_no_escape(sd1.need)
+  assert sd2.need.pin && sd2.pin && sd2.save
+  dep_b = [
+    ValueInfo(id: 1, uses: [2], later: True, ..b),
+    ValueInfo(id: 2, uses: [2], later: True, crosses_host: True, ..b),
+  ]
+  b_plans = plan_values(dep_b) match {
+    Some([a, bb]) -> (a, bb)
+    _ -> panic("expected two Bytes plans")
+  }
+  (bd1, bd2) = b_plans
+  assert bd1.need.pin && bd1.pin && !bd1.save && bd2.pin && bd2.save
+
+  # Pin boundary truth table: only crossing String/Bytes.
+  assert needs_host_pin(String, False, False) == False
+  assert needs_host_pin(String, True, False)
+  assert needs_host_pin(String, False, True)
+  assert needs_host_pin(Bytes, True, False)
+  assert needs_host_pin(Bytes, False, True)
+  assert !needs_host_pin(Scalar, True, True)
+  assert !needs_host_pin(Resource, True, True)
+  assert !needs_host_pin(HandlerValue, True, True)
+}
+
+@test
+fn u34_borrow_owner_liveness() {
+  b = BorrowInfo(2, 1, 1, 4, False, False)
+  good = u34_paths_with_drop(1, 5)
+  assert borrow_owner_live(b, good)
+  assert borrow_owner_live(b, u34_paths_empty_drops())
+  # Every exit path is checked: an early drop on any single path fails.
+  assert List.all(path_kinds(), |k| {
+    bad = List.map(u34_paths_with_drop(1, 5), |p| {
+      if p.kind == k { PathDrops(k, [DropStep(1, 4)]) } else { p }
+    })
+    !borrow_owner_live(b, bad)
+  })
+  assert List.all([0, 1, 2, 3, 4], |pc| {
+    !borrow_owner_live(BorrowInfo(2, 1, 1, 4, False, False), u34_paths_with_drop(1, pc))
+  })
+  assert !borrow_owner_live(b, List.take(good, 4))
+  dup = [List.get(good, 0) match {
+    Some(p) -> p
+    None -> panic("missing path")
+  }, ..List.drop(good, 2)]
+  assert !borrow_owner_live(b, dup)
+  first = List.get(good, 0) match {
+    Some(p) -> p
+    None -> panic("missing path")
+  }
+  assert borrow_owner_live_on(b, first)
+  assert !borrow_owner_live_on(b, PathDrops(NormalPath, [DropStep(1, 4)]))
+
+  # Other owners dropped early or the borrower dropped early are irrelevant to
+  # the borrowed owner, but the owner itself must not be dropped.
+  other = List.map(path_kinds(), |k| PathDrops(k, [DropStep(9, 0), DropStep(1, 7)]))
+  assert borrow_owner_live(b, other)
+
+  # Top-level analysis rejects early owner drop and accepts late owner drop.
+  v1 = value_shape(1, Scalar)
+  v2 = value_shape(2, Scalar)
+  cap = capture_shape(Ir2Types.HandlerId(1), Ir2Types.CaptureValue(0), Borrow)
+  env = Ir2RcFrame.Object(1, [], True, 0, 0, 0)
+  all_stores = List.map(path_kinds(), |k| StorePath(k, 0))
+  bspec = u34_balance_fixture(cap, env, all_stores)
+  own_ok = OwnershipSpec([v1, v2], [], [cap], [b], good, Some(bspec))
+  own_bad = OwnershipSpec([v1, v2], [], [cap], [b], u34_paths_with_drop(1, 4), Some(bspec))
+  assert analyze_ownership(own_ok) != None
+  assert analyze_ownership(own_bad) == None
+
+  # Validation gaps: unknown borrowers and crossing mismatches are rejected.
+  empty_paths = u34_paths_empty_drops()
+  unknown_borrower = OwnershipSpec([v1, v2], [], [],
+    [BorrowInfo(99, 1, 0, 2, False, False)], empty_paths, None)
+  assert !spec_valid(unknown_borrower)
+  cross_missing = OwnershipSpec([v1, v2], [], [],
+    [BorrowInfo(2, 1, 0,2, True, False)], empty_paths, None)
+  assert !spec_valid(cross_missing)
+  host_missing = OwnershipSpec([v1, v2], [], [],
+    [BorrowInfo(2, 1, 0, 2, False, True)], empty_paths, None)
+  assert !spec_valid(host_missing)
+  v1s = ValueInfo(crosses_suspend: True, ..v1)
+  assert spec_valid(OwnershipSpec([v1s, v2], [], [],
+    [BorrowInfo(2, 1, 0, 2, True, False)], empty_paths, None))
+  v1h = ValueInfo(crosses_host: True, ..v1)
+  assert spec_valid(OwnershipSpec([v1h, v2], [], [],
+    [BorrowInfo(2, 1, 0, 2, False, True)], empty_paths, None))
+}
+
+@test
+fn u34_state_placement_stack_fiber_heap() {
+  base = state_shape(1, Cell)
+  assert !state_heap_required(base)
+  p0 = u34_one_state(plan_states([base]))
+  assert p0.place == Ir2RcFrame.Stack && !p0.owned
+  assert p0.need == Ir2RcFrame.Need(False, False, False, False, False)
+
+  ps = u34_one_state(plan_states([
+    StateInfo(crosses_suspend: True, ..state_shape(2, Cell))
+  ]))
+  assert ps.place == Ir2RcFrame.FiberFrame && !ps.owned
+
+  ph = u34_one_state(plan_states([
+    StateInfo(crosses_host: True, ..state_shape(3, Cell))
+  ]))
+  assert ph.place == Ir2RcFrame.FiberFrame && !ph.owned
+
+  esc = u34_one_state(plan_states([StateInfo(escapes: True, ..base)]))
+  assert esc.place == Ir2RcFrame.HeapArena && esc.owned && esc.need.escapes
+
+  ret = u34_one_state(plan_states([StateInfo(retained: True, ..base)]))
+  assert ret.place == Ir2RcFrame.HeapArena && ret.owned && ret.need.retain
+
+  pin = u34_one_state(plan_states([StateInfo(pinned: True, ..base)]))
+  assert pin.place == Ir2RcFrame.HeapArena && pin.owned && pin.need.pin
+  assert Ir2RcFrame.pinned(pin.need, pin.place)
+
+  # Once-owned state is heap/owned even across a suspension boundary, unlike
+  # a naive RcFrame.place(need, stops=True) result for o1.
+  o1 = u34_one_state(plan_states([
+    StateInfo(o1: True, crosses_suspend: True, ..base)
+  ]))
+  assert o1.place == Ir2RcFrame.HeapArena && o1.owned
+  assert Ir2RcFrame.place(o1.need, True) == Ir2RcFrame.FiberFrame
+
+  o1h = u34_one_state(plan_states([
+    StateInfo(o1: True, crosses_host: True, ..base)
+  ]))
+  assert o1h.place == Ir2RcFrame.HeapArena && o1h.owned
+
+  # Borrowed state follows the non-escaping placement unless it escapes.
+  v1 = value_shape(1, Scalar)
+  empty_paths = u34_paths_empty_drops()
+  borrowed = StateInfo(borrowed: True, owner: Some(1), ..state_shape(20, Reader))
+  bs = OwnershipSpec([v1], [borrowed], [], [], empty_paths, None)
+  a = analyze_ownership(bs) match {
+    Some(x) -> x
+    None -> panic("expected borrowed state analysis")
+  }
+  bp = List.get(a.states, 0) match {
+    Some(p) -> p
+    None -> panic("missing state plan")
+  }
+  assert bp.borrowed && bp.owner == Some(1) && bp.place == Ir2RcFrame.Stack && !bp.owned
+  v1s = ValueInfo(crosses_suspend: True, ..v1)
+  borrowed_cross = OwnershipSpec([v1s],
+    [StateInfo(crosses_suspend: True, ..borrowed)], [], [], empty_paths, None)
+  ac = analyze_ownership(borrowed_cross) match {
+    Some(x) -> x
+    None -> panic("expected crossing borrowed state analysis")
+  }
+  bcp = List.get(ac.states, 0) match {
+    Some(p) -> p
+    None -> panic("missing crossing state plan")
+  }
+  assert bcp.place == Ir2RcFrame.FiberFrame && !bcp.owned
+  assert analyze_ownership(OwnershipSpec([], [StateInfo(borrowed: True, ..base)],
+    [], [], [], None)) == None
+  assert plan_states([StateInfo(borrowed: True, ..base)]) == None
+  assert plan_states([base, base]) == None
+}
+
+@test
+fn u34_borrowed_state_owner_liveness() {
+  owner = value_shape(1, Scalar)
+  st = StateInfo(borrowed: True, owner: Some(1), ..state_shape(20, Reader))
+  empty_paths = u34_paths_empty_drops()
+  syn = OwnershipSpec([owner], [st], [], [], empty_paths, None)
+  assert spec_valid(syn) && analyze_ownership(syn) != None
+
+  # Every borrowed state requires all five exit paths even without borrows.
+  assert !spec_valid(OwnershipSpec([owner], [st], [], [],
+    List.take(empty_paths, 4), None))
+  # Without a covering BorrowInfo the synthesized whole-path borrow rejects an
+  # owner drop on any single path (Normal, Failure, Defect, Interrupt, Unwind).
+  assert List.all(path_kinds(), |k| {
+    bad_paths = List.map(empty_paths, |p| {
+      if p.kind == k { PathDrops(k, [DropStep(1, 7)]) } else { p }
+    })
+    bad = OwnershipSpec([owner], [st], [], [], bad_paths, None)
+    !spec_valid(bad) && analyze_ownership(bad) == None
+  })
+  # A covering BorrowInfo gives an explicit interval: late drops pass and an
+  # early drop on any one of the five paths fails both spec_valid and analysis.
+  cover = BorrowInfo(20, 1, 0, 4, False, False)
+  good = OwnershipSpec([owner], [st], [], [cover],
+    u34_paths_with_drop(1, 5), None)
+  assert spec_valid(good) && analyze_ownership(good) != None
+  assert List.all(path_kinds(), |k| {
+    bad_paths = List.map(u34_paths_with_drop(1, 5), |p| {
+      if p.kind == k { PathDrops(k, [DropStep(1, 2)]) } else { p }
+    })
+    bad = OwnershipSpec([owner], [st], [], [cover], bad_paths, None)
+    !spec_valid(bad) && analyze_ownership(bad) == None
+  })
+  # Crossing flags on a borrowed state must match the owner's crossing flags.
+  cross_st = StateInfo(crosses_suspend: True, ..st)
+  assert !spec_valid(OwnershipSpec([owner], [cross_st], [], [], empty_paths, None))
+  owner_s = ValueInfo(crosses_suspend: True, ..owner)
+  assert spec_valid(OwnershipSpec([owner_s], [cross_st], [], [], empty_paths, None))
+  cross_h = StateInfo(crosses_host: True, ..st)
+  assert !spec_valid(OwnershipSpec([owner], [cross_h], [], [], empty_paths, None))
+  owner_h = ValueInfo(crosses_host: True, ..owner)
+  assert spec_valid(OwnershipSpec([owner_h], [cross_h], [], [], empty_paths, None))
+}
+
+@test
+fn u34_capture_escape_borrow_pin() {
+  h = Ir2Types.HandlerId(1)
+  bor = capture_shape(h, Ir2Types.CaptureValue(0), Borrow)
+  mov = capture_shape(h, Ir2Types.CaptureValue(1), MoveUnique)
+  sha = capture_shape(h, Ir2Types.CaptureValue(2), Shared)
+  assert capture_borrows(bor) && !capture_escapes(bor)
+  assert !capture_borrows(mov) && capture_escapes(mov)
+  assert !capture_borrows(sha) && capture_escapes(sha)
+
+  pb = u34_one_capture(plan_captures([bor]))
+  assert pb.borrowed && !pb.escapes && !pb.pin && !pb.save
+  assert pb.rc == Ir2RcFrame.Capture(Ir2RcFrame.CallerBorrow, False)
+  pm = u34_one_capture(plan_captures([mov]))
+  assert pm.escapes && !pm.borrowed
+  assert pm.rc == Ir2RcFrame.Capture(Ir2RcFrame.MoveUniqueEnv, False)
+  psh = u34_one_capture(plan_captures([sha]))
+  assert psh.escapes && !psh.borrowed
+  assert psh.rc == Ir2RcFrame.Capture(Ir2RcFrame.SharedEnv, False)
+
+  cap_s = capture_shape(h, Ir2Types.CaptureValue(0), Borrow)
+  s_cross = CaptureInfo(kind: String, crosses_suspend: True, ..cap_s)
+  ps = u34_one_capture(plan_captures([s_cross]))
+  assert ps.pin && ps.save && ps.borrowed
+  b_cross = CaptureInfo(kind: Bytes, crosses_host: True, ..cap_s)
+  assert u34_one_capture(plan_captures([b_cross])).pin
+  n_cross = CaptureInfo(kind: Scalar, crosses_suspend: True, ..cap_s)
+  pn = u34_one_capture(plan_captures([n_cross]))
+  assert !pn.pin && pn.save
+  s_plain = CaptureInfo(kind: String, ..cap_s)
+  assert !u34_one_capture(plan_captures([s_plain])).pin
+  storage = CaptureInfo(capture: Ir2Types.CaptureStorage(Ir2Types.StorageId(4)),
+    kind: String, crosses_host: True, ..cap_s)
+  assert u34_one_capture(plan_captures([storage])).pin
+  assert plan_captures([CaptureInfo(handler_id: Ir2Types.HandlerId(-1), ..cap_s)]) == None
+  assert plan_captures([CaptureInfo(capture: Ir2Types.CaptureValue(-1), ..cap_s)]) == None
+}
+
+@test
+fn u34_balance_normal_failure_defect_interrupt_unwind() {
+  h = Ir2Types.HandlerId(1)
+  cap_src = capture_shape(h, Ir2Types.CaptureValue(0), Shared)
+  cap = CaptureInfo(mode: Shared, stores_into_result: True, ..cap_src)
+  env = Ir2RcFrame.Object(1, [], True, 3, 4, 5)
+  stores = u34_stores_by_index()
+  bs = u34_balance_fixture(cap, env, stores)
+  assert balance_ok(bs)
+  assert List.length(bs.paths) == 5
+  assert List.map(bs.paths, |p| p.reason) == List.map(path_kinds(), rc_exit)
+  assert List.all(List.enumerate(bs.paths), |(i, p)| p.stores == i + 1
+    && p.charge == Ir2RcFrame.Bill(1, 0, 0, i + 1))
+  expected = expected_balance_paths(cap, env, stores) match {
+    Some(xs) -> xs
+    None -> panic("missing expected paths")
+  }
+  assert expected == bs.paths
+  # Direct RcFrame.balanced agrees with our wrapper.
+  exits = List.map(stores, |sp| rc_exit(sp.kind))
+  assert Ir2RcFrame.balanced(capture_rc(cap), env, exits, bs.paths)
+
+  # Tampered per-path bills, wrong reasons/order, missing/extra paths and
+  # negative stores are all rejected (failure, defect, interrupt, unwind).
+  tampered_charge = List.map(List.enumerate(bs.paths), |(i, p)| {
+    if i == 2 { Ir2RcFrame.Path(p.reason, p.stores, Ir2RcFrame.Bill(0, 1, 1, p.charge.dups)) } else { p }
+  })
+  assert !balance_ok(BalanceSpec(cap, env, stores, tampered_charge))
+  assert !balance_ok(BalanceSpec(cap, env, stores, List.reverse(bs.paths)))
+  assert !balance_ok(BalanceSpec(cap, env, stores, List.take(bs.paths, 4)))
+  assert !balance_ok(BalanceSpec(cap, env, stores, List.append(bs.paths, [List.get(bs.paths, 0) match {
+    Some(p) -> p
+    None -> panic("missing path")
+  }])))
+  # balance_ok itself insists on all five exit paths, even when the supplied
+  # expected paths match a partial store list.
+  partial_stores = List.take(stores, 4)
+  partial_expected = expected_balance_paths(cap, env, partial_stores) match {
+    Some(xs) -> xs
+    None -> panic("missing partial expected paths")
+  }
+  assert !balance_ok(BalanceSpec(cap, env, partial_stores, partial_expected))
+  bad_store = [StorePath(NormalPath, -1)]
+  assert expected_balance_paths(cap, env, bad_store) == None
+  assert !balance_ok(BalanceSpec(cap, env, bad_store, []))
+
+  # MoveUnique requires unique env and consumes one handle; non-unique env fails.
+  mov = CaptureInfo(mode: MoveUnique, stores_into_result: False, ..cap_src)
+  stores0 = List.map(path_kinds(), |k| StorePath(k, 0))
+  mov_bs = u34_balance_fixture(mov, env, stores0)
+  assert balance_ok(mov_bs)
+  assert List.all(mov_bs.paths, |p| p.charge == Ir2RcFrame.Bill(0, 1, 1, 0))
+  shared_env = Ir2RcFrame.Object(count: 2, ..env)
+  assert expected_balance_paths(mov, shared_env, stores0) == None
+  assert !balance_ok(BalanceSpec(mov, shared_env, stores0, mov_bs.paths))
+
+  # CallerBorrow needs no env handle and keeps dups when storing results.
+  bor = CaptureInfo(mode: Borrow, stores_into_result: True, ..cap_src)
+  bor_bs = u34_balance_fixture(bor, shared_env, stores)
+  assert balance_ok(bor_bs)
+  assert List.all(List.enumerate(bor_bs.paths), |(i, p)| p.charge == Ir2RcFrame.Bill(0, 0, 0, i + 1))
+  assert !balance_ok(BalanceSpec(bor, shared_env, stores, tampered_charge))
+
+  # Stores are charged only when stores_into_result is true.
+  sha_no_store = CaptureInfo(mode: Shared, stores_into_result: False, ..cap_src)
+  ns_bs = u34_balance_fixture(sha_no_store, env, stores)
+  assert balance_ok(ns_bs)
+  assert List.all(ns_bs.paths, |p| p.charge == Ir2RcFrame.Bill(1, 0, 0, 0))
+
+  # Invalid capture id is rejected without panicking.
+  assert expected_balance_paths(CaptureInfo(handler_id: Ir2Types.HandlerId(-1), ..cap),
+    env, stores) == None
+  assert !balance_ok(BalanceSpec(cap, env, [], []))
+}
+
+@test
+fn u34_pass_normal_rewrite_publication() {
+  spec = u34_normal_spec()
+  blocks = u34_marker_blocks(u34_normal_markers())
+  graph = u34_memory_graph(21, Ir2Facts.Proved, 4)
+  input = u34_input(blocks, graph, 21, 4)
+  cfg = config_for(spec)
+  assert Ir2Cfg.verify(blocks) && Ir2Flatten.opt_audit(graph)
+  out = run_pass(input, cfg)
+  assert out.status == Ir2Opt.Changed && out.reason == Ir2Opt.NoDeopt
+  assert out.cost == 1 && Ir2Cfg.verify(out.blocks)
+  assert Ir2Flatten.opt_audit(out.graph)
+  assert !Ir2Opt.same_blocks(out.blocks, input.blocks)
+  assert u34_count_markers(out.blocks) == 1
+  assert u34_count_markers(input.blocks) == 6
+  assert List.all([0, 1, 2, 3, 4], |i| u34_term_is_invoke(out.blocks, i))
+  assert u34_term_is_marker(out.blocks, 5, OP_STATE_PLACE, 11)
+  assert u34_count_invokes(out.blocks) == 5
+  # Marker removal keeps the exact completion/evaluation result.
+  assert Ir2Cfg.run(out.blocks) == Ir2Cfg.run(input.blocks)
+
+  # Publication uses U20 facts/versions and recomputes projections exactly.
+  plan = out.publication
+  assert Ir2Opt.project_opt(input.graph, plan) == Some(out.graph)
+  assert Ir2Opt.publish_opt(input.graph, plan, out.graph) == out.graph
+  assert out.graph.graph.generation == 2 && out.graph.facts.generation == 1
+  assert Ir2Facts.opt_version(out.graph.facts, 21) == 5
+  assert Ir2Flatten.opt_accept(out.graph, 21, Ir2Facts.FactMemory(Ir2Facts.NonEscaping))
+
+  p = pass_for(cfg)
+  assert p.name == "handler-ownership" && p.rule_id == "U34.OWNERSHIP.1"
+  assert p.gate == [Ir2Facts.FactMemory(Ir2Facts.NonEscaping)]
+  r = Ir2Opt.run(input, [p])
+  assert r.status == Ir2Opt.Changed && r.reason == Ir2Opt.NoDeopt
+  assert Ir2Opt.verified(r)
+  assert r.budget == Ir2Opt.Budget(4, 1, 3)
+  assert r.counters == Ir2Opt.Counters(1, 1, 0, 0, 1, 0, 1, 1)
+  assert r.rolled_back == 0
+  assert r.decisions == [Ir2Opt.Decision("handler-ownership", Ir2Opt.Applied,
+    Ir2Opt.Changed, Ir2Opt.NoDeopt, 1)]
+  assert Ir2Opt.same_blocks(r.blocks, out.blocks) && r.graph == out.graph
+
+  # Minimal budget 1 still applies exactly one rewrite.
+  one = Ir2Opt.run(u34_input(blocks, graph, 21, 1), [p])
+  assert one.status == Ir2Opt.Changed && one.budget == Ir2Opt.Budget(1, 1, 0)
+  assert Ir2Opt.verified(one)
+}
+
+@test
+fn u34_pass_rejects_unknown_refuted_missing_and_budget() {
+  spec = u34_normal_spec()
+  blocks = u34_marker_blocks(u34_normal_markers())
+  cfg = config_for(spec)
+
+  unk_in = u34_input(blocks, u34_memory_graph(21, Ir2Facts.Unknown, 4), 21, 4)
+  unk = run_pass(unk_in, cfg)
+  assert u34_unchanged_output(unk, unk_in, Ir2Opt.ProofUnknown)
+  ru = Ir2Opt.run(unk_in, [pass_for(cfg)])
+  assert u34_unchanged_result(ru, unk_in) && ru.reason == Ir2Opt.ProofUnknown
+  assert Ir2Opt.verified(ru)
+
+  ref_in = u34_input(blocks, u34_memory_graph(21, Ir2Facts.Refuted, 4), 21, 4)
+  ref = run_pass(ref_in, cfg)
+  assert u34_unchanged_output(ref, ref_in, Ir2Opt.ProofRefuted)
+  rr = Ir2Opt.run(ref_in, [pass_for(cfg)])
+  assert u34_unchanged_result(rr, ref_in) && rr.reason == Ir2Opt.ProofRefuted
+
+  # Missing fact: empty table, wrong kind, wrong gate config.
+  base = u34_memory_graph(21, Ir2Facts.Proved, 4)
+  missing_graph = Ir2Flatten.OptGraph(base.graph, Ir2Facts.opt_empty())
+  assert Ir2Flatten.opt_audit(missing_graph)
+  miss_in = u34_input(blocks, missing_graph, 21, 4)
+  miss = run_pass(miss_in, cfg)
+  assert u34_unchanged_output(miss, miss_in, Ir2Opt.MissingFact)
+  rm = Ir2Opt.run(miss_in, [pass_for(cfg)])
+  assert u34_unchanged_result(rm, miss_in) && rm.reason == Ir2Opt.MissingFact
+
+  wrong_kind = Ir2Facts.FactEffect(Ir2Facts.Pure)
+  wrong_graph = u34_graph(21, wrong_kind, Ir2Facts.Proved, 4)
+  wrong_in = u34_input(blocks, wrong_graph, 21, 4)
+  assert u34_unchanged_output(run_pass(wrong_in, cfg), wrong_in, Ir2Opt.MissingFact)
+  wrong_cfg = config_with_gate(wrong_kind, spec)
+  # A custom config gate cannot substitute another proof kind: the pass always
+  # requires Proved FactMemory(NonEscaping).
+  assert pass_for(wrong_cfg).gate == [Ir2Facts.FactMemory(Ir2Facts.NonEscaping)]
+  assert u34_unchanged_output(run_pass(wrong_in, wrong_cfg), wrong_in,
+    Ir2Opt.MissingFact)
+  # Refuted NonEscaping with a Proved other-kind fact still deopts with the
+  # required gate's reason instead of applying under the wrong proof.
+  of_ref = Ir2Facts.opt_fact(1, 21, Ir2Facts.FactMemory(Ir2Facts.NonEscaping),
+    [], [], 4, Ir2Facts.Refuted)
+  of_other = Ir2Facts.opt_fact(2, 22, wrong_kind, [], [], 3, Ir2Facts.Proved)
+  both_graph = u34_graph_two_sites(21, 22, [of_ref, of_other], 1)
+  assert Ir2Flatten.opt_audit(both_graph)
+  both_in = u34_input(blocks, both_graph, 21, 4)
+  assert u34_unchanged_output(run_pass(both_in, wrong_cfg), both_in,
+    Ir2Opt.ProofRefuted)
+  assert u34_unchanged_output(run_pass(both_in, cfg), both_in,
+    Ir2Opt.ProofRefuted)
+  both_r = Ir2Opt.run(both_in, [pass_for(wrong_cfg)])
+  assert u34_unchanged_result(both_r, both_in)
+  assert both_r.reason == Ir2Opt.ProofRefuted
+
+  # Budget 0 and negative budget never touch the IR or facts.
+  z_in = u34_input(blocks, base, 21, 0)
+  z = run_pass(z_in, cfg)
+  assert u34_unchanged_output(z, z_in, Ir2Opt.BudgetExhausted)
+  rz = Ir2Opt.run(z_in, [pass_for(cfg)])
+  assert u34_unchanged_result(rz, z_in) && rz.reason == Ir2Opt.BudgetExhausted
+  assert rz.budget == Ir2Opt.Budget(0, 0, 0)
+  neg_in = u34_input(blocks, base, 21, -7)
+  neg = run_pass(neg_in, cfg)
+  assert u34_unchanged_output(neg, neg_in, Ir2Opt.BudgetExhausted)
+  rn = Ir2Opt.run(neg_in, [pass_for(cfg)])
+  assert u34_unchanged_result(rn, neg_in) && rn.budget == Ir2Opt.Budget(0, 0, 0)
+
+  # Effect row must be known and free of observable finalizer/drop.
+  fin_row = Ir2Effects.EffectRow(finalizer: True, ..Ir2Effects.quiet_row())
+  fin_in = u34_input_with(blocks, base, fin_row, 21, 4)
+  assert u34_unchanged_output(run_pass(fin_in, cfg), fin_in, Ir2Opt.PreconditionFailed)
+  drop_row = Ir2Effects.EffectRow(drop_observable: True, ..Ir2Effects.quiet_row())
+  drop_in = u34_input_with(blocks, base, drop_row, 21, 4)
+  assert u34_unchanged_output(run_pass(drop_in, cfg), drop_in, Ir2Opt.PreconditionFailed)
+  unk_row = Ir2Effects.EffectRow(unknown: True, ..Ir2Effects.quiet_row())
+  unk_row_in = u34_input_with(blocks, base, unk_row, 21, 4)
+  assert u34_unchanged_output(run_pass(unk_row_in, cfg), unk_row_in, Ir2Opt.PreconditionFailed)
+  cont_row = Ir2Effects.EffectRow(continuation: ContinuationShape.Unknown,
+    ..Ir2Effects.quiet_row())
+  cont_in = u34_input_with(blocks, base, cont_row, 21, 4)
+  assert u34_unchanged_output(run_pass(cont_in, cfg), cont_in, Ir2Opt.PreconditionFailed)
+}
+
+@test
+fn u34_pass_spec_rejection_and_balance_checks() {
+  blocks = u34_marker_blocks(u34_normal_markers())
+  graph = u34_memory_graph(21, Ir2Facts.Proved, 4)
+  input = u34_input(blocks, graph, 21, 4)
+
+  # Structurally invalid specs deopt InvalidInput.
+  v1 = value_shape(1, Scalar)
+  dup_spec = OwnershipSpec([v1, v1], [], [], [], [], None)
+  assert !spec_valid(dup_spec)
+  assert u34_unchanged_output(run_pass(input, config_for(dup_spec)), input,
+    Ir2Opt.InvalidInput)
+  missing_use = OwnershipSpec([ValueInfo(uses: [4], ..v1)], [], [], [], [], None)
+  assert u34_unchanged_output(run_pass(input, config_for(missing_use)), input,
+    Ir2Opt.InvalidInput)
+  bad_cap = OwnershipSpec([], [], [CaptureInfo(handler_id: Ir2Types.HandlerId(-1),
+    ..capture_shape(Ir2Types.HandlerId(1), Ir2Types.CaptureValue(0), Borrow))], [], [], None)
+  assert u34_unchanged_output(run_pass(input, config_for(bad_cap)), input,
+    Ir2Opt.InvalidInput)
+  borrowed_missing_owner = OwnershipSpec([], [StateInfo(borrowed: True,
+    ..state_shape(5, Cell))], [], [], [], None)
+  assert u34_unchanged_output(run_pass(input, config_for(borrowed_missing_owner)),
+    input, Ir2Opt.InvalidInput)
+
+  # Unbalanced capture bill/path deopts PreconditionFailed unchanged.
+  base_spec = u34_normal_spec()
+  bspec = base_spec.balance match {
+    Some(b) -> b
+    None -> panic("missing balance spec")
+  }
+  bad_paths = List.map(List.enumerate(bspec.paths), |(i, p)| {
+    if i == 1 { Ir2RcFrame.Path(p.reason, p.stores, Ir2RcFrame.Bill(0, 1, 1, 0)) } else { p }
+  })
+  bad_balance = BalanceSpec(bspec.capture, bspec.env, bspec.path_stores, bad_paths)
+  unbal_spec = OwnershipSpec(values: base_spec.values, states: base_spec.states,
+    captures: base_spec.captures, borrows: base_spec.borrows,
+    paths: base_spec.paths, balance: Some(bad_balance))
+  assert spec_valid(unbal_spec) && !balance_ok(bad_balance)
+  assert u34_unchanged_output(run_pass(input, config_for(unbal_spec)), input,
+    Ir2Opt.PreconditionFailed)
+
+  # Borrow owner dropped early on a failure/defect/interrupt path deopts.
+  early_paths = List.map(base_spec.paths, |p| {
+    if p.kind == DefectPath { PathDrops(DefectPath, [DropStep(1, 2)]) } else { p }
+  })
+  early_spec = OwnershipSpec(values: base_spec.values, states: base_spec.states,
+    captures: base_spec.captures, borrows: base_spec.borrows,
+    paths: early_paths, balance: base_spec.balance)
+  assert spec_valid(early_spec) && analyze_ownership(early_spec) == None
+  assert u34_unchanged_output(run_pass(input, config_for(early_spec)), input,
+    Ir2Opt.PreconditionFailed)
+
+  # Malformed marker argument deopts PreconditionFailed unchanged.
+  bad_blocks = u34_bad_marker_blocks()
+  assert Ir2Cfg.verify(bad_blocks)
+  bad_in = u34_input(bad_blocks, graph, 21, 4)
+  assert u34_unchanged_output(run_pass(bad_in, config_for(empty_spec())), bad_in,
+    Ir2Opt.PreconditionFailed)
+  # Unknown marker op or id is also rejected.
+  bad_op_blocks = u34_marker_blocks([(999, 1)])
+  assert Ir2Cfg.verify(bad_op_blocks)
+  bad_op_in = u34_input(bad_op_blocks, graph, 21, 4)
+  assert u34_unchanged_output(run_pass(bad_op_in, config_for(empty_spec())),
+    bad_op_in, Ir2Opt.PreconditionFailed)
+  unknown_id_blocks = u34_marker_blocks([(OP_DUP, 77)])
+  unknown_in = u34_input(unknown_id_blocks, graph, 21, 4)
+  assert u34_unchanged_output(run_pass(unknown_in, config_for(empty_spec())),
+    unknown_in, Ir2Opt.PreconditionFailed)
+
+  # Empty ownership spec with no markers is a clean no-change.
+  plain = u34_input(u34_marker_blocks([]), graph, 21, 4)
+  assert Ir2Cfg.verify(plain.blocks)
+  nc = run_pass(plain, config_for(empty_spec()))
+  assert u34_unchanged_output(nc, plain, Ir2Opt.NoChange)
+  rnc = Ir2Opt.run(plain, [pass_for(config_for(empty_spec()))])
+  assert u34_unchanged_result(rnc, plain) && rnc.reason == Ir2Opt.NoChange
+}
+
+@test
+fn u34_pass_tamper_stale_and_verification() {
+  blocks = u34_marker_blocks(u34_normal_markers())
+  cfg = config_for(u34_normal_spec())
+  graph = u34_memory_graph(21, Ir2Facts.Proved, 4)
+  input = u34_input(blocks, graph, 21, 4)
+
+  # Forged provenance / duplicate fact / stale version table fail audit.
+  fact = List.get(graph.facts.facts, 0) match {
+    Some(f) -> f
+    None -> panic("missing fact")
+  }
+  forged_fact = Ir2Facts.OptFact(provenance: "forge", ..fact)
+  forged_table = Ir2Facts.opt_table([forged_fact], [], [Ir2Facts.SiteVersion(21, 4)], 0)
+  forged_graph = Ir2Flatten.OptGraph(graph.graph, forged_table)
+  assert !Ir2Flatten.opt_audit(forged_graph)
+  fin = u34_input(blocks, forged_graph, 21, 4)
+  assert u34_unchanged_output(run_pass(fin, cfg), fin, Ir2Opt.InvalidTable)
+  rf = Ir2Opt.run(fin, [pass_for(cfg)])
+  assert u34_unchanged_result(rf, fin) && rf.reason == Ir2Opt.InvalidTable
+
+  dup_fact = Ir2Facts.opt_fact(2, 21, Ir2Facts.FactMemory(Ir2Facts.NonEscaping),
+    [], [], 4, Ir2Facts.Proved)
+  dup_table = Ir2Facts.opt_table([fact, dup_fact], [], [Ir2Facts.SiteVersion(21, 4)], 0)
+  dup_graph = Ir2Flatten.OptGraph(graph.graph, dup_table)
+  assert !Ir2Flatten.opt_audit(dup_graph)
+  du = u34_input(blocks, dup_graph, 21, 4)
+  assert u34_unchanged_output(run_pass(du, cfg), du, Ir2Opt.InvalidTable)
+
+  stale_table = Ir2Facts.opt_table([fact], [], [Ir2Facts.SiteVersion(21, 5)], 0)
+  stale_graph = Ir2Flatten.OptGraph(graph.graph, stale_table)
+  assert !Ir2Flatten.opt_audit(stale_graph)
+  si = u34_input(blocks, stale_graph, 21, 4)
+  assert u34_unchanged_output(run_pass(si, cfg), si, Ir2Opt.InvalidTable)
+
+  # Maximum version / graph generation deopt StaleVersion without saturation.
+  maxv = 2147483647
+  mv = u34_input(blocks, u34_memory_graph(21, Ir2Facts.Proved, maxv), 21, 4)
+  assert u34_unchanged_output(run_pass(mv, cfg), mv, Ir2Opt.StaleVersion)
+  rmv = Ir2Opt.run(mv, [pass_for(cfg)])
+  assert u34_unchanged_result(rmv, mv) && rmv.reason == Ir2Opt.StaleVersion
+  mg = u34_input(blocks, u34_graph_gen(21, Ir2Facts.FactMemory(Ir2Facts.NonEscaping),
+    Ir2Facts.Proved, 4, maxv), 21, 4)
+  assert u34_unchanged_output(run_pass(mg, cfg), mg, Ir2Opt.StaleVersion)
+
+  # Forged/stale publication never replaces the original graph.
+  good = run_pass(input, cfg)
+  assert good.status == Ir2Opt.Changed
+  stale_ms = List.map(good.publication.mappings,
+    |m| Ir2Flatten.Mapping(m.src, m.dst, False))
+  stale_plan = Ir2Opt.Publication(stale_ms, good.publication.reproved,
+    good.publication.opt_reproved, good.publication.small, good.publication.cold)
+  assert Ir2Opt.publish_opt(input.graph, stale_plan, good.graph) == input.graph
+  # Tampered candidate graph fact fails audit and is rejected by publish.
+  cand_fact = List.get(good.graph.facts.facts, 0) match {
+    Some(f) -> f
+    None -> panic("missing published fact")
+  }
+  tampered_table = Ir2Facts.OptTable(facts: [Ir2Facts.OptFact(provenance: "forge", ..cand_fact)],
+    ..good.graph.facts)
+  tampered_graph = Ir2Flatten.OptGraph(good.graph.graph, tampered_table)
+  assert !Ir2Flatten.opt_audit(tampered_graph)
+  assert Ir2Opt.publish_opt(input.graph, good.publication, tampered_graph) == input.graph
+}
+
+@test
+fn u34_boundaries_ids_sites_and_empty_inputs() {
+  cfg = config_for(u34_normal_spec())
+  blocks = u34_marker_blocks(u34_normal_markers())
+  graph = u34_memory_graph(21, Ir2Facts.Proved, 4)
+
+  # Empty/invalid blocks and sites.
+  empty_blocks = u34_input([], graph, 21, 4)
+  assert u34_unchanged_output(run_pass(empty_blocks, cfg), empty_blocks, Ir2Opt.InvalidInput)
+  assert List.all([0, -1, 2147483647 + 1], |site| {
+    bad = u34_input(blocks, graph, site, 4)
+    u34_unchanged_output(run_pass(bad, cfg), bad, Ir2Opt.InvalidInput)
+  })
+  zsite = u34_input(blocks, graph, 0, 4)
+  rz = Ir2Opt.run(zsite, [pass_for(cfg)])
+  assert u34_unchanged_result(rz, zsite) && rz.reason == Ir2Opt.InvalidInput
+
+  # Maximum site id works with a fresh version.
+  high = 2147483647
+  hi = u34_input(blocks, u34_memory_graph(high, Ir2Facts.Proved, 0), high, 4)
+  rh = run_pass(hi, cfg)
+  assert rh.status == Ir2Opt.Changed && rh.reason == Ir2Opt.NoDeopt && rh.cost == 1
+  assert Ir2Cfg.verify(rh.blocks) && Ir2Flatten.opt_audit(rh.graph)
+  assert Ir2Facts.opt_version(rh.graph.facts, high) == 1
+  assert Ir2Flatten.opt_accept(rh.graph, high, Ir2Facts.FactMemory(Ir2Facts.NonEscaping))
+
+  # Maximum entity id is valid in analysis and marker rewriting.
+  mmax = 2147483647
+  vmax = value_shape(mmax, Scalar)
+  max_spec = OwnershipSpec([vmax], [], [], [], [], None)
+  max_blocks = u34_marker_blocks([(OP_DUP, mmax)])
+  max_in = u34_input(max_blocks, graph, 21, 4)
+  mout = run_pass(max_in, config_for(max_spec))
+  assert mout.status == Ir2Opt.Changed && Ir2Cfg.verify(mout.blocks)
+  assert u34_count_markers(mout.blocks) == 0
+  assert plan_values([vmax]) != None
+  assert plan_states([state_shape(mmax, Cell)]) != None
+
+  # Empty lists analyze cleanly and have deterministic empty plans.
+  a0 = analyze_ownership(empty_spec()) match {
+    Some(a) -> a
+    None -> panic("empty spec should analyze")
+  }
+  assert a0.values == [] && a0.states == [] && a0.captures == []
+  assert a0.borrows == [] && a0.nodes == [] && a0.balance_ok
+  assert analyze_ownership(OwnershipSpec([], [], [], [], [], None)) == Some(a0)
+
+  # Maximum stores bill still balances exactly.
+  h = Ir2Types.HandlerId(1)
+  cap = CaptureInfo(mode: Shared, stores_into_result: True,
+    ..capture_shape(h, Ir2Types.CaptureValue(0), Shared))
+  env = Ir2RcFrame.Object(1, [], True, 0, 0, 0)
+  max_stores = List.map(path_kinds(), |k| StorePath(k, 2147483647))
+  b = u34_balance_fixture(cap, env, max_stores)
+  assert balance_ok(b) && List.length(b.paths) == 5
+  assert List.all(b.paths, |p| p.stores == 2147483647
+    && p.charge == Ir2RcFrame.Bill(1, 0, 0, 2147483647))
+  assert List.get(b.paths, 0) == Some(Ir2RcFrame.Path(Ir2RcFrame.Normal,
+    2147483647, Ir2RcFrame.Bill(1, 0, 0, 2147483647)))
+  # One-path store lists fail balance_ok directly.
+  one_store = u34_balance_fixture(cap, env, [StorePath(NormalPath, 2147483647)])
+  assert !balance_ok(one_store)
+}
+
+fn u34_required_marker_spec() -> OwnershipSpec {
+  v1 = ValueInfo(kind: String, later: True, crosses_suspend: True,
+    ..value_shape(1, String))
+  v2 = ValueInfo(later: True, crosses_suspend: True, ..value_shape(2, Scalar))
+  v3 = ValueInfo(kind: String, later: True, ..value_shape(3, String))
+  s1 = StateInfo(escapes: True, ..state_shape(10, Cell))
+  s2 = StateInfo(crosses_suspend: True, ..state_shape(11, Cell))
+  OwnershipSpec([v1, v2, v3], [s1, s2], [], [], [], None)
+}
+
+@test
+fn u34_pass_keeps_pins_saves_and_heap_state_boundaries() {
+  spec = u34_required_marker_spec()
+  markers = [
+    (OP_HOST_PIN, 1),
+    (OP_SAVE, 1),
+    (OP_HOST_PIN, 2),
+    (OP_SAVE, 2),
+    (OP_SAVE, 3),
+    (OP_STATE_PLACE, 10),
+    (OP_STATE_PLACE, 11),
+  ]
+  blocks = u34_marker_blocks(markers)
+  graph = u34_memory_graph(21, Ir2Facts.Proved, 0)
+  input = u34_input(blocks, graph, 21, 4)
+  out = run_pass(input, config_for(spec))
+  assert out.status == Ir2Opt.Changed && out.reason == Ir2Opt.NoDeopt
+  assert Ir2Cfg.verify(out.blocks) && Ir2Flatten.opt_audit(out.graph)
+  assert u34_count_markers(out.blocks) == 4
+  assert u34_count_invokes(out.blocks) == 3
+  assert u34_term_is_marker(out.blocks, 0, OP_HOST_PIN, 1)
+  assert u34_term_is_marker(out.blocks, 1, OP_SAVE, 1)
+  assert u34_term_is_invoke(out.blocks, 2)
+  assert u34_term_is_marker(out.blocks, 3, OP_SAVE, 2)
+  assert u34_term_is_invoke(out.blocks, 4)
+  assert u34_term_is_marker(out.blocks, 5, OP_STATE_PLACE, 10)
+  assert u34_term_is_invoke(out.blocks, 6)
+  assert Ir2Cfg.run(out.blocks) == Ir2Cfg.run(input.blocks)
+  assert Ir2Facts.opt_version(out.graph.facts, 21) == 1
+}
+
+@test
+fn u34_pass_keeps_solved_string_host_pin() {
+  vdep = ValueInfo(id: 1, uses: [2], later: True, ..value_shape(1, String))
+  vcross = ValueInfo(id: 2, later: True, crosses_suspend: True,
+    ..value_shape(2, String))
+  spec = OwnershipSpec([vdep, vcross], [], [], [], [], None)
+  markers = [
+    (OP_HOST_PIN, 1),
+    (OP_SAVE, 1),
+    (OP_HOST_PIN, 2),
+    (OP_SAVE, 2),
+  ]
+  blocks = u34_marker_blocks(markers)
+  input = u34_input(blocks, u34_memory_graph(21, Ir2Facts.Proved, 0), 21, 4)
+  out = run_pass(input, config_for(spec))
+  assert out.status == Ir2Opt.Changed && out.reason == Ir2Opt.NoDeopt
+  assert u34_count_markers(out.blocks) == 3
+  assert u34_count_invokes(out.blocks) == 1
+  assert u34_term_is_marker(out.blocks, 0, OP_HOST_PIN, 1)
+  assert u34_term_is_invoke(out.blocks, 1)
+  assert u34_term_is_marker(out.blocks, 2, OP_HOST_PIN, 2)
+  assert u34_term_is_marker(out.blocks, 3, OP_SAVE, 2)
+  assert Ir2Cfg.run(out.blocks) == Ir2Cfg.run(input.blocks)
+}
+
+@test
+fn u34_pass_keeps_required_dup_drop_markers() {
+  vchain1 = ValueInfo(id: 1, uses: [2], ..value_shape(1, Scalar))
+  vchain2 = ValueInfo(id: 2, escapes: True, ..value_shape(2, Scalar))
+  vdup = ValueInfo(id: 3, consumes: True, later: True,
+    ..value_shape(3, Scalar))
+  vown = ValueInfo(id: 4, owned: True, ..value_shape(4, Scalar))
+  spec = OwnershipSpec([vchain1, vchain2, vdup, vown], [], [], [], [], None)
+  markers = [
+    (OP_DROP, 1),
+    (OP_DUP, 1),
+    (OP_DROP, 2),
+    (OP_DUP, 2),
+    (OP_DUP, 3),
+    (OP_DROP, 3),
+    (OP_DROP, 4),
+    (OP_DUP, 4),
+  ]
+  blocks = u34_marker_blocks(markers)
+  input = u34_input(blocks, u34_memory_graph(21, Ir2Facts.Proved, 0), 21, 4)
+  out = run_pass(input, config_for(spec))
+  assert out.status == Ir2Opt.Changed && out.reason == Ir2Opt.NoDeopt
+  assert u34_count_markers(out.blocks) == 4
+  assert u34_count_invokes(out.blocks) == 4
+  assert u34_term_is_marker(out.blocks, 0, OP_DROP, 1)
+  assert u34_term_is_invoke(out.blocks, 1)
+  assert u34_term_is_marker(out.blocks, 2, OP_DROP, 2)
+  assert u34_term_is_invoke(out.blocks, 3)
+  assert u34_term_is_marker(out.blocks, 4, OP_DUP, 3)
+  assert u34_term_is_invoke(out.blocks, 5)
+  assert u34_term_is_marker(out.blocks, 6, OP_DROP, 4)
+  assert u34_term_is_invoke(out.blocks, 7)
+  assert Ir2Cfg.run(out.blocks) == Ir2Cfg.run(input.blocks)
+}
+
+@test
+fn u34_determinism_repeat_and_permuted_inputs() {
+  v1 = ValueInfo(id: 1, later: True, ..value_shape(1, Scalar))
+  v2 = ValueInfo(id: 2, escapes: True, ..value_shape(2, Scalar))
+  v3 = ValueInfo(id: 3, consumes: True, later: True,
+    ..value_shape(3, Scalar))
+  s10 = StateInfo(crosses_suspend: True, ..state_shape(10, Cell))
+  s11 = StateInfo(escapes: True, ..state_shape(11, Writer))
+  h = Ir2Types.HandlerId(1)
+  cap1 = CaptureInfo(handler_id: h, capture: Ir2Types.CaptureValue(0),
+    kind: String, mode: Borrow, crosses_suspend: True, crosses_host: False,
+    stores_into_result: False)
+  cap2 = CaptureInfo(handler_id: h, capture: Ir2Types.CaptureValue(1),
+    kind: Scalar, mode: Shared, crosses_suspend: False, crosses_host: False,
+    stores_into_result: True)
+  b1 = BorrowInfo(2, 1, 0, 2, False, False)
+  b2 = BorrowInfo(3, 2, 0, 3, False, False)
+  paths = List.map(path_kinds(), |k| {
+    PathDrops(k, [DropStep(1, 9), DropStep(2, 9), DropStep(3, 9)])
+  })
+  env = Ir2RcFrame.Object(1, [], True, 0, 0, 0)
+  bspec = u34_balance_fixture(cap2, env, u34_stores_by_index())
+  spec = OwnershipSpec([v1, v2, v3], [s10, s11], [cap1, cap2], [b1, b2],
+    paths, Some(bspec))
+  perm = OwnershipSpec(List.reverse(spec.values), List.reverse(spec.states),
+    List.reverse(spec.captures), List.reverse(spec.borrows),
+    List.reverse(spec.paths), spec.balance)
+  assert spec_valid(spec) && spec_valid(perm)
+  assert analyze_ownership(spec) != None
+  assert analyze_ownership(spec) == analyze_ownership(perm)
+
+  markers = [
+    (OP_DUP, 3),
+    (OP_DROP, 1),
+    (OP_DROP, 2),
+    (OP_DROP, 3),
+    (OP_STATE_PLACE, 10),
+    (OP_STATE_PLACE, 11),
+  ]
+  blocks = u34_marker_blocks(markers)
+  graph = u34_memory_graph(21, Ir2Facts.Proved, 0)
+  input = u34_input(blocks, graph, 21, 4)
+  cfg = config_for(spec)
+  out1 = run_pass(input, cfg)
+  out2 = run_pass(input, cfg)
+  assert out1.status == Ir2Opt.Changed && out1.reason == Ir2Opt.NoDeopt
+  assert u34_same_output(out1, out2)
+  out_perm = run_pass(input, config_for(perm))
+  assert u34_same_output(out1, out_perm)
+  assert Ir2Cfg.run(out1.blocks) == Ir2Cfg.run(input.blocks)
+}
+
+@test
+fn u34_handler_summary_capture_escape_and_borrow() {
+  h = Ir2Types.HandlerId(3)
+  cap_borrow = CaptureInfo(handler_id: h, capture: Ir2Types.CaptureValue(0),
+    kind: String, mode: Borrow, crosses_suspend: True, crosses_host: False,
+    stores_into_result: False)
+  cap_shared = capture_shape(h, Ir2Types.CaptureValue(1), Shared)
+  st_esc = StateInfo(escapes: True, ..state_shape(10, Writer))
+  st_cross = StateInfo(crosses_suspend: True, ..state_shape(11, Cell))
+  own = analyze_handler(h, [cap_borrow, cap_shared], [st_esc, st_cross]) match {
+    Some(x) -> x
+    None -> panic("missing handler ownership")
+  }
+  assert own.handler_id == h && List.length(own.captures) == 2
+  assert own.captures_escape && own.state_escapes
+  assert own.borrowed_capture && !own.borrowed_state
+  assert own.has_host_pin && own.crosses_suspend && !own.crosses_host
+
+  st_borrowed = StateInfo(borrowed: True, owner: Some(7), ..state_shape(12, Reader))
+  own_b = analyze_handler(h, [capture_shape(h, Ir2Types.CaptureValue(0), Borrow)],
+    [st_borrowed]) match {
+    Some(x) -> x
+    None -> panic("missing borrowed handler ownership")
+  }
+  assert own_b.borrowed_state && !own_b.state_escapes && !own_b.captures_escape
+  assert !own_b.has_host_pin && !own_b.crosses_suspend && !own_b.crosses_host
+
+  # Pinned state alone must make the handler ownership summary report a pin.
+  st_pinned = StateInfo(pinned: True, ..state_shape(13, Cell))
+  own_p = analyze_handler(h, [], [st_pinned]) match {
+    Some(x) -> x
+    None -> panic("missing pinned handler ownership")
+  }
+  assert own_p.has_host_pin && own_p.state_escapes
+  assert !own_p.borrowed_state && !own_p.crosses_suspend && !own_p.crosses_host
+
+  other = capture_shape(Ir2Types.HandlerId(4), Ir2Types.CaptureValue(0), Borrow)
+  assert analyze_handler(h, [other], []) == None
+  assert analyze_handler(Ir2Types.HandlerId(-1), [], []) == None
+}
+
+fn u34_bad_verify_pass(input: Ir2Opt.PassInput) -> Ir2Opt.PassOutput fails {} uses {} {
+  Ir2Opt.PassOutput(Ir2Opt.Changed, Ir2Opt.NoDeopt, [], input.graph,
+    input.effects, 1, Ir2Opt.empty_publication())
+}
+
+@test
+fn u34_pass_driver_verification_rolls_back() {
+  spec = u34_normal_spec()
+  blocks = u34_marker_blocks(u34_normal_markers())
+  graph = u34_memory_graph(21, Ir2Facts.Proved, 4)
+  input = u34_input(blocks, graph, 21, 4)
+  good = pass_for(config_for(spec))
+  bad = Ir2Opt.Pass("u34-bad-verify", "TEST.U34.BAD_VERIFY",
+    u34_bad_verify_pass, [Ir2Facts.FactMemory(Ir2Facts.NonEscaping)])
+  r = Ir2Opt.run(input, [good, bad])
+  assert r.status == Ir2Opt.Unchanged && r.reason == Ir2Opt.PostVerificationFailed
+  assert Ir2Opt.same_blocks(r.blocks, input.blocks)
+  assert r.graph == input.graph && r.effects == input.effects
+  assert r.counters.applied == 1 && r.counters.rewrites == 1
+  assert r.counters.rolled_back == 1 && r.rolled_back == 1
+  assert Ir2Opt.verified(r)
+  assert List.map(r.decisions, |d| (d.name, d.action, d.reason)) == [
+    ("handler-ownership", Ir2Opt.Applied, Ir2Opt.NoDeopt),
+    ("u34-bad-verify", Ir2Opt.RolledBack, Ir2Opt.PostVerificationFailed),
+  ]
+}
