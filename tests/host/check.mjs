@@ -71,6 +71,8 @@ try {
   const missing = run(compiler, ["build", jsOnly, "--lib", lib, "--target", "native",
     "-o", join(out, "no-binding")], 1);
   assert.match(missing.stderr, /^error\[E5001\]: .*no declaration.*`c`/);
+  const leak = run(compiler, ["check", "tests/rejected/escaping_capability.emel", "--lib", lib], 1);
+  assert.match(leak.stderr, /capability `c` leaves the `with`/);
   const driver = join(out, "driver");
   run(compiler, ["build", "tests/host/driver", "--lib", lib, "-o", driver]);
   const source = resolve("tests/host/events.emel");
@@ -111,7 +113,7 @@ try {
     }
     for (const file of ["tests/programs/user_effects.emel", "tests/programs/rejoin.emel",
       "tests/programs/state.emel", "tests/programs/file_effects.emel",
-      "tests/host/clock.emel", "tests/host/random.emel", "tests/host/release.emel"]) {
+      "tests/host/regions.emel", "tests/host/clock.emel", "tests/host/random.emel", "tests/host/release.emel"]) {
       run(compiler, ["build", file, "--lib", lib, "--target", target, "--out-dir", dir]);
       const [programPath, ...options] = program(dir, target);
       const startedAt = Date.now();

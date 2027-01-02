@@ -1,6 +1,7 @@
 # Name resolution and type checking of function bodies (`[type]`), from the syntax tree to Core.
 
 import Capabilities.{Direct, Need, Reference}
+import CaptureCheck
 import Core.{
   Again,
   Any,
@@ -264,6 +265,8 @@ fn home_type_of(home: Home, st: State, t: TypeExpr, at: Int) -> (Ty, State) fail
 }
 
 type Env(
+  ## Float patterns use numeric equality, including the two signed zeros.
+  pattern_tests: Option[List[Core]],
   home: Home,
   locals: Table[String, Meaning],
   ## The innermost loop, when the expression is in its tail position, or -1.
@@ -711,6 +714,7 @@ pub fn check_function(
   inst_params = List.map(info.params, |(l, t)| (l, subst_effects(formal_ios, formal_fails, t)))
   inst_returns = subst_effects(formal_ios, formal_fails, info.returns)
   env = Env(
+    None,
     Home(
       g,
       scope,
@@ -847,6 +851,7 @@ pub fn check_trait_defaults(
               ),
             )
             env = Env(
+              None,
               Home(
                 g,
                 scope,
@@ -1042,7 +1047,7 @@ pub fn check_impl(
   if !List.is_empty(missing) {
     fail CompileError(
       imp_decl.at,
-      "missing required method(s) in `impl #{Scope.last_segment(ty.name)}: #{Scope.last_segment(tr.name)}`: #{List.join(missing, ", ")}",
+      "incomplete impl: missing #{if List.length(missing) == 1 { "method" } else { "methods" }} #{List.join(missing, ", ")}",
     )
   }
   self_ty = Con(ty.name, List.map(imp.type_params, |p| Con("'#{p.name}", [])))
@@ -1147,6 +1152,7 @@ fn check_impl_method(
   # Inside impl method bodies, impl head type params are writable (spec 10.2).
   impl_tp_names = List.map(imp.type_params, |p| p.name)
   base_env = Env(
+    None,
     Home(
       me.g,
       scope,
@@ -1260,6 +1266,7 @@ fn check_impl_method(
 fn pat_binders(p: Pattern, acc: List[String]) -> List[String] {
   p match {
     Binder(name:, ..)            -> [name, ..acc]
+    Syntax.Scoped(name:, ..)    -> [name, ..acc]
     ConstructorPattern(args:, ..) -> List.fold(args, from: acc, f: |a, (_, ap)| pat_binders(ap, a))
     TuplePattern(ps)             -> List.fold(ps, from: acc, f: |a, ap| pat_binders(ap, a))
     ListPattern(ps, rest) -> {
@@ -1379,7 +1386,7 @@ fn expr_contains_self(e: Expr) -> Bool {
         None    -> False
       })
     }
-    Finally(b, cleanup) -> expr_contains_self(b) || expr_contains_self(cleanup)
+    Finally(b, cleanup, _) -> expr_contains_self(b) || expr_contains_self(cleanup)
     With(_, b) -> expr_contains_self(b)
     _          -> False
   }
@@ -1740,7 +1747,7 @@ fn eager_const_refs(g: Globals, scope: Scope, e: Expr, acc: List[String]) -> Lis
         None    -> a1
       }
     }
-    Finally(b, c) -> eager_const_refs(g, scope, c, eager_const_refs(g, scope, b, acc))
+    Finally(b, c, _) -> eager_const_refs(g, scope, c, eager_const_refs(g, scope, b, acc))
     With(_, body) -> eager_const_refs(g, scope, body, acc)
     _             -> acc
   }
@@ -1840,7 +1847,7 @@ fn all_value_refs(
         None    -> a1
       }
     }
-    Finally(b, c) -> all_value_refs(g, fn_by_short, scope, c, all_value_refs(g, fn_by_short, scope, b, acc))
+    Finally(b, c, _) -> all_value_refs(g, fn_by_short, scope, c, all_value_refs(g, fn_by_short, scope, b, acc))
     With(_, body) -> all_value_refs(g, fn_by_short, scope, body, acc)
     _             -> acc
   }
@@ -2499,6 +2506,7 @@ fn check_inferred_scc(
         }
         (c_body_io, c_body_fail) = Table.get(const_body_effects, name) |> Option.or((0, 0))
         env = Env(
+          None,
           Home(
             g_scc,
             scope,
@@ -2605,6 +2613,7 @@ fn check_inferred_scc(
           Table.insert(m, "'#{p.name}", p.bounds)
         })
         env0 = Env(
+          None,
           Home(
             g_scc,
             scope,
@@ -2831,6 +2840,7 @@ fn check_inferred_scc(
         tparams_ord = List.reverse(tparams)
         pnames = List.map(tparams_ord, |p| p.name)
         env = Env(
+          None,
           Home(
             g,
             cc.scope,
@@ -2952,6 +2962,7 @@ fn check_inferred_scc(
           CompileError(at:, message:) -> fail ConstCompileError(cf.scope.module, at, message)
         }
         env = Env(
+          None,
           Home(
             g,
             cf.scope,
@@ -4407,8 +4418,27 @@ fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State)
     Fail(value)                  -> check_fail(env, st, value, e.at)
     Assert(value) -> {
       (core, st) = check(inner(env), st, value, BOOL)
-      failed = CallFn("Prelude.panic", [], [Str("assertion failed")], False)
-      (Branch(core, Num(0), failed), unify(st, want, UNIT, e.at))
+      (spelling, location) = Table.at(env.home.scope.assertions, e.at) |> Option.or(("", ""))
+      message = if spelling == "" { "assertion failed" } else { "assertion failed: #{spelling}" }
+      on_false = |detail: Core| {
+        text = if location == "" { detail } else {
+          CallFn("String.remember_assertion", [], [Str(location), detail], False)
+        }
+        CallFn("Prelude.panic", [], [text], False)
+      }
+      st = unify(st, want, UNIT, e.at)
+      core match {
+        Compare(op, ty, x, y) -> {
+          # Save each operand once, in order. Inspection is confined to the
+          # failure branch, after monomorphization determines Show support.
+          (a, st) = fresh(st)
+          (b, st) = fresh(st)
+          detail = Join([Str(message), ShowOf(3, ty, Local(a)), ShowOf(4, ty, Local(b))])
+          branch = Branch(Compare(op, ty, Local(a), Local(b)), Num(0), on_false(detail))
+          (Let(a, x, Let(b, y, branch)), st)
+        }
+        _ -> (Branch(core, Num(0), on_false(Str(message))), st)
+      }
     }
     Block(statements)            -> check_block(env, st, statements, e.at, want)
     Lambda(params, body)         -> check_lambda(env, st, params, body, e.at, want)
@@ -4416,7 +4446,7 @@ fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State)
     Tuple([])                    -> (Num(0), unify(st, want, UNIT, e.at))
     Tuple(es)                    -> check_tuple(env, st, es, e.at, want)
     ListOf(es, tail)             -> check_list(env, st, es, tail, e.at, want)
-    Finally(body, cleanup) -> {
+    Finally(body, cleanup, owner) -> {
       # A handler's release runs after both an ordinary result and a typed failure.
       # Re-raise the very same error. Each branch gets distinct local identifiers.
       (value, st) = fresh(st)
@@ -4430,8 +4460,16 @@ fn check(env: Env, st: State, e: Expr, want: Ty) -> (Core, State)
       (defect, st) = fresh(st)
       (closed, st) = fresh(st)
       (on_defect, st) = check(inner(env), st, cleanup, UNIT)
-      resume = CallFn("Prelude.panic", [], [Local(defect)], False)
-      protected = RescueDefect(result, defect, Let(closed, on_defect, resume))
+      # A cleanup can itself raise a defect. Save the primary kind before
+      # running any user code, so a constant cycle remains retryable.
+      (cycle, st) = fresh(st)
+      (secondary, st) = fresh(st)
+      note = Str("\nnote: the release of handler #{owner} also failed: ")
+      combined = Join([Local(defect), note, Local(secondary)])
+      message = RescueDefect(Seq(on_defect, Local(defect)), secondary, combined)
+      resume = Prim("$defect.resume", [Local(closed), Local(cycle)])
+      preserve = Let(cycle, Prim("$defect.cycle", []), Let(closed, message, resume))
+      protected = RescueDefect(result, defect, preserve)
       guarded = Rescue(protected, caught, [Case(Any, None, again)])
       (Let(value, guarded, Let(done, normal, Local(value))), st)
     }
@@ -5664,6 +5702,15 @@ fn check_block(env: Env, st: State, statements: List[Statement], at: Int, want: 
       (core, st) = check(inner(env), st, value, ty)
       (id, st) = fresh(st)
       pattern match {
+        Syntax.Scoped(name, site, provider) -> {
+          st = binding_site(env, st, site, name, id, ty)
+          (after, st) = check_block(define(env, name, id, ty), st, rest, at, want)
+          if CaptureCheck.leaves(env.home.globals, id, after) {
+            label = if String.starts_with(name, "$") { provider } else { name }
+            fail CompileError(site, "capability `#{label}` leaves the `with` that made it")
+          }
+          (Let(id, core, after), st)
+        }
         Binder(name:, at: site) -> {
           st = binding_site(env, st, site, name, id, ty)
           (after, st) = check_block(define(env, name, id, ty), st, rest, at, want)
@@ -5943,7 +5990,10 @@ fn check_arms(
 
 fn check_arm(env: Env, st: State, arm: Arm, ty: Ty, want: Ty) -> (Case, State)
   fails CompileError | NeedsPromote {
-  (pat, bound, st) = check_pattern(env, st, arm.pattern, ty, arm.body.at)
+  entering = Env(pattern_tests: Some([]), ..env)
+  (pat, bound, st) = check_pattern(entering, st, arm.pattern, ty, arm.body.at)
+  tests = Option.or(bound.pattern_tests, [])
+  bound = Env(pattern_tests: None, ..bound)
   (guard, st) = arm.guard match {
     Some(g) -> {
       (core, st) = check(inner(bound), st, g, BOOL)
@@ -5951,6 +6001,10 @@ fn check_arm(env: Env, st: State, arm: Arm, ty: Ty, want: Ty) -> (Case, State)
     }
     None -> (None, st)
   }
+  guard = List.fold(tests, from: guard, f: |rest, test| rest match {
+    None -> Some(test)
+    Some(other) -> Some(Branch(test, other, Num(0)))
+  })
   (body, st) = check(bound, st, arm.body, want)
   (Case(pat, guard, body), st)
 }
@@ -6041,6 +6095,14 @@ fn check_pattern(env: Env, st: State, pattern: Pattern, ty: Ty, at: Int) -> (Pat
       (id, st) = fresh(st)
       st = binding_site(env, st, site, name, id, ty)
       (Bound(id), define(env, name, id, ty), st)
+    }
+    Syntax.Scoped(..) -> fail CompileError(at, "a capability binding needs a with")
+    Syntax.FloatPattern(raw, site) -> {
+      tests = env.pattern_tests |> Option.or_fail(CompileError(site, "a Float literal is a refutable pattern"))
+      (hi, lo) = Ieee754.parse_f64_bits(raw) |> Option.or_fail(CompileError(site, "malformed Float literal `#{raw}`"))
+      (id, st) = fresh(st)
+      check = Compare("==", FLOAT, Local(id), FloatVal(hi, lo))
+      (Bound(id), Env(pattern_tests: Some([check, ..tests]), ..env), unify(st, ty, FLOAT, site))
     }
     IntPattern(raw, neg) -> (
       IntPat(ty, raw, neg),

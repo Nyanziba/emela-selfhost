@@ -255,7 +255,12 @@ from the compiler's command-line entry point.
 - `Driver.emit` builds from the snapshot. `Driver.tests` and `Driver.emit_tests` select by
   substring and give a tool the ordered names and the runner of `[cmd.test.events]`.
   The stream ends with the `done` event even after a failed test. `emelac test` retains
-  its direct runner and exit codes.
+  its direct runner and exit codes. An assertion in a test event reports its source
+  location and the text of the expression. For a failed comparison with a Show
+  implementation it also reports the two values, evaluated once.
+- `Driver.emit_report` takes the entry module, an optional test filter and the
+  directories and output names of resolved packages. Its report identifies copied
+  host files, input files and directories, JS package imports and native C sources.
 
 Run `node tests/host/check.mjs build/stage2` after the bootstrap. It checks an in-memory
 change, a library without a main function, streaming input while the pipe is still open,
@@ -297,6 +302,19 @@ as the first parameter of a custom adapter is supplied by `@entry`. Importing th
 leaves `main` idle. The single-argument form of `@entry(Http.serve)` produces a Fetch
 handler. Building it to a directory also produces `serve.mjs` for Node.js. WASI HTTP
 components and the per-request background capability are not supported by this adapter.
+
+File-backed JS builds resolve `@external(js, "./path.mjs", "name")` from its declaring
+module. The output includes neighbouring resources under `emela_project/`, `emela_tests/`
+or `emela_pomes/`. Move the entire output directory together. Single-file builds copy
+only the files named explicitly. A file outside the roots keeps an absolute file URL.
+Local host files need a file-backed build. Package imports are discovered from direct
+bindings and static imports and re-exports, without evaluating JS during compilation.
+
+Native builds link synchronous `@external(c, "./path.c", "name")` sources and accept
+system symbols via `@external(c, "name")`. The generated `emela.h` provides the
+synchronous byte buffer and output functions. The bridge copies malloc-owned results,
+rejects NULs in input strings, and repairs invalid UTF-8 from the host. Arrays and
+asynchronous host callbacks are outside this C interface.
 
 `Std.Command` transports binary input and output via private files on POSIX hosts. It
 distinguishes signals from an explicit exit status and observes the configured combined

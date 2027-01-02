@@ -1,9 +1,12 @@
 # The compiler and its in-process interface for Emela tools.
 
+import AssertionSites
 import Attempt
 import Capabilities.{Missing}
 import CCodegen
 import COutput
+import CHost
+import HostFiles.{Artifacts, Context, Plan, Request}
 import CollectFacts
 import Check.{ConstCompileError, ConstItem, FnItem}
 import Core.{
@@ -158,7 +161,7 @@ type Goal(target: Target, name: String, has_assembly: Bool)
   derive Eq
 
 ## `file` is the program, or its C file. `assembly` and `remarks` are empty if nobody asked for them.
-type Built(file: Bytes, assembly: Option[Bytes], remarks: List[OptRemark], service: Bool)
+type Built(file: Bytes, assembly: Option[Bytes], remarks: List[OptRemark], service: Bool, hosts: Plan)
 
 pub fn run(args: List[String]) -> Outcome fails Failure {
   args match {
@@ -199,7 +202,7 @@ fn compile(is_test: Bool, args: List[String]) -> Outcome fails Failure {
     if Option.is_some(cli.opt_remarks) {
       fail Failure("error: --opt-remarks does not work with --hex")
     }
-    built = build_bytes(target, pair_sources(cli.positional, []), cli, False, None, "Main.main")
+    built = build_bytes(target, pair_sources(cli.positional, []), cli, False, None, "Main.main", None)
     Print(Bytes.to_hex(built.file))
   } else {
     run_direct(cli)
@@ -453,7 +456,7 @@ pub fn signature(analysis: Analysis, name: String) -> Option[Signature] {
 
 pub fn analyze(project: Project, target: Option[String]) -> Analysis fails Failure {
   goal = resolve_goal(target, project.manifest)
-  (units, globals, _, refs) = inspect_program(goal.target, sources(project), True)
+  (units, globals, _, refs) = inspect_program(goal.target, sources(project), True, Table.empty())
   by_name = List.fold(units, from: Table.empty(), f: |t, u| Table.insert(t, u.source.name, u.original))
   requirements = List.head(units) |> Option.map(|u| u.required) |> Option.or(Table.empty())
   modules = List.filter_map(project.documents, |doc| {
@@ -500,7 +503,7 @@ pub fn analyze(project: Project, target: Option[String]) -> Analysis fails Failu
 ## Checks, builds and writes a program. Returns its path. On the native target the C compiler
 ## runs here, just as for a direct build.
 pub fn emit(project: Project, options: Output) -> String fails Failure {
-  write_build(project, options, None, "Main.main")
+  write_build(project, options, None, "Main.main", [], False).path
 }
 
 ## Emit the selected entry without renaming its module or shadowing an imported Main.
@@ -508,7 +511,7 @@ pub fn emit_entry(project: Project, options: Output, module: String) -> String f
   if !List.any(project.documents, |d| !d.file.is_dependency && d.file.name == module) {
     fail Failure("error: no project module `#{module}`")
   }
-  write_build(project, options, None, "#{module}.main")
+  write_build(project, options, None, "#{module}.main", [], False).path
 }
 
 ## Emit in memory for hosts without a filesystem. Callers provide
@@ -517,7 +520,7 @@ pub type JsOutput(main: String, launcher: Option[String])
 
 pub fn javascript(project: Project, module: String) -> JsOutput fails Failure {
   cli = Cli(False, False, Some("js"), None, None, None, [], None, None)
-  built = build_bytes(Js, sources(project), cli, False, None, "#{module}.main")
+  built = build_bytes(Js, sources(project), cli, False, None, "#{module}.main", None)
   text = Bytes.decode_utf8(built.file) |> Option.or_fail(Failure("error: invalid JS output"))
   JsOutput(text, if built.service { Some(JsService.SERVER) } else { None })
 }
@@ -525,12 +528,27 @@ pub fn javascript(project: Project, module: String) -> JsOutput fails Failure {
 ## Writes the test runner of [cmd.test.events]. The caller reads the result stream, including
 ## the final done event, and decides the exit status of the test command.
 pub fn emit_tests(project: Project, options: Output, filter: String) -> String fails Failure {
-  write_build(project, Output(is_test: True, ..options), Some(filter), "Main.main")
+  write_build(project, Output(is_test: True, ..options), Some(filter), "Main.main", [], False).path
+}
+
+pub type Emission(path: String, artifacts: Artifacts)
+
+## The caller supplies output names for the packages in its resolved graph.
+## A test filter selects the test runner instead of the entry module.
+pub fn emit_report(
+  project: Project, options: Output, module: String, filter: Option[String],
+  packages: List[(String, String)],
+) -> Emission fails Failure {
+  if Option.is_none(filter) && !List.any(project.documents, |d| !d.file.is_dependency && d.file.name == module) {
+    fail Failure("error: no project module `#{module}`")
+  }
+  write_build(project, Output(is_test: Option.is_some(filter), ..options), filter, "#{module}.main", packages, True)
 }
 
 fn write_build(
   project: Project, options: Output, events: Option[String], entry: String,
-) -> String fails Failure {
+  packages: List[(String, String)], header: Bool,
+) -> Emission fails Failure {
   cli = Cli(options.is_test, False, options.target, options.output, options.out_dir, None,
     [], options.opt_profile, options.opt_remarks)
   goal = resolve_goal(cli.target, project.manifest)
@@ -547,9 +565,16 @@ fn write_build(
   }
   ending = text_ending(goal, out_path)
   check_name(out_path, ending)
-  built = build_bytes(goal.target, modules, cli, ending == Some(".s"), events, entry)
-
   out_parent = Pome.parent_dir(out_path)
+  folders = if List.is_empty(packages) {
+    replacements = project.manifest |> Option.map(|m| m.replacements) |> Option.or([])
+    List.map(replacements, |(name, path)| {
+      (Pome.join_path(Option.or(project.dir, "."), path), "#{name}@replace")
+    })
+  } else { packages }
+  context = Context(project.dir, List.map(project.documents, |d| d.file), folders, out_parent, header)
+  built = build_bytes(goal.target, modules, cli, ending == Some(".s"), events, entry, Some(context))
+
   if !Fs.mkdir_all(out_parent) {
     fail Failure("error: could not create output directory `#{out_parent}`")
   }
@@ -563,9 +588,18 @@ fn write_build(
     fail Failure("error: `#{serve}` is not a generated HTTP launcher")
   }
   outputs = if launcher { [serve, ..outputs] } else { outputs }
-  cli.opt_remarks match {
-    None       -> ()
-    Some(path) -> check_remarks(path, outputs)
+  # Discarding remarks has no file to protect. Never write through a link,
+  # even when the link currently resolves to the discard device.
+  remarks = cli.opt_remarks match {
+    Some(path) where SourceFile.is_null(path) -> None
+    Some(path) -> {
+      check_remarks(path, outputs)
+      Some(path)
+    }
+    None -> None
+  }
+  HostFiles.install(built.hosts, out_parent) escape {
+    NotMade(message:) -> fail Failure(message)
   }
   write_output(goal.target, out_path, built) escape {
     NotMade(message:) -> fail Failure(message)
@@ -573,14 +607,14 @@ fn write_build(
   if launcher && !Fs.write_text(serve, JsService.SERVER) {
     fail Failure("error: cannot write `#{serve}`")
   }
-  cli.opt_remarks match {
+  remarks match {
     None       -> ()
     Some(path) -> {
       text = IrMeta.remarks_for_target(built.remarks, Some(goal.target))
       write_remarks(path, text, outputs)
     }
   }
-  out_path
+  Emission(out_path, built.hosts.artifacts)
 }
 
 ## Refuses a name for the remarks that is one of an output, or that something else has.
@@ -606,7 +640,10 @@ fn write_remarks(path: String, text: String, outputs: List[String]) -> () fails 
 
 fn write_output(target: Target, path: String, built: Built) -> () fails NotMade {
   (target, built.assembly) match {
-    (CSource, _) -> COutput.write(path, built.file)
+    (CSource, _) -> {
+      a = built.hosts.artifacts
+      COutput.write_linked(path, built.file, a.c_sources, List.any(a.files, |f| f == "emela.h"))
+    }
     (_, Some(text)) -> {
       if SourceFile.write(path, ".s", text) != path { write_program(target, path, built.file) }
     }
@@ -739,15 +776,22 @@ fn build_bytes(
   wants_assembly: Bool,
   events: Option[String],
   entry: String,
+  context: Option[Context],
 ) -> Built fails Failure {
   policy = policy_of(cli.opt_profile, target)
   is_test = cli.is_test
-  (units, globals, checked) = check_program(target, modules)
+  paths = (context, events) match {
+    (Some(c), Some(_)) -> List.fold(c.files, from: Table.empty(), f: |t, f| {
+      Table.insert(t, f.name, AssertionSites.display(c.dir, f.path))
+    })
+    _ -> Table.empty()
+  }
+  (units, globals, checked, _) = inspect_program(target, modules, False, paths)
   checked = Attempt.complete(globals, checked)
   service = if is_test { None } else { http_entry(units, Scope.module_of(entry), globals, target) }
   (entry_name, raw_program) = service match {
     Some(name) -> (JsService.ENTRY, http_program(checked, name))
-    None where is_test -> ("$test_runner.main", with_tests(globals, checked, units, events))
+    None where is_test -> ("$test_runner.main", with_tests(globals, checked, units, events, Scope.module_of(entry)))
     None -> (entry, checked)
   }
   exports = if !is_test && target == Js {
@@ -769,7 +813,10 @@ fn build_bytes(
   }
   root = if List.is_empty(exports.bindings) { entry_name } else { JsExports.ROOT }
   raw_program = JsExports.anchor(exports, entry_name)
-  verify_bindings(raw_program, root)
+  requests = verify_bindings(raw_program, root, globals, target)
+  hosts = HostFiles.plan(context, requests, target == CSource) escape {
+    NotMade(message:) -> fail Failure(message)
+  }
   mono_program = Mono.specialize(globals, raw_program) escape {
     MonoError(message:) -> fail Failure("error: #{message}")
   }
@@ -792,12 +839,12 @@ fn build_bytes(
   () = IrPipeline.verify_after_pack(result.program, program, target) escape {
     VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
   }
-  (file, assembly) = outputs_of(target, program, entry_name, returns_code, wants_assembly, exports.bindings) escape {
+  (file, assembly) = outputs_of(target, program, entry_name, returns_code, wants_assembly, exports.bindings, hosts.code) escape {
     TooManyLocals(function:) -> fail Failure(
       "error: #{shown_function(function)} keeps too many values at the same time for #{Target.to_name(target)}, which has room for #{MOST_SLOTS}: move a part of it to another function",
     )
   }
-  Built(file, assembly, remarks, Option.is_some(service))
+  Built(file, assembly, remarks, Option.is_some(service), hosts)
 }
 
 ## The file that runs `entry_name`, and its assembly.
@@ -808,11 +855,12 @@ fn outputs_of(
   returns_code: Bool,
   wants_assembly: Bool,
   bindings: List[JsExports.Binding],
+  host: String,
 ) -> (Bytes, Option[Bytes]) fails TooManyLocals {
   target match {
-    Js      -> (Bytes.encode_utf8(JsCodegen.generate_module(program, entry_name, returns_code, bindings)), None)
+    Js      -> (Bytes.encode_utf8(JsCodegen.linked(program, entry_name, returns_code, bindings, host)), None)
     Wasm    -> (WasmCodegen.generate(program, entry_name, returns_code), None)
-    CSource -> (Bytes.encode_utf8(CCodegen.generate(program, entry_name, returns_code)), None)
+    CSource -> (Bytes.encode_utf8(CCodegen.linked(program, entry_name, returns_code, host)), None)
     _       -> MachineOutput.files(target, program, entry_name, returns_code, wants_assembly)
   }
 }
@@ -830,16 +878,16 @@ fn shown_function(name: String) -> String {
 ## it needs an effect, everything is checked again without it.
 fn check_program(target: Target, modules: List[Source]) -> (List[Unit], Globals, Program)
   fails Failure {
-  (units, globals, program, _) = inspect_program(target, modules, False)
+  (units, globals, program, _) = inspect_program(target, modules, False, Table.empty())
   (units, globals, program)
 }
 
-fn inspect_program(target: Target, modules: List[Source], observe: Bool)
+fn inspect_program(target: Target, modules: List[Source], observe: Bool, paths: Table[String, String])
   -> (List[Unit], Globals, Program, Infer.Observations) fails Failure {
   known = List.fold(modules, from: Table.empty(), f: |m, s| {
     Table.insert(m, s.name, Option.is_none(s.imports))
   })
-  loop go(units: read(modules, known)) {
+  loop go(units: read(modules, known, paths)) {
     result = Ok(check_modules(target, units, observe)) escape {
       Refused(mistakes:) -> Err(mistakes)
     }
@@ -1198,7 +1246,7 @@ type Parsed(source: Source, module: Module, unread: List[Unread], absent: List[S
 
 ## `known` has the modules of the program, with True for those that every module can import. Modules
 ## under `Std` that nobody imports are left out.
-fn read(modules: List[Source], known: Table[String, Bool]) -> List[Unit] fails Failure {
+fn read(modules: List[Source], known: Table[String, Bool], paths: Table[String, String]) -> List[Unit] fails Failure {
   (std, others) = List.partition(modules, |s| Option.is_none(s.imports) && is_std(s.name))
   all = loop go(fresh: read_sources(others, known), waiting: std, done: Table.empty()) {
     done = List.fold(fresh, from: done, f: |t, p| Table.insert(t, p.source.name, p))
@@ -1222,6 +1270,9 @@ fn read(modules: List[Source], known: Table[String, Bool]) -> List[Unit] fails F
   importable = Scope.importable(List.map(parsed, |p| (p.module.name, gives(p))))
   (units, left_out) = List.fold(parsed, from: ([], Table.empty()), f: |(units, left_out), p| {
     scope = Scope.scope_of(p.module, gives(p), importable)
+    file = Table.get(paths, p.module.name) |> Option.or("")
+    assertions = AssertionSites.in_source(p.source.text, file)
+    scope = Scope(assertions:, ..scope)
     left_out = List.fold(p.absent, from: left_out, f: |t, m| {
       Table.insert(t, m, "there is no module `#{m}`")
     })
@@ -1531,26 +1582,37 @@ fn validate_external_attrs(f: Function) -> () fails CompileError {
   }
 }
 
-fn js_argument(ty: Ty, x: Core) -> Core {
-  if ty == TEXT { Prim("$js.decode", [x]) } else if ty == Con("Bool.Bool", []) { Prim("$js.bool", [x]) } else { x }
-}
-
-fn js_result(ty: Ty, value: Core) -> Core {
-  if ty == TEXT { Prim("$js.encode", [value]) } else if ty == Con("Bool.Bool", []) { Prim("$js.int", [value]) } else if ty == UNIT { Seq(value, Num(0)) } else { value }
-}
-
 # The absence of a binding is a build diagnostic, never a check diagnostic.
-# Test runners have a different root and therefore a different reachable set.
-fn verify_bindings(program: Program, entry: String) -> () fails Failure {
-  external = List.any(Table.values(program.functions), |f| f.body match {
-    Prim("$missing-external", _) -> True
-    _ -> False
-  })
-  if external {
+# Test runners and exports have their own reachable set.
+fn verify_bindings(
+  program: Program, entry: String, g: Globals, target: Target,
+) -> List[Request] fails Failure {
+  if !List.any(Table.values(g.functions), |f| !List.is_empty(f.externals)) {
+    []
+  } else {
     needed = CollectFacts.needed(program, [entry])
-    List.each(needed.functions, |f| f.body match {
-      Prim("$missing-external", [Str(why)]) -> fail Failure("error[E5001]: #{why}")
-      _ -> ()
+    List.filter_map(needed.functions, |f| {
+      f.body match {
+        Prim("$missing-external", [Str(why)]) -> fail Failure("error[E5001]: #{why}")
+        _ -> ()
+      }
+      Table.get(g.functions, f.name) match {
+        Some(info) where !List.is_empty(info.externals) -> {
+          language = if target == Js { "js" } else { "c" }
+          attr = List.find(info.externals, |e| e.target == language)
+          attr match {
+            Some(e) where is_valid_external_print_attr(e) -> None
+            Some(ExternalAttr(_, [file, member])) where target == Js || target == CSource -> {
+              Some(Request(info, file, member))
+            }
+            Some(ExternalAttr(_, [member])) where target == Js || target == CSource -> {
+              Some(Request(info, "", member))
+            }
+            _ -> None
+          }
+        }
+        _ -> None
+      }
     })
   }
 }
@@ -1587,12 +1649,32 @@ fn check_external(target: Target, g: Globals, scope: Scope, f: Function) -> Core
       }
       Prim("Std.Process.write", [Num(1), Join([Local(0), Str("\n")])])
     }
-    Some(ExternalAttr("js", [binding])) where List.is_empty(info.fails) -> {
-      if List.any(String.split(binding, "."), |part| part == "") {
-        fail CompileError(f.at, "invalid global JavaScript name")
+    Some(ExternalAttr("js", args)) where List.is_empty(info.fails) -> {
+      args match {
+        [binding] where List.any(String.split(binding, "."), |part| part == "") -> {
+          fail CompileError(f.at, "invalid global JavaScript name")
+        }
+        _ -> ()
       }
-      args = List.map(List.zip(info.params, ids), |((_, ty), i)| js_argument(ty, Local(i)))
-      js_result(info.returns, Prim("$js.global:#{binding}", args))
+      types = [info.returns, ..List.map(info.params, |(_, ty)| ty)]
+      if !List.all(types, |t| JsExports.boundary(g, t)) {
+        Prim("$missing-external", [Str("unsupported JavaScript signature for `#{f.name}`")])
+      } else {
+        Prim("$js.module:#{info.name}", List.map(ids, |id| Local(id)))
+      }
+    }
+    Some(ExternalAttr("c", args)) where target == CSource && List.is_empty(info.fails) -> {
+      symbol = List.reverse(args) |> List.head() |> Option.or("")
+      types = [info.returns, ..List.map(info.params, |(_, ty)| ty)]
+      basic = List.all(types, |t| t match {
+        Con(_, []) -> JsExports.boundary(g, t)
+        _ -> False
+      })
+      if !CHost.identifier(symbol) || !basic || List.any(info.params, |(_, t)| t == UNIT) {
+        Prim("$missing-external", [Str("unsupported C signature or symbol for `#{f.name}`")])
+      } else {
+        Prim(CHost.operation(info), List.map(ids, |id| Local(id)))
+      }
     }
     None -> Prim("$missing-external", [Str("`@external` function `#{f.name}` has no declaration for target `#{needed_lang}`")])
     Some(_) -> Prim("$missing-external", [Str("unsupported `@external` binding for `#{f.name}` on `#{needed_lang}`")])
@@ -1757,8 +1839,8 @@ const TESTS_AT_ONCE = 100
 
 pub const EVENT_PREFIX = "\u{1e}emela-test "
 
-fn test_name(full: String) -> String {
-  if String.starts_with(full, "Main.") { Scope.last_segment(full) } else { full }
+fn test_name(full: String, home: String) -> String {
+  if Scope.module_of(full) == home { Scope.last_segment(full) } else { full }
 }
 
 fn module_tests(m: Module) -> List[String] {
@@ -1772,17 +1854,26 @@ fn module_tests(m: Module) -> List[String] {
 
 ## Selected test names and the number excluded by the filter. The input is returned by `check`.
 pub fn tests(checked: List[(Document, Module)], filter: String) -> (List[String], Int) {
-  all = List.flat_map(checked, |(_, m)| List.map(module_tests(m), test_name))
+  tests_for(checked, filter, "Main")
+}
+
+pub fn tests_for(
+  checked: List[(Document, Module)], filter: String, home: String,
+) -> (List[String], Int) {
+  all = List.flat_map(checked, |(d, m)| {
+    if d.file.is_dependency { [] } else { List.map(module_tests(m), |name| test_name(name, home)) }
+  })
   selected = List.filter(all, |name| String.contains(name, filter))
   (selected, List.length(all) - List.length(selected))
 }
 
 fn event(name: String, outcome: String, detail: Option[Core]) -> Core {
-  head = "#{EVENT_PREFIX}{\"event\":\"result\",\"name\":\"#{test_name(name)}\",\"outcome\":\"#{outcome}\""
+  head = "#{EVENT_PREFIX}{\"event\":\"result\",\"name\":\"#{name}\",\"outcome\":\"#{outcome}\""
   text = detail match {
     None          -> Str("#{head}}\n")
     Some(message) -> {
-      quoted = CallFn("String.quote_test_message", [], [message], False)
+      field = if outcome == "defect" { "String.test_defect_fields" } else { "String.quote_test_message" }
+      quoted = CallFn(field, [], [message], False)
       Join([Str("#{head},\"message\":"), quoted, Str("}\n")])
     }
   }
@@ -1791,13 +1882,13 @@ fn event(name: String, outcome: String, detail: Option[Core]) -> Core {
 
 ## In direct mode errors give exit code 1. In event mode the generated program always emits
 ## `done` after the last selected test, even when one of them failed.
-fn with_tests(g: Globals, program: Program, units: List[Unit], events: Option[String]) -> Program {
+fn with_tests(g: Globals, program: Program, units: List[Unit], events: Option[String], home: String) -> Program {
   all = List.flat_map(units, |u| {
     if u.source.is_dependency { [] } else { module_tests(u.module) }
   })
   tests = events match {
     None         -> all
-    Some(filter) -> List.filter(all, |name| String.contains(test_name(name), filter))
+    Some(filter) -> List.filter(all, |name| String.contains(test_name(name, home), filter))
   }
   stream = Option.is_some(events)
   error_types = List.filter(Table.values(g.types), |t| t.kind == ErrorKind)
@@ -1809,7 +1900,7 @@ fn with_tests(g: Globals, program: Program, units: List[Unit], events: Option[St
       (functions, List.reverse(parts))
     } else {
       name = "$test_runner.part#{List.length(parts)}"
-      body = build_test_body(g, program, error_types, List.take(rest, TESTS_AT_ONCE), stream, 0, 1)
+      body = build_test_body(g, program, error_types, List.take(rest, TESTS_AT_ONCE), home, stream, 0, 1)
       functions = add(functions, name, Let(0, Num(0), body))
       go(List.drop(rest, TESTS_AT_ONCE), functions, [name, ..parts])
     }
@@ -1834,6 +1925,7 @@ fn build_test_body(
   program: Program,
   error_types: List[TypeInfo],
   tests: List[String],
+  home: String,
   stream: Bool,
   failed_id: Int,
   next_id: Int,
@@ -1843,13 +1935,13 @@ fn build_test_body(
     [name, ..rest] -> {
       can_fail = Table.get(program.functions, name) |> Option.map(|f| f.can_fail) |> Option.or(False)
       ok_report = if stream {
-        event(name, "ok", None)
+        event(test_name(name, home), "ok", None)
       } else {
         Prim("Std.Process.write", [Num(1), Str("#{name} ... ok\n")])
       }
       failed = |outcome: String, detail: Core, ordinary: Core| {
         report = if stream {
-          event(name, outcome, Some(detail))
+          event(test_name(name, home), outcome, Some(detail))
         } else {
           Prim("Std.Process.write", [Num(2), ordinary])
         }
@@ -1859,7 +1951,7 @@ fn build_test_body(
       defect_id = next_id + 1
       res_id = next_id + 2
       next_failed = next_id + 3
-      after = build_test_body(g, program, error_types, rest, stream, next_failed, next_id + 4)
+      after = build_test_body(g, program, error_types, rest, home, stream, next_failed, next_id + 4)
       try_inner = if !can_fail {
         Seq(CallFn(name, [], [], False), Seq(ok_report, Num(0)))
       } else {
@@ -1893,7 +1985,10 @@ fn build_test_body(
       }
       defect_msg = Join([Str("#{name} ... FAILED: defect: "), Local(defect_id), Str("\n")])
       defect_handler = failed("defect", Local(defect_id), defect_msg)
-      rescued = RescueDefect(try_inner, defect_id, defect_handler)
+      attempt = if stream {
+        Seq(CallFn("String.start_test", [], [], False), try_inner)
+      } else { try_inner }
+      rescued = RescueDefect(attempt, defect_id, defect_handler)
       Let(
         res_id,
         rescued,
