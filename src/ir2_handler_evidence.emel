@@ -10,6 +10,13 @@
 #
 # It also provides deterministic clone keys and an audited clone budget, U13
 # OptFact/OptTable recording, and a conservative pass adapter for Ir2Opt.Pass.
+#
+# Scope of the connected pass: `run_pass` / `pass_for` only refine evidence on a
+# single matching CFG terminator at `PassInput.site`. The `EvProgram` evaluator
+# (direct/higher-order calls, closures, wrappers) and the `ClonePool` planner are
+# standalone analysis/planning APIs with their own tests; they are not invoked
+# by `run_pass` or by `Ir2Opt.run` and do not rewrite blocks or allocate clones
+# until later integration work connects them.
 
 import Ir2Cfg
 import Ir2Effects
@@ -25,11 +32,17 @@ import Ir2Types
 #   values with captures/operation refs, direct `EvCall` and higher-order
 #   `EvCallParam` closure calls, `EvBranch` merges and CFG control-flow merges.
 # Preconditions: static IR only; `Ir2Types.handler_value_ok`, id/capture and
-#   value/type validity hold; all evidence ids are in 0..2147483647; resolution
-#   requires a single provably matching handler binding for the effect and
-#   operation, unambiguous capability/storage capture shape, matching explicit
-#   evidence (if present), and no branch conflict, held/reassigned variable,
-#   captured handler value, recursive call or exhausted analysis budget.
+#   value/type validity hold; all evidence ids and sites are in
+#   0..2147483647 (sites positive); resolution requires a single provably
+#   matching handler binding for the effect and operation, unambiguous
+#   capability/storage capture shape, matching explicit evidence (if present),
+#   an ordered innermost-first dynamic scope stack (inner `EvTable` shadows or
+#   conflicts outer `EvWith`; inner `EvWith` shadows outer for the same effect),
+#   CFG `With` scopes whose membership is proven by unwind-chain reachability
+#   to the matching cleanup pad, and no branch conflict, held/reassigned
+#   variable, captured handler value, invalid binding, recursive call or
+#   exhausted analysis budget. Any CFG scope whose exit/membership cannot be
+#   proven deopts conservatively as Unknown.
 # Postconditions: every analyzed operation site has a Resolution carrying the
 #   original Lookup, a three-state Ir2Facts.ProofStatus, an EvidenceClass, an
 #   optional ConcreteCall and candidates. Proved resolutions have `resolved =
@@ -189,6 +202,9 @@ pub enum EvExpr {
 }
   derive Eq
 
+# Standalone evidence-expression model used by `evaluate` (direct/higher-order
+# calls, closures, wrappers, EvWith/EvTable/EvBranch). It is not invoked by
+# `run_pass` or `Ir2Opt.run`; connecting it to CFG rewriting is later work.
 pub type EvFunc(name: String, arity: Int, body: EvExpr)
   derive Eq
 
@@ -198,11 +214,18 @@ pub type EvProgram(funcs: List[EvFunc])
 pub type BoundClosure(index: Int, closure: ClosureArg)
   derive Eq
 
+# One ordered dynamic scope entry. `WithFrame` carries `(binding, body, cleanup)`:
+# evaluator scopes use body = cleanup = -1 (unbounded); CFG scopes carry the
+# block indices needed for unwind-chain membership checks. `TableFrame` carries
+# the entries and completeness of an `EvTable` scope.
+pub enum ScopeFrame {
+  WithFrame(HandlerBinding, Int, Int)
+  TableFrame(List[TableEntry], Bool)
+}
+  derive Eq
+
 pub type EvidenceContext(
-  scopes: List[HandlerBinding],
-  scope_bounds: List[(Int, Int)],
-  table: List[TableEntry],
-  table_complete: Bool,
+  frames: List[ScopeFrame],
   held: List[HeldHandler],
   closures: List[BoundClosure],
   value_held: List[Ir2Types.HandlerId],
@@ -210,7 +233,8 @@ pub type EvidenceContext(
   branch_handlers: List[Ir2Types.HandlerId],
   capture_unknown: Bool,
   recursive: Bool,
-  unknown: Bool
+  unknown: Bool,
+  invalid: Bool
 )
   derive Eq
 
@@ -375,10 +399,7 @@ fn resolution_base(
 
 pub fn empty_context() -> EvidenceContext {
   EvidenceContext(
-    scopes: [],
-    scope_bounds: [],
-    table: [],
-    table_complete: False,
+    frames: [],
     held: [],
     closures: [],
     value_held: [],
@@ -386,7 +407,8 @@ pub fn empty_context() -> EvidenceContext {
     branch_handlers: [],
     capture_unknown: False,
     recursive: False,
-    unknown: False
+    unknown: False,
+    invalid: False
   )
 }
 
@@ -416,6 +438,17 @@ fn held_handlers(xs: List[HeldHandler]) -> List[Ir2Types.HandlerId] {
   sorted_unique_handlers(List.map(xs, |h| h.binding.hv.handler_id))
 }
 
+fn frame_handlers(f: ScopeFrame) -> List[Ir2Types.HandlerId] {
+  f match {
+    ScopeFrame.WithFrame(b, _, _) -> [b.hv.handler_id]
+    ScopeFrame.TableFrame(entries, _) -> entries_handlers(entries)
+  }
+}
+
+fn frames_handlers(frames: List[ScopeFrame]) -> List[Ir2Types.HandlerId] {
+  List.fold(frames, from: [], f: |acc, frame| List.append(acc, frame_handlers(frame)))
+}
+
 fn resolution_handlers(r: Resolution) -> List[Ir2Types.HandlerId] {
   from_resolved = r.resolved match {
     Some(c) -> [c.handler_id]
@@ -432,14 +465,29 @@ fn resolution_handlers(r: Resolution) -> List[Ir2Types.HandlerId] {
   sorted_unique_handlers(List.append(List.append(r.candidates, from_resolved), from_class))
 }
 
-fn find_scope_for_effect(
-  scopes: List[HandlerBinding],
-  effect_id: Ir2Types.EffectId
-) -> Option[HandlerBinding] {
-  scopes match {
-    [] -> None
-    [b, ..rest] -> if b.hv.effect_id == effect_id { Some(b) } else {
-      find_scope_for_effect(rest, effect_id)
+fn resolve_frames(
+  frames: List[ScopeFrame],
+  lookup: Lookup,
+  args: List[Ir2Cfg.Value],
+  site: Int
+) -> Resolution {
+  frames match {
+    [] -> {
+      candidates = lookup.evidence match {
+        Some(Ir2Types.Known(h, _, _)) -> [h]
+        _ -> []
+      }
+      resolution_base(lookup, site, Ir2Facts.Unknown, UnknownHandler, NoHandler, candidates)
+    }
+    [ScopeFrame.WithFrame(binding, _, _), ..rest] -> {
+      if binding.hv.effect_id == lookup.effect_id {
+        finish_binding(lookup, site, KnownSingle(binding.hv.handler_id), binding, args)
+      } else {
+        resolve_frames(rest, lookup, args, site)
+      }
+    }
+    [ScopeFrame.TableFrame(entries, complete), ..rest] -> {
+      resolve_table(lookup, site, entries, complete, args)
     }
   }
 }
@@ -570,18 +618,7 @@ fn resolve_normal(
   args: List[Ir2Cfg.Value],
   site: Int
 ) -> Resolution {
-  find_scope_for_effect(ctx.scopes, lookup.effect_id) match {
-    Some(binding) -> finish_binding(lookup, site, KnownSingle(binding.hv.handler_id), binding, args)
-    None -> if !List.is_empty(ctx.table) || ctx.table_complete {
-      resolve_table(lookup, site, ctx.table, ctx.table_complete, args)
-    } else {
-      candidates = lookup.evidence match {
-        Some(Ir2Types.Known(h, _, _)) -> [h]
-        _ -> []
-      }
-      resolution_base(lookup, site, Ir2Facts.Unknown, UnknownHandler, NoHandler, candidates)
-    }
-  }
+  resolve_frames(ctx.frames, lookup, args, site)
 }
 
 pub fn resolve_lookup(
@@ -590,12 +627,12 @@ pub fn resolve_lookup(
   args: List[Ir2Cfg.Value],
   site: Int
 ) -> Resolution {
-  if site <= 0 || !lookup_ok(lookup) || !args_ok(args) {
+  if site <= 0 || site > 2147483647 || !lookup_ok(lookup) || !args_ok(args) {
+    resolution_base(lookup, site, Ir2Facts.Unknown, UnknownHandler, EvidenceReason.InvalidInput, [])
+  } else if ctx.invalid {
     resolution_base(lookup, site, Ir2Facts.Unknown, UnknownHandler, EvidenceReason.InvalidInput, [])
   } else if ctx.recursive {
-    resolution_base(lookup, site, Ir2Facts.Unknown, UnknownHandler, EvidenceReason.Recursive, resolution_handlers(
-      resolution_base(lookup, site, Ir2Facts.Unknown, UnknownHandler, NoHandler, [])
-    ))
+    resolution_base(lookup, site, Ir2Facts.Unknown, UnknownHandler, EvidenceReason.Recursive, [])
   } else if ctx.unknown {
     resolution_base(lookup, site, Ir2Facts.Unknown, UnknownHandler, UnknownEvidence, [])
   } else if !List.is_empty(ctx.branch_handlers) {
@@ -705,38 +742,16 @@ fn downgrade_resolutions(xs: List[Resolution], reason: EvidenceReason) -> List[R
     status: Ir2Facts.Unknown,
     classification: r.classification,
     resolved: None,
-    reason: reason,
+    reason: if r.reason == EvidenceReason.LookupMismatch {
+      EvidenceReason.LookupMismatch
+    } else {
+      reason
+    },
     candidates: r.candidates
   ))
 }
 
 # ---- Context merge and evaluator ----
-
-fn merge_binding_lists(
-  a: List[HandlerBinding],
-  ab: List[(Int, Int)],
-  b: List[HandlerBinding],
-  bb: List[(Int, Int)]
-) -> (List[HandlerBinding], List[(Int, Int)], List[Ir2Types.HandlerId]) {
-  if a == b && ab == bb {
-    (a, ab, [])
-  } else {
-    ([], [], List.append(bindings_handlers(a), bindings_handlers(b)))
-  }
-}
-
-fn merge_tables(
-  a: List[TableEntry],
-  ca: Bool,
-  b: List[TableEntry],
-  cb: Bool
-) -> (List[TableEntry], Bool, List[Ir2Types.HandlerId]) {
-  if a == b && ca == cb {
-    (a, ca, [])
-  } else {
-    ([], False, List.append(entries_handlers(a), entries_handlers(b)))
-  }
-}
 
 fn merge_held(a: List[HeldHandler], b: List[HeldHandler])
   -> (List[HeldHandler], List[Ir2Types.HandlerId], Bool) {
@@ -752,22 +767,24 @@ fn merge_context(a: EvidenceContext, b: EvidenceContext) -> EvidenceContext {
     a
   } else {
     base_handlers = List.append(a.branch_handlers, b.branch_handlers)
-    (scopes, scope_bounds, hs1) = merge_binding_lists(a.scopes, a.scope_bounds,
-      b.scopes, b.scope_bounds)
-    with_hs1 = List.append(base_handlers, hs1)
-    (table, complete, hs2) = merge_tables(a.table, a.table_complete, b.table, b.table_complete)
-    with_hs2 = List.append(with_hs1, hs2)
+    frames_same = a.frames == b.frames
+    frame_hs = if frames_same {
+      []
+    } else {
+      List.append(frames_handlers(a.frames), frames_handlers(b.frames))
+    }
     (held, hs3, held_same) = merge_held(a.held, b.held)
-    branch_handlers = sorted_unique_handlers(List.append(with_hs2, hs3))
+    branch_handlers = sorted_unique_handlers(
+      List.append(List.append(base_handlers, frame_hs), hs3)
+    )
     closures_same = a.closures == b.closures
     value_held = sorted_unique_handlers(List.append(a.value_held, b.value_held))
     captured = sorted_unique_handlers(List.append(a.captured, b.captured))
-    unknown = a.unknown || b.unknown || !closures_same || (!held_same && List.is_empty(branch_handlers))
+    held_unknown = !held_same && List.is_empty(branch_handlers)
+    frame_unknown = !frames_same && List.is_empty(frame_hs)
+    unknown = a.unknown || b.unknown || !closures_same || held_unknown || frame_unknown
     EvidenceContext(
-      scopes: scopes,
-      scope_bounds: scope_bounds,
-      table: table,
-      table_complete: complete,
+      frames: if frames_same { a.frames } else { [] },
       held: held,
       closures: if closures_same { a.closures } else { [] },
       value_held: value_held,
@@ -775,17 +792,15 @@ fn merge_context(a: EvidenceContext, b: EvidenceContext) -> EvidenceContext {
       branch_handlers: branch_handlers,
       capture_unknown: a.capture_unknown || b.capture_unknown,
       recursive: a.recursive || b.recursive,
-      unknown: unknown
+      unknown: unknown,
+      invalid: a.invalid || b.invalid
     )
   }
 }
 
 fn restore_lexical(base: EvidenceContext, inner: EvidenceContext) -> EvidenceContext {
   EvidenceContext(
-    scopes: base.scopes,
-    scope_bounds: base.scope_bounds,
-    table: base.table,
-    table_complete: base.table_complete,
+    frames: base.frames,
     held: base.held,
     closures: base.closures,
     value_held: base.value_held,
@@ -793,7 +808,8 @@ fn restore_lexical(base: EvidenceContext, inner: EvidenceContext) -> EvidenceCon
     branch_handlers: base.branch_handlers,
     capture_unknown: base.capture_unknown || inner.capture_unknown,
     recursive: base.recursive || inner.recursive,
-    unknown: base.unknown || inner.unknown
+    unknown: base.unknown || inner.unknown,
+    invalid: base.invalid || inner.invalid
   )
 }
 
@@ -952,7 +968,14 @@ fn eval_expr(program: EvProgram, expr: EvExpr, state: EvalState) -> EvalState {
         }
         EvExpr.EvWith(binding, body) -> {
           base = spent.ctx
-          inner_ctx = EvidenceContext(scopes: [binding, ..base.scopes], ..base)
+          inner_ctx = if handler_binding_ok(binding) {
+            EvidenceContext(
+              frames: [ScopeFrame.WithFrame(binding, -1, -1), ..base.frames],
+              ..base
+            )
+          } else {
+            EvidenceContext(invalid: True, ..base)
+          }
           out = eval_expr(program, body, EvalState(ctx: inner_ctx, resolutions: spent.resolutions,
             stack: spent.stack, remaining: spent.remaining, exhausted: spent.exhausted))
           EvalState(ctx: restore_lexical(base, out.ctx), resolutions: out.resolutions,
@@ -960,7 +983,10 @@ fn eval_expr(program: EvProgram, expr: EvExpr, state: EvalState) -> EvalState {
         }
         EvExpr.EvTable(entries, complete, body) -> {
           base = spent.ctx
-          inner_ctx = EvidenceContext(table: entries, table_complete: complete, ..base)
+          inner_ctx = EvidenceContext(
+            frames: [ScopeFrame.TableFrame(entries, complete), ..base.frames],
+            ..base
+          )
           out = eval_expr(program, body, EvalState(ctx: inner_ctx, resolutions: spent.resolutions,
             stack: spent.stack, remaining: spent.remaining, exhausted: spent.exhausted))
           EvalState(ctx: restore_lexical(base, out.ctx), resolutions: out.resolutions,
@@ -981,16 +1007,15 @@ fn eval_expr(program: EvProgram, expr: EvExpr, state: EvalState) -> EvalState {
         }
         EvExpr.EvBranch(a, b) -> {
           sa = eval_expr(program, a, spent)
-          sb = eval_expr(program, b, spent)
+          # The shared branch node was already charged in `spent`. The second
+          # subtree receives only what the first subtree left, so nested
+          # branches cannot multiply the remaining budget.
+          sb_in = EvalState(remaining: sa.remaining, exhausted: sa.exhausted, ..spent)
+          sb = eval_expr(program, b, sb_in)
           merged_res = List.fold(sb.resolutions, from: sa.resolutions, f: |acc, r| add_resolution(acc, r))
           merged_ctx = merge_context(sa.ctx, sb.ctx)
-          # Both branch subtrees are analyzed, so their node costs add; the
-          # shared branch node was already charged in `spent`.
-          raw_remaining = sa.remaining + sb.remaining - spent.remaining
-          remaining = if raw_remaining < 0 { 0 } else { raw_remaining }
-          over = raw_remaining < 0
           EvalState(ctx: merged_ctx, resolutions: merged_res, stack: sa.stack,
-            remaining: remaining, exhausted: sa.exhausted || sb.exhausted || over)
+            remaining: sb.remaining, exhausted: sa.exhausted || sb.exhausted)
         }
         EvExpr.EvHold(slot, binding, body) -> {
           base = spent.ctx
@@ -1010,7 +1035,9 @@ fn eval_expr(program: EvProgram, expr: EvExpr, state: EvalState) -> EvalState {
         }
         EvExpr.EvVarPerform(slot, e, o, args, site) -> {
           lookup = Lookup(e, o, None)
-          r = if site <= 0 || !lookup_ok(lookup) || !args_ok(args) {
+          r = if site <= 0 || site > 2147483647 || !lookup_ok(lookup) || !args_ok(args) {
+            base_resolution(lookup, site, EvidenceReason.InvalidInput)
+          } else if spent.ctx.invalid {
             base_resolution(lookup, site, EvidenceReason.InvalidInput)
           } else if spent.ctx.recursive {
             base_resolution(lookup, site, EvidenceReason.Recursive)
@@ -1086,6 +1113,10 @@ pub fn evaluate(program: EvProgram, expr: EvExpr, budget: Int) -> EvalOutcome {
 }
 
 # ---- CFG evidence flow ----
+#
+# This CFG flow analysis feeds `block_resolutions` and the connected `run_pass`
+# adapter. Unlike the standalone EvProgram evaluator above, CFG scopes use
+# unwind-chain reachability to their cleanup pad to decide membership.
 
 pub type CfgFlow(index: Int, context: EvidenceContext)
   derive Eq
@@ -1111,82 +1142,170 @@ fn flow_lookup(flows: List[CfgFlow], index: Int) -> Option[EvidenceContext] {
   }
 }
 
-# Restrict With bindings to their CFG body interval [body, cleanup). The bounds
-# list is aligned with `scopes`; an empty bounds list means an unbounded
-# analysis-API scope. Reaching cleanup, or any destination at/after cleanup or
-# before body, pops the binding so it cannot leak into successor blocks.
-fn filter_scopes(
-  scopes: List[HandlerBinding],
-  bounds: List[(Int, Int)],
-  dest: Int
-) -> (List[HandlerBinding], List[(Int, Int)]) {
-  scopes match {
-    [] -> ([], [])
-    [b, ..rest] -> bounds match {
-      [] -> (scopes, [])
-      [(lo, hi), ..brest] -> if lo <= dest && dest < hi {
-        (kept, kept_bounds) = filter_scopes(rest, brest, dest)
-        ([b, ..kept], [(lo, hi), ..kept_bounds])
-      } else {
-        filter_scopes(rest, brest, dest)
+# Follow a terminator's unwind edge (None for Return/Propagate).
+fn unwind_dest(term: Ir2Cfg.Terminator) -> Option[Int] {
+  term match {
+    Ir2Cfg.Invoke(_, _, u, _) -> Some(u.dest)
+    Ir2Cfg.Return -> None
+    Ir2Cfg.Dispatch(_, _, _, u) -> Some(u.dest)
+    Ir2Cfg.Cleanup(_, _, u) -> Some(u.dest)
+    Ir2Cfg.Propagate -> None
+    Ir2Cfg.EffectCall(_, _, _, _, _, _, u, _) -> Some(u.dest)
+    Ir2Cfg.Use(_, _, _, _, _, u, _) -> Some(u.dest)
+    Ir2Cfg.With(_, _, _, u) -> Some(u.dest)
+    Ir2Cfg.Suspend(_, _, _, _, _, _, u, _) -> Some(u.dest)
+    Ir2Cfg.Resume(_, _, _, _, u, _) -> Some(u.dest)
+    Ir2Cfg.DropContinuation(_, u) -> Some(u.dest)
+    Ir2Cfg.HandlerCleanup(_, _, u) -> Some(u.dest)
+    Ir2Cfg.FailControl(_, u) -> Some(u.dest)
+    Ir2Cfg.DefectControl(_, u) -> Some(u.dest)
+  }
+}
+
+# A block is inside With(h, body, cleanup, u) only if its unwind chain reaches
+# `cleanup` without bypassing it. Unwind edges in verified CFGs move forward;
+# the fuel bound keeps malformed/unbounded inputs terminating conservatively.
+fn unwind_chain_reaches(
+  blocks: List[Ir2Cfg.BlockRow],
+  current: Int,
+  cleanup: Int,
+  fuel: Int
+) -> Bool {
+  if fuel <= 0 {
+    False
+  } else {
+    List.get(blocks, current) match {
+      None -> False
+      Some(b) -> unwind_dest(b.term) match {
+        None -> False
+        Some(next) -> if next == cleanup {
+          True
+        } else if next <= current {
+          False
+        } else {
+          unwind_chain_reaches(blocks, next, cleanup, fuel - 1)
+        }
       }
     }
   }
 }
 
-fn restrict_scopes_for_edge(ctx: EvidenceContext, dest: Int) -> EvidenceContext {
-  (scopes, bounds) = filter_scopes(ctx.scopes, ctx.scope_bounds, dest)
-  EvidenceContext(scopes: scopes, scope_bounds: bounds, ..ctx)
+fn inside_with_scope(blocks: List[Ir2Cfg.BlockRow], cleanup: Int, dest: Int) -> Bool {
+  if dest == cleanup {
+    False
+  } else {
+    unwind_chain_reaches(blocks, dest, cleanup, List.length(blocks) + 1)
+  }
 }
 
-fn edge_to(dest: Int, ctx: EvidenceContext) -> (Int, EvidenceContext) {
-  (dest, restrict_scopes_for_edge(ctx, dest))
+# Drop dynamic With frames not provably inside their scope at `dest`; an
+# unbounded evaluator WithFrame (body < 0) and all TableFrames stay active.
+fn filter_frames(
+  blocks: List[Ir2Cfg.BlockRow],
+  frames: List[ScopeFrame],
+  dest: Int
+) -> List[ScopeFrame] {
+  frames match {
+    [] -> []
+    [f, ..rest] -> {
+      kept = filter_frames(blocks, rest, dest)
+      keep = f match {
+        ScopeFrame.WithFrame(_, body, cleanup) -> if body < 0 {
+          True
+        } else {
+          inside_with_scope(blocks, cleanup, dest)
+        }
+        ScopeFrame.TableFrame(_, _) -> True
+      }
+      if keep { [f, ..kept] } else { kept }
+    }
+  }
 }
 
-fn option_edge(n: Option[Int], ctx: EvidenceContext) -> List[(Int, EvidenceContext)] {
+fn restrict_scopes_for_edge(
+  blocks: List[Ir2Cfg.BlockRow],
+  ctx: EvidenceContext,
+  dest: Int
+) -> EvidenceContext {
+  EvidenceContext(frames: filter_frames(blocks, ctx.frames, dest), ..ctx)
+}
+
+fn edge_to(blocks: List[Ir2Cfg.BlockRow], dest: Int, ctx: EvidenceContext)
+  -> (Int, EvidenceContext) {
+  (dest, restrict_scopes_for_edge(blocks, ctx, dest))
+}
+
+fn option_edge(blocks: List[Ir2Cfg.BlockRow], n: Option[Int], ctx: EvidenceContext)
+  -> List[(Int, EvidenceContext)] {
   n match {
     None -> []
-    Some(d) -> [edge_to(d, ctx)]
+    Some(d) -> [edge_to(blocks, d, ctx)]
   }
 }
 
-fn term_edges(term: Ir2Cfg.Terminator, ctx: EvidenceContext)
-  -> List[(Int, EvidenceContext)] {
+fn term_edges(
+  blocks: List[Ir2Cfg.BlockRow],
+  term: Ir2Cfg.Terminator,
+  ctx: EvidenceContext
+) -> List[(Int, EvidenceContext)] {
   term match {
-    Ir2Cfg.Invoke(_, n, u, _) -> List.append(option_edge(n, ctx), [edge_to(u.dest, ctx)])
+    Ir2Cfg.Invoke(_, n, u, _) -> List.append(option_edge(blocks, n, ctx), [edge_to(blocks, u.dest, ctx)])
     Ir2Cfg.Return -> []
-    Ir2Cfg.Dispatch(_, _, n, u) -> [edge_to(n, ctx), edge_to(u.dest, ctx)]
-    Ir2Cfg.Cleanup(_, _, u) -> [edge_to(u.dest, ctx)]
+    Ir2Cfg.Dispatch(_, _, n, u) -> [edge_to(blocks, n, ctx), edge_to(blocks, u.dest, ctx)]
+    Ir2Cfg.Cleanup(_, _, u) -> [edge_to(blocks, u.dest, ctx)]
     Ir2Cfg.Propagate -> []
-    Ir2Cfg.EffectCall(_, _, _, _, _, n, u, _) -> List.append(option_edge(n, ctx), [edge_to(u.dest, ctx)])
-    Ir2Cfg.Use(_, _, _, _, n, u, _) -> List.append(option_edge(n, ctx), [edge_to(u.dest, ctx)])
-    Ir2Cfg.With(h, body, cleanup, u) -> {
+    Ir2Cfg.EffectCall(_, _, _, _, _, n, u, _) -> List.append(option_edge(blocks, n, ctx), [edge_to(blocks, u.dest, ctx)])
+    Ir2Cfg.Use(_, _, _, _, n, u, _) -> List.append(option_edge(blocks, n, ctx), [edge_to(blocks, u.dest, ctx)])
+    Ir2Cfg.With(h, body, cleanup, _) -> {
       binding = HandlerBinding(h, handler_state_of(h))
-      with_ctx = EvidenceContext(
-        scopes: [binding, ..ctx.scopes],
-        scope_bounds: [(body, cleanup), ..ctx.scope_bounds],
-        ..ctx
-      )
-      [edge_to(body, with_ctx), edge_to(cleanup, ctx)]
+      body_ctx = if !handler_binding_ok(binding) {
+        EvidenceContext(invalid: True, ..ctx)
+      } else if inside_with_scope(blocks, cleanup, body) {
+        EvidenceContext(
+          frames: [ScopeFrame.WithFrame(binding, body, cleanup), ..ctx.frames],
+          ..ctx
+        )
+      } else {
+        # The With term promises that body enters this scope, but body's
+        # unwind chain does not reach cleanup (for example cleanup < body and
+        # unwind edges are forward). Membership cannot be proved, so deopt.
+        EvidenceContext(unknown: True, ..ctx)
+      }
+      [edge_to(blocks, body, body_ctx), edge_to(blocks, cleanup, ctx)]
     }
-    Ir2Cfg.Suspend(_, _, _, _, _, n, u, _) -> List.append(option_edge(n, ctx), [edge_to(u.dest, ctx)])
-    Ir2Cfg.Resume(_, _, _, n, u, _) -> List.append(option_edge(n, ctx), [edge_to(u.dest, ctx)])
-    Ir2Cfg.DropContinuation(_, u) -> [edge_to(u.dest, ctx)]
-    Ir2Cfg.HandlerCleanup(_, _, u) -> [edge_to(u.dest, ctx)]
-    Ir2Cfg.FailControl(_, u) -> [edge_to(u.dest, ctx)]
-    Ir2Cfg.DefectControl(_, u) -> [edge_to(u.dest, ctx)]
+    Ir2Cfg.Suspend(_, _, _, _, _, n, u, _) -> List.append(option_edge(blocks, n, ctx), [edge_to(blocks, u.dest, ctx)])
+    Ir2Cfg.Resume(_, _, _, n, u, _) -> List.append(option_edge(blocks, n, ctx), [edge_to(blocks, u.dest, ctx)])
+    Ir2Cfg.DropContinuation(_, u) -> [edge_to(blocks, u.dest, ctx)]
+    Ir2Cfg.HandlerCleanup(_, _, u) -> [edge_to(blocks, u.dest, ctx)]
+    Ir2Cfg.FailControl(_, u) -> [edge_to(blocks, u.dest, ctx)]
+    Ir2Cfg.DefectControl(_, u) -> [edge_to(blocks, u.dest, ctx)]
   }
 }
 
-fn edge_dest_list(edges: List[(Int, EvidenceContext)]) -> List[Int] {
-  edges match {
-    [] -> []
-    [(d, _), ..rest] -> [d, ..edge_dest_list(rest)]
+fn prepend_dest(n: Option[Int], rest: List[Int]) -> List[Int] {
+  n match {
+    None -> rest
+    Some(d) -> [d, ..rest]
   }
 }
 
 fn term_dests(term: Ir2Cfg.Terminator) -> List[Int] {
-  edge_dest_list(term_edges(term, empty_context()))
+  term match {
+    Ir2Cfg.Invoke(_, n, u, _) -> prepend_dest(n, [u.dest])
+    Ir2Cfg.Return -> []
+    Ir2Cfg.Dispatch(_, _, n, u) -> [n, u.dest]
+    Ir2Cfg.Cleanup(_, _, u) -> [u.dest]
+    Ir2Cfg.Propagate -> []
+    Ir2Cfg.EffectCall(_, _, _, _, _, n, u, _) -> prepend_dest(n, [u.dest])
+    Ir2Cfg.Use(_, _, _, _, n, u, _) -> prepend_dest(n, [u.dest])
+    Ir2Cfg.With(_, body, cleanup, _) -> [body, cleanup]
+    Ir2Cfg.Suspend(_, _, _, _, _, n, u, _) -> prepend_dest(n, [u.dest])
+    Ir2Cfg.Resume(_, _, _, n, u, _) -> prepend_dest(n, [u.dest])
+    Ir2Cfg.DropContinuation(_, u) -> [u.dest]
+    Ir2Cfg.HandlerCleanup(_, _, u) -> [u.dest]
+    Ir2Cfg.FailControl(_, u) -> [u.dest]
+    Ir2Cfg.DefectControl(_, u) -> [u.dest]
+  }
 }
 
 fn term_operation(term: Ir2Cfg.Terminator) -> Option[(Lookup, List[Ir2Cfg.Value])] {
@@ -1216,21 +1335,30 @@ fn cfg_site_at(sites: List[Int], index: Int) -> Int {
 # One synchronous round propagates every currently reachable block's outgoing
 # edges. Repeated rounds merge at loop headers until the flow map is stable; if
 # the bounded iteration does not converge the caller deopts all resolutions.
+fn propagate_round_go(
+  all: List[Ir2Cfg.BlockRow],
+  rest: List[Ir2Cfg.BlockRow],
+  flows: List[CfgFlow],
+  index: Int
+) -> List[CfgFlow] {
+  rest match {
+    [] -> flows
+    [b, ..tail] -> {
+      next = flow_lookup(flows, index) match {
+        None -> flows
+        Some(ctx) -> add_pending_edges(flows, term_edges(all, b.term, ctx))
+      }
+      propagate_round_go(all, tail, next, index + 1)
+    }
+  }
+}
+
 fn propagate_round(
   blocks: List[Ir2Cfg.BlockRow],
   flows: List[CfgFlow],
   index: Int
 ) -> List[CfgFlow] {
-  blocks match {
-    [] -> flows
-    [b, ..rest] -> {
-      next = flow_lookup(flows, index) match {
-        None -> flows
-        Some(ctx) -> add_pending_edges(flows, term_edges(b.term, ctx))
-      }
-      propagate_round(rest, next, index + 1)
-    }
-  }
+  propagate_round_go(blocks, blocks, flows, index)
 }
 
 fn cfg_flow_fixpoint(
@@ -1381,30 +1509,32 @@ pub fn analyze_blocks(
 
 # ---- U13 OptFact / OptTable recording ----
 
+fn unique_handler_in(xs: List[Ir2Types.HandlerId]) -> Option[Ir2Types.HandlerId] {
+  sorted_unique_handlers(xs) match {
+    [h] -> Some(h)
+    _ -> None
+  }
+}
+
+fn unique_mapping_handler(ms: List[TableMapping]) -> Option[Ir2Types.HandlerId] {
+  unique_handler_in(List.map(ms, |m| m.handler_id))
+}
+
+# A fact names at most one handler. Ambiguous classifications (BranchSelected
+# with multiple handlers, multi-handler partial/conflicting tables) must not
+# pick an arbitrary first candidate.
 fn resolution_handler_id(r: Resolution) -> Option[Ir2Types.HandlerId] {
   r.resolved match {
     Some(c) -> Some(c.handler_id)
-    None -> r.candidates match {
-      [h, .._] -> Some(h)
-      [] -> r.classification match {
-        KnownSingle(h) -> Some(h)
-        EvidenceClass.HeldVariable(h) -> Some(h)
-        BranchSelected(hs) -> hs match {
-          [h, .._] -> Some(h)
-          [] -> None
-        }
-        PartialTable(ms) -> ms match {
-          [m, .._] -> Some(m.handler_id)
-          [] -> None
-        }
-        EvidenceClass.TableConflict(ms) -> ms match {
-          [m, .._] -> Some(m.handler_id)
-          [] -> None
-        }
-        UnknownHandler -> r.lookup.evidence match {
-          Some(Ir2Types.Known(h, _, _)) -> Some(h)
-          _ -> None
-        }
+    None -> r.classification match {
+      KnownSingle(h) -> Some(h)
+      EvidenceClass.HeldVariable(h) -> Some(h)
+      BranchSelected(hs) -> unique_handler_in(hs)
+      PartialTable(ms) -> unique_mapping_handler(ms)
+      EvidenceClass.TableConflict(ms) -> unique_mapping_handler(ms)
+      UnknownHandler -> r.lookup.evidence match {
+        Some(Ir2Types.Known(h, _, _)) -> Some(h)
+        _ -> None
       }
     }
   }
@@ -1414,7 +1544,7 @@ pub fn resolution_fact_kind(r: Resolution) -> Option[Ir2Facts.OptFactKind] {
   e = r.lookup.effect_id
   if r.reason == EvidenceReason.LookupMismatch {
     None
-  } else if !Ir2Types.effect_id_ok(e) || !Ir2Types.operation_id_ok(r.lookup.operation_id) || e.id <= 0 || r.lookup.effect_id.id > 2147483647 {
+  } else if !Ir2Types.effect_id_ok(e) || !Ir2Types.operation_id_ok(r.lookup.operation_id) || e.id <= 0 {
     None
   } else {
     status_ok = if r.status == Ir2Facts.Proved { Option.is_some(r.resolved) } else { True }
@@ -1423,7 +1553,7 @@ pub fn resolution_fact_kind(r: Resolution) -> Option[Ir2Facts.OptFactKind] {
     } else {
       resolution_handler_id(r) match {
         None -> None
-        Some(h) -> if h.id <= 0 || h.id > 2147483647 {
+        Some(h) -> if !Ir2Types.handler_id_ok(h) || h.id <= 0 {
           None
         } else {
           Some(Ir2Facts.FactHandler(Ir2Facts.KnownOperation(e.id, h.id)))
@@ -1435,7 +1565,8 @@ pub fn resolution_fact_kind(r: Resolution) -> Option[Ir2Facts.OptFactKind] {
 
 pub fn fact_for_resolution(r: Resolution, fact_id: Int, version: Int)
   -> Option[Ir2Facts.OptFact] {
-  if fact_id <= 0 || r.site <= 0 || version < 0 || version > 2147483647 {
+  if (fact_id <= 0 || fact_id > 2147483647 || r.site <= 0 || r.site > 2147483647
+    || version < 0 || version > 2147483647) {
     None
   } else {
     resolution_fact_kind(r) match {
@@ -1452,16 +1583,53 @@ pub fn record_resolution(r: Resolution, fact_id: Int, version: Int) -> Ir2Facts.
   }
 }
 
+fn insert_site_sorted(xs: List[Int], s: Int) -> List[Int] {
+  xs match {
+    [] -> [s]
+    [x, ..rest] -> if s < x {
+      [s, ..xs]
+    } else if s == x {
+      xs
+    } else {
+      [x, ..insert_site_sorted(rest, s)]
+    }
+  }
+}
+
+fn sorted_sites(resolutions: List[Resolution]) -> List[Int] {
+  List.fold(resolutions, from: [], f: |acc, r| insert_site_sorted(acc, r.site))
+}
+
+fn same_resolution_for_site(
+  resolutions: List[Resolution],
+  site: Int
+) -> Option[Resolution] {
+  matches = List.filter(resolutions, |r| r.site == site)
+  matches match {
+    [] -> None
+    [r] -> Some(r)
+    [r, ..rest] -> if List.all(rest, |x| x == r) { Some(r) } else { None }
+  }
+}
+
+# Record at most one fact per site in ascending site order so permuting the
+# input resolutions produces the same table. Identical duplicates collapse;
+# conflicting resolutions at one site are rejected deterministically (no fact)
+# instead of silently keeping whichever appeared first.
 pub fn record_resolutions(resolutions: List[Resolution], version: Int) -> Ir2Facts.OptTable {
-  loop go(rest: resolutions, seen: [], facts: [], next_id: 1) {
+  sites = sorted_sites(resolutions)
+  loop go(rest: sites, facts: [], next_id: 1) {
     rest match {
       [] -> Ir2Facts.opt_create(List.reverse(facts))
-      [r, ..tail] -> if List.any(seen, |s| s == r.site) || next_id >= 2147483647 {
-        go(tail, [r.site, ..seen], facts, next_id)
+      [site, ..tail] -> if next_id <= 0 || next_id > 2147483647 {
+        go(tail, facts, next_id)
       } else {
-        fact_for_resolution(r, next_id, version) match {
-          Some(f) -> go(tail, [r.site, ..seen], [f, ..facts], next_id + 1)
-          None -> go(tail, [r.site, ..seen], facts, next_id)
+        same_resolution_for_site(resolutions, site) match {
+          None -> go(tail, facts, next_id)
+          Some(r) -> fact_for_resolution(r, next_id, version) match {
+            Some(f) -> go(tail, [f, ..facts], next_id + 1)
+            None -> go(tail, facts, next_id)
+          }
         }
       }
     }
@@ -1474,12 +1642,14 @@ pub fn record_resolutions(resolutions: List[Resolution], version: Int) -> Ir2Fac
 # IR pattern: a Proved Resolution with a ConcreteCall (effect, operation,
 #   handler, state, args) plus the resolved handler value and effect row used to
 #   form a reusable specialized handler clone.
-# Preconditions: resolution is Proved/Resolved with a ConcreteCall; the handler
-#   value is valid, matches the resolved handler/effect and implements the
-#   operation; args/arg types are valid; state/capture ids and shapes are valid;
-#   the effect row is known (not Unknown continuation/unknown flag) and has no
-#   observable finalizer/drop; the clone pool audits (unique keys and ids, exact
-#   used count, monotone positive next id below the saturation bound).
+# Preconditions: resolution is Proved/Resolved with a ConcreteCall; the
+#   resolution site is in 1..2147483647 and its lookup effect/operation match
+#   the ConcreteCall; the handler value is valid, matches the resolved
+#   handler/effect and implements the operation; args/arg types are valid;
+#   state/capture ids and shapes are valid; the effect row is known (not
+#   Unknown continuation/unknown flag) and has no observable finalizer/drop;
+#   the clone pool audits (unique keys and ids, exact used count, monotone
+#   positive next id below the saturation bound).
 # Postconditions: a CloneKey preserves handler/effect/operation identity, exact
 #   capture list order/multiplicity, exact state list order/multiplicity,
 #   ordered arg types and full effect row; identical keys share one clone id
@@ -1509,7 +1679,10 @@ pub fn record_resolutions(resolutions: List[Resolution], version: Int) -> Ir2Fac
 #   pools cost 0 and return Deopt(CloneDeopt.InvalidInput).
 # Measures: CloneOutcome(pool, decision, key) exposes Shared(id), Created(id),
 #   or Deopt(reason); ClonePool exposes entries/next_id/used/budget, and
-#   clone_pool_ok is the public audit predicate.
+#   clone_pool_ok is the public audit predicate. This planner is a standalone
+#   API: `run_pass` and `Ir2Opt.run` do not allocate clones or call
+#   clone_request/clone_many; connecting clone emission to the pass driver is
+#   deferred to a later integration unit.
 
 pub type CloneKey(
   handler_id: Ir2Types.HandlerId,
@@ -1603,12 +1776,12 @@ pub fn clone_key(
   hv: Ir2Types.HandlerValue,
   effect_row: Ir2Effects.EffectRow
 ) -> Option[CloneKey] {
-  if r.status != Ir2Facts.Proved || r.reason != Resolved {
+  if (r.status != Ir2Facts.Proved || r.reason != Resolved || r.site <= 0 || r.site > 2147483647) {
     None
   } else {
     r.resolved match {
       None -> None
-      Some(call) -> if !Ir2Types.handler_value_ok(hv) || hv.handler_id != call.handler_id || hv.effect_id != call.effect_id || !has_operation(hv, call.operation_id) || !List.all(call.args, |v| Ir2Cfg.valid_value(v)) || !Ir2Effects.row_known(effect_row) || Ir2Effects.observable_finalizer(effect_row) {
+      Some(call) -> if !Ir2Types.handler_value_ok(hv) || hv.handler_id != call.handler_id || hv.effect_id != call.effect_id || r.lookup.effect_id != call.effect_id || r.lookup.operation_id != call.operation_id || !has_operation(hv, call.operation_id) || !List.all(call.args, |v| Ir2Cfg.valid_value(v)) || !Ir2Effects.row_known(effect_row) || Ir2Effects.observable_finalizer(effect_row) {
         None
       } else if handler_evidence_of(hv) != Some((call.capability_id, call.storage_id)) {
         None
@@ -1692,27 +1865,36 @@ pub fn clone_many(
 # ---- Ir2Opt pass adapter ----
 #
 # Rule ID: U30.RESOLVE.1
-# IR pattern: an `Ir2Cfg.BlockRow` list with an unresolved `EffectCall`, `Use` or
-#   `Suspend` terminator for `(effect_id, operation_id)` inside a provably known
-#   `With` handler scope, and an audited `Ir2Flatten.OptGraph` carrying a Proved
-#   `FactHandler(KnownOperation(effect_id, handler_id))` fact at `PassInput.site`.
+# IR pattern: an `Ir2Cfg.BlockRow` list with a single unresolved `EffectCall`,
+#   `Use` or `Suspend` terminator for `(effect_id, operation_id)` inside a
+#   provably known `With` handler scope, and an audited `Ir2Flatten.OptGraph`
+#   carrying a Proved `FactHandler(KnownOperation(effect_id, handler_id))`
+#   fact at `PassInput.site`.
 # Preconditions: `Config.budget > 0`; positive site <= 2147483647;
 #   `Ir2Cfg.verify(blocks)`; `Ir2Flatten.opt_audit(graph)`;
 #   `Ir2Flatten.opt_decide` for the declared gate fact is `Apply` (only a
 #   Proved, current, audited fact is usable; Unknown/Refuted/MissingFact deopt);
-#   CFG evidence analysis resolves every matching terminator to the same
-#   Proved ConcreteCall handler/evidence with valid ids and a unique handler
-#   binding; graph/fact generations and affected versions are below 2147483647.
-# Postconditions: only matching terminators have their evidence refined from
-#   None/Some(Unknown) to `Some(Known(h, c, s))`, and their Normal completion
-#   `EffectResult`/`OperationReference` values are updated coherently; effect,
-#   operation, arguments, result types, destinations, unwind edges, completions,
-#   with/cleanup edges and effect row are unchanged. Candidate blocks verify;
-#   candidate graph is the exact `Ir2Opt.project_opt` result using
-#   `site_publication`, carrying bumped site/fact versions and refreshed
-#   provenance; cost is 1. If no matching terminator changes, return Unchanged
-#   with original blocks/graph/effects and cost 0. Unresolved lookups preserve
-#   the original IR and return Unknown/Refuted deopt reasons.
+#   exactly one terminator matches `(effect_id, operation_id)` (zero or
+#   multiple matching terminators deopt PreconditionFailed so one gate fact
+#   cannot be published for several rewritten blocks); CFG `With` membership
+#   is proven by unwind-chain reachability to the cleanup pad (unprovable scope
+#   membership deopts Unknown); CFG evidence analysis resolves the matching
+#   terminator to a Proved ConcreteCall with the gated handler/evidence, valid
+#   ids and a unique handler binding; graph/fact generations and affected
+#   versions are below 2147483647.
+# Postconditions: the single matching terminator has its evidence refined
+#   from None/Some(Unknown) to `Some(Known(h, c, s))`, and its Normal
+#   completion `EffectResult`/`OperationReference` value is updated coherently;
+#   effect, operation, arguments, result types, destinations, unwind edges,
+#   completions, with/cleanup edges and effect row are unchanged. Candidate
+#   blocks verify; candidate graph is the exact `Ir2Opt.project_opt` result
+#   accepted by `Ir2Opt.publish_opt` using `site_publication`, carrying bumped
+#   site/fact versions and refreshed provenance; cost is 1. If the matching
+#   terminator is already resolved unchanged, return Unchanged with original
+#   blocks/graph/effects and cost 0. Unresolved lookups preserve the original
+#   IR and return Unknown/Refuted deopt reasons. The pass only refines evidence
+#   metadata; it does not emit clones or inline handler bodies (the standalone
+#   EvProgram evaluator and ClonePool planner are not invoked here).
 # Preserves:
 #   - evaluation order: args values and result types stay in original order;
 #     only evidence metadata and its matching coherence value are refined.
@@ -1728,9 +1910,10 @@ pub fn clone_many(
 #   - failures: non-normal completions, FailControl, DefectControl and failure
 #     order are untouched; rejected candidates return original IR.
 # Deopt conditions: budget 0/negative/exhausted, invalid input/ids/blocks,
-#   non-audited table, MissingFact/ProofUnknown/ProofRefuted gate, no matching
-#   terminator, unresolved/refuted/conflicting handler evidence, handler/evidence
-#   mismatch, stale/maximum version or generation, failed projection or
+#   non-audited table, MissingFact/ProofUnknown/ProofRefuted gate, zero or
+#   multiple matching terminators, unresolved/refuted/conflicting or
+#   unprovable-scope handler evidence, handler/evidence mismatch,
+#   stale/maximum version or generation, failed projection/publication or
 #   post-verification; return original blocks, graph, effects with cost 0.
 # Budget: one accepted evidence-refinement rewrite costs 1 from
 #   `Ir2Opt.Config.budget`; unchanged/no-match/deopt cost 0; budget 0 skips
@@ -1903,7 +2086,9 @@ pub fn run_pass(
         e.resolution.lookup.effect_id == effect_id
           && e.resolution.lookup.operation_id == operation_id
       })
-      if List.is_empty(targets) {
+      if List.length(targets) != 1 {
+        # One gate fact and one publication site cover exactly one rewritten
+        # terminator; zero or multiple matching terminators deopt unchanged.
         pass_unchanged(input, Ir2Opt.PreconditionFailed)
       } else {
         deopt = loop scan(rest: targets, bad: None) {
@@ -1947,15 +2132,22 @@ pub fn run_pass(
                 plan = Ir2Opt.site_publication(input.graph, input.site)
                 Ir2Opt.project_opt(input.graph, plan) match {
                   None -> pass_unchanged(input, Ir2Opt.MappingRejected)
-                  Some(candidate) -> Ir2Opt.PassOutput(
-                    status: Ir2Opt.Changed,
-                    reason: Ir2Opt.NoDeopt,
-                    blocks: candidate_blocks,
-                    graph: candidate,
-                    effects: input.effects,
-                    cost: 1,
-                    publication: plan
-                  )
+                  Some(candidate) -> {
+                    published = Ir2Opt.publish_opt(input.graph, plan, candidate)
+                    if published != candidate {
+                      pass_unchanged(input, Ir2Opt.PostVerificationFailed)
+                    } else {
+                      Ir2Opt.PassOutput(
+                        status: Ir2Opt.Changed,
+                        reason: Ir2Opt.NoDeopt,
+                        blocks: candidate_blocks,
+                        graph: published,
+                        effects: input.effects,
+                        cost: 1,
+                        publication: plan
+                      )
+                    }
+                  }
                 }
               }
             }
@@ -2039,11 +2231,6 @@ fn u30_one_eval(expr: EvExpr) -> Resolution {
   assert !out.context.recursive
   assert List.length(out.resolutions) == 1
   u30_one(out.resolutions)
-}
-
-fn u30_eval_main(body: EvExpr) -> EvalOutcome {
-  program = EvProgram([EvFunc("Main.main", 0, body)])
-  evaluate(program, EvCall("Main.main", []), 256)
 }
 
 fn u30_one_prog(program: EvProgram, entry: EvExpr) -> Resolution {
@@ -2331,26 +2518,21 @@ fn u30_branch_different_handlers_not_conflated() {
 
   # The context merge used by CFG flow joins also keeps branch handlers
   # separated and never selects a single handler.
-  ctx1 = EvidenceContext(scopes: [b1], ..empty_context())
-  ctx2 = EvidenceContext(scopes: [b2], ..empty_context())
+  ctx1 = EvidenceContext(frames: [ScopeFrame.WithFrame(b1, -1, -1)], ..empty_context())
+  ctx2 = EvidenceContext(frames: [ScopeFrame.WithFrame(b2, -1, -1)], ..empty_context())
   merged = merge_context(ctx1, ctx2)
   assert merged.branch_handlers == [h1, h2]
+  assert merged.frames == []
   assert merge_context(ctx1, ctx1) == ctx1
   rm = resolve_lookup(merged, Lookup(e, o, None), [], 57)
   assert rm.status == Ir2Facts.Unknown && rm.reason == EvidenceReason.BranchMismatch
   assert rm.classification == BranchSelected([h1, h2]) && rm.resolved == None
 
-  # Recorded branch conflict is an Unknown fact, never Proved/usable.
+  # An ambiguous branch-selected resolution must not record an arbitrary first
+  # handler as a fact; it records nothing.
   t = record_resolutions(out.resolutions, 0)
   assert Ir2Facts.opt_audit(t)
-  tf = List.get(t.facts, 0) match {
-    Some(x) -> x
-    None -> panic("missing unknown fact")
-  }
-  assert tf.status == Ir2Facts.Unknown && tf.site == 50
-  assert tf.kind == Ir2Facts.FactHandler(Ir2Facts.KnownOperation(2, 1))
-  assert !Ir2Facts.opt_usable(tf)
-  assert Ir2Facts.opt_decide(t, 50, tf.kind, True) == Ir2Facts.ProofUnknown
+  assert t.facts == []
 }
 
 @test
@@ -2413,12 +2595,12 @@ fn u30_tables_classification_and_permutation_determinism() {
   assert rbad.status == Ir2Facts.Unknown && rbad.reason == EvidenceReason.InvalidInput
 
   # Public classification helper matches resolution classification.
-  ctx1 = EvidenceContext(scopes: [b1], ..empty_context())
+  ctx1 = EvidenceContext(frames: [ScopeFrame.WithFrame(b1, -1, -1)], ..empty_context())
   assert classify(ctx1, e, o) == KnownSingle(Ir2Types.HandlerId(1))
   ctx_branch = EvidenceContext(branch_handlers: [Ir2Types.HandlerId(2), Ir2Types.HandlerId(1)],
     ..empty_context())
   assert classify(ctx_branch, e, o) == BranchSelected([Ir2Types.HandlerId(1), Ir2Types.HandlerId(2)])
-  ctx_table = EvidenceContext(table: [e1, e2, e3], ..empty_context())
+  ctx_table = EvidenceContext(frames: [ScopeFrame.TableFrame([e1, e2, e3], False)], ..empty_context())
   assert classify(ctx_table, e, o) == klass
   assert classify(empty_context(), e, o) == UnknownHandler
 }
@@ -2911,10 +3093,11 @@ fn u30_cfg_loops_with_exit_and_suspend_adapter() {
   assert e_after.status == Ir2Facts.Unknown && e_after.reason == EvidenceReason.NoHandler
   assert e_after.resolved == None && e_after.lookup == Lookup(e, o, None)
   assert e_after.classification == UnknownHandler
-  # The adapter deopts because the after-cleanup site is unresolved.
+  # Two terminators match the same operation site (inside and after the
+  # With scope), so the single-site adapter rejects the multi-target rewrite.
   exit_input = u30_proved_input(exit_blocks, 21, 4)
   exit_out = Ir2Opt.run(exit_input, [pass_for(e, o, h1)])
-  assert exit_out.status == Ir2Opt.Unchanged && exit_out.reason == Ir2Opt.ProofUnknown
+  assert exit_out.status == Ir2Opt.Unchanged && exit_out.reason == Ir2Opt.PreconditionFailed
   assert Ir2Opt.same_blocks(exit_out.blocks, exit_blocks)
   assert Ir2Opt.verified(exit_out)
 
@@ -2928,8 +3111,11 @@ fn u30_cfg_loops_with_exit_and_suspend_adapter() {
   assert l_one.status != Ir2Facts.Proved && l_one.resolved == None
   assert l_one.status == Ir2Facts.Unknown && l_one.reason == EvidenceReason.BranchMismatch
   assert l_one.lookup == Lookup(e, o, None)
-  assert l_one.classification == BranchSelected([h1])
-  assert l_one.candidates == [h1]
+  # The back edge re-enters the shared header while both the outer and inner
+  # With scopes are active, so the conservative candidate set includes both.
+  h2 = Ir2Types.HandlerId(2)
+  assert l_one.classification == BranchSelected([h1, h2])
+  assert l_one.candidates == [h1, h2]
   l_input = u30_proved_input(loop_blocks, 21, 4)
   l_out = Ir2Opt.run(l_input, [pass_for(e, o, h1)])
   assert l_out.status == Ir2Opt.Unchanged && l_out.reason == Ir2Opt.ProofUnknown
@@ -3280,18 +3466,42 @@ fn u30_boundaries_recursion_budget_and_unknown_lookup() {
   assert fact_for_resolution(mr, 0, 0) == None
   assert fact_for_resolution(mr, 1, -1) == None
   assert fact_for_resolution(mr, 1, max + 1) == None
+  assert fact_for_resolution(mr, max + 1, 0) == None
   assert fact_for_resolution(Resolution(site: 0, lookup: mr.lookup, status: mr.status,
     classification: mr.classification, resolved: mr.resolved, reason: mr.reason,
     candidates: mr.candidates), 1, 0) == None
+  assert fact_for_resolution(Resolution(site: max + 1, lookup: mr.lookup, status: mr.status,
+    classification: mr.classification, resolved: mr.resolved, reason: mr.reason,
+    candidates: mr.candidates), 1, 0) == None
+  assert resolve_lookup(empty_context(), Lookup(e, o, None), [], max + 1).reason
+    == EvidenceReason.InvalidInput
+  var_bad_site = u30_one_eval(EvHold(3, b1, EvVarPerform(3, e, o, [], max + 1)))
+  assert var_bad_site.status == Ir2Facts.Unknown && var_bad_site.reason == EvidenceReason.InvalidInput
 
-  # Multiple resolution recording gets deterministic positive ids and skips
-  # unrecordable/duplicate sites rather than creating an invalid table.
+  # Multiple resolution recording gets deterministic positive ids in ascending
+  # site order, collapses identical duplicates and skips unrecordable sites.
   r2 = u30_resolved(98, b1, [Ir2Cfg.Number(2)])
   multi = record_resolutions([mr, u, uk, mr, r2], 0)
   assert Ir2Facts.opt_audit(multi)
   assert List.map(multi.facts, |f| (f.id, f.site, f.status))
-    == [(1, max, Ir2Facts.Proved), (2, 93, Ir2Facts.Unknown), (3, 98, Ir2Facts.Proved)]
+    == [(1, 93, Ir2Facts.Unknown), (2, 98, Ir2Facts.Proved), (3, max, Ir2Facts.Proved)]
   assert List.map(record_resolutions([mr, u, uk, mr, r2], 0).facts, |f| f.id) == [1, 2, 3]
+  # Permuting the resolutions gives the exact same audited table.
+  assert record_resolutions([r2, uk, mr, u], 0) == multi
+  assert record_resolutions([uk, mr, r2, u], 0) == multi
+  # Conflicting resolutions at one site are rejected deterministically in both
+  # orders instead of silently keeping whichever came first.
+  conflict_this = EvBranch(
+    EvWith(b1, EvPerform(e, o, None, [], 99)),
+    EvWith(b1, EvUse(e, o, Some(Ir2Types.Known(h1,
+      Ir2Types.CapabilityId(9), Ir2Types.StorageId(9))), 99))
+  )
+  cr = u30_one_eval(conflict_this)
+  assert cr.status == Ir2Facts.Unknown && cr.lookup == Lookup(e, o, Some(Ir2Types.Unknown))
+  r_ok = u30_resolved(99, b1, [])
+  assert record_resolutions([r_ok, cr], 0).facts == []
+  assert record_resolutions([cr, r_ok], 0).facts == []
+  assert record_resolutions([r_ok, cr], 0) == record_resolutions([cr, r_ok], 0)
 
   # Handler binding validation rejects malformed state or handler values.
   assert handler_binding_ok(b1)
@@ -3299,4 +3509,492 @@ fn u30_boundaries_recursion_budget_and_unknown_lookup() {
   assert !handler_binding_ok(HandlerBinding(
     Ir2Types.HandlerValue(Ir2Types.HandlerId(-1), e, [], []), []))
   assert Ir2Types.evidence_handler(Ir2Types.Unknown) == None
+}
+
+@test
+fn u30_inner_table_shadows_outer_with_and_validation() {
+  e = u30_e()
+  o = u30_o()
+  b1 = u30_b1()
+  b2 = u30_b2()
+  h1 = Ir2Types.HandlerId(1)
+  h2 = Ir2Types.HandlerId(2)
+  cap4 = Ir2Types.CapabilityId(4)
+  store3 = Ir2Types.StorageId(3)
+
+  # An inner EvTable overrides an outer EvWith for a known entry.
+  inner_known = EvWith(b1, EvTable(
+    [TableEntry(e, o, Some(b2))], True,
+    EvPerform(e, o, None, [Ir2Cfg.Number(2)], 110)
+  ))
+  rk = u30_one_eval(inner_known)
+  assert rk.status == Ir2Facts.Proved && rk.reason == EvidenceReason.Resolved
+  assert rk.classification == KnownSingle(h2)
+  assert rk.resolved == Some(ConcreteCall(e, o, h2, Ir2Types.CapabilityId(6),
+    Ir2Types.StorageId(5), [21, 22], [Ir2Cfg.Number(2)]))
+
+  # An inner unknown table entry must not fall back to the outer With handler.
+  inner_unknown = EvWith(b1, EvTable(
+    [TableEntry(e, o, None)], True,
+    EvPerform(e, o, None, [Ir2Cfg.Number(2)], 111)
+  ))
+  ru = u30_one_eval(inner_unknown)
+  assert ru.status == Ir2Facts.Unknown && ru.reason == EvidenceReason.PartialTableUnknown
+  assert ru.resolved == None && ru.classification != KnownSingle(h1)
+
+  # An inner table conflict must not fall back to the outer With handler.
+  inner_conflict = EvWith(b1, EvTable(
+    [TableEntry(e, o, Some(b1)), TableEntry(e, o, Some(b2))], True,
+    EvPerform(e, o, None, [Ir2Cfg.Number(2)], 112)
+  ))
+  rc = u30_one_eval(inner_conflict)
+  assert rc.status == Ir2Facts.Unknown && rc.reason == EvidenceReason.TableConflict
+  assert rc.resolved == None
+  assert rc.classification == EvidenceClass.TableConflict([
+    TableMapping(e, o, h1), TableMapping(e, o, h2),
+  ])
+
+  # The converse nesting still lets an inner With shadow an outer table.
+  inner_with = EvTable(
+    [TableEntry(e, o, Some(b2))], True,
+    EvWith(b1, EvPerform(e, o, None, [Ir2Cfg.Number(2)], 113))
+  )
+  rw = u30_one_eval(inner_with)
+  assert rw.status == Ir2Facts.Proved && rw.classification == KnownSingle(h1)
+  assert rw.resolved == Some(ConcreteCall(e, o, h1, cap4, store3, [11, 12],
+    [Ir2Cfg.Number(2)]))
+
+  # Invalid EvWith bindings deopt as InvalidInput rather than pushing a bad
+  # binding and letting another frame resolve the call.
+  bad_state = HandlerBinding(u30_h1_hv(), [-1])
+  out_state = u30_eval(EvWith(b1, EvWith(bad_state,
+    EvPerform(e, o, None, [Ir2Cfg.Number(1)], 114))))
+  assert List.length(out_state.resolutions) == 1
+  rs = u30_one(out_state.resolutions)
+  assert rs.status == Ir2Facts.Unknown && rs.reason == EvidenceReason.InvalidInput
+  assert rs.resolved == None
+  bad_hv = Ir2Types.HandlerValue(Ir2Types.HandlerId(-1), e, [], [])
+  out_hv = u30_eval(EvWith(HandlerBinding(bad_hv, []),
+    EvPerform(e, o, None, [Ir2Cfg.Number(1)], 115)))
+  assert List.length(out_hv.resolutions) == 1
+  rh = u30_one(out_hv.resolutions)
+  assert rh.status == Ir2Facts.Unknown && rh.reason == EvidenceReason.InvalidInput
+  assert rh.resolved == None
+}
+
+@test
+fn u30_branch_budget_merge_and_downgrade_contracts() {
+  e = u30_e()
+  o = u30_o()
+  b1 = u30_b1()
+  b2 = u30_b2()
+  h1 = Ir2Types.HandlerId(1)
+  h2 = Ir2Types.HandlerId(2)
+
+  # Nested branches consume one shared sequential budget: with budget 4 only
+  # the first two leaves are analyzed, never all four leaves.
+  nested = EvBranch(
+    EvBranch(
+      EvPerform(e, o, None, [Ir2Cfg.Number(1)], 140),
+      EvPerform(e, o, None, [Ir2Cfg.Number(1)], 141)
+    ),
+    EvBranch(
+      EvPerform(e, o, None, [Ir2Cfg.Number(1)], 142),
+      EvPerform(e, o, None, [Ir2Cfg.Number(1)], 143)
+    )
+  )
+  out = evaluate(EvProgram([]), nested, 4)
+  assert out.exhausted && out.remaining == 0
+  assert List.map(out.resolutions, |r| r.site) == [140, 141]
+  assert List.all(out.resolutions, |r| r.reason == EvidenceReason.BudgetExhausted)
+  assert List.all(out.resolutions, |r| r.resolved == None)
+
+  # Conflicting table frames propagate a conflict to unknown instead of
+  # silently resolving NoHandler; known differing handlers stay branch conflict.
+  ctx_none = EvidenceContext(
+    frames: [ScopeFrame.TableFrame([TableEntry(e, o, None)], False)],
+    ..empty_context()
+  )
+  ctx_empty = EvidenceContext(
+    frames: [ScopeFrame.TableFrame([], False)],
+    ..empty_context()
+  )
+  merged_unknown = merge_context(ctx_none, ctx_empty)
+  assert merged_unknown.unknown && merged_unknown.frames == []
+  assert merged_unknown.branch_handlers == []
+  rmu = resolve_lookup(merged_unknown, Lookup(e, o, None), [], 144)
+  assert rmu.status == Ir2Facts.Unknown && rmu.reason == EvidenceReason.UnknownEvidence
+  assert rmu.resolved == None
+
+  ctx_b1 = EvidenceContext(
+    frames: [ScopeFrame.TableFrame([TableEntry(e, o, Some(b1))], True)],
+    ..empty_context()
+  )
+  ctx_b2 = EvidenceContext(
+    frames: [ScopeFrame.TableFrame([TableEntry(e, o, Some(b2))], True)],
+    ..empty_context()
+  )
+  merged_handlers = merge_context(ctx_b1, ctx_b2)
+  assert merged_handlers.branch_handlers == [h1, h2] && !merged_handlers.unknown
+  rmh = resolve_lookup(merged_handlers, Lookup(e, o, None), [], 145)
+  assert rmh.status == Ir2Facts.Unknown && rmh.reason == EvidenceReason.BranchMismatch
+  assert rmh.classification == BranchSelected([h1, h2])
+
+  # Downgrading under unknown/budget/recursive contexts preserves an existing
+  # LookupMismatch sentinel instead of replacing it.
+  conflict = EvBranch(
+    EvWith(b1, EvPerform(e, o, None, [], 146)),
+    EvUse(Ir2Types.EffectId(2), Ir2Types.OperationId(9), None, 146)
+  )
+  mismatch = u30_one_eval(conflict)
+  assert mismatch.reason == EvidenceReason.LookupMismatch
+  downgraded = downgrade_resolutions([mismatch], EvidenceReason.UnknownEvidence)
+  assert List.length(downgraded) == 1
+  dm = u30_one(downgraded)
+  assert dm.status == Ir2Facts.Unknown && dm.reason == EvidenceReason.LookupMismatch
+  assert dm.resolved == None && dm.lookup == Lookup(e, o, Some(Ir2Types.Unknown))
+}
+
+fn u30_post_with_blocks(hv: Ir2Types.HandlerValue) -> List[Ir2Cfg.BlockRow] {
+  e = u30_e()
+  o = u30_o()
+  rt = u30_rt()
+  res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 4, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(3), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("first", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("outer", None, Ir2Cfg.UnwindEdge(6, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u30_nested_with_blocks(
+  hv1: Ir2Types.HandlerValue,
+  hv2: Ir2Types.HandlerValue
+) -> List[Ir2Cfg.BlockRow] {
+  e = u30_e()
+  o = u30_o()
+  rt = u30_rt()
+  res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv1, 1, 6, Ir2Cfg.UnwindEdge(6, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv2, 2, 4, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(5), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("inner", None, Ir2Cfg.UnwindEdge(6, []))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(7), Ir2Cfg.UnwindEdge(6, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("outer", None, Ir2Cfg.UnwindEdge(8, []))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+fn u30_inverted_with_blocks(hv: Ir2Types.HandlerValue) -> List[Ir2Cfg.BlockRow] {
+  e = u30_e()
+  o = u30_o()
+  rt = u30_rt()
+  res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 3, 2, Ir2Cfg.UnwindEdge(2, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("ensure", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(4), Ir2Cfg.UnwindEdge(5, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+}
+
+@test
+fn u30_cfg_with_unwind_chain_scope_membership() {
+  e = u30_e()
+  o = u30_o()
+  h1 = Ir2Types.HandlerId(1)
+  h2 = Ir2Types.HandlerId(2)
+  hv1 = u30_cfg_hv1()
+  hv2 = u30_cfg_hv2()
+
+  # Post-with block whose index lies before the cleanup pad is outside the
+  # scope because its unwind chain bypasses the cleanup pad.
+  post = u30_post_with_blocks(hv1)
+  assert Ir2Cfg.verify(post)
+  pr = analyze_blocks(post, [0, 111, 112, 0, 0, 0, 0], 64)
+  assert List.length(pr) == 2
+  p_in = u30_one(pr)
+  assert p_in.site == 111 && p_in.status == Ir2Facts.Proved
+  assert p_in.resolved == Some(ConcreteCall(e, o, h1, Ir2Types.CapabilityId(4),
+    Ir2Types.StorageId(5), handler_state_of(hv1), [Ir2Cfg.Number(9)]))
+  p_after = List.get(pr, 1) match {
+    Some(r) -> r
+    None -> panic("missing post-with resolution")
+  }
+  assert p_after.site == 112 && p_after.status == Ir2Facts.Unknown
+  assert p_after.reason == EvidenceReason.NoHandler && p_after.resolved == None
+  assert p_after.classification == UnknownHandler
+
+  # Nested scopes: inner operation sees inner handler; an outer-only block
+  # after inner normal exit but before the inner cleanup pad sees only outer.
+  nested = u30_nested_with_blocks(hv1, hv2)
+  assert Ir2Cfg.verify(nested)
+  nr = analyze_blocks(nested, [0, 0, 121, 0, 0, 122, 0, 0, 0], 64)
+  assert List.length(nr) == 2
+  n_inner = u30_one(nr)
+  assert n_inner.site == 121 && n_inner.status == Ir2Facts.Proved
+  assert n_inner.resolved == Some(ConcreteCall(e, o, h2, Ir2Types.CapabilityId(6),
+    Ir2Types.StorageId(8), handler_state_of(hv2), [Ir2Cfg.Number(9)]))
+  n_outer = List.get(nr, 1) match {
+    Some(r) -> r
+    None -> panic("missing outer resolution")
+  }
+  assert n_outer.site == 122 && n_outer.status == Ir2Facts.Proved
+  assert n_outer.resolved == Some(ConcreteCall(e, o, h1, Ir2Types.CapabilityId(4),
+    Ir2Types.StorageId(5), handler_state_of(hv1), [Ir2Cfg.Number(9)]))
+
+  # When cleanup precedes body, unwind edges cannot reach it: membership is
+  # unprovable and the body operation deopts Unknown conservatively.
+  inverted = u30_inverted_with_blocks(hv1)
+  assert Ir2Cfg.verify(inverted)
+  ir = analyze_blocks(inverted, [0, 0, 0, 131, 0, 0], 64)
+  assert List.length(ir) == 1
+  r_inv = u30_one(ir)
+  assert r_inv.site == 131 && r_inv.status == Ir2Facts.Unknown
+  assert r_inv.reason == EvidenceReason.UnknownEvidence && r_inv.resolved == None
+}
+
+fn u30_two_edge(
+  instance: Int,
+  site: Int,
+  bind: Int,
+  block: Int
+) -> Ir2Flatten.Edge {
+  k = Ir2Flatten.Keys(Ir2Flatten.BindId(bind), Ir2Flatten.RegionId(9),
+    Ir2Flatten.BlockId(block), Ir2Flatten.LoweredOpId(site))
+  Ir2Flatten.Edge(instance, k, True, Ir2RcFrame.Normal,
+    Ir2Flatten.BlockId(91), [1], 99, "release", 1, bind, True)
+}
+
+fn u30_two_site_graph(opt_facts: List[Ir2Facts.OptFact]) -> Ir2Flatten.OptGraph {
+  e1 = u30_two_edge(1, 21, 1, 11)
+  e2 = u30_two_edge(2, 22, 2, 12)
+  es = [e1, e2]
+  v1 = Ir2Flatten.Version(e1.ids, 4)
+  v2 = Ir2Flatten.Version(e2.ids, 4)
+  fs = [
+    Ir2Flatten.Fact(11, e1.ids, [v1], [], True),
+    Ir2Flatten.Fact(12, e2.ids, [v2], [], True),
+  ]
+  g = Ir2Flatten.Graph(None, 1, es, Ir2Flatten.indexed(es, fs, [], [v1, v2]),
+    Some(Ir2Flatten.rebuild(1, Ir2Flatten.cfg(es, None))))
+  Ir2Flatten.OptGraph(g, Ir2Facts.opt_create(opt_facts))
+}
+
+fn u30_insert_fact(xs: List[Ir2Facts.OptFact], f: Ir2Facts.OptFact)
+  -> List[Ir2Facts.OptFact] {
+  xs match {
+    [] -> [f]
+    [x, ..rest] -> if f.id < x.id {
+      [f, ..xs]
+    } else if f.id == x.id {
+      xs
+    } else {
+      [x, ..u30_insert_fact(rest, f)]
+    }
+  }
+}
+
+fn u30_sort_facts(xs: List[Ir2Facts.OptFact]) -> List[Ir2Facts.OptFact] {
+  List.fold(xs, from: [], f: |acc, x| u30_insert_fact(acc, x))
+}
+
+fn u30_insert_sv(xs: List[Ir2Facts.SiteVersion], v: Ir2Facts.SiteVersion)
+  -> List[Ir2Facts.SiteVersion] {
+  xs match {
+    [] -> [v]
+    [x, ..rest] -> if v.site < x.site {
+      [v, ..xs]
+    } else if v.site == x.site {
+      xs
+    } else {
+      [x, ..u30_insert_sv(rest, v)]
+    }
+  }
+}
+
+fn u30_sort_svs(xs: List[Ir2Facts.SiteVersion]) -> List[Ir2Facts.SiteVersion] {
+  List.fold(xs, from: [], f: |acc, x| u30_insert_sv(acc, x))
+}
+
+fn u30_canonical_graph(g: Ir2Flatten.OptGraph) -> Ir2Flatten.OptGraph {
+  t = g.facts
+  table = Ir2Facts.opt_table(u30_sort_facts(t.facts), t.dead,
+    u30_sort_svs(t.site_ver), t.generation)
+  Ir2Flatten.OptGraph(g.graph, table)
+}
+
+@test
+fn u30_clone_key_resolution_validation() {
+  e = u30_e()
+  o = u30_o()
+  b1 = u30_b1()
+  hv1 = u30_h1_hv()
+  quiet = Ir2Effects.quiet_row()
+  r = u30_resolved(160, b1, [Ir2Cfg.Number(9)])
+  assert clone_key(r, hv1, quiet) != None
+
+  # Resolution lookup must match the concrete call effect/operation.
+  bad_op = Resolution(
+    site: r.site,
+    lookup: Lookup(e, Ir2Types.OperationId(8), None),
+    status: r.status,
+    classification: r.classification,
+    resolved: r.resolved,
+    reason: r.reason,
+    candidates: r.candidates
+  )
+  assert clone_key(bad_op, hv1, quiet) == None
+  bad_eff = Resolution(
+    site: r.site,
+    lookup: Lookup(Ir2Types.EffectId(3), o, None),
+    status: r.status,
+    classification: r.classification,
+    resolved: r.resolved,
+    reason: r.reason,
+    candidates: r.candidates
+  )
+  assert clone_key(bad_eff, hv1, quiet) == None
+  zero_site = Resolution(
+    site: 0,
+    lookup: r.lookup,
+    status: r.status,
+    classification: r.classification,
+    resolved: r.resolved,
+    reason: r.reason,
+    candidates: r.candidates
+  )
+  assert clone_key(zero_site, hv1, quiet) == None
+  max = 2147483647
+  over_site = Resolution(
+    site: max + 1,
+    lookup: r.lookup,
+    status: r.status,
+    classification: r.classification,
+    resolved: r.resolved,
+    reason: r.reason,
+    candidates: r.candidates
+  )
+  assert clone_key(over_site, hv1, quiet) == None
+}
+
+@test
+fn u30_pass_tamper_and_permutation_determinism() {
+  e = u30_e()
+  o = u30_o()
+  h1 = Ir2Types.HandlerId(1)
+  hv = u30_cfg_hv1()
+  blocks = u30_call_blocks(hv, None)
+  pass = pass_for(e, o, h1)
+  base_g = u30_graph(21, Ir2Facts.Proved, 0, u30_known_kind())
+  base_input = u30_proved_input(blocks, 21, 4)
+  assert Ir2Flatten.opt_audit(base_g)
+  base_fact = List.get(base_g.facts.facts, 0) match {
+    Some(f) -> f
+    None -> panic("missing base fact")
+  }
+
+  # Duplicate fact tamper is rejected by audit and leaves IR unchanged.
+  dup_table = Ir2Facts.opt_table([base_fact, base_fact], [],
+    base_g.facts.site_ver, base_g.facts.generation)
+  assert !Ir2Facts.opt_audit(dup_table)
+  dup_input = u30_pass_input(blocks, Ir2Flatten.OptGraph(base_g.graph, dup_table), 21, 4)
+  dup_out = run_pass(dup_input, e, o, h1)
+  assert dup_out.status == Ir2Opt.Unchanged && dup_out.reason == Ir2Opt.InvalidTable
+  assert dup_out.cost == 0 && Ir2Opt.same_blocks(dup_out.blocks, blocks)
+
+  # Stale fact version (below the site version) is rejected as InvalidTable.
+  stale_table = Ir2Facts.opt_table([base_fact], [],
+    [Ir2Facts.SiteVersion(21, 1)], base_g.facts.generation)
+  assert !Ir2Facts.opt_audit(stale_table)
+  stale_input = u30_pass_input(blocks, Ir2Flatten.OptGraph(base_g.graph, stale_table), 21, 4)
+  stale_out = run_pass(stale_input, e, o, h1)
+  assert stale_out.status == Ir2Opt.Unchanged && stale_out.reason == Ir2Opt.InvalidTable
+  assert stale_out.cost == 0 && Ir2Opt.same_blocks(stale_out.blocks, blocks)
+
+  # Dropping a fact without rebuilding indexes/fingerprint is detected as a
+  # tampered table rather than treated as a clean MissingFact.
+  bf = base_g.facts
+  dropped_table = Ir2Facts.OptTable(
+    facts: [],
+    rev_deps: bf.rev_deps,
+    site_ver: bf.site_ver,
+    dead: bf.dead,
+    counters: bf.counters,
+    generation: bf.generation,
+    fingerprint: bf.fingerprint
+  )
+  assert !Ir2Facts.opt_audit(dropped_table)
+  drop_input = u30_pass_input(blocks, Ir2Flatten.OptGraph(base_g.graph, dropped_table), 21, 4)
+  drop_out = run_pass(drop_input, e, o, h1)
+  assert drop_out.status == Ir2Opt.Unchanged && drop_out.reason == Ir2Opt.InvalidTable
+  assert drop_out.cost == 0 && Ir2Opt.same_blocks(drop_out.blocks, blocks)
+
+  # A forged publication derived from a real run_pass result is rejected by
+  # project/publish and the driver rolls the whole rewrite back.
+  real = run_pass(base_input, e, o, h1)
+  assert real.status == Ir2Opt.Changed && real.cost == 1
+  forged_pub = Ir2Opt.empty_publication()
+  assert Ir2Opt.project_opt(base_input.graph, forged_pub) == None
+  assert Ir2Opt.publish_opt(base_input.graph, forged_pub, real.graph) == base_input.graph
+  forged_run = |inp: Ir2Opt.PassInput| Ir2Opt.PassOutput(
+    status: real.status,
+    reason: real.reason,
+    blocks: real.blocks,
+    graph: real.graph,
+    effects: real.effects,
+    cost: real.cost,
+    publication: forged_pub
+  )
+  forged_pass = Ir2Opt.Pass(
+    name: "handler-evidence-forged",
+    rule_id: "U30.RESOLVE.1",
+    run: forged_run,
+    gate: [u30_known_kind()]
+  )
+  forged_res = Ir2Opt.run(base_input, [forged_pass])
+  assert forged_res.status == Ir2Opt.Unchanged && forged_res.reason == Ir2Opt.MappingRejected
+  assert forged_res.rolled_back == 1
+  assert Ir2Opt.same_blocks(forged_res.blocks, base_input.blocks)
+  assert forged_res.graph == base_input.graph && forged_res.effects == base_input.effects
+
+  # Permuting independent OptTable facts leaves the pass outcome, blocks,
+  # publication and canonical audited graph identical.
+  f21 = Ir2Facts.opt_fact(1, 21, u30_known_kind(), [], [], 0, Ir2Facts.Proved)
+  f22 = Ir2Facts.opt_fact(2, 22, Ir2Facts.FactEffect(Ir2Facts.Pure), [], [], 0,
+    Ir2Facts.Proved)
+  g_ab = u30_two_site_graph([f21, f22])
+  g_ba = u30_two_site_graph([f22, f21])
+  assert Ir2Flatten.opt_audit(g_ab) && Ir2Flatten.opt_audit(g_ba)
+  in_ab = u30_pass_input(blocks, g_ab, 21, 4)
+  in_ba = u30_pass_input(blocks, g_ba, 21, 4)
+  out_ab = run_pass(in_ab, e, o, h1)
+  out_ba = run_pass(in_ba, e, o, h1)
+  assert out_ab.status == Ir2Opt.Changed && out_ba.status == Ir2Opt.Changed
+  assert out_ab.reason == out_ba.reason && out_ab.cost == out_ba.cost
+  assert Ir2Opt.same_blocks(out_ab.blocks, out_ba.blocks)
+  assert out_ab.publication == out_ba.publication
+  assert Ir2Opt.verified(Ir2Opt.run(in_ab, [pass]))
+  assert u30_canonical_graph(out_ab.graph) == u30_canonical_graph(out_ba.graph)
+  assert Ir2Facts.opt_version(out_ab.graph.facts, 21) == 1
+  assert Ir2Facts.opt_version(out_ba.graph.facts, 21) == 1
+  assert Ir2Facts.opt_version(out_ab.graph.facts, 22) == 0
+  assert Ir2Facts.opt_version(out_ba.graph.facts, 22) == 0
 }
