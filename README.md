@@ -279,6 +279,14 @@ This preview does not yet enforce every capability lifetime statically. Host cal
 such as `SystemCommand` and `SystemHttp` still block the calling thread. Timer waits,
 joins and the channel operations above can yield to other tasks.
 
+### Standard streams and test state
+
+System and test streams implement the same `Std.Process` effects. A scope
+can bind `State(StdinLines(...)), TestStdin`, `State(StdoutText(...)), TestStdout`
+and `State(StderrText(...)), TestStderr` together. Each typed alias sees the
+nearest matching slot. Reading a line and reading the remaining text share
+one cursor. See [typed_state.emel](tests/programs/typed_state.emel).
+
 ### Host modules
 
 `Driver.javascript(project, module)` returns the JS source and optional HTTP launcher as
