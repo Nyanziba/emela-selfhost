@@ -39,8 +39,10 @@ import Ir2Types
 #   instruction definition, EParam(i) with `0 <= i < arity`, and no
 #   IStateSet/IStateAppend (or Set/Append state op) on an immutable Reader
 #   field; `Ir2Effects.row_known(input.effects)` and
-#   `effects_compatible(input.effects, body.effect_row)` (no contradicting
-#   hazard/identity/continuation/write set); `Ir2Cfg.verify(input.blocks)`;
+#   `Ir2Effects.row_known(body.effect_row)` (unknown body row deopts
+#   ProofUnknown); `effects_compatible(input.effects, body.effect_row)` (no
+#   contradicting hazard/identity/write set and exact continuation shape);
+#   `Ir2Cfg.verify(input.blocks)`;
 #   `Ir2Flatten.opt_audit(input.graph)`; direct `opt_decide` for the declared
 #   FactHandler gate is Apply (only Proved current audited facts; Unknown,
 #   Refuted, MissingFact, PreconditionFailed and InvalidTable deopt); exactly
@@ -57,20 +59,27 @@ import Ir2Types
 #   requires non-empty state, non-escaping state, no finalizer/drop, known
 #   non-Unknown continuation, no suspension/interrupt point, no observable
 #   effect/defect/failure/exit; Reader constants may be folded in a single
-#   operation, but mutable Cell/Writer promotion additionally requires the
+#   operation, but mutable Cell promotion additionally requires the
 #   whole-With-scope closedness proof (`mutable_scope_closed`: exactly one
-#   matching With, one effect site for this effect/handler and no suspend/
-#   resume/drop control) or else deopts promotion with OpenScope (inlining may
-#   still lower the unoptimized body); promoted CFGs are post-validated
-#   including edge arity, bounds and definition slots (failure deopts
-#   InvalidInput with the original body); metadata cleanup requires a safe,
-#   known, acyclic, non-escaping, non-finalizing body with no remaining
-#   state/effect/suspend/finalizer/defect/call instruction that depends on it;
-#   unused-result removal requires an unused result, no state stores
-#   (`count_stores == 0`), an acyclic CFG (`cfg_topological != None`) and a
-#   joined body/follow-up row passing U12 `row_known`, `dce_row`,
-#   `pure_no_interrupt_row`, `!observable_finalizer`, explicit non-Unknown
-#   continuation, no fresh/o1/allocates and no effect/defect.
+#   matching With, one effect site for this effect/handler, acyclic CFG/With
+#   region, no suspend/resume/drop/async control, no Invoke, Use, Dispatch,
+#   HandlerCleanup or other-effect call, and non-Multi continuation shape) or
+#   else deopts promotion with OpenScope; public single-op helpers default
+#   mutable_closed=False; linear Writer bodies are kept unpromoted so
+#   IStateAppend lowers through state markers instead of unlowerable EConcat
+#   (inlining may still lower the unoptimized body); promoted CFGs are
+#   post-validated including entry-empty params, edge arity, bounds, actual
+#   predecessor phis, dominance and definition slots (failure deopts
+#   InvalidInput with the original body); metadata cleanup is checked only
+#   after state/hazard blockers and requires a safe, known, acyclic,
+#   non-escaping, non-finalizing body with normal exits, no suspension/
+#   interrupt/effects/fresh/o1/allocates and no remaining state/effect/suspend/
+#   finalizer/defect/call instruction that depends on it; unused-result
+#   removal requires an unused result, no state stores (`count_stores == 0`),
+#   an acyclic CFG (`cfg_topological != None`) and a joined body/follow-up row
+#   passing U12 `row_known`, `dce_row`, `pure_no_interrupt_row`,
+#   `!observable_finalizer`, explicit non-Unknown/non-Multi continuation, no
+#   fresh/o1/allocates and no effect/defect.
 # Postconditions: the matching EffectCall terminator is replaced by the
 #   inlined handler body blocks (or a direct result-preserving jump when a
 #   proved-unused pure operation is removed); promoted state fields appear as
@@ -121,8 +130,9 @@ import Ir2Types
 #   stale/maximum version or generation, invalid promoted CFG, post-validation
 #   failure, OpenScope mutable promotion (body still inlines without
 #   promotion), branching/phi/non-linear or parameterised handler body for the
-#   block adapter, non-representable HReturn/EConcat/EVar for lowering, failed
-#   post-verification or failed publication; original IR and facts returned.
+#   block adapter, non-representable HReturn/raw EConcat/EVar for lowering
+#   (linear Writer appends stay unpromoted), failed post-verification or
+#   failed publication; original IR and facts returned.
 #   `optimize_body` alone accepts branching/phi bodies and promotes them at
 #   HandlerCfg level, but `inline_operation`'s Ir2Cfg block adapter only lowers
 #   linear bodies starting at cfg.entry following empty-arg HJumps by block id
@@ -508,13 +518,6 @@ fn field_ids_ok(state: List[StateField]) -> Bool {
   List.all(state, |f| Ir2Types.id_ok(f.id)) && unique_ints(field_ids(state))
 }
 
-fn field_is_reader(state: List[StateField], id: Int) -> Bool {
-  find_field(state, id) match {
-    Some(f) -> f.kind == Reader
-    None -> False
-  }
-}
-
 # Reader fields are immutable constants: writes (direct or through state ops)
 # are invalid input, never a no-op to be folded away.
 fn state_ops_ok(ops: List[StateOp], state: List[StateField]) -> Bool {
@@ -554,7 +557,14 @@ fn slot_ok(s: Int) -> Bool {
   s >= 0 && s <= 2147483647
 }
 
-fn instr_ids_ok(i: HInstr, state: List[StateField], arity: Int) -> Bool {
+fn instr_ids_ok(
+  i: HInstr,
+  state: List[StateField],
+  arity: Int,
+  ev_ids: List[Int],
+  hf_ids: List[Int],
+  cap_ids: List[Int]
+) -> Bool {
   i match {
     IBind(s, v) -> slot_ok(s) && expr_ids_ok(v, arity)
     IPhi(s, f, edges) -> slot_ok(s) && Option.or(Option.map(f, |id| List.any(state, |sf| sf.id == id)), True)
@@ -570,9 +580,10 @@ fn instr_ids_ok(i: HInstr, state: List[StateField], arity: Int) -> Bool {
     IDefect(t) -> Ir2Types.id_ok(t)
     ICallOp(op, args, r) -> Ir2Types.operation_id_ok(op)
       && List.all(args, |a| expr_ids_ok(a, arity)) && slot_ok(r)
-    IEvidenceArg(s, id) -> slot_ok(s) && Ir2Types.id_ok(id)
-    IFieldLoad(s, id) -> slot_ok(s) && Ir2Types.id_ok(id)
+    IEvidenceArg(s, id) -> slot_ok(s) && Ir2Types.id_ok(id) && has_int(ev_ids, id)
+    IFieldLoad(s, id) -> slot_ok(s) && Ir2Types.id_ok(id) && has_int(hf_ids, id)
     ICapabilityLoad(s, cid) -> slot_ok(s) && Ir2Types.capability_id_ok(cid)
+      && has_int(cap_ids, cid.id)
   }
 }
 
@@ -665,29 +676,237 @@ fn term_ids_ok(t: HTerm, ids: List[Int], blocks: List[HBlock], arity: Int) -> Bo
   }
 }
 
-fn cfg_ok(cfg: HandlerCfg, state: List[StateField], ops: List[StateOp], arity: Int) -> Bool {
+fn block_by_id(blocks: List[HBlock], id: Int) -> Option[HBlock] {
+  List.filter(blocks, |b| b.id == id) match {
+    [b, .._] -> Some(b)
+    [] -> None
+  }
+}
+
+fn intersect_ints(xs: List[Int], ys: List[Int]) -> List[Int] {
+  List.filter(xs, |x| has_int(ys, x))
+}
+
+fn dom_get(doms: List[(Int, List[Int])], id: Int) -> List[Int] {
+  List.filter(doms, |(bid, _)| bid == id) match {
+    [(_, d), .._] -> d
+    [] -> []
+  }
+}
+
+fn dom_next(
+  blocks: List[HBlock],
+  entry: Int,
+  doms: List[(Int, List[Int])],
+  id: Int
+) -> List[Int] {
+  if id == entry {
+    [id]
+  } else {
+    preds = block_preds(blocks, id)
+    if List.is_empty(preds) {
+      [id]
+    } else {
+      first = List.get(preds, 0) match {
+        Some(p) -> p
+        None -> id
+      }
+      inter = List.fold(preds, dom_get(doms, first), |acc, p| {
+        intersect_ints(acc, dom_get(doms, p))
+      })
+      if has_int(inter, id) { inter } else { List.append(inter, [id]) }
+    }
+  }
+}
+
+fn dom_init(blocks: List[HBlock], entry: Int) -> List[(Int, List[Int])] {
+  allIds = List.map(blocks, |b| b.id)
+  List.map(blocks, |b| {
+    if b.id == entry || List.is_empty(block_preds(blocks, b.id)) {
+      (b.id, [b.id])
+    } else {
+      (b.id, allIds)
+    }
+  })
+}
+
+fn dom_fix(
+  blocks: List[HBlock],
+  entry: Int,
+  doms: List[(Int, List[Int])],
+  fuel: Int
+) -> List[(Int, List[Int])] {
+  if fuel <= 0 {
+    doms
+  } else {
+    next = List.map(doms, |(id, _)| (id, dom_next(blocks, entry, doms, id)))
+    if next == doms { doms } else { dom_fix(blocks, entry, next, fuel - 1) }
+  }
+}
+
+# Dominators over the HandlerCfg block graph. Unreachable components are rooted
+# at their local no-predecessor blocks so valid dead blocks stay checkable.
+fn cfg_dominators(blocks: List[HBlock], entry: Int) -> List[(Int, List[Int])] {
+  n = List.length(blocks)
+  dom_fix(blocks, entry, dom_init(blocks, entry), n * n + n + 2)
+}
+
+fn instr_defines_slot(i: HInstr, slot: Int) -> Bool {
+  instr_def_slot(i) match {
+    Some(s) -> s == slot
+    None -> False
+  }
+}
+
+fn def_owner_blocks(blocks: List[HBlock], slot: Int) -> List[Int] {
+  List.fold(blocks, [], |acc, b| {
+    here = has_int(b.params, slot) || List.any(b.instrs, |i| instr_defines_slot(i, slot))
+    if here && !has_int(acc, b.id) { List.append(acc, [b.id]) } else { acc }
+  })
+}
+
+fn slot_available_before(
+  blocks: List[HBlock],
+  doms: List[(Int, List[Int])],
+  block_id: Int,
+  avail: List[Int],
+  slot: Int
+) -> Bool {
+  if has_int(avail, slot) {
+    True
+  } else {
+    List.any(def_owner_blocks(blocks, slot), |owner| {
+      owner != block_id && has_int(dom_get(doms, block_id), owner)
+    })
+  }
+}
+
+fn block_end_defs(blocks: List[HBlock], id: Int) -> List[Int] {
+  block_by_id(blocks, id) match {
+    Some(b) -> List.fold(b.instrs, b.params, |acc, i| instr_def_slot(i) match {
+      Some(s) -> if has_int(acc, s) { acc } else { List.append(acc, [s]) }
+      None -> acc
+    })
+    None -> []
+  }
+}
+
+fn slot_available_at_end(
+  blocks: List[HBlock],
+  doms: List[(Int, List[Int])],
+  block_id: Int,
+  slot: Int
+) -> Bool {
+  if has_int(block_end_defs(blocks, block_id), slot) {
+    True
+  } else {
+    List.any(def_owner_blocks(blocks, slot), |owner| {
+      owner != block_id && has_int(dom_get(doms, block_id), owner)
+    })
+  }
+}
+
+fn iphi_edges_ok(
+  blocks: List[HBlock],
+  doms: List[(Int, List[Int])],
+  b: HBlock,
+  edges: List[HEdge]
+) -> Bool {
+  preds = block_preds(blocks, b.id)
+  edgePreds = List.map(edges, |e| e.pred)
+  List.length(edges) == List.length(preds)
+    && unique_ints(edgePreds)
+    && List.all(edges, |e| {
+      has_int(preds, e.pred)
+        && List.all(expr_slots(e.value, []), |s| {
+          slot_available_at_end(blocks, doms, e.pred, s)
+        })
+    })
+    && List.all(preds, |p| has_int(edgePreds, p))
+}
+
+fn term_ssa_ok(
+  blocks: List[HBlock],
+  doms: List[(Int, List[Int])],
+  b: HBlock,
+  avail: List[Int]
+) -> Bool {
+  List.all(term_use_slots(b.term, []), |s| {
+    if has_int(avail, s) {
+      True
+    } else {
+      List.any(def_owner_blocks(blocks, s), |owner| {
+        owner != b.id && has_int(dom_get(doms, b.id), owner)
+      })
+    }
+  })
+}
+
+fn instrs_ssa_ok(
+  blocks: List[HBlock],
+  doms: List[(Int, List[Int])],
+  b: HBlock,
+  rest: List[HInstr],
+  avail: List[Int]
+) -> Bool {
+  rest match {
+    [] -> term_ssa_ok(blocks, doms, b, avail)
+    [IPhi(_, _, edges), ..tail] -> {
+      iphi_edges_ok(blocks, doms, b, edges)
+        && instrs_ssa_ok(blocks, doms, b, tail, avail)
+    }
+    [i, ..tail] -> {
+      uses = instr_use_slots(i, [])
+      useOk = List.all(uses, |s| {
+        slot_available_before(blocks, doms, b.id, avail, s)
+      })
+      nextAvail = instr_def_slot(i) match {
+        Some(s) -> if has_int(avail, s) { avail } else { List.append(avail, [s]) }
+        None -> avail
+      }
+      useOk && instrs_ssa_ok(blocks, doms, b, tail, nextAvail)
+    }
+  }
+}
+
+fn cfg_ok(cfg: HandlerCfg, body: HandlerBody) -> Bool {
   ids = List.map(cfg.blocks, |b| b.id)
   defined = List.append(block_param_defs(cfg.blocks, []), cfg_def_slots(cfg))
+  ev_ids = List.map(body.evidence_args, |e| e.id)
+  hf_ids = List.map(body.handler_fields, |f| f.id)
+  cap_ids = List.map(body.capabilities, |c| c.id.id)
+  entryParamsOk = block_by_id(cfg.blocks, cfg.entry) match {
+    Some(b) -> List.is_empty(b.params)
+    None -> False
+  }
+  doms = cfg_dominators(cfg.blocks, cfg.entry)
   unique_ints(ids) && has_int(ids, cfg.entry) && slot_ok(cfg.entry)
+    && entryParamsOk
     && cfg.next_id >= 1 && cfg.next_id <= 2147483647
     && cfg_params_ok(cfg) && unique_ints(cfg_def_slots(cfg))
     && defs_disjoint_from_params(cfg)
     && List.all(cfg_used_slots(cfg), |s| has_int(defined, s))
     && List.all(cfg.blocks, |b| slot_ok(b.id) && List.all(b.instrs, |i| {
-      instr_ids_ok(i, state, arity) && state_call_arity_ok(i, ops)
-    }) && term_ids_ok(b.term, ids, cfg.blocks, arity))
+      instr_ids_ok(i, body.state, body.arity, ev_ids, hf_ids, cap_ids)
+        && state_call_arity_ok(i, body.state_ops)
+    }) && term_ids_ok(b.term, ids, cfg.blocks, body.arity))
+    && List.all(cfg.blocks, |b| {
+      instrs_ssa_ok(cfg.blocks, doms, b, b.instrs, b.params)
+    })
 }
 
 pub fn handler_body_valid(body: HandlerBody) -> Bool {
   Ir2Types.handler_id_ok(body.handler_id) && Ir2Types.effect_id_ok(body.effect_id)
     && Ir2Types.operation_id_ok(body.operation_id) && body.arity >= 0 && slot_ok(body.arity)
     && field_ids_ok(body.state) && state_ops_ok(body.state_ops, body.state)
-    && metadata_ok(body) && cfg_ok(body.body, body.state, body.state_ops, body.arity)
+    && metadata_ok(body) && cfg_ok(body.body, body)
 }
 
 fn body_rewrite_ok(body: HandlerBody) -> Bool {
   handler_body_valid(body) && !body.state_escapes && !body.finalizer
     && effect_state_safe(body.effect_row)
+    && !has_suspend_instr(body.body) && !has_defect_instr(body.body)
+    && !has_finalizer_instr(body.body)
 }
 
 # Rule ID: U31.FORWARD.1
@@ -696,9 +915,9 @@ fn body_rewrite_ok(body: HandlerBody) -> Bool {
 #   `AppendField(field)` with a valid state field) and the operand arity matches
 #   the state operation (0 for Get, 1 for Set/Append).
 # Preconditions: `handler_body_valid(body)`; body is not escaping, not a
-#   finalizer body, the body effect row is `effect_state_safe` (known,
-#   non-Unknown continuation, no finalizer/drop, no suspension/interrupt,
-#   normal exits, no write/defect/fail/diverge/interrupt/host/unwind effects),
+#   finalizer body, `body_rewrite_ok` holds (effect_state_safe known row with
+#   no finalizer/drop/suspension/interrupt/write/defect/fail/diverge/host/
+#   unwind effects and no instruction-level suspend/defect/finalizer hazard),
 #   and each call has exactly the state operation arity.
 # Postconditions: a matching Get becomes `IStateRead(result, field)`; a
 #   matching Set/Append becomes `IStateSet/IStateAppend(field, value)` followed
@@ -849,8 +1068,9 @@ fn fuse_instrs(xs: List[HInstr], acc: List[HInstr], count: Int)
 #   never across an `IPhi` or another state instruction) `IStateAppend(field,
 #   value)` instructions for the same `Writer` field in one handler block.
 # Preconditions: `handler_body_valid(body)`; state does not escape; not a
-#   finalizer body; `effect_state_safe(body.effect_row)` holds; every append in
-#   the block targets a declared `Writer` field; intervening instructions are
+#   finalizer body; `body_rewrite_ok(body)` holds (effect_state_safe row plus
+#   no instruction-level suspend/defect/finalizer hazard); every append in the
+#   block targets a declared `Writer` field; intervening instructions are
 #   `pure_skippable_instr` (bind/evidence/field/capability loads only).
 # Postconditions: each maximal append run is replaced by a single
 #   `IStateAppend(field, EConcat([v1, ..., vn]))` preserving exact value order;
@@ -873,7 +1093,7 @@ fn fuse_instrs(xs: List[HInstr], acc: List[HInstr], count: Int)
 #   no analysis budget is consumed.
 # Measures: returns `(HandlerCfg, Int)` where Int is exact fused-run count.
 pub fn fuse_writer_appends(body: HandlerBody) -> (HandlerCfg, Int) {
-  if !handler_body_valid(body) || body.state_escapes || body.finalizer || !effect_state_safe(body.effect_row) {
+  if !body_rewrite_ok(body) {
     (body.body, 0)
   } else {
     loop go(rest: body.body.blocks, acc: [], total: 0) {
@@ -989,7 +1209,6 @@ fn state_call_field(ops: List[StateOp], op: Ir2Types.OperationId) -> Option[Int]
 
 fn cse_block_instrs(
   xs: List[HInstr],
-  row: Ir2Effects.EffectRow,
   ops: List[StateOp],
   versions: List[(Int, Int)],
   seen: List[(Int, Int, Int)],
@@ -1002,29 +1221,29 @@ fn cse_block_instrs(
     [IStateRead(slot, field), ..rest] -> {
       v = version_of(versions, field)
       find_seen(seen, field, v) match {
-        Some(orig) -> cse_block_instrs(rest, row, ops, versions, seen,
+        Some(orig) -> cse_block_instrs(rest, ops, versions, seen,
           List.append(subst, [(slot, orig)]), acc, count + 1)
-        None -> cse_block_instrs(rest, row, ops, versions,
+        None -> cse_block_instrs(rest, ops, versions,
           List.append(seen, [(field, v, slot)]), subst,
           List.append(acc, [IStateRead(slot, field)]), count)
       }
     }
     [IStateSet(field, value), ..rest] -> {
       v = subst_expr(value, subst)
-      cse_block_instrs(rest, row, ops, bump_version(versions, field),
+      cse_block_instrs(rest, ops, bump_version(versions, field),
         clear_seen_field(seen, field), subst,
         List.append(acc, [IStateSet(field, v)]), count)
     }
     [IStateAppend(field, value), ..rest] -> {
       v = subst_expr(value, subst)
-      cse_block_instrs(rest, row, ops, bump_version(versions, field),
+      cse_block_instrs(rest, ops, bump_version(versions, field),
         clear_seen_field(seen, field), subst,
         List.append(acc, [IStateAppend(field, v)]), count)
     }
     [IEffect(tag, args), ..rest] -> {
       # Never CSE a state read across an opaque/body effect.
       v = IEffect(tag, List.map(args, |a| subst_expr(a, subst)))
-      cse_block_instrs(rest, row, ops, versions, [], subst, List.append(acc, [v]), count)
+      cse_block_instrs(rest, ops, versions, [], subst, List.append(acc, [v]), count)
     }
     [ICallOp(op, args, r), ..rest] -> {
       # Known state calls bump their field version; every other call is an
@@ -1034,21 +1253,21 @@ fn cse_block_instrs(
         Some(field) -> bump_version(versions, field)
         None -> versions
       }
-      cse_block_instrs(rest, row, ops, nextVersions, [], subst, List.append(acc, [v]), count)
+      cse_block_instrs(rest, ops, nextVersions, [], subst, List.append(acc, [v]), count)
     }
     [ISuspend(tag, args), ..rest] -> {
       v = ISuspend(tag, List.map(args, |a| subst_expr(a, subst)))
-      cse_block_instrs(rest, row, ops, versions, [], subst, List.append(acc, [v]), count)
+      cse_block_instrs(rest, ops, versions, [], subst, List.append(acc, [v]), count)
     }
-    [IFinalizer(tag), ..rest] -> cse_block_instrs(rest, row, ops, versions, [], subst,
+    [IFinalizer(tag), ..rest] -> cse_block_instrs(rest, ops, versions, [], subst,
       List.append(acc, [IFinalizer(tag)]), count)
-    [IDefect(tag), ..rest] -> cse_block_instrs(rest, row, ops, versions, [], subst,
+    [IDefect(tag), ..rest] -> cse_block_instrs(rest, ops, versions, [], subst,
       List.append(acc, [IDefect(tag)]), count)
     [IPhi(s, f, edges), ..rest] -> {
       v = IPhi(s, f, List.map(edges, |e| HEdge(e.pred, subst_expr(e.value, subst))))
-      cse_block_instrs(rest, row, ops, versions, seen, subst, List.append(acc, [v]), count)
+      cse_block_instrs(rest, ops, versions, seen, subst, List.append(acc, [v]), count)
     }
-    [i, ..rest] -> cse_block_instrs(rest, row, ops, versions, seen, subst,
+    [i, ..rest] -> cse_block_instrs(rest, ops, versions, seen, subst,
       List.append(acc, [subst_instr(i, subst)]), count)
   }
 }
@@ -1059,7 +1278,8 @@ fn cse_block_instrs(
 #   `IStateAppend`, state-mutating `ICallOp`, `IEffect`, `ISuspend`, or other
 #   barrier between them.
 # Preconditions: `body_rewrite_ok(body)` (`handler_body_valid`, non-escaping,
-#   non-finalizing, `effect_state_safe` known row); SSA definition slots are
+#   non-finalizing, `effect_state_safe` known row, no instruction-level
+#   suspend/defect/finalizer); SSA definition slots are
 #   globally unique (`cfg_ok`); reads are processed per block in deterministic
 #   block-list order; version-bound seen entries are cleared on every write,
 #   call, effect, suspend, finalizer and defect.
@@ -1091,7 +1311,6 @@ fn cse_blocks(
   acc: List[HBlock],
   subst: List[(Int, Int)],
   total: Int,
-  row: Ir2Effects.EffectRow,
   ops: List[StateOp]
 ) -> (List[HBlock], Int) {
   rest match {
@@ -1105,10 +1324,10 @@ fn cse_blocks(
       (blocks, total)
     }
     [b, ..tail] -> {
-      (instrs, local, count) = cse_block_instrs(b.instrs, row, ops, [], [], [], [], 0)
+      (instrs, local, count) = cse_block_instrs(b.instrs, ops, [], [], [], [], 0)
       next = HBlock(id: b.id, params: b.params, instrs: instrs, term: b.term)
       cse_blocks(tail, List.append(acc, [next]), List.append(subst, local),
-        total + count, row, ops)
+        total + count, ops)
     }
   }
 }
@@ -1118,7 +1337,7 @@ pub fn cse_duplicate_reads(body: HandlerBody) -> (HandlerCfg, Int) {
     (body.body, 0)
   } else {
     (blocks, count) = cse_blocks(body.body.blocks, [],
-      List.filter([], |_| False), 0, body.effect_row, body.state_ops)
+      List.filter([], |_| False), 0, body.state_ops)
     (HandlerCfg(body.body.entry, blocks, body.body.next_id), count)
   }
 }
@@ -1512,22 +1731,18 @@ fn has_mutable_state(state: List[StateField]) -> Bool {
   List.any(state, |f| f.kind != Reader)
 }
 
-fn promotion_blocker_scoped(
+pub fn promotion_blocker_scoped(
   body: HandlerBody,
   ignore_state_calls: Bool,
   mutable_closed: Bool
 ) -> BodyReason {
   if !handler_body_valid(body) {
     InvalidInput
-  } else if List.is_empty(body.state) {
-    EmptyState
-  } else if !mutable_closed && has_mutable_state(body.state) {
-    OpenScope
   } else if body.state_escapes {
     StateEscape
   } else if body.finalizer || body.effect_row.finalizer || body.effect_row.drop_observable {
     Finalizer
-  } else if !Ir2Effects.row_known(body.effect_row) || body.effect_row.continuation == ContinuationShape.Unknown {
+  } else if !Ir2Effects.row_known(body.effect_row) || body.effect_row.continuation == ContinuationShape.Unknown || (has_mutable_state(body.state) && body.effect_row.continuation == ContinuationShape.Multi) {
     UnknownContinuation
   } else if body.effect_row.suspension != 0 || body.effect_row.interrupt_point || has_suspend_instr(body.body) {
     Suspension
@@ -1537,19 +1752,25 @@ fn promotion_blocker_scoped(
     Defect
   } else if has_non_state_call(body, body.body, ignore_state_calls) || body.effect_row.effects != 0 || body.effect_row.exits != Ir2Effects.NORMAL || body.effect_row.fresh || body.effect_row.o1 || body.effect_row.allocates {
     ObservableEffect
+  } else if !mutable_closed && has_mutable_state(body.state) {
+    OpenScope
+  } else if List.is_empty(body.state) {
+    EmptyState
   } else {
     Ok
   }
 }
 
 fn promotion_blocker_impl(body: HandlerBody, ignore_state_calls: Bool) -> BodyReason {
-  promotion_blocker_scoped(body, ignore_state_calls, True)
+  promotion_blocker_scoped(body, ignore_state_calls, False)
 }
 
 fn promotion_blocker_cfg(body: HandlerBody) -> BodyReason {
   promotion_blocker_impl(body, False)
 }
 
+# Public single-operation blocker has no enclosing CFG, so mutable state
+# requires explicit scope evidence via promotion_blocker_scoped(..., True).
 pub fn promotion_blocker(body: HandlerBody) -> BodyReason {
   promotion_blocker_cfg(body)
 }
@@ -1558,11 +1779,13 @@ pub fn promotion_blocker(body: HandlerBody) -> BodyReason {
 # IR pattern: a valid handler body containing `IStateRead(slot, field)`,
 #   `IStateSet(field, value)`, and/or `IStateAppend(field, value)` over declared
 #   `StateField` entries (Reader/Writer/Cell), with entry/join control flow.
-# Preconditions: `handler_body_valid(body)`; non-empty state; no `Reader` field
-#   is ever written (`IStateSet/IStateAppend/SetField/AppendField` on Reader are
-#   invalid input); body is not escaping, not a finalizer/drop row, unknown
-#   continuation/row rejected, no suspension/interrupt/defect/effect or
-#   non-state call; `cfg_topological(body.body)` is acyclic; for custom body
+# Preconditions: `handler_body_valid(body)`; hazard/row blockers are checked
+#   before empty state; non-empty state; no `Reader` field is ever written
+#   (`IStateSet/IStateAppend/SetField/AppendField` on Reader are invalid input);
+#   body is not escaping, not a finalizer/drop row, unknown continuation/row
+#   rejected, mutable state with Multi continuation rejected, no suspension/
+#   interrupt/defect/effect or non-state call; `cfg_topological(body.body)` is
+#   acyclic; for custom body
 #   scopes, mutable Cell/Writer promotion additionally requires the internal
 #   scoped caller to prove whole-With-scope closedness (or region-wide live-out
 #   state), otherwise `OpenScope` deopts; new SSA slots stay <= 2147483647 and
@@ -1618,7 +1841,7 @@ pub fn promote_handler_state_scoped(body: HandlerBody, mutable_closed: Bool) -> 
           })
           changed = (blocks != body.body.blocks || walk.stats.phis > 0 || walk.stats.reads_removed > 0 || walk.stats.stores_removed > 0)
           cfg = HandlerCfg(body.body.entry, blocks, walk.next_id)
-          if !cfg_ok(cfg, body.state, body.state_ops, body.arity) {
+          if !cfg_ok(cfg, body) {
             PromotionResult(False, InvalidInput, body.body, PromoteStats(0, 0, 0, 0))
           } else {
             PromotionResult(changed, if changed { Ok } else { Unchanged }, cfg, walk.stats)
@@ -1630,7 +1853,7 @@ pub fn promote_handler_state_scoped(body: HandlerBody, mutable_closed: Bool) -> 
 }
 
 pub fn promote_handler_state(body: HandlerBody) -> PromotionResult {
-  promote_handler_state_scoped(body, True)
+  promote_handler_state_scoped(body, False)
 }
 
 # Public alias that avoids the legacy summary-only Ir2HandlerOpt.promote_state.
@@ -1659,6 +1882,13 @@ fn metadata_cleanup_allowed(body: HandlerBody) -> Bool {
   handler_body_valid(body)
     && Ir2Effects.row_known(body.effect_row)
     && !Ir2Effects.observable_finalizer(body.effect_row)
+    && body.effect_row.suspension == 0
+    && !body.effect_row.interrupt_point
+    && body.effect_row.effects == 0
+    && body.effect_row.exits == Ir2Effects.NORMAL
+    && !body.effect_row.fresh
+    && !body.effect_row.o1
+    && !body.effect_row.allocates
     && !body.state_escapes
     && !body.finalizer
     && cfg_topological(body.body) != None
@@ -1670,7 +1900,8 @@ fn metadata_cleanup_allowed(body: HandlerBody) -> Bool {
 #   `ICapabilityLoad(slot, cid)` instructions in a safe handler body whose
 #   result slots are not referenced by any instruction or terminator.
 # Preconditions: `handler_body_valid(body)`; `Ir2Effects.row_known`; not
-#   escaping, not finalizer/drop-observable; acyclic CFG; and NO remaining
+#   escaping, not finalizer/drop-observable; normal exits, no suspension/
+#   interrupt/effects/fresh/o1/allocates; acyclic CFG; and NO remaining
 #   `IStateRead/IStateSet/IStateAppend/IEffect/ISuspend/IFinalizer/IDefect/
 #   ICallOp` instruction that could implicitly depend on capabilities, handler
 #   fields or evidence arguments. Otherwise all metadata is preserved.
@@ -1762,7 +1993,7 @@ pub fn cleanup_handler_metadata(body: HandlerBody) -> MetadataCleanup {
 #   (`count_stores(body.body) == 0`), and whose body CFG is acyclic.
 # Preconditions: `handler_body_valid(body)`; `result_used == False`; body is
 #   non-escaping and non-finalizer; `Ir2Effects.join_row(body.effect_row,
-#   follow_up)` is `row_known` with non-Unknown continuation; no observable
+#   follow_up)` is `row_known` with non-Unknown and non-Multi continuation; no observable
 #   finalizer/drop; no suspension/interrupt instruction or row; no defect; no
 #   observable effect/fresh/o1/allocates/failure exit; no state stores
 #   (`IStateSet/IStateAppend` without whole-scope dead-state proof are
@@ -1807,7 +2038,7 @@ pub fn removal_blocker(
     Cyclic
   } else {
     row = Ir2Effects.join_row(body.effect_row, follow_up)
-    if !Ir2Effects.row_known(row) || row.continuation == ContinuationShape.Unknown {
+    if !Ir2Effects.row_known(row) || row.continuation == ContinuationShape.Unknown || row.continuation == ContinuationShape.Multi {
       UnknownContinuation
     } else if Ir2Effects.observable_finalizer(row) || row.finalizer || row.drop_observable {
       Finalizer
@@ -1874,7 +2105,7 @@ fn unchanged_outcome(body: HandlerBody, reason: BodyReason) -> BodyOutcome {
     body.evidence_args, base_stats(body), 0)
 }
 
-fn optimize_body_scoped(
+pub fn optimize_body_scoped(
   body: HandlerBody,
   result_used: Bool,
   follow_up: Ir2Effects.EffectRow,
@@ -2034,13 +2265,15 @@ fn optimize_body_scoped(
   }
 }
 
+# Public single-body entry has no enclosing scope proof; mutable promotion
+# requires optimize_body_scoped(..., True) with explicit closed-scope evidence.
 pub fn optimize_body(
   body: HandlerBody,
   result_used: Bool,
   follow_up: Ir2Effects.EffectRow,
   budget: Int
 ) -> BodyOutcome {
-  optimize_body_scoped(body, result_used, follow_up, budget, True)
+  optimize_body_scoped(body, result_used, follow_up, budget, False)
 }
 
 # ---- InlineSpec + Ir2Cfg lowering + Ir2Opt.Pass adapter ----
@@ -2567,11 +2800,13 @@ fn list_subset(xs: List[Int], ys: List[Int]) -> Bool {
   List.all(xs, |x| has_int(ys, x))
 }
 
-# `input.effects` is the function/call-site row; it must be known and may not
-# contradict the handler body row's hazards, identities, continuation shape or
-# state write/read sets.
+# `input.effects` is the function/call-site row; both rows must be known and
+# may not contradict each other's hazards, identities, continuation shape or
+# state write/read sets. Continuation shapes must match exactly (no Unknown
+# proxy and no Multi relaxation).
 fn effects_compatible(ambient: Ir2Effects.EffectRow, body: Ir2Effects.EffectRow) -> Bool {
-  bits_subset(ambient.effects, body.effects)
+  Ir2Effects.row_known(ambient) && Ir2Effects.row_known(body)
+    && bits_subset(ambient.effects, body.effects)
     && bits_subset(ambient.suspension, body.suspension)
     && bits_subset(ambient.exits, body.exits)
     && (!body.fresh || ambient.fresh)
@@ -2598,9 +2833,7 @@ fn effects_compatible(ambient: Ir2Effects.EffectRow, body: Ir2Effects.EffectRow)
     && list_subset(body.storage_ids, ambient.storage_ids)
     && list_subset(body.reads, ambient.reads)
     && list_subset(body.writes, ambient.writes)
-    && (body.continuation == ContinuationShape.Unknown
-      || ambient.continuation == ContinuationShape.Unknown
-      || body.continuation == ambient.continuation)
+    && body.continuation == ambient.continuation
 }
 
 fn term_effect_matches(t: Ir2Cfg.Terminator, eff: Ir2Types.EffectId) -> Bool {
@@ -2647,14 +2880,105 @@ fn matching_withs(
   }
 }
 
-# Whole-With-scope closedness for single-operation mutable Cell/Writer
-# promotion: exactly one matching With binding for this handler and one effect
-# operation site (the target itself), with no suspension/resume/drop control.
+fn opt_dest_list(n: Option[Int]) -> List[Int] {
+  n match {
+    Some(d) -> [d]
+    None -> []
+  }
+}
+
+fn ir2_term_nexts(t: Ir2Cfg.Terminator) -> List[Int] {
+  t match {
+    Ir2Cfg.Invoke(_, n, u, _) -> List.append(opt_dest_list(n), [u.dest])
+    Ir2Cfg.Return -> []
+    Ir2Cfg.Dispatch(_, _, n, u) -> [n, u.dest]
+    Ir2Cfg.Cleanup(_, _, u) -> [u.dest]
+    Ir2Cfg.Propagate -> []
+    Ir2Cfg.EffectCall(_, _, _, _, _, n, u, _) -> List.append(opt_dest_list(n), [u.dest])
+    Ir2Cfg.Use(_, _, _, _, n, u, _) -> List.append(opt_dest_list(n), [u.dest])
+    Ir2Cfg.With(_, b, clean, u) -> [b, clean, u.dest]
+    Ir2Cfg.Suspend(_, _, _, _, _, n, u, _) -> List.append(opt_dest_list(n), [u.dest])
+    Ir2Cfg.Resume(_, _, _, n, u, _) -> List.append(opt_dest_list(n), [u.dest])
+    Ir2Cfg.DropContinuation(_, u) -> [u.dest]
+    Ir2Cfg.HandlerCleanup(_, _, u) -> [u.dest]
+    Ir2Cfg.FailControl(_, u) -> [u.dest]
+    Ir2Cfg.DefectControl(_, u) -> [u.dest]
+  }
+}
+
+fn ir2_reaches(
+  blocks: List[Ir2Cfg.BlockRow],
+  pending: List[Int],
+  seen: List[Int],
+  target: Int
+) -> Bool {
+  pending match {
+    [] -> False
+    [cur, ..rest] -> if cur == target {
+      True
+    } else if has_int(seen, cur) {
+      ir2_reaches(blocks, rest, seen, target)
+    } else {
+      nexts = List.get(blocks, cur) match {
+        Some(b) -> ir2_term_nexts(b.term)
+        None -> []
+      }
+      ir2_reaches(blocks, List.append(rest, nexts), List.append(seen, [cur]), target)
+    }
+  }
+}
+
+fn ir2_cfg_acyclic_go(blocks: List[Ir2Cfg.BlockRow], i: Int) -> Bool {
+  if i >= List.length(blocks) {
+    True
+  } else {
+    nexts = List.get(blocks, i) match {
+      Some(b) -> ir2_term_nexts(b.term)
+      None -> []
+    }
+    if List.any(nexts, |d| ir2_reaches(blocks, [d], [], i)) {
+      False
+    } else {
+      ir2_cfg_acyclic_go(blocks, i + 1)
+    }
+  }
+}
+
+fn mutable_scope_term_ok(t: Ir2Cfg.Terminator, body: HandlerBody) -> Bool {
+  t match {
+    Ir2Cfg.Invoke(_, _, _, _) -> False
+    Ir2Cfg.Return -> True
+    Ir2Cfg.Dispatch(_, _, _, _) -> False
+    Ir2Cfg.Cleanup(_, _, _) -> True
+    Ir2Cfg.Propagate -> True
+    Ir2Cfg.EffectCall(e, _, _, _, _, _, _, _) -> e == body.effect_id
+    Ir2Cfg.Use(_, _, _, _, _, _, _) -> False
+    Ir2Cfg.With(h, _, _, _) -> {
+      h.handler_id == body.handler_id && h.effect_id == body.effect_id
+    }
+    Ir2Cfg.Suspend(_, _, _, _, _, _, _, _) -> False
+    Ir2Cfg.Resume(_, _, _, _, _, _) -> False
+    Ir2Cfg.DropContinuation(_, _) -> False
+    Ir2Cfg.HandlerCleanup(_, _, _) -> False
+    Ir2Cfg.FailControl(_, _) -> True
+    Ir2Cfg.DefectControl(_, _) -> True
+  }
+}
+
+# Whole-With-scope closedness for single-operation mutable Cell promotion:
+# exactly one matching With binding and one effect site for this handler,
+# acyclic CFG/With region, no async control and no intervening Invoke, Use,
+# Dispatch, HandlerCleanup or other-effect call that could re-enter or observe
+# the handler state; Multi continuation shape is rejected.
 fn mutable_scope_closed(blocks: List[Ir2Cfg.BlockRow], body: HandlerBody) -> Bool {
   (nw, found) = matching_withs(blocks, body.handler_id, body.effect_id)
   nw == 1 && Option.is_some(found)
+    && Ir2Effects.row_known(body.effect_row)
+    && body.effect_row.continuation != ContinuationShape.Multi
     && count_effect_sites(blocks, body.effect_id) == 1
     && count_async_terms(blocks) == 0
+    && ir2_cfg_acyclic_go(blocks, 0)
+    && List.all(blocks, |b| mutable_scope_term_ok(b.term, body))
 }
 
 fn collect_capture_caps(
@@ -2732,6 +3056,8 @@ pub fn inline_operation(input: Ir2Opt.PassInput, spec: InlineSpec) -> InlineResu
     deopt_result(input, body, Ir2Opt.InvalidInput)
   } else if !Ir2Effects.row_known(input.effects) {
     deopt_result(input, body, Ir2Opt.ProofUnknown)
+  } else if !Ir2Effects.row_known(body.effect_row) {
+    deopt_result(input, body, Ir2Opt.ProofUnknown)
   } else if !effects_compatible(input.effects, body.effect_row) {
     deopt_result(input, body, Ir2Opt.PreconditionFailed)
   } else if !Ir2Cfg.verify(input.blocks) {
@@ -2780,7 +3106,13 @@ pub fn inline_operation(input: Ir2Opt.PassInput, spec: InlineSpec) -> InlineResu
               call_site_of(block.term) match {
                 None -> deopt_result(input, body, Ir2Opt.PreconditionFailed)
                 Some(call) -> {
-                  mutable_closed = (!has_mutable_state(body.state) || mutable_scope_closed(input.blocks, body))
+                  # A Writer body promoted or fused by U31 would hold EConcat
+                  # values that the closed Ir2Cfg value model cannot lower. Keep
+                  # linear Writer bodies unpromoted here so IStateAppend lowers
+                  # through STATE_APPEND_EFFECT markers instead of deopting.
+                  has_writer = List.any(body.state, |f| f.kind == Writer)
+                  mutable_closed = (!has_mutable_state(body.state)
+                    || (!has_writer && mutable_scope_closed(input.blocks, body)))
                   outcome = optimize_body_scoped(body, spec.result_used,
                     spec.follow_up, input.config.budget, mutable_closed)
                   if outcome.stats.cost > input.config.budget || outcome.reason == BudgetExhausted {
@@ -3117,7 +3449,9 @@ fn u31_state_promotion_ssa_and_phi() {
     state_escapes: False,
     finalizer: False
   )
-  out = optimize_body(body, True, Ir2Effects.quiet_row(), 4)
+  pubOut = optimize_body(body, True, Ir2Effects.quiet_row(), 4)
+  assert !pubOut.changed && pubOut.stats.promotion_reason == OpenScope
+  out = optimize_body_scoped(body, True, Ir2Effects.quiet_row(), 4, True)
   assert out.changed && out.reason == Ok && out.cost == 1
   assert out.stats.promoted && out.stats.promotion_reason == Ok
   assert out.stats.phis == 1 && out.stats.reads_before == 1 && out.stats.reads_after == 0
@@ -3157,10 +3491,10 @@ fn u31_state_promotion_ssa_and_phi() {
   assert b2.term == HJump(4, [EVar(101)])
   assert b3.term == HJump(4, [EVar(102)])
   # Deterministic repeated body optimization.
-  out2 = optimize_body(body, True, Ir2Effects.quiet_row(), 4)
+  out2 = optimize_body_scoped(body, True, Ir2Effects.quiet_row(), 4, True)
   assert out == out2
   # Budget zero returns the original cfg and costs nothing.
-  z = optimize_body(body, True, Ir2Effects.quiet_row(), 0)
+  z = optimize_body_scoped(body, True, Ir2Effects.quiet_row(), 0, True)
   assert !z.changed && z.reason == BudgetExhausted && z.cost == 0
   assert z.cfg == body.body && u31_has_read(z.cfg) && u31_has_store(z.cfg)
 }
@@ -3188,7 +3522,7 @@ fn u31_reader_writer_forwarding_and_cse() {
     [IStateAppend(1, EConcat(xs))] -> xs == [EConst(5), EConst(6)]
     _ -> False
   }
-  wOut = optimize_body(writer, True, Ir2Effects.quiet_row(), 4)
+  wOut = optimize_body_scoped(writer, True, Ir2Effects.quiet_row(), 4, True)
   assert wOut.stats.writer_fused == 1 && !u31_has_store(wOut.cfg)
   bind1 = u31_bind_of(wOut.cfg, 100) match {
     Some(EConcat(xs)) -> xs
@@ -3213,7 +3547,7 @@ fn u31_reader_writer_forwarding_and_cse() {
       [ICallOp(setOp, [EConst(7)], 1), ICallOp(getOp, [], 2)], EVar(2),
       Ir2Effects.quiet_row())
   )
-  fOut = optimize_body(fwd, True, Ir2Effects.quiet_row(), 4)
+  fOut = optimize_body_scoped(fwd, True, Ir2Effects.quiet_row(), 4, True)
   assert fOut.stats.ops_forwarded == 2
   assert !u31_has_call_op(fOut.cfg, setOp) && !u31_has_call_op(fOut.cfg, getOp)
   assert !u31_has_read(fOut.cfg) && !u31_has_store(fOut.cfg)
@@ -3259,7 +3593,7 @@ fn u31_reader_writer_forwarding_and_cse() {
   (vCfg, vCount) = cse_duplicate_reads(versioned)
   assert vCount == 0
   # Overall optimize reports read CSE and removes both reads via promotion.
-  optDup = optimize_body(dup, True, Ir2Effects.quiet_row(), 4)
+  optDup = optimize_body_scoped(dup, True, Ir2Effects.quiet_row(), 4, True)
   assert optDup.stats.reads_cse == 1 && optDup.stats.reads_before == 2
   assert optDup.stats.reads_after == 0 && optDup.stats.promoted
 }
@@ -3485,8 +3819,11 @@ fn u31_promotion_rejections_and_unknown_shape() {
       [IStateSet(1, EConst(9)), IStateRead(2, 1)], HReturn(EVar(2)))], 100),
     effect_row: Ir2Effects.quiet_row(), state_escapes: False, finalizer: False
   )
-  assert promotion_blocker(base) == Ok
-  assert promote_handler_state(base).changed
+  assert promotion_blocker(base) == OpenScope
+  assert !promote_handler_state(base).changed
+  assert promote_handler_state(base).reason == OpenScope
+  assert promotion_blocker_scoped(base, False, True) == Ok
+  assert promote_handler_state_scoped(base, True).changed
   # State escape, finalizer, suspension and effect/defect rejection.
   assert promotion_blocker(HandlerBody(state_escapes: True, ..base)) == StateEscape
   assert promotion_blocker(HandlerBody(finalizer: True, ..base)) == Finalizer
@@ -3525,7 +3862,7 @@ fn u31_promotion_rejections_and_unknown_shape() {
     HBlock(1, [], [], HJump(2, [])),
     HBlock(2, [], [], HJump(1, [])),
   ], 100), ..cyc)
-  cycOut = optimize_body(cyc, True, Ir2Effects.quiet_row(), 4)
+  cycOut = optimize_body_scoped(cyc, True, Ir2Effects.quiet_row(), 4, True)
   assert cycOut.stats.promotion_reason == Cyclic
   assert !cycOut.stats.promoted && !cycOut.changed
   # Rejected promotion keeps field operations in the cfg.
@@ -3778,7 +4115,8 @@ fn u31_wrong_implementation_guards() {
   instInstr = [IStateSet(1, EConst(1)), IStateRead(2, 1)]
   rowQuiet = Ir2Effects.quiet_row()
   base = u31_simple_body(state, instInstr, EVar(2), rowQuiet)
-  assert promotion_blocker(base) == Ok
+  assert promotion_blocker(base) == OpenScope
+  assert promotion_blocker_scoped(base, False, True) == Ok
   unk = Ir2Effects.EffectRow(continuation: ContinuationShape.Unknown, ..rowQuiet)
   assert Ir2Effects.summary_of(unk) == Ir2Effects.summary_of(rowQuiet)
   assert promotion_blocker(HandlerBody(effect_row: unk, ..base)) == UnknownContinuation
@@ -3847,9 +4185,9 @@ fn u31_wrong_implementation_guards() {
   assert meta2Out.stats.removed_fields == [2]
   assert meta2Out.stats.removed_capabilities == [6]
   # Guard writer fusion order and Reader constant value.
-  w = optimize_body(u31_simple_body([StateField(1, Writer, 0)],
+  w = optimize_body_scoped(u31_simple_body([StateField(1, Writer, 0)],
     [IStateAppend(1, EConst(7)), IStateAppend(1, EConst(8))],
-    EConst(0), rowQuiet), True, rowQuiet, 4)
+    EConst(0), rowQuiet), True, rowQuiet, 4, True)
   vals = u31_bind_of(w.cfg, 100) match {
     Some(EConcat(xs)) -> xs
     _ -> []
@@ -3921,7 +4259,7 @@ fn u31_block_slot_ssa_and_state_call_arity_validation() {
     HBlock(2, [100], [], HReturn(EVar(100))),
   ], 100), ..good)
   assert handler_body_valid(paramBase)
-  pOut = optimize_body(paramBase, True, quiet, 4)
+  pOut = optimize_body_scoped(paramBase, True, quiet, 4, True)
   assert pOut.reason == Ok && pOut.changed && pOut.stats.promoted
   assert u31_bind_of(pOut.cfg, 101) == Some(EConst(7))
   # Post-validation boundary: next_id at the slot maximum cannot allocate a
@@ -3936,10 +4274,11 @@ fn u31_block_slot_ssa_and_state_call_arity_validation() {
     effect_row: quiet, state_escapes: False, finalizer: False
   )
   assert handler_body_valid(overflowBody)
-  assert promotion_blocker(overflowBody) == Ok
-  pr = promote_handler_state(overflowBody)
+  assert promotion_blocker(overflowBody) == OpenScope
+  assert promotion_blocker_scoped(overflowBody, False, True) == Ok
+  pr = promote_handler_state_scoped(overflowBody, True)
   assert !pr.changed && pr.reason == InvalidInput && pr.cfg == overflowBody.body
-  po = optimize_body(overflowBody, True, quiet, 4)
+  po = optimize_body_scoped(overflowBody, True, quiet, 4, True)
   assert !po.changed && po.reason == InvalidInput && po.cost == 0
   assert po.cfg == overflowBody.body && po.stats.promotion_reason == InvalidInput
   blocks = u31_blocks_call(u31_hv())
@@ -4027,12 +4366,13 @@ fn u31_cse_rejects_state_mutator_and_failed_promotion_keeps_original() {
     effect_row: quiet, state_escapes: False, finalizer: False
   )
   assert handler_body_valid(cyc)
-  assert promotion_blocker(cyc) == Ok
+  assert promotion_blocker(cyc) == OpenScope
+  assert promotion_blocker_scoped(cyc, False, True) == Ok
   (fusedCyc, fCount) = fuse_writer_appends(cyc)
   assert fCount == 1
   (cseCyc, cCount) = cse_duplicate_reads(HandlerBody(body: fusedCyc, ..cyc))
   assert cCount == 1
-  out = optimize_body(cyc, True, quiet, 4)
+  out = optimize_body_scoped(cyc, True, quiet, 4, True)
   assert !out.changed && out.reason == Unchanged && out.cost == 0
   assert out.stats.promotion_reason == Cyclic
   assert out.stats.writer_fused == 0 && out.stats.reads_cse == 0
@@ -4451,7 +4791,7 @@ fn u31_b7_lowering_entry_ssa_types_and_hreturn() {
     effect_row: quiet, state_escapes: False, finalizer: False
   )
   assert handler_body_valid(stateBranchBody)
-  pb = optimize_body(stateBranchBody, True, quiet, 4)
+  pb = optimize_body_scoped(stateBranchBody, True, quiet, 4, True)
   assert pb.changed && pb.stats.phis == 1
   bi = inline_operation(input, InlineSpec(stateBranchBody, True, quiet))
   assert !bi.inlined && bi.output.status == Ir2Opt.Unchanged
@@ -4557,7 +4897,6 @@ fn u31_m6_m12_effects_captures_bounds_and_permutation() {
   quiet = Ir2Effects.quiet_row()
   e = u31_e()
   o = u31_o()
-  rt = u31_rt()
   hv = u31_hv()
   blocks = u31_blocks_call(hv)
   graph = u31_graph(21, Ir2Facts.Proved, 0)
@@ -4657,9 +4996,12 @@ fn u31_m6_m12_effects_captures_bounds_and_permutation() {
     handler_id: u31_h(), effect_id: e, operation_id: o, arity: 1,
     state: [StateField(1, Writer, 0)], state_ops: [],
     evidence_args: [], handler_fields: [], capabilities: [],
-    body: HandlerCfg(1, [HBlock(1, [5],
-      [IStateAppend(1, EConst(1)), IPhi(5, Some(1), []),
-       IStateAppend(1, EConst(2))], HReturn(EConst(0)))], 100),
+    body: HandlerCfg(1, [
+      HBlock(1, [], [], HJump(2, [EConst(0)])),
+      HBlock(2, [5],
+        [IStateAppend(1, EConst(1)), IPhi(5, Some(1), [HEdge(1, EConst(0))]),
+         IStateAppend(1, EConst(2))], HReturn(EConst(0))),
+    ], 100),
     effect_row: quiet, state_escapes: False, finalizer: False
   )
   assert handler_body_valid(phiWriter)
@@ -4713,4 +5055,487 @@ fn u31_m6_m12_effects_captures_bounds_and_permutation() {
   dk = inline_operation(u31_pass_input(blocks, dupKind, 21, 4), spec)
   assert !dk.inlined && dk.output.reason == Ir2Opt.InvalidTable
   assert Ir2Opt.same_blocks(dk.output.blocks, blocks) && dk.output.graph == dupKind
+}
+
+@test
+fn u31_nb2_mutable_scope_closedness_and_public_defaults() {
+  quiet = Ir2Effects.quiet_row()
+  e = u31_e()
+  o = u31_o()
+  rt = u31_rt()
+  hv = u31_hv()
+  mutBody = HandlerBody(
+    handler_id: u31_h(), effect_id: e, operation_id: o, arity: 1,
+    state: [StateField(1, Cell, 10)], state_ops: [],
+    evidence_args: [], handler_fields: [],
+    capabilities: [CapabilityValue(Ir2Types.CapabilityId(4), Ir2Types.StorageId(0))],
+    body: HandlerCfg(1, [HBlock(1, [],
+      [IStateSet(1, EConst(50)), IStateRead(5, 1)], HReturn(EVar(5)))], 100),
+    effect_row: quiet, state_escapes: False, finalizer: False
+  )
+  closed = u31_blocks_call(hv)
+  assert Ir2Cfg.verify(closed)
+  assert mutable_scope_closed(closed, mutBody)
+  # Public single-body helpers default mutable_closed to False.
+  assert promotion_blocker(mutBody) == OpenScope
+  assert promotion_blocker_scoped(mutBody, False, True) == Ok
+  pubPromo = promote_handler_state(mutBody)
+  assert !pubPromo.changed && pubPromo.reason == OpenScope
+  assert promote_state(mutBody) == None
+  assert promote_handler_state_scoped(mutBody, True).changed
+  pubOpt = optimize_body(mutBody, True, quiet, 4)
+  assert !pubOpt.changed && pubOpt.stats.promotion_reason == OpenScope
+  scopedOpt = optimize_body_scoped(mutBody, True, quiet, 4, True)
+  assert scopedOpt.changed && scopedOpt.stats.promoted
+  # Immutable Reader does not require mutable scope proof.
+  readerBody = HandlerBody(state: [StateField(1, Reader, 42)],
+    ..u31_simple_body([StateField(1, Reader, 42)],
+      [IStateRead(5, 1)], EVar(5), quiet))
+  assert promotion_blocker(readerBody) == Ok
+  rOut = optimize_body(readerBody, True, quiet, 4)
+  assert rOut.changed && rOut.stats.reader_consts == 1
+  # Verified CFG loop (Invoke backedge to the EffectCall header) rejects.
+  res = Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(9)], rt)
+  ts = [Ir2Cfg.OperationTy(e, o, rt)]
+  loopBlocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 3, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(2), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Invoke([], Some(1), Ir2Cfg.UnwindEdge(3, []),
+      Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("handler", None, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(loopBlocks)
+  assert !mutable_scope_closed(loopBlocks, mutBody)
+  loopIn = u31_pass_input(loopBlocks, u31_graph(21, Ir2Facts.Proved, 0), 21, 4)
+  loopRes = inline_operation(loopIn, InlineSpec(mutBody, True, quiet))
+  assert !loopRes.outcome.stats.promoted
+  assert loopRes.outcome.stats.promotion_reason != Ok
+  if loopRes.inlined {
+    assert loopRes.outcome.stats.promotion_reason == OpenScope
+  }
+  # Acyclic scope with an intervening arbitrary Invoke still rejects.
+  invokeBlocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 4, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Invoke([], Some(3), Ir2Cfg.UnwindEdge(4, []),
+      Ir2Cfg.Normal([]))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("handler", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(invokeBlocks)
+  assert !mutable_scope_closed(invokeBlocks, mutBody)
+  # Other-effect EffectCall, Use, HandlerCleanup and Dispatch reject.
+  e2 = Ir2Types.EffectId(3)
+  o2 = Ir2Types.OperationId(8)
+  res2 = Ir2Cfg.EffectResult(e2, o2, None, [], rt)
+  ts2 = [Ir2Cfg.OperationTy(e2, o2, rt)]
+  otherEffBlocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 4, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.EffectCall(e2, o2, None, [], ts2,
+      Some(3), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res2]))),
+    Ir2Cfg.BlockRow(ts2, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("handler", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(otherEffBlocks)
+  assert !mutable_scope_closed(otherEffBlocks, mutBody)
+  useRes = Ir2Cfg.OperationReference(e2, o2, None)
+  tsu = [Ir2Cfg.OperationRefTy(e2, o2)]
+  useBlocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 4, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Use(e2, o2, None, tsu, Some(3),
+      Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([useRes]))),
+    Ir2Cfg.BlockRow(tsu, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("handler", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(useBlocks)
+  assert !mutable_scope_closed(useBlocks, mutBody)
+  hcBlocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 4, Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(2), Ir2Cfg.UnwindEdge(4, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.HandlerCleanup(u31_h(), None,
+      Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("handler", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(hcBlocks)
+  assert !mutable_scope_closed(hcBlocks, mutBody)
+  dispatchBlocks = [
+    Ir2Cfg.BlockRow([], Ir2Cfg.With(hv, 1, 3, Ir2Cfg.UnwindEdge(3, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.EffectCall(e, o, None, [Ir2Cfg.Number(9)], ts,
+      Some(2), Ir2Cfg.UnwindEdge(3, []), Ir2Cfg.Normal([res]))),
+    Ir2Cfg.BlockRow(ts, Ir2Cfg.Return),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Dispatch(Ir2Cfg.Loop(1), 0, 0,
+      Ir2Cfg.UnwindEdge(4, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Cleanup("handler", None, Ir2Cfg.UnwindEdge(5, []))),
+    Ir2Cfg.BlockRow([], Ir2Cfg.Propagate),
+  ]
+  assert Ir2Cfg.verify(dispatchBlocks)
+  assert !mutable_scope_closed(dispatchBlocks, mutBody)
+  # Multiple continuation shape also rejects mutable scope/promotion.
+  multiBody = HandlerBody(effect_row:
+    Ir2Effects.EffectRow(continuation: ContinuationShape.Multi, ..quiet),
+    ..mutBody)
+  assert !mutable_scope_closed(closed, multiBody)
+}
+
+@test
+fn u31_nb3_empty_state_hazard_metadata_and_suspending_rows() {
+  quiet = Ir2Effects.quiet_row()
+  evs = [EvidenceArg(1, Some(Ir2Types.Unknown))]
+  fields = [HandlerField(2, Ir2Types.CaptureValue(0))]
+  caps = [CapabilityValue(Ir2Types.CapabilityId(4), Ir2Types.StorageId(0))]
+  make = |row: Ir2Effects.EffectRow| HandlerBody(
+    handler_id: u31_h(), effect_id: u31_e(), operation_id: u31_o(), arity: 1,
+    state: [], state_ops: [],
+    evidence_args: evs, handler_fields: fields, capabilities: caps,
+    body: HandlerCfg(1, [HBlock(1, [],
+      [IEvidenceArg(10, 1), IFieldLoad(11, 2),
+       ICapabilityLoad(12, Ir2Types.CapabilityId(4))],
+      HReturn(EConst(0)))], 100),
+    effect_row: row, state_escapes: False, finalizer: False
+  )
+  base = make(quiet)
+  assert handler_body_valid(base)
+  assert metadata_cleanup_allowed(base)
+  qOut = optimize_body(base, True, quiet, 4)
+  assert qOut.changed && qOut.reason == Ok && qOut.cost == 1
+  assert qOut.stats.removed_evidence == [1]
+  assert qOut.stats.removed_fields == [2]
+  assert qOut.stats.removed_capabilities == [4]
+  check = |row: Ir2Effects.EffectRow, reason: BodyReason| {
+    b = make(row)
+    assert handler_body_valid(b)
+    assert !metadata_cleanup_allowed(b)
+    assert promotion_blocker_scoped(b, False, True) == reason
+    out = optimize_body(b, True, quiet, 4)
+    assert !out.changed && out.reason == Unchanged && out.cost == 0
+    assert out.stats.promotion_reason == reason
+    assert out.evidence_args == evs && out.handler_fields == fields
+    assert out.capabilities == caps
+    assert out.stats.removed_evidence == [] && out.stats.removed_fields == []
+    assert out.stats.removed_capabilities == []
+    sc = cleanup_handler_metadata(b)
+    assert sc.cfg == b.body && sc.evidence_args == evs
+    assert sc.handler_fields == fields && sc.capabilities == caps
+    assert sc.removed_evidence == [] && sc.removed_fields == []
+    assert sc.removed_capabilities == []
+    True
+  }
+  assert check(Ir2Effects.EffectRow(
+    suspension: Ir2Effects.HAS_INTERNAL_SUSPEND, speculatable: False, ..quiet),
+    Suspension)
+  assert check(Ir2Effects.EffectRow(interrupt_point: True, ..quiet), Suspension)
+  assert check(Ir2Effects.EffectRow(effects: Ir2Effects.MAY_DEFECT,
+    speculatable: False, ..quiet), Defect)
+  assert check(Ir2Effects.EffectRow(effects: Ir2Effects.HOST_IO,
+    speculatable: False, ..quiet), ObservableEffect)
+  assert check(Ir2Effects.EffectRow(effects: Ir2Effects.WRITES_MUT,
+    speculatable: False, ..quiet), ObservableEffect)
+  assert check(Ir2Effects.EffectRow(exits: Ir2Effects.ERROR_EXIT, ..quiet),
+    ObservableEffect)
+  assert check(Ir2Effects.EffectRow(fresh: True, ..quiet), ObservableEffect)
+  assert check(Ir2Effects.EffectRow(o1: True, ..quiet), ObservableEffect)
+  assert check(Ir2Effects.EffectRow(allocates: True, ..quiet), ObservableEffect)
+  # Instruction-level hazards reject before EmptyState as well.
+  suspIns = HandlerBody(body: HandlerCfg(1, [HBlock(1, [],
+    [IEvidenceArg(10, 1), ISuspend(5, [])], HReturn(EConst(0)))], 100),
+    ..base)
+  assert handler_body_valid(suspIns)
+  assert promotion_blocker_scoped(suspIns, False, True) == Suspension
+  so = optimize_body(suspIns, True, quiet, 4)
+  assert !so.changed && so.stats.promotion_reason == Suspension
+  assert so.evidence_args == evs
+  defIns = HandlerBody(body: HandlerCfg(1, [HBlock(1, [],
+    [IEvidenceArg(10, 1), IDefect(5)], HReturn(EConst(0)))], 100),
+    ..base)
+  assert handler_body_valid(defIns)
+  assert promotion_blocker_scoped(defIns, False, True) == Defect
+  do2 = optimize_body(defIns, True, quiet, 4)
+  assert !do2.changed && do2.stats.promotion_reason == Defect
+  assert do2.evidence_args == evs
+  finIns = HandlerBody(body: HandlerCfg(1, [HBlock(1, [],
+    [IEvidenceArg(10, 1), IFinalizer(5)], HReturn(EConst(0)))], 100),
+    ..base)
+  assert handler_body_valid(finIns)
+  assert promotion_blocker_scoped(finIns, False, True) == Finalizer
+  fo2 = optimize_body(finIns, True, quiet, 4)
+  assert !fo2.changed && fo2.stats.promotion_reason == Finalizer
+  assert fo2.evidence_args == evs
+}
+
+@test
+fn u31_nb4_unknown_body_row_and_exact_continuation() {
+  quiet = Ir2Effects.quiet_row()
+  hv = u31_hv()
+  blocks = u31_blocks_call(hv)
+  graph = u31_graph(21, Ir2Facts.Proved, 0)
+  input = u31_pass_input(blocks, graph, 21, 4)
+  simpleBody = HandlerBody(
+    handler_id: u31_h(), effect_id: u31_e(), operation_id: u31_o(), arity: 1,
+    state: [], state_ops: [], evidence_args: [], handler_fields: [],
+    capabilities: [CapabilityValue(Ir2Types.CapabilityId(4), Ir2Types.StorageId(0))],
+    body: HandlerCfg(1, [HBlock(1, [], [IBind(1, EConst(1))],
+      HReturn(EVar(1)))], 100),
+    effect_row: quiet, state_escapes: False, finalizer: False
+  )
+  unkBody = HandlerBody(effect_row:
+    Ir2Effects.EffectRow(continuation: ContinuationShape.Unknown, ..quiet),
+    ..simpleBody)
+  assert handler_body_valid(unkBody)
+  assert !effects_compatible(quiet, unkBody.effect_row)
+  ur = inline_operation(input, InlineSpec(unkBody, True, quiet))
+  assert !ur.inlined && ur.output.status == Ir2Opt.Unchanged
+  assert ur.output.reason == Ir2Opt.ProofUnknown && ur.output.cost == 0
+  assert Ir2Opt.same_blocks(ur.output.blocks, blocks)
+  assert ur.output.graph == graph && ur.output.effects == input.effects
+  unkFlagBody = HandlerBody(effect_row:
+    Ir2Effects.EffectRow(unknown: True, ..quiet), ..simpleBody)
+  assert !effects_compatible(quiet, unkFlagBody.effect_row)
+  uf = inline_operation(input, InlineSpec(unkFlagBody, True, quiet))
+  assert !uf.inlined && uf.output.reason == Ir2Opt.ProofUnknown
+  multiBody = HandlerBody(effect_row:
+    Ir2Effects.EffectRow(continuation: ContinuationShape.Multi, ..quiet),
+    ..simpleBody)
+  assert Ir2Effects.row_known(multiBody.effect_row)
+  assert !effects_compatible(quiet, multiBody.effect_row)
+  mr = inline_operation(input, InlineSpec(multiBody, True, quiet))
+  assert !mr.inlined && mr.output.status == Ir2Opt.Unchanged
+  assert mr.output.reason == Ir2Opt.PreconditionFailed
+  assert Ir2Opt.same_blocks(mr.output.blocks, blocks) && mr.output.graph == graph
+}
+
+@test
+fn u31_nm4_multi_continuation_removal_and_mutable_promotion() {
+  quiet = Ir2Effects.quiet_row()
+  multiRow = Ir2Effects.EffectRow(continuation: ContinuationShape.Multi, ..quiet)
+  simpleEmpty = u31_simple_body([], [IBind(1, EConst(0))], EConst(0), quiet)
+  assert handler_body_valid(simpleEmpty)
+  assert removal_blocker(simpleEmpty, multiRow, False) != Ok
+  # Both joined rows are known Multi, so only explicit Multi rejection blocks.
+  multiBody = HandlerBody(effect_row: multiRow, ..simpleEmpty)
+  assert Ir2Effects.row_known(multiBody.effect_row)
+  assert removal_blocker(multiBody, multiRow, False) == UnknownContinuation
+  cellBody = HandlerBody(
+    handler_id: u31_h(), effect_id: u31_e(), operation_id: u31_o(), arity: 1,
+    state: [StateField(1, Cell, 0)], state_ops: [],
+    evidence_args: [], handler_fields: [], capabilities: [],
+    body: HandlerCfg(1, [HBlock(1, [],
+      [IStateSet(1, EConst(1)), IStateRead(2, 1)], HReturn(EVar(2)))], 100),
+    effect_row: quiet, state_escapes: False, finalizer: False
+  )
+  assert promotion_blocker_scoped(cellBody, False, True) == Ok
+  cellMulti = HandlerBody(effect_row: multiRow, ..cellBody)
+  assert promotion_blocker_scoped(cellMulti, False, True) == UnknownContinuation
+  pm = promote_handler_state_scoped(cellMulti, True)
+  assert !pm.changed && pm.reason == UnknownContinuation
+  opt = optimize_body_scoped(cellMulti, True, quiet, 4, True)
+  assert !opt.changed && opt.stats.promotion_reason == UnknownContinuation
+  # Immutable Reader promotion remains allowed with Multi continuation shape.
+  reader = HandlerBody(
+    handler_id: u31_h(), effect_id: u31_e(), operation_id: u31_o(), arity: 1,
+    state: [StateField(1, Reader, 7)], state_ops: [],
+    evidence_args: [], handler_fields: [], capabilities: [],
+    body: HandlerCfg(1, [HBlock(1, [], [IStateRead(2, 1)], HReturn(EVar(2)))], 100),
+    effect_row: quiet, state_escapes: False, finalizer: False
+  )
+  readerMulti = HandlerBody(effect_row: multiRow, ..reader)
+  assert promotion_blocker_scoped(readerMulti, False, True) == Ok
+  assert promote_handler_state_scoped(readerMulti, True).changed
+}
+
+@test
+fn u31_nm5_cfg_ssa_entry_phi_and_dominance() {
+  quiet = Ir2Effects.quiet_row()
+  base = u31_simple_body([], [], EConst(0), quiet)
+  mk = |cfg: HandlerCfg| HandlerBody(body: cfg, ..base)
+  assert handler_body_valid(base)
+  # Entry block must have no parameters.
+  entryParams = mk(HandlerCfg(1, [
+    HBlock(1, [7], [], HReturn(EVar(7))),
+  ], 100))
+  assert !handler_body_valid(entryParams)
+  # Self-use and intra-block use-before-def reject; proper def-before-use passes.
+  selfUse = mk(HandlerCfg(1, [
+    HBlock(1, [], [IBind(1, EVar(1))], HReturn(EVar(1))),
+  ], 100))
+  assert !handler_body_valid(selfUse)
+  useBefore = mk(HandlerCfg(1, [
+    HBlock(1, [], [IBind(3, EVar(1)), IBind(1, EConst(5))], HReturn(EVar(3))),
+  ], 100))
+  assert !handler_body_valid(useBefore)
+  defBefore = mk(HandlerCfg(1, [
+    HBlock(1, [], [IBind(1, EConst(5)), IBind(3, EVar(1))], HReturn(EVar(3))),
+  ], 100))
+  assert handler_body_valid(defBefore)
+  # Non-dominating cross-branch definition rejects.
+  crossBranch = mk(HandlerCfg(1, [
+    HBlock(1, [], [], HCond(EConst(1), 2, [], 3, [])),
+    HBlock(2, [], [IBind(9, EConst(1))], HJump(4, [])),
+    HBlock(3, [], [], HJump(4, [])),
+    HBlock(4, [], [], HReturn(EVar(9))),
+  ], 100))
+  assert !handler_body_valid(crossBranch)
+  assert optimize_body(crossBranch, True, quiet, 4).reason == InvalidInput
+  dominated = mk(HandlerCfg(1, [
+    HBlock(1, [], [IBind(9, EConst(1))], HJump(2, [])),
+    HBlock(2, [], [], HReturn(EVar(9))),
+  ], 100))
+  assert handler_body_valid(dominated)
+  # Valid diamond phis cover exact actual predecessors and edge values.
+  phiOk = mk(HandlerCfg(1, [
+    HBlock(1, [], [], HCond(EConst(1), 2, [EConst(10)], 3, [EConst(20)])),
+    HBlock(2, [4], [IPhi(4, None, [HEdge(1, EConst(10))])],
+      HJump(5, [EVar(4)])),
+    HBlock(3, [6], [IPhi(6, None, [HEdge(1, EConst(20))])],
+      HJump(5, [EVar(6)])),
+    HBlock(5, [8], [IPhi(8, None, [HEdge(2, EVar(4)), HEdge(3, EVar(6))])],
+      HReturn(EVar(8))),
+  ], 100))
+  assert handler_body_valid(phiOk)
+  phiBadPred = mk(HandlerCfg(1, [
+    HBlock(1, [], [], HJump(2, [EConst(0)])),
+    HBlock(2, [5], [IPhi(5, None, [HEdge(9, EConst(0))])], HReturn(EVar(5))),
+  ], 100))
+  assert !handler_body_valid(phiBadPred)
+  phiMissing = mk(HandlerCfg(1, [
+    HBlock(1, [], [], HJump(2, [EConst(0)])),
+    HBlock(2, [5], [IPhi(5, None, [])], HReturn(EVar(5))),
+  ], 100))
+  assert !handler_body_valid(phiMissing)
+  phiDup = mk(HandlerCfg(1, [
+    HBlock(1, [], [], HJump(2, [EConst(0)])),
+    HBlock(2, [5], [IPhi(5, None,
+      [HEdge(1, EConst(0)), HEdge(1, EConst(0))])], HReturn(EVar(5))),
+  ], 100))
+  assert !handler_body_valid(phiDup)
+  phiBadValue = mk(HandlerCfg(1, [
+    HBlock(1, [], [], HCond(EConst(1), 2, [], 3, [])),
+    HBlock(2, [], [IBind(9, EConst(1))], HJump(4, [])),
+    HBlock(3, [], [], HJump(4, [])),
+    HBlock(4, [5], [IPhi(5, None, [HEdge(2, EVar(9)), HEdge(3, EVar(9))])],
+      HReturn(EVar(5))),
+  ], 100))
+  assert !handler_body_valid(phiBadValue)
+}
+
+@test
+fn u31_nm6_writer_body_inline_operation() {
+  quiet = Ir2Effects.quiet_row()
+  e = u31_e()
+  o = u31_o()
+  rt = u31_rt()
+  blocks = u31_blocks_call(u31_hv())
+  graph = u31_graph(21, Ir2Facts.Proved, 0)
+  input = u31_pass_input(blocks, graph, 21, 4)
+  writer = HandlerBody(
+    handler_id: u31_h(), effect_id: e, operation_id: o, arity: 1,
+    state: [StateField(1, Writer, 0)], state_ops: [],
+    evidence_args: [], handler_fields: [],
+    capabilities: [CapabilityValue(Ir2Types.CapabilityId(4), Ir2Types.StorageId(0))],
+    body: HandlerCfg(1, [HBlock(1, [],
+      [IStateAppend(1, EConst(5)), IStateAppend(1, EConst(6))],
+      HReturn(EConst(0)))], 100),
+    effect_row: quiet, state_escapes: False, finalizer: False
+  )
+  assert handler_body_valid(writer)
+  res = inline_operation(input, InlineSpec(writer, True, quiet))
+  assert res.inlined && res.output.status == Ir2Opt.Changed
+  assert Ir2Cfg.verify(res.output.blocks)
+  assert res.outcome.stats.promotion_reason == OpenScope
+  appendSites = List.length(List.filter(res.output.blocks, |b| b.term match {
+    Ir2Cfg.EffectCall(ef, op, _, _, _, _, _, _) -> ef == Ir2Types.EffectId(STATE_APPEND_EFFECT) && op == Ir2Types.OperationId(1)
+    _ -> False
+  }))
+  assert appendSites == 2
+  assert Ir2Cfg.run(res.output.blocks) == Ir2Cfg.Done(Ir2Cfg.Normal([
+    Ir2Cfg.EffectResult(e, o, None, [Ir2Cfg.Number(0)], rt)
+  ]))
+  single = HandlerBody(body: HandlerCfg(1, [HBlock(1, [],
+    [IStateAppend(1, EConst(7))], HReturn(EConst(0)))], 100), ..writer)
+  assert handler_body_valid(single)
+  res1 = inline_operation(input, InlineSpec(single, True, quiet))
+  assert res1.inlined && Ir2Cfg.verify(res1.output.blocks)
+  oneSites = List.length(List.filter(res1.output.blocks, |b| b.term match {
+    Ir2Cfg.EffectCall(ef, op, _, _, _, _, _, _) -> ef == Ir2Types.EffectId(STATE_APPEND_EFFECT) && op == Ir2Types.OperationId(1)
+    _ -> False
+  }))
+  assert oneSites == 1
+  # optimize_body_scoped with explicit closed proof still promotes/fuses it.
+  opt = optimize_body_scoped(writer, True, quiet, 4, True)
+  assert opt.stats.writer_fused == 1 && u31_has_bind(opt.cfg)
+  assert !u31_has_store(opt.cfg)
+}
+
+fn u31_has_bind(cfg: HandlerCfg) -> Bool {
+  List.any(u31_all_instrs(cfg), |i| i match {
+    IBind(_, _) -> True
+    _ -> False
+  })
+}
+
+@test
+fn u31_minor2_instruction_hazards_and_metadata_ids() {
+  quiet = Ir2Effects.quiet_row()
+  suspBody = HandlerBody(state: [StateField(1, Cell, 0)],
+    ..u31_simple_body([StateField(1, Cell, 0)],
+      [IStateSet(1, EConst(1)), ISuspend(5, [])], EConst(0), quiet))
+  defBody = HandlerBody(state: [StateField(1, Cell, 0)],
+    ..u31_simple_body([StateField(1, Cell, 0)],
+      [IStateSet(1, EConst(1)), IDefect(5)], EConst(0), quiet))
+  finBody = HandlerBody(state: [StateField(1, Cell, 0)],
+    ..u31_simple_body([StateField(1, Cell, 0)],
+      [IStateSet(1, EConst(1)), IFinalizer(5)], EConst(0), quiet))
+  assert List.all([suspBody, defBody, finBody], |b| {
+    assert handler_body_valid(b)
+    assert !body_rewrite_ok(b)
+    forward_state_ops(b) == (b.body, 0)
+      && cse_duplicate_reads(b) == (b.body, 0)
+  })
+  writerHaz = HandlerBody(state: [StateField(1, Writer, 0)],
+    ..u31_simple_body([StateField(1, Writer, 0)],
+      [IStateAppend(1, EConst(1)), ISuspend(5, []),
+       IStateAppend(1, EConst(2))], EConst(0), quiet))
+  assert handler_body_valid(writerHaz)
+  assert !body_rewrite_ok(writerHaz)
+  assert fuse_writer_appends(writerHaz) == (writerHaz.body, 0)
+  # Metadata load ids must exist in handler body metadata.
+  okEv = HandlerBody(
+    evidence_args: [EvidenceArg(1, None), EvidenceArg(2, None)],
+    ..u31_simple_body([], [IEvidenceArg(5, 2)], EConst(0), quiet))
+  assert handler_body_valid(okEv)
+  badEv = HandlerBody(
+    evidence_args: [EvidenceArg(1, None)],
+    ..u31_simple_body([], [IEvidenceArg(5, 2)], EConst(0), quiet))
+  assert !handler_body_valid(badEv)
+  assert optimize_body(badEv, True, quiet, 4).reason == InvalidInput
+  okField = HandlerBody(
+    handler_fields: [HandlerField(2, Ir2Types.CaptureValue(0))],
+    ..u31_simple_body([], [IFieldLoad(5, 2)], EConst(0), quiet))
+  assert handler_body_valid(okField)
+  badField = HandlerBody(
+    handler_fields: [HandlerField(1, Ir2Types.CaptureValue(0))],
+    ..u31_simple_body([], [IFieldLoad(5, 2)], EConst(0), quiet))
+  assert !handler_body_valid(badField)
+  okCap = HandlerBody(
+    capabilities: [CapabilityValue(Ir2Types.CapabilityId(4), Ir2Types.StorageId(0))],
+    ..u31_simple_body([], [ICapabilityLoad(5, Ir2Types.CapabilityId(4))],
+      EConst(0), quiet))
+  assert handler_body_valid(okCap)
+  badCap = HandlerBody(
+    capabilities: [CapabilityValue(Ir2Types.CapabilityId(4), Ir2Types.StorageId(0))],
+    ..u31_simple_body([], [ICapabilityLoad(5, Ir2Types.CapabilityId(6))],
+      EConst(0), quiet))
+  assert !handler_body_valid(badCap)
 }
