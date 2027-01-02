@@ -223,6 +223,7 @@ bin/machine-conformance build/stage2     # the programs of tests/programs made a
 bin/install-check build/stage2           # install.sh, emelac update, and the library that an installed compiler finds
 tests/exits/check ./build/stage2         # Python 3, Node.js and Wasmtime with WASI 0.3
 bin/conformance-profiles build/stage2    # compare all five profiles and balanced without harvesting
+bin/conformance-profiles build/stage2 --target machine  # the same with the machine code for this computer
 bin/conformance-profiles build/stage2 --target native -j 1
 bin/check-growth build/stage2            # retired instructions on macOS or Linux with perf
 bin/check-growth build/stage2 --page-faults  # Linux without perf access
