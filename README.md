@@ -84,7 +84,8 @@ emelac test . -o build/selftest && ./build/selftest
 
 Options:
 - `build [INPUT]` / `test [INPUT]`: `INPUT` defaults to `.` (accepts a project directory, a
-  `Pome.toml` path, or a single `.emel` file).
+  `Pome.toml` path, or a single `.emel` file). If its folder has a link on the way, a `..` of a
+  dependency or of a JS import starts from where the link leads to, as for the official compiler.
 - `--target NAME`: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `machine`, `native`, `js`, or `wasm`
   (overrides `[build].target` in `Pome.toml` and defaults to the host OS and architecture).
 - `--wasi 0.3` with `--target wasm` emits a `wasi:cli/run@0.3.0` component. The default

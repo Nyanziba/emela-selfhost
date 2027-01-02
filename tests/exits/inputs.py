@@ -165,6 +165,44 @@ fn check() {{ assert True }}
     for target in ['js', 'linux-arm64']:
         reject(project, str(root / 'jump') + '/../new/../main.mjs', target=target)
         reject(project, str(src / 'new') + '/../../../later/../main.mjs', target=target, made=src / 'new')
+    # An input can be a link as well that leads to something only when a folder is made: for the program, for the
+    # remarks, or for the copies.
+    unused = main.read_text()
+    use(src.resolve().as_uri() + '/later.mjs')
+    (src / 'later.mjs').symlink_to('new/../main.mjs')
+    for source in [project, main]:
+        reject(source, str(src / 'new') + '/../main.mjs', made=src / 'new')
+        reject(source, str(src / 'new') + '/../main.mjs', command='test', made=src / 'new')
+    (src / 'later.mjs').unlink()
+    written = root / 'written.mjs'
+    written.write_bytes(host.read_bytes())
+    for way, options in [('new/../written.mjs', ['--opt-remarks', root / 'new' / 'r.jsonl']),
+                         ('written.mjs.modules/../written.mjs', [])]:
+        (root / 'later.mjs').symlink_to(way)
+        main.write_text(f'''@external(js, "{(root.resolve() / 'later.mjs').as_uri()}", "answer")
+pure fn later() -> Int
+@external(js, "./main.mjs", "answer")
+pure fn fetch() -> Int
+pub fn main() {{ assert fetch() == 73 }}
+''')
+        before = snapshot(root)
+        p = sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', '-o', written, *options],
+                   capture_output=True, timeout=5)
+        assert p.returncode == 1 and b'JS input' in p.stderr, p
+        made = set(snapshot(root)) - set(before)
+        assert made and all(f.is_dir() for f in made)
+        shutil.rmtree(min(made))
+        assert before == snapshot(root)
+        (root / 'later.mjs').unlink()
+    use('./main.mjs')
+    # The names in a source file start from its true folder.
+    reject(str(root / 'jump') + '/../main.emel', host)
+    # Only the program has copies next to it.
+    (root / 'free.jsonl.modules').symlink_to(project.resolve())
+    sp.run([sys.argv[1], 'build', project, '--lib', 'lib', '--target', 'js', '-o', root / 'free.mjs',
+            '--opt-remarks', root / 'free.jsonl'], check=True, timeout=5)
+    sp.run(['node', root / 'free.mjs'], check=True, timeout=5)
+    main.write_text(unused)
     # A folder that nobody can list is still one on the way.
     mode = project.stat().st_mode
     project.chmod(0o311)

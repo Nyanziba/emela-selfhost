@@ -119,6 +119,44 @@ pub fn main() { assert fetch() == 73 }
     for link in links:
         link.unlink()
     sp.run(['node', out], check=True, timeout=10)
+    # The names in a project or in a source file start from the true folder of that: after a link, a `..` is not the
+    # folder before it.
+    place = root / 'place'
+    for folder, value in [(place / 'project', 73), (place / 'helper', 73), (root / 'helper', 99)]:
+        (folder / 'src').mkdir(parents=True)
+        (folder / 'Pome.toml').write_text(f'[pome]\nname = "example.org/{folder.name}"\nversion = "1.0.0"\n')
+        (folder / 'src' / 'lib.emel').write_text(f'pub fn value() -> Int {{\n  {value}\n}}\n')
+        (folder / 'src' / 'host.mjs').write_text(f'export const answer = () => {value};')
+    with (place / 'project' / 'Pome.toml').open('a') as f:
+        f.write('''[dependencies]
+"example.org/helper" = "v1.0.0"
+[replace]
+"example.org/helper" = { path = "../helper" }
+''')
+    (place / 'project' / 'src' / 'main.emel').write_text('''import Helper
+@external(js, "./host.mjs", "answer")
+pure fn fetch() -> Int
+pub fn main() { assert fetch() + Helper.value() == 146 }
+''')
+    (place / 'project' / 'src' / 'deep').mkdir()
+    (root / 'host.mjs').write_text('export const answer = () => 99;')
+    (root / 'near').symlink_to('place/project')
+    (root / 'deep').symlink_to((place / 'project' / 'src' / 'deep').resolve())
+    for name in ['near', 'near/', 'deep/../..', 'deep/../../Pome.toml', root.resolve() / 'near']:
+        p = compile_js(name, 'linked.mjs', cwd=root)
+        assert p.returncode == 0, p
+        sp.run(['node', root / 'linked.mjs'], check=True, timeout=10)
+    (place / 'project' / 'src' / 'alone.emel').write_text('''@external(js, "./host.mjs", "answer")
+pure fn fetch() -> Int
+@external(js, "../../beside.mjs", "answer")
+pure fn beside() -> Int
+pub fn main() { assert fetch() + beside() == 146 }
+''')
+    (place / 'beside.mjs').write_text('export const answer = () => 73;')
+    for name in ['deep/../alone.emel', 'near/src/alone.emel', root.resolve() / 'deep/../alone.emel']:
+        p = compile_js(name, 'linked.mjs', cwd=root)
+        assert p.returncode == 0, p
+        sp.run(['node', root / 'linked.mjs'], check=True, timeout=10)
     # A second executable must leave the first one's relative imports alone.
     for n in [73, 74, 75]:
         directory = root / str(n)

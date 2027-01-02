@@ -161,8 +161,8 @@ files. Keep hand-written files out of these copy directories. A project build re
 outputs or remarks inside a source tree it copies and refuses overlapping copy directories.
 For every target, no output replaces a file that an `@external(js, ..)` of the program or of a
 dependency names, also if nothing uses the function. The files are compared, not their names, so
-a link to one counts as well. Where a link leads to a folder that is made only for an output, this is
-found out after the folder is made, which then stays.
+a link to one counts as well. Where a link leads to something only when the folder of an output is
+made, this is found out after that, and the folder stays.
 Dependency directories currently use the resolved module root as their name. Files outside
 the source root may still depend on their original location.
 
